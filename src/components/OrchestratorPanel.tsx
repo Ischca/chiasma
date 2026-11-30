@@ -412,7 +412,10 @@ export function OrchestratorRunControls({
             }}
             disabled={busy}
           />
-          <button type="submit" disabled={busy}>回答して再開</button>
+          <div className="goal-question-actions">
+            <button type="submit" disabled={busy}>回答して再開</button>
+            <button type="button" disabled={busy} onClick={() => void act("pause")}>停止</button>
+          </div>
         </form>
       ) : run.status !== "complete" && (
         <footer>
@@ -421,9 +424,16 @@ export function OrchestratorRunControls({
               オーケストレーターで実行
             </button>
           ) : (
-            <button type="button" disabled={busy} onClick={() => void act(canResume ? "resume" : "pause")}>
-              {canResume ? "計画を再開" : "一時停止"}
-            </button>
+            <>
+              <button type="button" disabled={busy} onClick={() => void act(canResume ? "resume" : "pause")}>
+                {canResume ? "計画を再開" : "一時停止"}
+              </button>
+              {run.status === "needs_input" && (
+                <button type="button" disabled={busy} onClick={() => void act("pause")}>
+                  停止
+                </button>
+              )}
+            </>
           )}
         </footer>
       )}
@@ -455,12 +465,16 @@ export function OrchestratorRunCard({
   providerStatuses,
   onSwitchModelAndRetry,
 }: RunControlProps) {
-  const showControlsOutside = run.status === "needs_input" || !!run.last_error || run.paused_status === "needs_input";
+  const isDirectPlan = run.managed_by === "direct";
+  const showControlsOutside =
+    (run.status !== "complete" && !isDirectPlan) ||
+    run.status === "needs_input" ||
+    !!run.last_error ||
+    run.paused_status === "needs_input";
   const completed = run.subtasks.filter((s) => s.status === "completed").length;
   const failedCount = run.subtasks.filter((task) => task.status === "failed").length;
   const orchLabel = formatRunModelLabel(run.orchestrator_model, run.orchestrator_agent);
   const workerLabel = formatRunModelLabel(run.worker_model, run.worker_agent);
-  const isDirectPlan = run.managed_by === "direct";
   const isDirectAnswer = !isDirectPlan && run.status === "complete" && run.subtasks.length === 0;
   const activity = (run.activity ?? []).map((item, index) => ({ item, index }));
   if (isDirectAnswer) {

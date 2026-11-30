@@ -6036,6 +6036,77 @@ export function App() {
       pid: run.worker_pid,
     });
 
+  const clearStoppedSessionSummary = (sid: string) => {
+    setQuickSessions((prev) =>
+      prev.some((qs) => qs.id === sid && qs.summary?.startsWith("実行停止"))
+        ? prev.map((qs) => (qs.id === sid && qs.summary?.startsWith("実行停止") ? { ...qs, summary: "" } : qs))
+        : prev
+    );
+    setEpics((prev) =>
+      prev.some((ep) => ep.items.some((it) => it.id === sid && it.stateSummary.startsWith("実行停止")))
+        ? prev.map((ep) => ({
+            ...ep,
+            items: ep.items.map((it) =>
+              it.id === sid && it.stateSummary.startsWith("実行停止") ? { ...it, stateSummary: "" } : it
+            ),
+          }))
+        : prev
+    );
+  };
+
+  const syncManagedSessionIndicator = (sid: string, status: string) => {
+    const isDecision = status === "needs_input" || status === "approval_wait";
+    const isInactive = ["paused", "complete", "completed", "stopped", "cancelled", "failed"].includes(status);
+    if (!isDecision && !isInactive) return;
+    const nextQuickStatus = isDecision ? "needs_decision" : "idle";
+    const nextEpicHealth = isDecision ? "needs_decision" : "ready_for_review";
+    const shouldUpdateQuick = (qsStatus: string) =>
+      qsStatus === "running" || (isInactive && qsStatus === "needs_decision");
+    const shouldUpdateEpic = (health: string) =>
+      health === "running_in_worktree" || (isInactive && health === "needs_decision");
+    setQuickSessions((prev) =>
+      prev.some((qs) => qs.id === sid && shouldUpdateQuick(qs.status))
+        ? prev.map((qs) => (qs.id === sid && shouldUpdateQuick(qs.status) ? { ...qs, status: nextQuickStatus } : qs))
+        : prev
+    );
+    setEpics((prev) =>
+      prev.some((ep) => ep.items.some((it) => it.id === sid && shouldUpdateEpic(it.health)))
+        ? prev.map((ep) => ({
+            ...ep,
+            items: ep.items.map((it) =>
+              it.id === sid && shouldUpdateEpic(it.health) ? { ...it, health: nextEpicHealth } : it
+            ),
+          }))
+        : prev
+    );
+  };
+
+  const clearMissingManagedRun = (kind: "goal" | "orchestrator", sid: string) => {
+    const key = `${kind}:${sid}`;
+    if (kind === "orchestrator") currentOrchestrators.current.delete(sid);
+    if (kind === "goal") goalSessionIdsRef.current.delete(sid);
+    setManagedRunStates((previous) => {
+      if (!(key in previous)) return previous;
+      const { [key]: _removed, ...next } = previous;
+      return next;
+    });
+  };
+
+  const trackManagedRunMembership = (
+    kind: "goal" | "orchestrator",
+    run: { id: string; session_id: string; status: string }
+  ) => {
+    if (kind === "orchestrator") {
+      currentOrchestrators.current.set(run.session_id, run.id);
+      return;
+    }
+    if (["completed", "failed", "cancelled", "stopped"].includes(run.status)) {
+      goalSessionIdsRef.current.delete(run.session_id);
+    } else {
+      goalSessionIdsRef.current.add(run.session_id);
+    }
+  };
+
   const handleManagedRunState = (
     kind: "goal" | "orchestrator",
     run: { id: string; session_id: string; status: string } | undefined,
@@ -6043,42 +6114,35 @@ export function App() {
   ) => {
     const sid = run?.session_id ?? fallbackSessionId;
     if (!sid) return;
-    const key = `${kind}:${sid}`;
     if (!run) {
-      if (kind === "orchestrator") currentOrchestrators.current.delete(sid);
-      if (kind === "goal") goalSessionIdsRef.current.delete(sid);
-      setManagedRunStates((previous) => {
-        if (!(key in previous)) return previous;
-        const { [key]: _removed, ...next } = previous;
-        return next;
-      });
+      clearMissingManagedRun(kind, sid);
       return;
     }
-    if (kind === "orchestrator") currentOrchestrators.current.set(sid, run.id);
-    if (kind === "goal") {
-      if (["completed", "failed", "cancelled", "stopped"].includes(run.status)) {
-        goalSessionIdsRef.current.delete(sid);
-      } else {
-        goalSessionIdsRef.current.add(sid);
-      }
-    }
+    const key = `${kind}:${sid}`;
+    trackManagedRunMembership(kind, run);
+    const otherKind = kind === "orchestrator" ? "goal" : "orchestrator";
+    const otherStatus = managedRunStates[`${otherKind}:${sid}`] ?? "";
+    const otherActive = [
+      "planning",
+      "planning_active",
+      "planning_review",
+      "ready_subtask",
+      "executing_subtask",
+      "ready_review",
+      "reviewing",
+      "ready_work",
+      "working",
+      "ready_check",
+      "checking",
+      "finishing",
+      "retrying",
+    ].includes(otherStatus);
     setManagedRunStates((previous) => previous[key] === run.status ? previous : { ...previous, [key]: run.status });
+    if (!directTurnsInFlight.current.has(sid) && !otherActive) {
+      syncManagedSessionIndicator(sid, run.status);
+    }
     if (run.status !== "paused") {
-      setQuickSessions((prev) =>
-        prev.some((qs) => qs.id === sid && qs.summary?.startsWith("実行停止"))
-          ? prev.map((qs) => (qs.id === sid && qs.summary?.startsWith("実行停止") ? { ...qs, summary: "" } : qs))
-          : prev
-      );
-      setEpics((prev) =>
-        prev.some((ep) => ep.items.some((it) => it.id === sid && it.stateSummary.startsWith("実行停止")))
-          ? prev.map((ep) => ({
-              ...ep,
-              items: ep.items.map((it) =>
-                it.id === sid && it.stateSummary.startsWith("実行停止") ? { ...it, stateSummary: "" } : it
-              ),
-            }))
-          : prev
-      );
+      clearStoppedSessionSummary(sid);
     }
   };
 
@@ -9034,7 +9098,6 @@ export function App() {
               showStopGroup={
                 composerRunning ||
                 composerStopping ||
-                managedNeedsDecision ||
                 managedPlanQueued ||
                 pendingTurnCount > 0
               }

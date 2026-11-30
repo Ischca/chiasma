@@ -767,7 +767,7 @@ impl Harness2Engine {
             false
         };
 
-        let timeout_secs = if normalized_scope == "fast" { 45 } else { 60 };
+        let timeout_secs = if normalized_scope == "fast" { 60 } else { 240 };
         let (diff_check_ok, script_exec_ok, script_exec_note, output_tail) = if !wt_exists {
             (
                 false,

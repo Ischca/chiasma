@@ -548,6 +548,89 @@ impl OrchestratorRun {
         }
     }
 
+    fn interrupt_pending_questions(&mut self, sids_to_kill: &mut Vec<String>) {
+        if !self.submissions.iter().any(pending_question) {
+            return;
+        }
+        sids_to_kill.push(self.question_sid());
+        for entry in self.submissions.iter_mut().filter(|entry| pending_question(entry)) {
+            if let J::Object(fields) = entry {
+                fields.insert("reply".into(), s("回答を停止しました。"));
+            }
+        }
+    }
+
+    fn interrupt_parallel_workers(&mut self, sids_to_kill: &mut Vec<String>) {
+        for (task_idx, pw_sid, _pw_pid) in std::mem::take(&mut self.parallel_workers) {
+            if let Some(task) = self.subtasks.get_mut(task_idx) {
+                if task.status == "running" {
+                    task.status = "pending".into();
+                }
+                let task_id = task.id.clone();
+                if let Some(activity) = self.activity.iter_mut().rev().find(|a| a.task_id == task_id && a.is_live()) {
+                    activity.mark_interrupted();
+                }
+            }
+            sids_to_kill.push(pw_sid);
+        }
+    }
+
+    fn clear_paused_needs_input(&mut self) -> bool {
+        if self.paused_status != "needs_input" {
+            return false;
+        }
+        self.question.clear();
+        self.last_error.clear();
+        self.requires_user_decision = false;
+        self.paused_status = if self.subtasks.is_empty() {
+            "planning".into()
+        } else if self.subtasks.iter().any(|task| task.status == "pending") {
+            "ready_subtask".into()
+        } else {
+            "ready_review".into()
+        };
+        true
+    }
+
+    fn interrupt_live_work(&mut self, state: &DesktopAppState, sids_to_kill: &mut Vec<String>) {
+        self.interrupt_pending_questions(sids_to_kill);
+        self.capture_activity(state);
+        self.pause();
+        self.interrupt_parallel_workers(sids_to_kill);
+        if self.clear_paused_needs_input() {
+            return;
+        }
+        let retry_phase = match self.paused_status.as_str() {
+            "executing_subtask"
+                if state.runner.snapshot(&self.session_id).is_some_and(|snapshot| {
+                    snapshot.pid.map(u64::from) == Some(self.worker_pid)
+                        && snapshot.origin == SessionOrigin::OrchestratorWorker
+                        && live(&snapshot)
+                }) =>
+            {
+                if let Some(task) = self.subtasks.get_mut(self.active_subtask_idx) {
+                    task.status = "pending".into();
+                }
+                self.worker_pid = 0;
+                sids_to_kill.push(self.session_id.clone());
+                Some("ready_subtask")
+            }
+            phase @ ("planning_active" | "reviewing")
+                if state.runner.snapshot(&self.planner_sid()).as_ref().is_some_and(live) =>
+            {
+                sids_to_kill.push(self.planner_sid());
+                Some(if phase == "planning_active" { "planning" } else { "ready_review" })
+            }
+            _ => None,
+        };
+        if let Some(phase) = retry_phase {
+            self.paused_status = phase.into();
+            if let Some(activity) = self.activity.last_mut().filter(|activity| activity.is_live()) {
+                activity.mark_interrupted();
+            }
+        }
+    }
+
     fn add_answer(&mut self, answer: &str, distinct_message: bool) {
         let previous = if self.answer.is_empty() {
             self.objective.rsplit(ADDITIONAL_INSTRUCTION).next().unwrap_or("")
@@ -1640,43 +1723,7 @@ impl OrchestratorStore {
             match action {
                 "pause" if run.status == "complete" => return Ok(run.json()),
                 "pause" => {
-                    if run.submissions.iter().any(pending_question) {
-                        sids_to_kill.push(run.question_sid());
-                        for entry in run.submissions.iter_mut().filter(|entry| pending_question(entry)) {
-                            if let J::Object(fields) = entry {
-                                fields.insert("reply".into(), s("回答を停止しました。"));
-                            }
-                        }
-                    }
-                    run.capture_activity(state);
-                    run.pause();
-                    let retry_phase = match run.paused_status.as_str() {
-                        "executing_subtask" if state.runner.snapshot(&run.session_id).is_some_and(|snapshot| {
-                            snapshot.pid.map(u64::from) == Some(run.worker_pid)
-                                && snapshot.origin == SessionOrigin::OrchestratorWorker
-                                && live(&snapshot)
-                        }) => {
-                            if let Some(task) = run.subtasks.get_mut(run.active_subtask_idx) {
-                                task.status = "pending".into();
-                            }
-                            run.worker_pid = 0;
-                            sids_to_kill.push(run.session_id.clone());
-                            Some("ready_subtask")
-                        }
-                        phase @ ("planning_active" | "reviewing")
-                            if state.runner.snapshot(&run.planner_sid()).as_ref().is_some_and(live) =>
-                        {
-                            sids_to_kill.push(run.planner_sid());
-                            Some(if phase == "planning_active" { "planning" } else { "ready_review" })
-                        }
-                        _ => None,
-                    };
-                    if let Some(phase) = retry_phase {
-                        run.paused_status = phase.into();
-                        if let Some(activity) = run.activity.last_mut().filter(|activity| activity.is_live()) {
-                            activity.mark_interrupted();
-                        }
-                    }
+                    run.interrupt_live_work(state, &mut sids_to_kill);
                 }
                 "resume" | "review" | "switch_model" => {
                     run.add_answer(answer, false);
@@ -1766,34 +1813,7 @@ impl OrchestratorStore {
                 if run.status == "complete" {
                     continue;
                 }
-                run.capture_activity(state);
-                run.pause();
-                let retry_phase = match run.paused_status.as_str() {
-                    "executing_subtask" if state.runner.snapshot(sid).is_some_and(|snapshot| {
-                        snapshot.pid.map(u64::from) == Some(run.worker_pid)
-                            && snapshot.origin == SessionOrigin::OrchestratorWorker
-                            && live(&snapshot)
-                    }) => {
-                        if let Some(task) = run.subtasks.get_mut(run.active_subtask_idx) {
-                            task.status = "pending".into();
-                        }
-                        run.worker_pid = 0;
-                        Some("ready_subtask")
-                    }
-                    phase @ ("planning_active" | "reviewing")
-                        if state.runner.snapshot(&run.planner_sid()).as_ref().is_some_and(live) =>
-                    {
-                        sids_to_kill.push(run.planner_sid());
-                        Some(if phase == "planning_active" { "planning" } else { "ready_review" })
-                    }
-                    _ => None,
-                };
-                if let Some(phase) = retry_phase {
-                    run.paused_status = phase.into();
-                    if let Some(activity) = run.activity.last_mut().filter(|activity| activity.is_live()) {
-                        activity.status = "interrupted".into();
-                    }
-                }
+                run.interrupt_live_work(state, &mut sids_to_kill);
             }
             if self.save_inner(&inner).is_ok() {
                 inner.dirty_save = false;
@@ -1887,13 +1907,10 @@ impl OrchestratorStore {
                 .records
                 .iter()
                 .filter(|run| {
-                    !run.is_direct_managed()
-                        && !matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
-                        && run.verification_gate_summary.is_empty()
-                        && run.subtasks.iter().any(|t| t.role == "implementer" && t.status == "completed")
-                        && std::path::Path::new(&run.cwd).join(".git").exists()
+                    !matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
+                        && needs_verification_gate(state, run)
                         && (run.status == "ready_review"
-                            || (run.status == "executing"
+                            || (run.status == "ready_subtask"
                                 && run.parallel_workers.is_empty()
                                 && run.subtasks.iter().all(|t| t.status != "pending" && t.status != "running")))
                 })
@@ -3054,26 +3071,18 @@ fn compute_deterministic_verification_gate(
     })
 }
 
-fn run_deterministic_verification_gate(state: &DesktopAppState, run: &mut OrchestratorRun) {
-    if !run.verification_gate_summary.is_empty() {
-        return;
-    }
-    let has_completed_implementer = run
-        .subtasks
-        .iter()
-        .any(|t| t.role == "implementer" && t.status == "completed");
-    if !has_completed_implementer || !std::path::Path::new(&run.cwd).join(".git").exists() {
-        return;
-    }
-    if let Some(summary) = compute_deterministic_verification_gate(
-        state,
-        &run.session_id,
-        &run.title,
-        &run.branch,
-        &run.cwd,
-    ) {
-        run.verification_gate_summary = summary;
-    }
+fn has_verification_scripts(state: &DesktopAppState) -> bool {
+    lock_or_recover(&state.harness_profile)
+        .get_component(&agent_kanban_core::harness2::HarnessComponentKind::Scripts)
+        .is_some_and(|c| !c.content.trim().is_empty())
+}
+
+fn needs_verification_gate(state: &DesktopAppState, run: &OrchestratorRun) -> bool {
+    !run.is_direct_managed()
+        && run.verification_gate_summary.is_empty()
+        && run.subtasks.iter().any(|t| t.role == "implementer" && t.status == "completed")
+        && std::path::Path::new(&run.cwd).join(".git").exists()
+        && has_verification_scripts(state)
 }
 
 #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
@@ -3282,7 +3291,6 @@ fn advance_or_plan(
                         kind: OrchLaunchKind::Worker { task_idx: fallback_idx },
                     }]);
                 }
-                run_deterministic_verification_gate(state, run);
                 run.status = "ready_review".into();
                 return Ok(Vec::new());
             }
@@ -3444,7 +3452,9 @@ fn advance_or_plan(
             run.finish_subtask(succeeded, summary);
         }
         "ready_review" => {
-            run_deterministic_verification_gate(state, run);
+            if needs_verification_gate(state, run) {
+                return Ok(Vec::new());
+            }
             let planner = state.runner.snapshot(&run.planner_sid());
             if planner.as_ref().is_some_and(live) {
                 return Ok(Vec::new());
@@ -5539,11 +5549,99 @@ emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "t
 
             // Mark implementer done and verify ready_review uses verifier_agent/verifier_model
             run.subtasks[2].status = "completed".into();
+            run.verification_gate_summary = "status=PASS".into();
             run.status = "ready_review".into();
             let rev = advance_or_plan(&state, run, false).unwrap();
             assert_eq!(rev.len(), 1);
             assert_eq!(rev[0].agent, "claude_code");
             assert_eq!(rev[0].model, "claude-sonnet-4-5");
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pause_and_stop_clear_needs_input_and_interrupt_parallel_workers() {
+        let (root, state) = fixture();
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-stop-sync")),
+                    ("title", s("stop-sync")),
+                    ("prompt", s("並列調査して修正する")),
+                    ("orchestrator_agent", s("codex")),
+                    ("base_branch", s("main")),
+                ]),
+            )
+            .unwrap();
+        let id = text(&created, "id").to_string();
+
+        // 1. Parallel workers must be killed & subtasks reset to pending on pause/stop
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = &mut inner.records[0];
+            run.status = "executing_subtask".into();
+            run.subtasks = vec![
+                OrchestratorSubtask {
+                    id: "subtask-1".into(),
+                    title: "調査 A".into(),
+                    role: "researcher".into(),
+                    prompt: "A".into(),
+                    status: "running".into(),
+                    summary: String::new(),
+                    source: Some(SubtaskSource::Plan),
+                    context_from: None,
+                },
+                OrchestratorSubtask {
+                    id: "subtask-2".into(),
+                    title: "調査 B".into(),
+                    role: "researcher".into(),
+                    prompt: "B".into(),
+                    status: "running".into(),
+                    summary: String::new(),
+                    source: Some(SubtaskSource::Plan),
+                    context_from: None,
+                },
+            ];
+            run.parallel_workers = vec![
+                (0, format!("{id}-w-subtask-1"), 999_001),
+                (1, format!("{id}-w-subtask-2"), 999_002),
+            ];
+        }
+        state.orchestrator.stop_session(&state, "sess-stop-sync");
+        {
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            let run = &inner.records[0];
+            assert_eq!(run.status, "paused");
+            assert!(run.parallel_workers.is_empty());
+            assert_eq!(run.subtasks[0].status, "pending");
+            assert_eq!(run.subtasks[1].status, "pending");
+        }
+
+        // 2. Explicit pause/stop from needs_input must exit waiting_for_answer cleanly
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = &mut inner.records[0];
+            run.status = "needs_input".into();
+            run.paused_status.clear();
+            run.question = "続行方針を教えてください".into();
+            run.last_error = "検証コマンドが 60 秒でタイムアウトしました".into();
+            run.requires_user_decision = true;
+            assert!(run.waiting_for_answer());
+        }
+        let paused = state
+            .orchestrator
+            .action(&state, &obj(vec![("id", s(&id)), ("action", s("pause"))]))
+            .unwrap();
+        assert_eq!(text(&paused, "status"), "paused");
+        assert_eq!(text(&paused, "paused_status"), "ready_subtask");
+        assert!(text(&paused, "question").is_empty());
+        assert!(text(&paused, "last_error").is_empty());
+        {
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            assert!(!inner.records[0].waiting_for_answer());
         }
 
         let _ = fs::remove_dir_all(root);
