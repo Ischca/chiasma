@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import { IconDiff, IconFile, IconSparkles, IconTerminal } from "./Icons";
 
 export type ComposerAutocompleteKind = "@" | "/";
@@ -155,12 +156,7 @@ export function getComposerAutocompleteItems(
   return items;
 }
 
-export function isImeComposingEvent(
-  e: Pick<KeyboardEvent, "isComposing" | "key"> | React.KeyboardEvent
-): boolean {
-  const native = "nativeEvent" in e ? e.nativeEvent : e;
-  return native.isComposing || e.key === "Process";
-}
+export { isImeComposingEvent };
 
 export function handleComposerAutocompleteKeyDown(
   e: React.KeyboardEvent,

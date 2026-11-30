@@ -1,4 +1,5 @@
 import React from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   CenterMode,
   EpicGroup,
@@ -318,6 +319,7 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
                 onChange={(e) => setEditingTitleDraft(e.target.value)}
                 onBlur={commitEditingTitle}
                 onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
                   if (e.key === "Enter") commitEditingTitle();
                   if (e.key === "Escape") setEditingTitleTarget(null);
                 }}

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { apiFetch, BRIDGE_BASE_URL } from "../lib/api";
+import { isImeComposingEvent } from "../lib/ime";
 import {
   formatModelEffortBadge,
   getEffortShortLabel,
@@ -342,11 +343,8 @@ function buildSideChatAskBody(params: {
           value={sideChatInput}
           onChange={(e) => setSideChatInput(e.target.value)}
           onKeyDown={(e) => {
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              !e.nativeEvent.isComposing
-            ) {
+            if (isImeComposingEvent(e)) return;
+            if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               void submitQuestion();
             }

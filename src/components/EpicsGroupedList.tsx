@@ -1,4 +1,5 @@
 import React from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type { CenterMode, EpicGroup, QuickStandaloneSession } from "../types/kanban";
 import { IconChevronDown, IconChevronRight, IconEpic, IconGripVertical } from "./Icons";
 
@@ -233,6 +234,7 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                     setCenterMode("table");
                                   }}
                                   onKeyDown={(e) => {
+                                    if (isImeComposingEvent(e)) return;
                                     if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                                       e.preventDefault();
                                       setSelectedQuickId(null);
@@ -350,6 +352,7 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                             setCenterMode("focus_card");
                                           }}
                                           onKeyDown={(e) => {
+                                            if (isImeComposingEvent(e)) return;
                                             if (e.key === "Enter" || e.key === " ") {
                                               e.preventDefault();
                                               e.stopPropagation();
@@ -402,6 +405,7 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                   setCenterMode("focus_card");
                                 }}
                                 onKeyDown={(e) => {
+                                  if (isImeComposingEvent(e)) return;
                                   if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                                     e.preventDefault();
                                     setSelectedQuickId(qs.id);

@@ -1,4 +1,5 @@
 import React from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   AgentKind,
   DecisionOption,
@@ -57,6 +58,7 @@ const FocusedSubDigestCard = React.memo<FocusedDigestCardProps>((props) => {
         aria-expanded={!props.collapsed}
         onClick={props.onToggleCollapse}
         onKeyDown={(e) => {
+          if (isImeComposingEvent(e)) return;
           if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
             e.preventDefault();
             props.onToggleCollapse();
@@ -239,6 +241,7 @@ export interface FocusedSubSessionStageProps {
   providerStatuses: ProviderAuthQuotaStatus[];
   handleFocusedSwitchModelAndRetry: (nextAgent: AgentKind, nextModelId: string) => void;
   handleFocusedResendCancelled: (id: string) => void;
+  handleFocusedSendQueuedNow?: ((id: string) => void) | undefined;
   handleFocusedRetry?: (() => void) | undefined;
   handleFocusedChooseModel: () => void;
   handleTimelineCopyText: (txt: string) => void;
@@ -358,6 +361,7 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
           lastDurationMs={focusedSubItem.lastDurationMs}
           totalCostUsdMicros={focusedSubItem.totalCostUsdMicros}
           onResendCancelled={props.handleFocusedResendCancelled}
+          onSendQueuedNow={props.handleFocusedSendQueuedNow}
           onRetry={props.handleFocusedRetry}
           onChooseModel={props.handleFocusedChooseModel}
           onCopyText={props.handleTimelineCopyText}

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import { EXTERNAL_EDITOR_OPTIONS } from "../types/kanban";
 import {
   IconAlertTriangle,
@@ -887,6 +888,7 @@ export const RightFilesPane = React.memo<RightFilesPaneProps>(({
                     value={newFileNameInput}
                     onChange={(e) => setNewFileNameInput(e.target.value)}
                     onKeyDown={(e) => {
+                      if (isImeComposingEvent(e)) return;
                       if (e.key === "Enter") {
                         e.preventDefault();
                         void handleCreateNewFileSubmit();

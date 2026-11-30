@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   CompressedSessionCapsuleItem,
   EpicGroup,
@@ -103,7 +104,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.key === "Process") return;
+      if (isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -424,7 +425,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               onChangeActiveIndex(0);
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.key === "Process") return;
+              if (isImeComposingEvent(e)) return;
               if (e.key === "ArrowDown") {
                 e.preventDefault();
                 if (allEntries.length > 0) {

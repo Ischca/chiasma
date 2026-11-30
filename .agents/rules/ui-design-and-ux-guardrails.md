@@ -32,6 +32,9 @@ When creating or modifying any UI in this repository (`src/App.tsx`, `src/styles
    - Clicking "New Session" (`＋ 新しいセッション`) must open the draft landing screen (`centerMode === "new_session"`) without creating a session or Git Worktree until the user actually submits a prompt.
 3. **Fixed-Width Kanban Columns**:
    - Kanban lanes must maintain equal fixed widths (`grid-template-columns: repeat(4, minmax(240px, 1fr))`) and never collapse or shrink when a column has 0 cards.
+4. **IME Composition Guard on All Key Handlers**:
+   - Every `onKeyDown` or `keydown` listener handling `Enter` (or `Escape` / global shortcuts) MUST guard with `isImeComposingEvent(e)` from `src/lib/ime.ts` (covers `nativeEvent.isComposing`, `key === "Process"`, `keyCode === 229`, and post-`compositionend` Enter events in WKWebView).
+   - Never write ad-hoc `.isComposing` checks outside `src/lib/ime.ts`; enforced automatically by `bun run lint` (`ime-guard`).
 
 ## 3. Mandatory Pre-Delivery Visual Check
 - Never claim a UI change is complete without bundling, rendering the app in headless Chromium (Playwright), taking a screenshot, and inspecting the rendered image with `view_file` to verify button backgrounds, typography contrast, and spacing.

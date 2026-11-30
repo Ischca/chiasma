@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import type { OrchestratorActivity, OrchestratorRun } from "../src/components/OrchestratorPanel";
-import { collectDelegatedSubagents, processIncomingStreamEvents, type StreamRawEvent } from "../src/lib/sessionStream";
+import {
+  collectDelegatedSubagents,
+  isAssistantReplyEntry,
+  processIncomingStreamEvents,
+  type StreamRawEvent,
+} from "../src/lib/sessionStream";
 import { collectDelegatedTasks, collectOrchestratorTasks, withDelegatedExecutions } from "../src/lib/subagentTasks";
 
 const replay = (key: string, events: StreamRawEvent[]) =>
@@ -82,4 +87,43 @@ test("replays normal delegation and loads isolated retries by their original exe
     { id: "100-20", status: "failed", assignee: { model: "first" }, logs: [{ content: "First failure" }] },
     { id: "200-21", status: "completed", assignee: { model: "second" }, logs: [{ content: "Final result" }] },
   ]);
+});
+
+test("keeps nested subagent_update outputs out of main assistant replies and groups them under delegated cards", () => {
+  const entries = processIncomingStreamEvents({
+    sessionId: "orch-parent",
+    batchKey: "stream",
+    meta: { direct: false, orchestratorWorker: false, streamPid: 99 },
+    rawEvents: [
+      { kind: "tool_call", id: "call-sub-1", tool_name: "Subagent:researcher", input_summary: "Inspect IME" },
+      {
+        kind: "subagent_update",
+        id: "sub-agent-1",
+        call_id: "call-sub-1",
+        status: "running",
+        log: { kind: "agent_message", text: "Subagent intermediate output" },
+      },
+      {
+        kind: "subagent_update",
+        id: "sub-agent-1",
+        call_id: "call-sub-1",
+        status: "completed",
+        result: "Subagent final output",
+      },
+      { kind: "agent_message", text: "Orchestrator main reply" },
+    ],
+  }).newLogEntries;
+
+  const mainReplies = entries.filter(isAssistantReplyEntry);
+  expect(mainReplies.map((e) => e.content)).toEqual(["Orchestrator main reply"]);
+
+  const grouped = collectDelegatedSubagents(entries);
+  expect(grouped.size).toBe(1);
+  const firstGroup = Array.from(grouped.values())[0];
+  expect(firstGroup?.[0]).toMatchObject({
+    id: "sub-agent-1",
+    status: "completed",
+    result: "Subagent final output",
+    logs: [{ content: "Subagent intermediate output" }],
+  });
 });

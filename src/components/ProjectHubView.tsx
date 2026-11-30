@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   ProjectKnowledgeKind,
   ProjectRecord,
@@ -171,6 +172,7 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
               onChange={(e) => setNameDraft(e.target.value)}
               onBlur={() => void handleSaveName()}
               onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
                 if (e.key === "Enter") void handleSaveName();
                 if (e.key === "Escape") {
                   setNameDraft(project.name);
@@ -395,6 +397,7 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                   value={kContent}
                   onChange={(e) => setKContent(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeComposingEvent(e)) return;
                     if (e.key === "Enter" && kContent.trim()) {
                       e.preventDefault();
                       void handleAddKnowledge();
@@ -478,6 +481,7 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                           value={repoInputDraft}
                           onChange={(e) => setRepoInputDraft(e.target.value)}
                           onKeyDown={(e) => {
+                            if (isImeComposingEvent(e)) return;
                             if (e.key === "Enter" && repoInputDraft.trim()) {
                               e.preventDefault();
                               void handleAddLinkedRepo(repoInputDraft);

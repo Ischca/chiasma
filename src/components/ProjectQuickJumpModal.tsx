@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type { ProjectRecord, SpaceRecord } from "../types/kanban";
 import { IconClose, IconFolder, IconFolderPlus, IconPin, IconProjectRepo, IconSearch } from "./Icons";
 
@@ -83,6 +84,7 @@ export const ProjectQuickJumpModal: React.FC<ProjectQuickJumpModalProps> = ({
         className="project-quick-jump-card"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
+          if (isImeComposingEvent(e)) return;
           if (e.key === "Escape") {
             e.preventDefault();
             onClose();

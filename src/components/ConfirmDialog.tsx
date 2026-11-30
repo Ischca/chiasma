@@ -1,4 +1,5 @@
 import React, { useEffect, useId } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import { useDialogFocus } from "../lib/useDialogFocus";
 import { IconAlertTriangle } from "./Icons";
 
@@ -29,6 +30,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

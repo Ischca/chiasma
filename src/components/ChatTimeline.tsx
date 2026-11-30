@@ -48,6 +48,7 @@ export interface ChatTimelineProps {
   totalCostUsdMicros?: number | undefined;
   onRetry?: (() => void) | undefined;
   onResendCancelled?: ((turnId: string) => void) | undefined;
+  onSendQueuedNow?: ((turnId: string) => void) | undefined;
   onChooseModel?: (() => void) | undefined;
   providerStatuses?: ProviderAuthQuotaStatus[] | undefined;
   currentAgent?: AgentKind | undefined;
@@ -505,8 +506,47 @@ interface ChatTurnSectionProps {
     turnChildren: Map<SessionLogEntry, DelegatedSubagent[]>
   ) => React.ReactNode[];
   onResendCancelled?: ((turnId: string) => void) | undefined;
+  onSendQueuedNow?: ((turnId: string) => void) | undefined;
   onPreviewImage: (img: { src: string; name: string }) => void;
 }
+
+const TurnDeliveryStatus = React.memo<{
+  turnKey: string;
+  queuedTurn: SessionLogEntry["queuedTurn"];
+  cancelledBeforeStart?: boolean | undefined;
+  onSendQueuedNow?: ((turnId: string) => void) | undefined;
+  onResendCancelled?: ((turnId: string) => void) | undefined;
+}>(({ turnKey, queuedTurn, cancelledBeforeStart, onSendQueuedNow, onResendCancelled }) => {
+  if (queuedTurn) {
+    return (
+      <div className="chat-delivery-state" role="status">
+        <span>送信待ち</span>
+        {onSendQueuedNow && (
+          <button
+            type="button"
+            title="実行中のターンを中断してこのメッセージをすぐに送信します"
+            onClick={() => onSendQueuedNow(turnKey)}
+          >
+            すぐに送信
+          </button>
+        )}
+      </div>
+    );
+  }
+  if (cancelledBeforeStart) {
+    return (
+      <div className="chat-delivery-state">
+        <span>停止時に未送信</span>
+        {onResendCancelled && (
+          <button type="button" onClick={() => onResendCancelled(turnKey)}>
+            通常送信で再送
+          </button>
+        )}
+      </div>
+    );
+  }
+  return null;
+});
 
 const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
   turn,
@@ -520,6 +560,7 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
   turnChildren,
   renderTurnResponses,
   onResendCancelled,
+  onSendQueuedNow,
   onPreviewImage,
 }) => (
   <section className="chat-turn" data-turn-id={turn.key}>
@@ -551,13 +592,13 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
               Boolean(turn.user.images?.length)
             )}
           />
-          {turn.user.queuedTurn && <small className="chat-delivery-state" role="status">送信待ち</small>}
-          {turn.user.cancelledBeforeStart && (
-            <div className="chat-delivery-state">
-              <span>停止時に未送信</span>
-              {onResendCancelled && <button type="button" onClick={() => onResendCancelled(turn.key)}>通常送信で再送</button>}
-            </div>
-          )}
+          <TurnDeliveryStatus
+            turnKey={turn.key}
+            queuedTurn={turn.user.queuedTurn}
+            cancelledBeforeStart={turn.user.cancelledBeforeStart}
+            onSendQueuedNow={onSendQueuedNow}
+            onResendCancelled={onResendCancelled}
+          />
         </div>
       </div>
     )}
@@ -592,6 +633,7 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
   prev.turnExecutions === next.turnExecutions &&
   prev.turnTaskKeysSize === next.turnTaskKeysSize &&
   prev.onResendCancelled === next.onResendCancelled &&
+  prev.onSendQueuedNow === next.onSendQueuedNow &&
   (prev.turnChildren === next.turnChildren ||
     (prev.turnChildren.size === 0 && next.turnChildren.size === 0))
 ));
@@ -606,6 +648,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
   totalCostUsdMicros,
   onRetry,
   onResendCancelled,
+  onSendQueuedNow,
   onChooseModel,
   providerStatuses,
   currentAgent,
@@ -849,6 +892,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
     onRetry,
     onChooseModel,
     onResendCancelled,
+    onSendQueuedNow,
     onSwitchModelAndRetry,
   });
   callbacksRef.current = {
@@ -858,6 +902,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
     onRetry,
     onChooseModel,
     onResendCancelled,
+    onSendQueuedNow,
     onSwitchModelAndRetry,
   };
   const handleCopyText = useCallback((text: string) => callbacksRef.current.onCopyText(text), []);
@@ -876,6 +921,10 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
   const handleResendCancelled = useMemo(
     () => (onResendCancelled ? (turnId: string) => callbacksRef.current.onResendCancelled?.(turnId) : undefined),
     [!!onResendCancelled]
+  );
+  const handleSendQueuedNow = useMemo(
+    () => (onSendQueuedNow ? (turnId: string) => callbacksRef.current.onSendQueuedNow?.(turnId) : undefined),
+    [!!onSendQueuedNow]
   );
   const handleToggleTool = useCallback((id: string, open?: boolean) => {
     setExpandedTools((prev) => {
@@ -1143,7 +1192,19 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       for (const task of run.subtasks) {
         if (workerTaskIds.has(task.id)) continue;
         if (task.status === "completed" && !hasLegacyReplies && task.summary.trim() !== finalReview) {
-          addReply(`${run.id}-${task.id}`, task.summary, "サブエージェント");
+          conversation.push(
+            <SubagentActivityCard
+              key={`${run.id}-${task.id}`}
+              child={{
+                id: task.id,
+                title: task.title || "サブエージェント",
+                prompt: task.prompt,
+                status: task.status,
+                result: task.summary,
+                logs: [],
+              }}
+            />
+          );
         } else if (task.status === "failed" && task.summary && task.summary !== run.last_error) {
           conversation.push(
             <ExecutionError
@@ -1470,6 +1531,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
               turnTaskKeysSize={hasChildren ? taskKeysByDelegation.size : 0}
               renderTurnResponses={renderTurnResponses}
               onResendCancelled={handleResendCancelled}
+              onSendQueuedNow={handleSendQueuedNow}
               onPreviewImage={setPreviewImage}
             />
           );

@@ -1,4 +1,5 @@
 import React from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   AgentKind,
   ProviderAuthQuotaStatus,
@@ -62,6 +63,7 @@ const QuickSessionDigestCard = React.memo<QuickDigestCardProps>((props) => {
         aria-expanded={!props.collapsed}
         onClick={props.onToggleCollapse}
         onKeyDown={(e) => {
+          if (isImeComposingEvent(e)) return;
           if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
             e.preventDefault();
             props.onToggleCollapse();
@@ -242,6 +244,7 @@ export interface QuickSessionStageProps {
   providerStatuses: ProviderAuthQuotaStatus[];
   handleQuickSwitchModelAndRetry: (nextAgent: AgentKind, nextModelId: string) => void;
   handleQuickResendCancelled: (id: string) => void;
+  handleQuickSendQueuedNow?: ((id: string) => void) | undefined;
   handleQuickRetry?: (() => void) | undefined;
   handleQuickChooseModel: () => void;
   handleTimelineCopyText: (txt: string) => void;
@@ -402,6 +405,7 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           lastDurationMs={session.lastDurationMs}
           totalCostUsdMicros={session.totalCostUsdMicros}
           onResendCancelled={props.handleQuickResendCancelled}
+          onSendQueuedNow={props.handleQuickSendQueuedNow}
           onRetry={props.handleQuickRetry}
           onChooseModel={props.handleQuickChooseModel}
           onCopyText={props.handleTimelineCopyText}

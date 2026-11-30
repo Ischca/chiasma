@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { isImeComposingEvent } from "../lib/ime";
 
 function handlePreviewTabKey(event: KeyboardEvent, container: HTMLElement | null) {
   const buttons = Array.from(
@@ -87,6 +88,7 @@ export function ImagePreview({
       new CustomEvent("chiasma-image-preview", { detail: { open: true } })
     );
     const keydown = (event: KeyboardEvent) => {
+      if (isImeComposingEvent(event)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopImmediatePropagation();
