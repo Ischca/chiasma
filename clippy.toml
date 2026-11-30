@@ -1,0 +1,16 @@
+# 構造・サイズの閾値設定
+cognitive-complexity-threshold = 15
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 5
+type-complexity-threshold = 250
+
+# テストコード内では unwrap / expect / panic / dbg! を許可
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+
+# 暗黙のグローバル依存を防ぐ禁止メソッド定義
+disallowed-methods = [
+  { path = "std::env::var", reason = "環境変数は起動時にconfigモジュールで一括検証し、構造体として注入してください" },
+]

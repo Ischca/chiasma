@@ -1,0 +1,752 @@
+import React from "react";
+import type {
+  AgentKind,
+  CenterMode,
+  EpicBoardEntry,
+  EpicBoardSlot,
+  EpicGroup,
+  EpicSharedBoard,
+  EpicSubItem,
+  ProviderAuthQuotaStatus,
+  QuickStandaloneSession,
+  WorkStage,
+} from "../types/kanban";
+import { IconCheck, IconChevronDown, IconClose, IconPlus, IconSearch, IconSliders } from "./Icons";
+import { describeExecutionError } from "../lib/executionError";
+import { AGENT_LABELS, UNIFIED_MODEL_CATALOG } from "../lib/modelCatalog";
+import { EpicSharedBoardPopover } from "./EpicSharedBoardPopover";
+import type { EditingTitleTargetType } from "./CenterHeader";
+import type { DraggedOverviewPayload } from "./EpicsGroupedList";
+
+export interface EpicDetailKanbanBoardProps {
+  activeEpic: EpicGroup;
+  quickSessions: QuickStandaloneSession[];
+  activeEpicRepos: string[];
+  kanbanSearchQuery: string;
+  setKanbanSearchQuery: React.Dispatch<React.SetStateAction<string>>;
+  kanbanRepoFilter: string;
+  setKanbanRepoFilter: React.Dispatch<React.SetStateAction<string>>;
+  kanbanAgentFilter: "all" | AgentKind;
+  setKanbanAgentFilter: React.Dispatch<React.SetStateAction<"all" | AgentKind>>;
+  kanbanAgentMenuOpen: boolean;
+  setKanbanAgentMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  kanbanHealthFilter: "all" | "attention" | "running" | "ready";
+  setKanbanHealthFilter: React.Dispatch<
+    React.SetStateAction<"all" | "attention" | "running" | "ready">
+  >;
+  kanbanSortBy: "manual" | "attention_first" | "diff_size" | "name";
+  setKanbanSortBy: React.Dispatch<
+    React.SetStateAction<"manual" | "attention_first" | "diff_size" | "name">
+  >;
+  kanbanMenuOpen: boolean;
+  setKanbanMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  epicBoardPopoverOpen: boolean;
+  setEpicBoardPopoverOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  providerStatuses: ProviderAuthQuotaStatus[];
+  getEffectiveEpicBoard: (ep: EpicGroup) => EpicSharedBoard;
+  upsertEpicBoardEntry: (
+    epicId: string,
+    params: {
+      slot: EpicBoardSlot;
+      key: string;
+      summary: string;
+      updatedBy: string;
+      sourceSubItemId?: string | undefined;
+    }
+  ) => void;
+  removeEpicBoardEntry: (epicId: string, slot: EpicBoardSlot, key: string) => void;
+  handleGraduateEpicBoardEntry: (
+    epicId: string,
+    entry: EpicBoardEntry,
+    target?: "guardrails" | "memory"
+  ) => Promise<void>;
+  handleGraduateEpicBoardToProject: (
+    epicId: string,
+    entry: EpicBoardEntry
+  ) => Promise<void>;
+  handleBatchSwitchEpicRateLimitedSessions: (
+    epicId: string,
+    limitedItems: EpicSubItem[],
+    nextAgent: AgentKind,
+    nextModelId: string
+  ) => Promise<void>;
+  filterAndSortKanbanItems: (items: EpicSubItem[]) => EpicSubItem[];
+  draggedPayload: DraggedOverviewPayload;
+  setDraggedPayload: React.Dispatch<React.SetStateAction<DraggedOverviewPayload>>;
+  dragOverTarget: string | null;
+  setDragOverTarget: React.Dispatch<React.SetStateAction<string | null>>;
+  editingTitleTarget: EditingTitleTargetType;
+  editingTitleDraft: string;
+  setEditingTitleDraft: React.Dispatch<React.SetStateAction<string>>;
+  setEditingTitleTarget: React.Dispatch<React.SetStateAction<EditingTitleTargetType>>;
+  startEditingTitle: (
+    target: NonNullable<EditingTitleTargetType>,
+    currentTitle: string,
+    e?: React.MouseEvent
+  ) => void;
+  commitEditingTitle: () => void;
+  setSelectedSubItemId: React.Dispatch<React.SetStateAction<string | null>>;
+  setCenterMode: React.Dispatch<React.SetStateAction<CenterMode>>;
+  handleCreateNewSubItem: (epicId: string, stage: WorkStage) => void;
+  handleCompressSubItem: (
+    epicId: string,
+    item: EpicSubItem,
+    reason: string,
+    e?: React.MouseEvent
+  ) => void;
+  handleMoveSubItemOnKanban: (
+    epicId: string,
+    itemId: string,
+    targetStage: WorkStage,
+    targetItemId?: string
+  ) => void;
+  handleBundleQuickSessionIntoEpic: (
+    qs: QuickStandaloneSession,
+    targetEpicId: string,
+    opts?: { stayOnOverview?: boolean | undefined; targetStage?: WorkStage | undefined }
+  ) => void;
+}
+
+function isStoppedSubItem(item: EpicSubItem): boolean {
+  return (
+    item.health === "draft_conflict" ||
+    item.health === "draft_ci_failed" ||
+    item.health === "needs_decision"
+  );
+}
+
+export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((props) => {
+  const {
+    activeEpic,
+    quickSessions,
+    activeEpicRepos,
+    kanbanSearchQuery,
+    setKanbanSearchQuery,
+    kanbanRepoFilter,
+    setKanbanRepoFilter,
+    kanbanAgentFilter,
+    setKanbanAgentFilter,
+    kanbanAgentMenuOpen,
+    setKanbanAgentMenuOpen,
+    kanbanHealthFilter,
+    setKanbanHealthFilter,
+    kanbanSortBy,
+    setKanbanSortBy,
+    kanbanMenuOpen,
+    setKanbanMenuOpen,
+    epicBoardPopoverOpen,
+    setEpicBoardPopoverOpen,
+    providerStatuses,
+    getEffectiveEpicBoard,
+    upsertEpicBoardEntry,
+    removeEpicBoardEntry,
+    handleGraduateEpicBoardEntry,
+    handleGraduateEpicBoardToProject,
+    handleBatchSwitchEpicRateLimitedSessions,
+    filterAndSortKanbanItems,
+    draggedPayload,
+    setDraggedPayload,
+    dragOverTarget,
+    setDragOverTarget,
+    editingTitleTarget,
+    editingTitleDraft,
+    setEditingTitleDraft,
+    setEditingTitleTarget,
+    startEditingTitle,
+    commitEditingTitle,
+    setSelectedSubItemId,
+    setCenterMode,
+    handleCreateNewSubItem,
+    handleCompressSubItem,
+    handleMoveSubItemOnKanban,
+    handleBundleQuickSessionIntoEpic,
+  } = props;
+
+  return (
+            <div className="single-epic-board-wrapper">
+              {/* Epic Detail Kanban Filter & Sort Bar */}
+              <div className="board-filter-bar">
+                <div className="filter-bar-left">
+                  <div className="board-search-input-wrap">
+                    <span className="board-search-icon">
+                      <IconSearch />
+                    </span>
+                    <input
+                      type="text"
+                      className="board-search-input"
+                      placeholder="セッション・PR検索"
+                      value={kanbanSearchQuery}
+                      onChange={(e) => setKanbanSearchQuery(e.target.value)}
+                    />
+                    {kanbanSearchQuery && (
+                      <button
+                        type="button"
+                        className="board-search-clear"
+                        onClick={() => setKanbanSearchQuery("")}
+                      >
+                        <IconClose />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="filter-pill-group">
+                    {(
+                      [
+                        { id: "all", label: "すべて" },
+                        { id: "attention", label: "要対応のみ" },
+                        { id: "running", label: "自走中" },
+                        { id: "ready", label: "レビュー可" },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        className={`filter-pill-btn ${
+                          kanbanHealthFilter === f.id ? "active" : ""
+                        }`}
+                        onClick={() => setKanbanHealthFilter(f.id)}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {activeEpicRepos.length > 1 && (
+                    <div className="filter-pill-group repo-pill-group">
+                      <button
+                        type="button"
+                        className={`filter-pill-btn ${
+                          kanbanRepoFilter === "all" ? "active" : ""
+                        }`}
+                        onClick={() => setKanbanRepoFilter("all")}
+                      >
+                        全Repo
+                      </button>
+                      {activeEpicRepos.map((repo) => (
+                        <button
+                          key={repo}
+                          type="button"
+                          className={`filter-pill-btn ${
+                            kanbanRepoFilter === repo ? "active" : ""
+                          }`}
+                          onClick={() => setKanbanRepoFilter(repo)}
+                        >
+                          {repo}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="filter-bar-right">
+                  {(() => {
+                    const rateLimitedItems = activeEpic.items.filter((item) => {
+                      const lastErr = [...(item.sessionLogs ?? [])]
+                        .reverse()
+                        .find((l) => l.isError || l.eventKind === "turn_failed");
+                      if (!lastErr) return false;
+                      const kind = describeExecutionError(lastErr.content).kind;
+                      return (
+                        kind === "rate_limit" ||
+                        kind === "quota" ||
+                        kind === "overloaded"
+                      );
+                    });
+                    if (rateLimitedItems.length === 0) return null;
+                    const nowSec = Math.floor(Date.now() / 1000);
+                    const healthyFallback = providerStatuses
+                      .filter(
+                        (p) =>
+                          p.logged_in &&
+                          p.available &&
+                          p.status_level !== "cooldown" &&
+                          !(typeof p.cooldown_until_epoch === "number" && p.cooldown_until_epoch > nowSec) &&
+                          p.remaining_percent !== 0
+                      )
+                      .map((p) => {
+                        const spec =
+                          UNIFIED_MODEL_CATALOG.find(
+                            (m) => m.agent === p.id && !m.isOrchestrator && m.tier === "flagship"
+                          ) ?? UNIFIED_MODEL_CATALOG.find((m) => m.agent === p.id);
+                        return spec ? { provider: p, spec } : null;
+                      })
+                      .find((x): x is NonNullable<typeof x> => x !== null);
+                    if (!healthyFallback) return null;
+                    return (
+                      <button
+                        type="button"
+                        className="epic-batch-failover-btn"
+                        onClick={() =>
+                          void handleBatchSwitchEpicRateLimitedSessions(
+                            activeEpic.id,
+                            rateLimitedItems,
+                            healthyFallback.provider.id,
+                            healthyFallback.spec.id
+                          )
+                        }
+                        title={`制限中の ${rateLimitedItems.length} 件のセッションを ${healthyFallback.spec.label} へ一括切替`}
+                      >
+                        <span>
+                          制限中({rateLimitedItems.length})を{healthyFallback.spec.shortLabel}へ一括切替
+                        </span>
+                      </button>
+                    );
+                  })()}
+                  {(() => {
+                    const board = getEffectiveEpicBoard(activeEpic);
+                    return (
+                      <EpicSharedBoardPopover
+                        epic={activeEpic}
+                        board={board}
+                        open={epicBoardPopoverOpen}
+                        onToggleOpen={() =>
+                          setEpicBoardPopoverOpen((v) => !v)
+                        }
+                        onClose={() => setEpicBoardPopoverOpen(false)}
+                        onUpsertEntry={upsertEpicBoardEntry}
+                        onRemoveEntry={removeEpicBoardEntry}
+                        onGraduateEntry={handleGraduateEpicBoardEntry}
+                        onGraduateToProject={handleGraduateEpicBoardToProject}
+                      />
+                    );
+                  })()}
+
+                  <div className="board-popover-anchor">
+                    <button
+                      type="button"
+                      className={`board-sliders-btn ${
+                        kanbanAgentMenuOpen || kanbanAgentFilter !== "all"
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() => setKanbanAgentMenuOpen((v) => !v)}
+                    >
+                      <span>
+                        {kanbanAgentFilter === "all"
+                          ? "全エージェント"
+                          : AGENT_LABELS[kanbanAgentFilter].short}
+                      </span>
+                      <IconChevronDown />
+                    </button>
+
+                    {kanbanAgentMenuOpen && (
+                      <>
+                        <div
+                          className="popover-click-backdrop"
+                          onClick={() => setKanbanAgentMenuOpen(false)}
+                        />
+                        <div
+                          className="codex-filter-popover right-aligned"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="codex-popover-section-label">
+                            担当エージェントで絞り込み
+                          </div>
+                          {(
+                            [
+                              { id: "all", label: "全エージェント" },
+                              { id: "claude_code", label: "Claude" },
+                              { id: "codex", label: "Codex" },
+                              { id: "antigravity", label: "Antigravity" },
+                            ] as const
+                          ).map((ag) => (
+                            <button
+                              key={ag.id}
+                              type="button"
+                              className="codex-submenu-item"
+                              onClick={() => {
+                                setKanbanAgentFilter(ag.id);
+                                setKanbanAgentMenuOpen(false);
+                              }}
+                            >
+                              <span>{ag.label}</span>
+                              {kanbanAgentFilter === ag.id && (
+                                <span className="codex-check"><IconCheck /></span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="board-popover-anchor">
+                    <button
+                      type="button"
+                      className={`board-sliders-btn ${
+                        kanbanMenuOpen || kanbanSortBy !== "manual"
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() => setKanbanMenuOpen((v) => !v)}
+                    >
+                      <IconSliders />
+                      <span>並び替え</span>
+                    </button>
+
+                    {kanbanMenuOpen && (
+                      <>
+                        <div
+                          className="popover-click-backdrop"
+                          onClick={() => setKanbanMenuOpen(false)}
+                        />
+                        <div
+                          className="codex-filter-popover right-aligned"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="codex-popover-section-label">
+                            カード並び替え
+                          </div>
+                          {(
+                            [
+                              { id: "manual", label: "手動順 (D&D)" },
+                              { id: "attention_first", label: "要対応優先" },
+                              { id: "diff_size", label: "変更行数順" },
+                              { id: "name", label: "名前順" },
+                            ] as const
+                          ).map((s) => (
+                            <button
+                              key={s.id}
+                              type="button"
+                              className="codex-submenu-item"
+                              onClick={() => {
+                                setKanbanSortBy(s.id);
+                                setKanbanMenuOpen(false);
+                              }}
+                            >
+                              <span>{s.label}</span>
+                              {kanbanSortBy === s.id && (
+                                <span className="codex-check"><IconCheck /></span>
+                              )}
+                            </button>
+                          ))}
+                          <div className="codex-menu-divider" />
+                          <button
+                            type="button"
+                            className="codex-menu-action"
+                            onClick={() => {
+                              setKanbanSearchQuery("");
+                              setKanbanHealthFilter("all");
+                              setKanbanRepoFilter("all");
+                              setKanbanAgentFilter("all");
+                              setKanbanSortBy("manual");
+                              setKanbanMenuOpen(false);
+                            }}
+                          >
+                            デフォルトにリセット
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="board-add-action-btn"
+                    onClick={() => handleCreateNewSubItem(activeEpic.id, "todo")}
+                  >
+                    <IconPlus />
+                    <span>セッション追加</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="epic-lanes-board four-stages">
+                {(
+                  [
+                    {
+                      id: "todo",
+                      title: "未着手",
+                    },
+                    {
+                      id: "in_progress",
+                      title: "実装中",
+                    },
+                    {
+                      id: "in_review",
+                      title: "PR・検証中",
+                    },
+                    {
+                      id: "done",
+                      title: "完了",
+                    },
+                  ] as const
+                ).map((lane) => {
+                  const rawLaneItems = activeEpic.items.filter((i) => {
+                    const stage =
+                      i.stage ??
+                      (i.health === "merged_unreleased"
+                        ? "done"
+                        : i.health === "needs_decision"
+                        ? "in_progress"
+                        : "in_review");
+                    return stage === lane.id;
+                  });
+                  const laneItems = filterAndSortKanbanItems(rawLaneItems);
+
+                  const badgeLabelForHealth = (h: EpicSubItem["health"]) => {
+                    switch (h) {
+                      case "draft_conflict":
+                        return "コンフリクト";
+                      case "draft_ci_failed":
+                        return "CI失敗";
+                      case "needs_decision":
+                        return "判断待ち";
+                      case "running_in_worktree":
+                        return "自走中";
+                      case "ready_for_review":
+                        return "レビュー可";
+                      case "merged_unreleased":
+                        return "マージ済";
+                    }
+                  };
+
+                  const isLaneDropActive =
+                    dragOverTarget === `kanban-lane:${lane.id}` &&
+                    draggedPayload &&
+                    (draggedPayload.kind === "epic_sub_item" ||
+                      draggedPayload.kind === "quick_session");
+
+                  return (
+                    <section
+                      key={lane.id}
+                      className={`epic-lane lane-${lane.id} ${
+                        isLaneDropActive ? "lane-drag-over" : ""
+                      }`}
+                      onDragOver={(e) => {
+                        if (
+                          draggedPayload &&
+                          (draggedPayload.kind === "epic_sub_item" ||
+                            draggedPayload.kind === "quick_session")
+                        ) {
+                          e.preventDefault();
+                          if (dragOverTarget !== `kanban-lane:${lane.id}`) {
+                            setDragOverTarget(`kanban-lane:${lane.id}`);
+                          }
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverTarget === `kanban-lane:${lane.id}`) {
+                          setDragOverTarget(null);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDragOverTarget(null);
+                        if (!draggedPayload) return;
+                        if (draggedPayload.kind === "epic_sub_item") {
+                          handleMoveSubItemOnKanban(
+                            activeEpic.id,
+                            draggedPayload.itemId,
+                            lane.id
+                          );
+                        } else if (draggedPayload.kind === "quick_session") {
+                          const qs = quickSessions.find(
+                            (q) => q.id === draggedPayload.quickId
+                          );
+                          if (qs) {
+                            handleBundleQuickSessionIntoEpic(
+                              qs,
+                              activeEpic.id,
+                              {
+                                targetStage: lane.id,
+                              }
+                            );
+                          }
+                        }
+                        setDraggedPayload(null);
+                      }}
+                    >
+                      <header className="epic-lane-header">
+                        <span className="lane-title">
+                          <span className={`lane-stage-dot dot-${lane.id}`} />
+                          {lane.title}
+                        </span>
+                        <div className="epic-lane-header-right">
+                          <span className="lane-count">{laneItems.length}</span>
+                          <button
+                            type="button"
+                            className="lane-add-btn"
+                            title={`${lane.title}にセッションを追加`}
+                            onClick={() =>
+                              handleCreateNewSubItem(activeEpic.id, lane.id)
+                            }
+                          >
+                            <IconPlus />
+                          </button>
+                        </div>
+                      </header>
+
+                      <div className="epic-lane-cards">
+                        {laneItems.length === 0 ? (
+                          <div className="lane-empty">なし</div>
+                        ) : (
+                          laneItems.map((item) => {
+                            const oneLineReason = isStoppedSubItem(item)
+                              ? item.pulseDigest.blockerReason
+                              : item.stateSummary;
+                            const isCardDropBefore =
+                              dragOverTarget === `kanban-card:${item.id}` &&
+                              draggedPayload?.kind === "epic_sub_item" &&
+                              draggedPayload.itemId !== item.id;
+
+                            return (
+                              <article
+                                key={item.id}
+                                draggable
+                                onDragStart={(e) => {
+                                  e.stopPropagation();
+                                  setDraggedPayload({
+                                    kind: "epic_sub_item",
+                                    fromEpicId: activeEpic.id,
+                                    itemId: item.id,
+                                  });
+                                }}
+                                onDragEnd={(e) => {
+                                  e.stopPropagation();
+                                  setDraggedPayload(null);
+                                  setDragOverTarget(null);
+                                }}
+                                onDragOver={(e) => {
+                                  if (
+                                    draggedPayload?.kind === "epic_sub_item" &&
+                                    draggedPayload.itemId !== item.id
+                                  ) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    if (
+                                      dragOverTarget !==
+                                      `kanban-card:${item.id}`
+                                    ) {
+                                      setDragOverTarget(
+                                        `kanban-card:${item.id}`
+                                      );
+                                    }
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  if (
+                                    draggedPayload?.kind === "epic_sub_item"
+                                  ) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setDragOverTarget(null);
+                                    handleMoveSubItemOnKanban(
+                                      activeEpic.id,
+                                      draggedPayload.itemId,
+                                      lane.id,
+                                      item.id
+                                    );
+                                    setDraggedPayload(null);
+                                  }
+                                }}
+                                className={`minimal-lane-card is-draggable-card ${
+                                  lane.id === "todo"
+                                    ? "health-todo"
+                                    : `health-${item.health}`
+                                } ${
+                                  isCardDropBefore ? "card-drop-before" : ""
+                                }`}
+                                role="button"
+                                tabIndex={0}
+                                onClick={() => {
+                                  setSelectedSubItemId(item.id);
+                                  setCenterMode("focus_card");
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                                    e.preventDefault();
+                                    setSelectedSubItemId(item.id);
+                                    setCenterMode("focus_card");
+                                  }
+                                }}
+                              >
+                                <div className="mc-header-row">
+                                  <span className="mc-code">
+                                    {item.prOrIssueCode}
+                                  </span>
+                                  <div
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 6,
+                                    }}
+                                  >
+                                    {lane.id !== "todo" && (
+                                      <span
+                                        className={`mc-status-badge badge-${item.health}`}
+                                      >
+                                        <span className="badge-dot" />
+                                        {badgeLabelForHealth(item.health)}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="tile-delete-btn"
+                                      title="このセッションをアーカイブ"
+                                      aria-label={`${item.title} をアーカイブ`}
+                                      onClick={(e) =>
+                                        handleCompressSubItem(
+                                          activeEpic.id,
+                                          item,
+                                          "手動アーカイブ（いつでも復元可）",
+                                          e
+                                        )
+                                      }
+                                    >
+                                      <IconClose />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {editingTitleTarget?.kind === "sub_item" &&
+                                editingTitleTarget.id === item.id ? (
+                                  <input
+                                    type="text"
+                                    className="inline-title-edit-input card-edit"
+                                    value={editingTitleDraft}
+                                    autoFocus
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) =>
+                                      setEditingTitleDraft(e.target.value)
+                                    }
+                                    onBlur={commitEditingTitle}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") commitEditingTitle();
+                                      if (e.key === "Escape")
+                                        setEditingTitleTarget(null);
+                                    }}
+                                  />
+                                ) : (
+                                  <h4
+                                    className="mc-title"
+                                    title="ダブルクリックでタイトルを編集"
+                                    onDoubleClick={(e) =>
+                                      startEditingTitle(
+                                        {
+                                          kind: "sub_item",
+                                          id: item.id,
+                                          epicId: activeEpic.id,
+                                        },
+                                        item.title,
+                                        e
+                                      )
+                                    }
+                                  >
+                                    {item.title}
+                                  </h4>
+                                )}
+
+                                <p className="mc-summary">{oneLineReason}</p>
+                              </article>
+                            );
+                          })
+                        )}
+                      </div>
+                    </section>
+                  );
+                })}
+              </div>
+            </div>
+  );
+});

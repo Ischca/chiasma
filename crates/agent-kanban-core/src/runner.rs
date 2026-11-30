@@ -1,0 +1,3852 @@
+use crate::acp::{self, AcpIncomingMessage, AcpPendingPermission, AcpPromptConfig};
+use crate::adapters::{
+    antigravity::AntigravityAdapter, claude::ClaudeCodeAdapter, codex::CodexAdapter, AgentAdapter,
+    AgentLaunchCommand,
+};
+use crate::json::JsonValue;
+use crate::codex_subagents::CodexSubagentRollouts;
+use crate::lock_or_recover;
+use crate::models::{AgentKind, HarnessMode, SessionStatus, StructuredSessionEvent};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+/// Status of an external CLI or IDE binary on the host machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolchainStatus {
+    pub id: String,
+    pub display_name: String,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+    pub available: bool,
+}
+
+/// Probes the local system for installed agent CLIs (`claude`, `codex`, `antigravity-ide`/`agy`) and `git`/`gh`.
+pub struct AgentToolchainProbe;
+
+impl AgentToolchainProbe {
+    fn resolve_on_path(cmd_name: &str) -> Option<String> {
+        if cmd_name.contains('/') {
+            let p = Path::new(cmd_name);
+            return if p.is_file() {
+                Some(cmd_name.to_string())
+            } else {
+                None
+            };
+        }
+        let path_var = crate::env_config::path_env();
+        for dir in path_var.split(':').filter(|d| !d.is_empty()) {
+            let cand = Path::new(dir).join(cmd_name);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().to_string());
+            }
+        }
+        None
+    }
+
+    fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+        const PIPE_CAPTURE_CAP: usize = 2 * 1024 * 1024;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().ok()?;
+        let pid = child.id();
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|out| thread::spawn(move || crate::read_pipe_capped(out, PIPE_CAPTURE_CAP)));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|err| thread::spawn(move || crate::read_pipe_capped(err, PIPE_CAPTURE_CAP)));
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        crate::terminate_pid_tree(pid);
+                        let _ = child.kill();
+                        crate::force_kill_pid_tree(pid);
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    crate::terminate_pid_tree(pid);
+                    let _ = child.kill();
+                    crate::force_kill_pid_tree(pid);
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        status.map(|status| std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    pub fn detect_all() -> Vec<ToolchainStatus> {
+        let home = crate::env_config::home_dir().unwrap_or_default();
+        let home_local_claude = format!("{}/.local/bin/claude", home);
+        let home_claude_local = format!("{}/.claude/local/claude", home);
+        let home_local_agy = format!("{}/.local/bin/agy", home);
+        let home_local_cua_driver = format!("{}/.local/bin/cua-driver", home);
+        vec![
+            Self::probe_binary(
+                "git",
+                "Git (Worktree Engine)",
+                &["git", "/opt/homebrew/bin/git", "/usr/bin/git"],
+                "--version",
+            ),
+            Self::probe_binary(
+                "claude_code",
+                "Claude Code CLI",
+                &[
+                    &home_local_claude,
+                    &home_claude_local,
+                    "/opt/homebrew/bin/claude",
+                    "/usr/local/bin/claude",
+                    "claude",
+                ],
+                "--version",
+            ),
+            Self::probe_codex(),
+            Self::probe_binary(
+                "antigravity",
+                "Antigravity IDE",
+                &[
+                    &home_local_agy,
+                    "/opt/homebrew/bin/agy",
+                    "/usr/local/bin/agy",
+                    "agy",
+                    "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide",
+                ],
+                "--version",
+            ),
+            Self::probe_binary(
+                "gh",
+                "GitHub CLI (Issue Sync)",
+                &["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "gh"],
+                "--version",
+            ),
+            Self::probe_binary(
+                "cua_driver",
+                "Cua Driver (trycua/cua Computer & Browser Use MCP)",
+                &[
+                    &home_local_cua_driver,
+                    "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
+                    "/opt/homebrew/bin/cua-driver",
+                    "/usr/local/bin/cua-driver",
+                    "cua-driver",
+                ],
+                "--version",
+            ),
+        ]
+    }
+
+    fn codex_version_key(version: &str) -> (u64, u64, u64, bool) {
+        let release = version.split_whitespace().last().unwrap_or_default();
+        let mut parts = release.split(['.', '-']);
+        let major = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+        let minor = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+        let patch = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+        (major, minor, patch, !release.contains('-'))
+    }
+
+    fn probe_codex() -> ToolchainStatus {
+        let candidates = [
+            "codex",
+            "/opt/homebrew/bin/codex",
+            "/usr/local/bin/codex",
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/Applications/Codex.app/Contents/Resources/codex",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        let mut best = None;
+        for candidate in candidates {
+            let Some(path) = Self::resolve_on_path(candidate) else { continue };
+            if !seen.insert(path.clone()) { continue; }
+            let status = Self::probe_binary("codex", "OpenAI Codex CLI", &[&path], "--version");
+            if !status.available { continue; }
+            let version = Self::codex_version_key(status.version.as_deref().unwrap_or_default());
+            if best.as_ref().is_none_or(|(current, _)| version > *current) {
+                best = Some((version, status));
+            }
+        }
+        best.map(|(_, status)| status).unwrap_or_else(||
+            Self::probe_binary("codex", "OpenAI Codex CLI", &["codex"], "--version")
+        )
+    }
+
+    pub fn probe_binary(
+        id: &str,
+        display_name: &str,
+        candidates: &[&str],
+        version_flag: &str,
+    ) -> ToolchainStatus {
+        for &candidate in candidates {
+            if candidate.starts_with('/') && !Path::new(candidate).exists() {
+                continue;
+            }
+            let resolved_bin = Self::resolve_on_path(candidate);
+            let exec_target = resolved_bin.as_deref().unwrap_or(candidate);
+            let mut cmd = Command::new(exec_target);
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .arg(version_flag);
+            if let Some(output) = Self::run_command_with_timeout(cmd, Duration::from_secs(3)) {
+                if output.status.success() || !output.stdout.is_empty() {
+                    let raw_ver = String::from_utf8_lossy(&output.stdout);
+                    let first_line = raw_ver.lines().next().unwrap_or("installed").trim().to_string();
+                    return ToolchainStatus {
+                        id: id.to_string(),
+                        display_name: display_name.to_string(),
+                        binary_path: Some(exec_target.to_string()),
+                        version: Some(first_line),
+                        available: true,
+                    };
+                }
+            }
+        }
+
+        // Special check for macOS app bundles even if `--version` isn't supported without GUI
+        for &candidate in candidates {
+            if candidate.starts_with('/') && Path::new(candidate).exists() {
+                return ToolchainStatus {
+                    id: id.to_string(),
+                    display_name: display_name.to_string(),
+                    binary_path: Some(candidate.to_string()),
+                    version: Some("macOS App Bundle".to_string()),
+                    available: true,
+                };
+            }
+        }
+
+        ToolchainStatus {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            binary_path: None,
+            version: None,
+            available: false,
+        }
+    }
+
+    /// Returns Chiasma's authoritative Master Model Catalog.
+    /// Each entry includes known CLI aliases to absorb version/naming differences across user environments.
+    pub fn master_model_catalog() -> Vec<MasterModelCatalogEntry> {
+        let efforts = vec![
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "xhigh".to_string(),
+            "max".to_string(),
+        ];
+        let codex_efforts = vec![
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "xhigh".to_string(),
+            "max".to_string(),
+            "ultra".to_string(),
+        ];
+        vec![
+            MasterModelCatalogEntry {
+                id: "gpt-6.2-astra".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-6.2 Astra".to_string(),
+                short_label: "GPT-6.2 Astra".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "xhigh".to_string(),
+                supported_efforts: codex_efforts.clone(),
+                description: "Latest frontier intelligence for the most demanding work".to_string(),
+                aliases: vec!["gpt-6.2-astra".to_string()],
+                resolved_cli_model: "gpt-6.2-astra".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gpt-6.2-sol".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-6.2 Sol".to_string(),
+                short_label: "GPT-6.2 Sol".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: codex_efforts,
+                description: "Latest workhorse model for coding and everyday work".to_string(),
+                aliases: vec!["gpt-6.2-sol".to_string()],
+                resolved_cli_model: "gpt-6.2-sol".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gpt-6.1-sol".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-6.1 Sol".to_string(),
+                short_label: "GPT-6.1 Sol".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Latest workhorse model for coding and everyday work (872k max ctx)".to_string(),
+                aliases: vec!["gpt-6.1-sol".to_string()],
+                resolved_cli_model: "gpt-6.1-sol".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gpt-6-astra".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-6 Astra".to_string(),
+                short_label: "GPT-6 Astra".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "xhigh".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Frontier intelligence for the most demanding work".to_string(),
+                aliases: vec!["gpt-6-astra".to_string()],
+                resolved_cli_model: "gpt-6-astra".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gpt-6-sol".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-6 Sol".to_string(),
+                short_label: "GPT-6 Sol".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "medium".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Previous generation workhorse model".to_string(),
+                aliases: vec!["gpt-6-sol".to_string()],
+                resolved_cli_model: "gpt-6-sol".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gpt-6-luna".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-6 Luna".to_string(),
+                short_label: "GPT-6 Luna".to_string(),
+                tier: "lightweight".to_string(),
+                default_effort: "medium".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Fast and affordable model for easier tasks".to_string(),
+                aliases: vec!["gpt-6-luna".to_string()],
+                resolved_cli_model: "gpt-6-luna".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gpt-5.6-sol".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-5.6 Sol".to_string(),
+                short_label: "GPT-5.6 Sol".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "medium".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Older generation workhorse model".to_string(),
+                aliases: vec!["gpt-5.6-sol".to_string(), "gpt-5.3-codex".to_string()],
+                resolved_cli_model: "gpt-5.6-sol".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gpt-5.6-terra".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-5.6 Terra".to_string(),
+                short_label: "GPT-5.6 Terra".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "medium".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Older balanced model for straightforward work".to_string(),
+                aliases: vec!["gpt-5.6-terra".to_string(), "gpt-5.2-codex".to_string()],
+                resolved_cli_model: "gpt-5.6-terra".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gpt-5.6-luna".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-5.6 Luna".to_string(),
+                short_label: "GPT-5.6 Luna".to_string(),
+                tier: "lightweight".to_string(),
+                default_effort: "low".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Older fast and efficient model".to_string(),
+                aliases: vec!["gpt-5.6-luna".to_string()],
+                resolved_cli_model: "gpt-5.6-luna".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "claude-opus-5-5".to_string(),
+                agent: "claude_code".to_string(),
+                label: "Claude Opus 5.5".to_string(),
+                short_label: "Opus 5.5".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Anthropic 1M ctx フラッグシップモデル".to_string(),
+                aliases: vec![
+                    "claude-opus-5-5".to_string(),
+                    "claude-opus-5-5-2026".to_string(),
+                    "opus".to_string(),
+                ],
+                resolved_cli_model: "claude-opus-5-5".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "claude-sonnet-5-5".to_string(),
+                agent: "claude_code".to_string(),
+                label: "Claude Sonnet 5.5".to_string(),
+                short_label: "Sonnet 5.5".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "medium".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Anthropic 1M ctx ワークホースコーディングモデル".to_string(),
+                aliases: vec![
+                    "claude-sonnet-5-5".to_string(),
+                    "claude-sonnet-5-5-2026".to_string(),
+                    "sonnet".to_string(),
+                ],
+                resolved_cli_model: "claude-sonnet-5-5".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "claude-fable-5-1".to_string(),
+                agent: "claude_code".to_string(),
+                label: "Claude Fable 5.1".to_string(),
+                short_label: "Fable 5.1".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Anthropic Fable 5.1 1M ctx エージェントモデル".to_string(),
+                aliases: vec![
+                    "claude-fable-5-1".to_string(),
+                    "claude-fable-5".to_string(),
+                    "fable".to_string(),
+                ],
+                resolved_cli_model: "claude-fable-5-1".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "claude-haiku-5-5".to_string(),
+                agent: "claude_code".to_string(),
+                label: "Claude Haiku 5.5".to_string(),
+                short_label: "Haiku 5.5".to_string(),
+                tier: "lightweight".to_string(),
+                default_effort: "low".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Anthropic 1M ctx 高速モデル（セッション命名・3行サマリ・圧縮要約）".to_string(),
+                aliases: vec![
+                    "claude-haiku-5-5".to_string(),
+                    "claude-haiku-5-5-2026".to_string(),
+                    "haiku".to_string(),
+                ],
+                resolved_cli_model: "claude-haiku-5-5".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "claude-opus-5".to_string(),
+                agent: "claude_code".to_string(),
+                label: "Claude Opus 5".to_string(),
+                short_label: "Opus 5".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Anthropic 世代フラッグシップモデル".to_string(),
+                aliases: vec!["claude-opus-5".to_string(), "claude-opus-5-0".to_string()],
+                resolved_cli_model: "claude-opus-5".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "claude-opus-4-8".to_string(),
+                agent: "claude_code".to_string(),
+                label: "Claude Opus 4.8".to_string(),
+                short_label: "Opus 4.8".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Anthropic 前世代モデル".to_string(),
+                aliases: vec!["claude-opus-4-8".to_string()],
+                resolved_cli_model: "claude-opus-4-8".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "claude-opus-4-7".to_string(),
+                agent: "claude_code".to_string(),
+                label: "Claude Opus 4.7".to_string(),
+                short_label: "Opus 4.7".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Anthropic 旧世代モデル".to_string(),
+                aliases: vec!["claude-opus-4-7".to_string()],
+                resolved_cli_model: "claude-opus-4-7".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "claude-sonnet-4-6".to_string(),
+                agent: "claude_code".to_string(),
+                label: "Claude Sonnet 4.6".to_string(),
+                short_label: "Sonnet 4.6".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "medium".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Anthropic 旧世代バランスモデル".to_string(),
+                aliases: vec!["claude-sonnet-4-6".to_string()],
+                resolved_cli_model: "claude-sonnet-4-6".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "claude-haiku-4-5".to_string(),
+                agent: "claude_code".to_string(),
+                label: "Claude Haiku 4.5".to_string(),
+                short_label: "Haiku 4.5".to_string(),
+                tier: "lightweight".to_string(),
+                default_effort: "low".to_string(),
+                supported_efforts: efforts.clone(),
+                description: "Anthropic 旧世代軽量モデル".to_string(),
+                aliases: vec![
+                    "claude-haiku-4-5".to_string(),
+                    "claude-haiku-4-5-20251001".to_string(),
+                ],
+                resolved_cli_model: "claude-haiku-4-5".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gemini-4-neon".to_string(),
+                agent: "antigravity".to_string(),
+                label: "Gemini 4 Neon".to_string(),
+                short_label: "Neon".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string(),
+                ],
+                description: "Antigravity フラッグシップモデル".to_string(),
+                aliases: vec![
+                    "gemini-4-neon-high".to_string(),
+                    "gemini-4-neon-medium".to_string(),
+                    "gemini-4-neon-low".to_string(),
+                    "gemini-4-neon-xhigh".to_string(),
+                    "gemini-4-neon".to_string(),
+                ],
+                resolved_cli_model: "gemini-4-neon-high".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gemini-4-argon".to_string(),
+                agent: "antigravity".to_string(),
+                label: "Gemini 4 Argon".to_string(),
+                short_label: "Argon".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "medium".to_string(),
+                supported_efforts: vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                ],
+                description: "Antigravity バランスモデル".to_string(),
+                aliases: vec![
+                    "gemini-4-argon-medium".to_string(),
+                    "gemini-4-argon-low".to_string(),
+                    "gemini-4-argon-high".to_string(),
+                    "gemini-4-argon".to_string(),
+                ],
+                resolved_cli_model: "gemini-4-argon-medium".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gemini-4-hydrogen".to_string(),
+                agent: "antigravity".to_string(),
+                label: "Gemini 4 Hydrogen".to_string(),
+                short_label: "Hydrogen".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string(),
+                ],
+                description: "Antigravity 高難度推論モデル".to_string(),
+                aliases: vec![
+                    "gemini-4-hydrogen-high".to_string(),
+                    "gemini-4-hydrogen-medium".to_string(),
+                    "gemini-4-hydrogen-low".to_string(),
+                    "gemini-4-hydrogen-xhigh".to_string(),
+                    "gemini-4-hydrogen".to_string(),
+                ],
+                resolved_cli_model: "gemini-4-hydrogen-high".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gemini-3.8-flash".to_string(),
+                agent: "antigravity".to_string(),
+                label: "Gemini 3.8 Flash".to_string(),
+                short_label: "3.8 Flash".to_string(),
+                tier: "lightweight".to_string(),
+                default_effort: "medium".to_string(),
+                supported_efforts: vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                ],
+                description: "Antigravity 高速モデル".to_string(),
+                aliases: vec![
+                    "gemini-3.8-flash-medium".to_string(),
+                    "gemini-3.8-flash-low".to_string(),
+                    "gemini-3.8-flash-high".to_string(),
+                    "gemini-3.8-flash".to_string(),
+                ],
+                resolved_cli_model: "gemini-3.8-flash-medium".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gemini-pro-orchestrator-neon".to_string(),
+                agent: "antigravity".to_string(),
+                label: "Orchestrator (Neon)".to_string(),
+                short_label: "Orch Neon".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string(),
+                ],
+                description: "Antigravity 自律オーケストレーター (Neon)".to_string(),
+                aliases: vec!["gemini-pro-orchestrator-neon".to_string()],
+                resolved_cli_model: "gemini-pro-orchestrator-neon".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gemini-pro-orchestrator-g1-pro".to_string(),
+                agent: "antigravity".to_string(),
+                label: "Orchestrator (Argon)".to_string(),
+                short_label: "Orch Argon".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "high".to_string(),
+                supported_efforts: vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                ],
+                description: "Antigravity 自律オーケストレーター (Argon)".to_string(),
+                aliases: vec!["gemini-pro-orchestrator-g1-pro".to_string()],
+                resolved_cli_model: "gemini-pro-orchestrator-g1-pro".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+        ]
+    }
+
+    /// Extracts candidate model identifier tokens (`gpt-*` or `claude-*`) from a file in bounded chunks.
+    fn extract_model_tokens_from_file(path: &Path, prefix: &str) -> std::collections::HashSet<String> {
+        use std::io::Read;
+        let mut found = std::collections::HashSet::new();
+        let target_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Ok(meta) = std::fs::metadata(&target_path) else {
+            return found;
+        };
+        // Skip scanning huge >128MB GUI binaries; smaller CLIs/caches are read in bounded chunks
+        if !meta.is_file() || meta.len() > 128 * 1024 * 1024 {
+            return found;
+        }
+        let Ok(mut file) = std::fs::File::open(&target_path) else {
+            return found;
+        };
+        let p_bytes = prefix.as_bytes();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut carry: Vec<u8> = Vec::new();
+        loop {
+            let Ok(n) = file.read(&mut buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let mut slice_buf = Vec::with_capacity(carry.len() + n);
+            slice_buf.extend_from_slice(&carry);
+            slice_buf.extend_from_slice(&buf[..n]);
+            let bytes = &slice_buf;
+            let safe_limit = if n == buf.len() && bytes.len() > 64 {
+                bytes.len() - 64
+            } else {
+                bytes.len()
+            };
+            let mut i = 0;
+            while i + p_bytes.len() <= safe_limit {
+                if &bytes[i..i + p_bytes.len()] == p_bytes {
+                    let prev_ok = i == 0
+                        || !(bytes[i - 1].is_ascii_alphanumeric()
+                            || bytes[i - 1] == b'-'
+                            || bytes[i - 1] == b'_');
+                    if prev_ok {
+                        let mut end = i + p_bytes.len();
+                        while end < bytes.len()
+                            && (end - i) < 42
+                            && (bytes[end].is_ascii_lowercase()
+                                || bytes[end].is_ascii_digit()
+                                || bytes[end] == b'-'
+                                || bytes[end] == b'.')
+                        {
+                            end += 1;
+                        }
+                        if let Ok(token) = std::str::from_utf8(&bytes[i..end]) {
+                            let clean = token.trim_end_matches(['-', '.']);
+                            if clean.len() > p_bytes.len() + 1 {
+                                found.insert(clean.to_string());
+                            }
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if safe_limit < bytes.len() {
+                carry = bytes[safe_limit..].to_vec();
+            } else {
+                carry.clear();
+            }
+        }
+        found
+    }
+
+    /// Probes the user's installed `codex`, `claude`, and `agy` CLIs and config files against Chiasma's Master Model Catalog.
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "レガシー関数：段階的リファクタリング対象"
+    )]
+    pub fn resolve_environment_model_catalog(
+        toolchains: &[ToolchainStatus],
+    ) -> (Vec<MasterModelCatalogEntry>, Vec<String>) {
+        let mut catalog = Self::master_model_catalog();
+        let home = crate::env_config::home_dir().unwrap_or_default();
+
+        // 1. Probe Codex environment tokens (prefer lightweight models_cache.json before binary scan)
+        let mut codex_tokens = std::collections::HashSet::new();
+        let mut codex_source_label = "codex-cli".to_string();
+        if let Some(tc) = toolchains.iter().find(|t| t.id == "codex") {
+            if let Some(ref ver) = tc.version {
+                codex_source_label = ver.clone();
+            }
+        }
+        if !home.is_empty() {
+            for rel in [".codex/models_cache.json", ".codex/config.toml"] {
+                let p = Path::new(&home).join(rel);
+                if p.exists() {
+                    codex_tokens.extend(Self::extract_model_tokens_from_file(&p, "gpt-"));
+                }
+            }
+        }
+        if codex_tokens.is_empty() {
+            if let Some(tc) = toolchains.iter().find(|t| t.id == "codex") {
+                if let Some(ref bin) = tc.binary_path {
+                    codex_tokens
+                        .extend(Self::extract_model_tokens_from_file(Path::new(bin), "gpt-"));
+                }
+            }
+        }
+
+        // 2. Probe Claude Code environment tokens
+        let mut claude_tokens = std::collections::HashSet::new();
+        let mut claude_source_label = "claude-code".to_string();
+        if let Some(tc) = toolchains.iter().find(|t| t.id == "claude_code") {
+            if let Some(ref ver) = tc.version {
+                claude_source_label = ver.clone();
+            }
+            if let Some(ref bin) = tc.binary_path {
+                claude_tokens.extend(Self::extract_model_tokens_from_file(
+                    Path::new(bin),
+                    "claude-",
+                ));
+            }
+        }
+        if !home.is_empty() {
+            for rel in [".claude/settings.json", ".claude.json"] {
+                let p = Path::new(&home).join(rel);
+                if p.exists() {
+                    claude_tokens.extend(Self::extract_model_tokens_from_file(&p, "claude-"));
+                }
+            }
+        }
+
+        // 3. Probe Antigravity (`agy models`) if available
+        let mut agy_tokens = std::collections::HashSet::new();
+        let mut agy_source_label = "agy".to_string();
+        if let Some(tc) = toolchains.iter().find(|t| t.id == "antigravity" && t.available) {
+            if let Some(ref ver) = tc.version {
+                agy_source_label = format!("agy {}", ver);
+            }
+            if let Some(ref bin) = tc.binary_path {
+                if !bin.ends_with("antigravity-ide") {
+                    let mut cmd = Command::new(bin);
+                    cmd.arg("models");
+                    if let Some(out) = Self::run_command_with_timeout(cmd, Duration::from_secs(10)) {
+                        if out.status.success() {
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            for line in stdout.lines() {
+                                if let Some(tok) = line.split_whitespace().next() {
+                                    if tok.contains('-')
+                                        && !tok.eq_ignore_ascii_case("fetching")
+                                    {
+                                        agy_tokens.insert(tok.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut matched_env_tokens = std::collections::HashSet::new();
+        for entry in &mut catalog {
+            if entry.agent == "codex" {
+                if codex_tokens.is_empty() {
+                    entry.supported_in_env = true;
+                    entry.detected_source = format!("{} (master fallback)", codex_source_label);
+                } else {
+                    let mut matched: Option<String> = None;
+                    for alias in &entry.aliases {
+                        if codex_tokens.contains(alias) {
+                            matched = Some(alias.clone());
+                            matched_env_tokens.insert(alias.clone());
+                            break;
+                        }
+                        if let Some(found) = codex_tokens
+                            .iter()
+                            .find(|t| t.starts_with(alias) && t.len() <= alias.len() + 6)
+                        {
+                            matched = Some(alias.clone());
+                            matched_env_tokens.insert(found.clone());
+                            break;
+                        }
+                    }
+                    if let Some(resolved) = matched {
+                        entry.supported_in_env = true;
+                        entry.resolved_cli_model = resolved;
+                        entry.detected_source = codex_source_label.clone();
+                    } else {
+                        entry.supported_in_env = false;
+                        entry.detected_source = format!("unsupported in {}", codex_source_label);
+                    }
+                }
+            } else if entry.agent == "claude_code" {
+                if claude_tokens.is_empty() {
+                    entry.supported_in_env = true;
+                    entry.detected_source = format!("{} (master fallback)", claude_source_label);
+                } else {
+                    let mut matched: Option<String> = None;
+                    for alias in &entry.aliases {
+                        if claude_tokens.contains(alias) {
+                            matched = Some(alias.clone());
+                            matched_env_tokens.insert(alias.clone());
+                            break;
+                        }
+                        if alias.starts_with("claude-") {
+                            if let Some(found) =
+                                claude_tokens.iter().find(|t| t.starts_with(alias))
+                            {
+                                matched = Some(found.clone());
+                                matched_env_tokens.insert(found.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(resolved) = matched {
+                        entry.supported_in_env = true;
+                        entry.resolved_cli_model = resolved;
+                        entry.detected_source = claude_source_label.clone();
+                    } else {
+                        entry.supported_in_env = false;
+                        entry.detected_source = format!("unsupported in {}", claude_source_label);
+                    }
+                }
+            } else if entry.agent == "antigravity" {
+                if agy_tokens.is_empty() {
+                    entry.supported_in_env = true;
+                    entry.detected_source = format!("{} (master fallback)", agy_source_label);
+                } else {
+                    let mut matched: Option<String> = None;
+                    for alias in &entry.aliases {
+                        if agy_tokens.contains(alias) {
+                            matched.get_or_insert_with(|| alias.clone());
+                            matched_env_tokens.insert(alias.clone());
+                        }
+                        for found in agy_tokens.iter().filter(|t| t.starts_with(alias)) {
+                            matched.get_or_insert_with(|| found.clone());
+                            matched_env_tokens.insert(found.clone());
+                        }
+                    }
+                    if let Some(resolved) = matched {
+                        entry.supported_in_env = true;
+                        entry.resolved_cli_model = resolved;
+                        entry.detected_source = agy_source_label.clone();
+                    } else {
+                        entry.supported_in_env = false;
+                        entry.detected_source = format!("unsupported in {}", agy_source_label);
+                    }
+                }
+            }
+        }
+
+        let mut ignored_unknown: Vec<String> = codex_tokens
+            .into_iter()
+            .chain(claude_tokens)
+            .chain(agy_tokens)
+            .filter(|t| !matched_env_tokens.contains(t))
+            .collect();
+        ignored_unknown.sort();
+        ignored_unknown.truncate(24);
+
+        (catalog, ignored_unknown)
+    }
+}
+
+/// Entry in Chiasma's Master Model Catalog, with known CLI aliases to absorb version/naming differences
+/// and environment-probed availability (`supported_in_env`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasterModelCatalogEntry {
+    pub id: String,
+    pub agent: String,
+    pub label: String,
+    pub short_label: String,
+    pub tier: String,
+    pub default_effort: String,
+    pub supported_efforts: Vec<String>,
+    pub description: String,
+    pub aliases: Vec<String>,
+    pub resolved_cli_model: String,
+    pub supported_in_env: bool,
+    pub detected_source: String,
+}
+
+const MAX_EVENTS_PER_SESSION: usize = 4000;
+const MAX_RAW_LINES_PER_SESSION: usize = 4000;
+const MAX_RETAINED_FINISHED_SESSIONS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOrigin {
+    Direct,
+    Managed,
+    OrchestratorWorker,
+}
+
+/// Maximum bytes retained per single NDJSON/stderr line before draining excess bytes to `\n`.
+const MAX_STREAM_LINE_BYTES: usize = 512 * 1024;
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    buf.clear();
+    let mut total_read = 0usize;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(total_read);
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take_len = match newline_pos {
+            Some(pos) => pos + 1,
+            None => available.len(),
+        };
+        if buf.len() < max_bytes {
+            let remaining = max_bytes - buf.len();
+            let copy_len = take_len.min(remaining);
+            buf.extend_from_slice(&available[..copy_len]);
+        }
+        total_read = total_read.saturating_add(take_len);
+        reader.consume(take_len);
+        if newline_pos.is_some() {
+            return Ok(total_read);
+        }
+    }
+}
+
+/// Live state snapshot of a spawned agent subprocess.
+#[derive(Debug, Clone)]
+pub struct SessionStreamSnapshot {
+    pub session_id: String,
+    pub agent: AgentKind,
+    pub origin: SessionOrigin,
+    pub pid: Option<u32>,
+    pub external_session_id: Option<String>,
+    pub system_model: Option<String>,
+    pub status: SessionStatus,
+    pub events: Vec<StructuredSessionEvent>,
+    pub raw_lines: Vec<String>,
+    pub turn_seq: u64,
+}
+
+/// Snapshot bundled with monotonic base sequence numbers for ring-buffered `events` and `raw_lines`.
+#[derive(Debug, Clone)]
+pub struct SessionStreamSnapshotWithSeq {
+    pub snapshot: SessionStreamSnapshot,
+    pub base_event_seq: u64,
+    pub base_raw_line_seq: u64,
+}
+
+struct AcpRuntimeState {
+    cwd: String,
+    harness_mode: HarnessMode,
+    acp_session_id: String,
+    next_rpc_id: u64,
+    active_prompt_req_id: Option<u64>,
+    active_prompt_started_at: Option<Instant>,
+    cancel_requested: bool,
+    last_model_id: Option<String>,
+    last_thought_level: Option<String>,
+    last_mode: Option<String>,
+    /// Set when the turn was requested in auto mode; permission requests are answered
+    /// without surfacing to the user even if agy ignored or rejected `mode=auto`.
+    auto_allow_permissions: bool,
+    pending_permissions: HashMap<String, AcpPendingPermission>,
+    pending_sync_rpc: HashMap<u64, mpsc::Sender<Result<JsonValue, String>>>,
+}
+
+struct ManagedProcess {
+    pid: u32,
+    agent: AgentKind,
+    origin: SessionOrigin,
+    external_session_id: Option<String>,
+    system_model: Option<String>,
+    status: SessionStatus,
+    events: VecDeque<StructuredSessionEvent>,
+    raw_lines: VecDeque<String>,
+    base_event_seq: u64,
+    base_raw_line_seq: u64,
+    seen_tool_call_ids: std::collections::HashSet<String>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    child: Option<Child>,
+    group_terminated: bool,
+    finished_seq: u64,
+    turn_seq: u64,
+    acp: Option<AcpRuntimeState>,
+    codex_children: Option<Arc<Mutex<CodexSubagentRollouts>>>,
+    pending_codex_rpc_ids: HashMap<String, String>,
+    change_notifier: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl ManagedProcess {
+    fn notify_change(&self) {
+        let (ref lock, ref cvar) = *self.change_notifier;
+        let mut gen = lock_or_recover(lock);
+        *gen = gen.saturating_add(1);
+        cvar.notify_all();
+    }
+
+    fn push_event(&mut self, ev: StructuredSessionEvent) {
+        if let StructuredSessionEvent::ToolCall { ref id, .. } = ev {
+            if !id.is_empty() {
+                if self.seen_tool_call_ids.contains(id) {
+                    return;
+                }
+                if self.seen_tool_call_ids.len() >= 4096 {
+                    self.seen_tool_call_ids.clear();
+                }
+                self.seen_tool_call_ids.insert(id.clone());
+            }
+        }
+        if self.events.len() >= MAX_EVENTS_PER_SESSION {
+            self.events.pop_front();
+            self.base_event_seq = self.base_event_seq.saturating_add(1);
+        }
+        self.events.push_back(ev);
+        self.notify_change();
+    }
+
+    fn push_raw_line(&mut self, line: String) {
+        if self.raw_lines.len() >= MAX_RAW_LINES_PER_SESSION {
+            self.raw_lines.pop_front();
+            self.base_raw_line_seq = self.base_raw_line_seq.saturating_add(1);
+        }
+        self.raw_lines.push_back(line);
+        self.notify_change();
+    }
+}
+
+fn write_stdin_line(stdin_arc: &Arc<Mutex<Option<ChildStdin>>>, line: &str) -> Result<(), String> {
+    let mut guard = lock_or_recover(stdin_arc);
+    let stdin = guard
+        .as_mut()
+        .ok_or_else(|| "stdin is closed for this session".to_string())?;
+    writeln!(stdin, "{}", line).map_err(|e| format!("stdin write error: {}", e))?;
+    stdin
+        .flush()
+        .map_err(|e| format!("stdin flush error: {}", e))
+}
+
+fn write_stdin_lines(stdin_arc: &Arc<Mutex<Option<ChildStdin>>>, lines: &[String]) {
+    let mut guard = lock_or_recover(stdin_arc);
+    if let Some(ref mut stdin) = *guard {
+        for line in lines {
+            let _ = writeln!(stdin, "{}", line);
+        }
+        let _ = stdin.flush();
+    }
+}
+
+/// Spawns and manages real background processes (`claude`, `codex app-server`, `codex exec --json`, `agy`)
+/// inside isolated Git worktrees, streaming NDJSON / JSON-RPC 2.0 events and forwarding `stdin`.
+pub const SESSION_BUSY: &str = "この会話の実行が完了するのを待っています";
+
+struct LiveProcessRunnerInner {
+    launch_lock: Mutex<()>,
+    processes: Mutex<HashMap<String, Arc<Mutex<ManagedProcess>>>>,
+    seq_counter: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for LiveProcessRunnerInner {
+    fn default() -> Self {
+        Self {
+            launch_lock: Mutex::new(()),
+            processes: Mutex::new(HashMap::new()),
+            seq_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        }
+    }
+}
+
+impl Drop for LiveProcessRunnerInner {
+    fn drop(&mut self) {
+        let procs: Vec<Arc<Mutex<ManagedProcess>>> = {
+            let map = lock_or_recover(&self.processes);
+            map.values().cloned().collect()
+        };
+        for p_arc in procs {
+            LiveProcessRunner::terminate_managed_process(&p_arc);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct LiveProcessRunner {
+    inner: Arc<LiveProcessRunnerInner>,
+}
+
+impl LiveProcessRunner {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(LiveProcessRunnerInner::default()),
+        }
+    }
+
+    pub fn session_busy(&self, id: &str) -> bool {
+        self.busy_origin(id).is_some()
+    }
+
+    pub fn busy_origin(&self, id: &str) -> Option<SessionOrigin> {
+        let process = lock_or_recover(&self.inner.processes).get(id).cloned()?;
+        let guard = lock_or_recover(&process);
+        matches!(guard.status, SessionStatus::Running | SessionStatus::AwaitingApproval)
+            .then_some(guard.origin)
+    }
+
+    fn terminate_managed_process(proc_arc: &Arc<Mutex<ManagedProcess>>) {
+        let (pid, stdin_arc, mut child_opt, should_terminate_group, waiters) = {
+            let mut guard = lock_or_recover(proc_arc);
+            let was_active = matches!(
+                guard.status,
+                SessionStatus::Running | SessionStatus::AwaitingApproval
+            );
+            if was_active {
+                guard.status = SessionStatus::Failed;
+            }
+            let mut waiters = Vec::new();
+            if let Some(ref mut acp) = guard.acp {
+                acp.active_prompt_req_id = None;
+                acp.pending_permissions.clear();
+                for (_, tx) in acp.pending_sync_rpc.drain() {
+                    waiters.push(tx);
+                }
+            }
+            let child_opt = guard.child.take();
+            let should_terminate_group = !guard.group_terminated && child_opt.is_some();
+            guard.group_terminated = true;
+            if was_active {
+                guard.notify_change();
+            }
+            (
+                guard.pid,
+                Arc::clone(&guard.stdin),
+                child_opt,
+                should_terminate_group,
+                waiters,
+            )
+        };
+        *lock_or_recover(&stdin_arc) = None;
+        for tx in waiters {
+            let _ = tx.send(Err("ACP process terminated".to_string()));
+        }
+        if should_terminate_group {
+            crate::terminate_pid_tree(pid);
+        }
+        if let Some(ref mut child) = child_opt {
+            let start = Instant::now();
+            let mut exited = false;
+            while start.elapsed() < Duration::from_millis(300) {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if !exited {
+                if should_terminate_group {
+                    crate::force_kill_pid_tree(pid);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        } else if should_terminate_group {
+            thread::sleep(Duration::from_millis(50));
+            crate::force_kill_pid_tree(pid);
+        }
+    }
+
+    fn prune_finished_sessions(&self) {
+        let entries: Vec<(String, Arc<Mutex<ManagedProcess>>)> = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        };
+        let mut finished: Vec<(String, u64)> = Vec::new();
+        for (k, v) in entries {
+            let g = lock_or_recover(&v);
+            let is_live_resident_acp = g.acp.is_some()
+                && !g.group_terminated
+                && g.child.is_some()
+                && lock_or_recover(&g.stdin).is_some();
+            if matches!(g.status, SessionStatus::Completed | SessionStatus::Failed)
+                && !is_live_resident_acp
+            {
+                finished.push((k, g.finished_seq));
+            }
+        }
+        let evicted: Vec<Arc<Mutex<ManagedProcess>>> = if finished.len() > MAX_RETAINED_FINISHED_SESSIONS {
+            finished.sort_by_key(|(_, seq)| *seq);
+            let remove_cnt = finished.len() - MAX_RETAINED_FINISHED_SESSIONS;
+            let mut map = lock_or_recover(&self.inner.processes);
+            let mut evicted = Vec::new();
+            for (k, _) in finished.into_iter().take(remove_cnt) {
+                if let Some(p) = map.remove(&k) {
+                    evicted.push(p);
+                }
+            }
+            evicted
+        } else {
+            Vec::new()
+        };
+        for p_arc in evicted {
+            Self::terminate_managed_process(&p_arc);
+        }
+    }
+
+    /// Spawns an agent process keeping stdin open (for interactive JSON-RPC / tests).
+    pub fn spawn_session_process(
+        &self,
+        session_id: &str,
+        agent: AgentKind,
+        launch_cmd: &AgentLaunchCommand,
+        initial_stdin_lines: &[String],
+    ) -> Result<u32, String> {
+        self.spawn_session_process_with_stdin_mode(
+            session_id,
+            agent,
+            launch_cmd,
+            initial_stdin_lines,
+            true,
+        )
+    }
+
+    fn spawn_piped_child(
+        launch_cmd: &AgentLaunchCommand,
+        cwd_path: &Path,
+        extra_env: &[(String, String)],
+    ) -> Result<Child, String> {
+        let mut cmd = Command::new(&launch_cmd.program);
+        cmd.args(&launch_cmd.args)
+            .current_dir(cwd_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::worktree::WorktreeManager::apply_shared_cargo_target_dir(&mut cmd, cwd_path);
+        crate::apply_claude_config_dir_if_needed(&mut cmd, &launch_cmd.program);
+        if Path::new(&launch_cmd.program).file_name().is_some_and(|name| name == "codex") {
+            for key in ["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID"] {
+                cmd.env_remove(key);
+            }
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        cmd.spawn()
+            .map_err(|e| format!("failed to spawn '{}': {}", launch_cmd.program, e))
+    }
+
+    fn spawn_stderr_reader(
+        proc_ref: Arc<Mutex<ManagedProcess>>,
+        stderr_handle: Option<std::process::ChildStderr>,
+    ) -> Option<mpsc::Receiver<()>> {
+        stderr_handle.map(|stderr| {
+            let (done, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::with_capacity(2048);
+                loop {
+                    match read_bounded_line(&mut reader, &mut buf, MAX_STREAM_LINE_BYTES) {
+                        Ok(0) => break,
+                        Ok(total_read) => {
+                            if total_read > MAX_STREAM_LINE_BYTES {
+                                let mut guard = lock_or_recover(&proc_ref);
+                                guard.push_raw_line(format!(
+                                    "[truncated stderr line: {} bytes > {} byte limit]",
+                                    total_read, MAX_STREAM_LINE_BYTES
+                                ));
+                                continue;
+                            }
+                            let line_cow = String::from_utf8_lossy(&buf);
+                            let trimmed = line_cow.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let mut guard = lock_or_recover(&proc_ref);
+                            guard.push_raw_line(format!("[stderr] {}", trimmed));
+                            if !trimmed.starts_with(
+                                "WARNING: proceeding, even though we could not create PATH aliases",
+                            ) && !trimmed
+                                .starts_with("warning: --mode auto is not available")
+                            {
+                                guard.push_event(StructuredSessionEvent::StderrLine {
+                                    text: trimmed.to_string(),
+                                });
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = done.send(());
+            });
+            receiver
+        })
+    }
+
+    /// Spawns an agent process with explicit stdin lifecycle:
+    /// - `keep_stdin_open = false` closes stdin immediately after writing `initial_stdin_lines` (prevents `codex exec` / `claude -p` stdin EOF hangs).
+    pub fn spawn_session_process_with_stdin_mode(
+        &self,
+        session_id: &str,
+        agent: AgentKind,
+        launch_cmd: &AgentLaunchCommand,
+        initial_stdin_lines: &[String],
+        keep_stdin_open: bool,
+    ) -> Result<u32, String> {
+        self.spawn_session_process_with_origin(
+            session_id,
+            agent,
+            launch_cmd,
+            initial_stdin_lines,
+            keep_stdin_open,
+            SessionOrigin::Direct,
+        )
+    }
+
+    pub fn spawn_session_process_with_origin(
+        &self,
+        session_id: &str,
+        agent: AgentKind,
+        launch_cmd: &AgentLaunchCommand,
+        initial_stdin_lines: &[String],
+        keep_stdin_open: bool,
+        origin: SessionOrigin,
+    ) -> Result<u32, String> {
+        self.spawn_session_process_with_origin_and_env(
+            session_id,
+            agent,
+            launch_cmd,
+            initial_stdin_lines,
+            keep_stdin_open,
+            origin,
+            &[],
+        )
+    }
+
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "レガシー関数：段階的リファクタリング対象"
+    )]
+    pub fn spawn_session_process_with_origin_and_env(
+        &self,
+        session_id: &str,
+        agent: AgentKind,
+        launch_cmd: &AgentLaunchCommand,
+        initial_stdin_lines: &[String],
+        keep_stdin_open: bool,
+        origin: SessionOrigin,
+        extra_env: &[(String, String)],
+    ) -> Result<u32, String> {
+        let cwd_path = Path::new(&launch_cmd.cwd);
+        if !cwd_path.exists() || !cwd_path.is_dir() {
+            return Err(format!(
+                "working directory '{}' does not exist",
+                launch_cmd.cwd
+            ));
+        }
+
+        let launch = lock_or_recover(&self.inner.launch_lock);
+        if self.session_busy(session_id) {
+            return Err(SESSION_BUSY.into());
+        }
+        // An idle resident process can be replaced after its turn finishes.
+        let prev_proc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id).cloned()
+        };
+        if let Some(prev) = prev_proc {
+            Self::terminate_managed_process(&prev);
+        }
+
+        let is_oneshot_codex = agent == AgentKind::Codex && !keep_stdin_open;
+        let codex_children = if is_oneshot_codex {
+            CodexSubagentRollouts::new().map(|r| Arc::new(Mutex::new(r)))
+        } else {
+            None
+        };
+        let mut child = Self::spawn_piped_child(launch_cmd, cwd_path, extra_env)?;
+
+        let pid = child.id();
+        let stdin_arc = Arc::new(Mutex::new(child.stdin.take()));
+        let stdout_handle = child.stdout.take();
+        let stderr_handle = child.stderr.take();
+        let turn_seq = self
+            .inner
+            .seq_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let managed = Arc::new(Mutex::new(ManagedProcess {
+            pid,
+            agent: agent.clone(),
+            origin,
+            external_session_id: None,
+            system_model: None,
+            status: SessionStatus::Running,
+            events: VecDeque::new(),
+            raw_lines: VecDeque::from([format!(
+                "$ {} {} (pid={})",
+                launch_cmd.program,
+                launch_cmd.args.join(" "),
+                pid
+            )]),
+            base_event_seq: 0,
+            base_raw_line_seq: 0,
+            seen_tool_call_ids: std::collections::HashSet::new(),
+            stdin: Arc::clone(&stdin_arc),
+            child: Some(child),
+            group_terminated: false,
+            finished_seq: 0,
+            turn_seq,
+            acp: None,
+            codex_children,
+            pending_codex_rpc_ids: HashMap::new(),
+            change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+        }));
+
+        {
+            let mut map = lock_or_recover(&self.inner.processes);
+            map.insert(session_id.to_string(), Arc::clone(&managed));
+        }
+        drop(launch);
+        self.prune_finished_sessions();
+
+        let stderr_done = Self::spawn_stderr_reader(Arc::clone(&managed), stderr_handle);
+        // Spawn stdout NDJSON / JSON-RPC stream reader thread (lossy UTF-8 safe, lock-free child.wait)
+        if let Some(stdout) = stdout_handle {
+            let proc_ref = Arc::clone(&managed);
+            let agent_clone = agent.clone();
+            let launch_cwd = launch_cmd.cwd.clone();
+            let seq_ref = Arc::clone(&self.inner.seq_counter);
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut buf = Vec::with_capacity(4096);
+                let mut deferred_failure = None;
+                let mut spawned_exit_watcher = false;
+                loop {
+                    match read_bounded_line(&mut reader, &mut buf, MAX_STREAM_LINE_BYTES) {
+                        Ok(0) => break,
+                        Ok(total_read) => {
+                            if total_read > MAX_STREAM_LINE_BYTES {
+                                let mut guard = lock_or_recover(&proc_ref);
+                                guard.push_raw_line(format!(
+                                    "[truncated stdout line: {} bytes > {} byte limit]",
+                                    total_read, MAX_STREAM_LINE_BYTES
+                                ));
+                                continue;
+                            }
+                            let line_cow = String::from_utf8_lossy(&buf);
+                            let trimmed = line_cow.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let parsed_events = Self::parse_events_for_agent(&agent_clone, trimmed);
+                            let codex_rpc_id = if agent_clone == AgentKind::Codex {
+                                CodexAdapter::extract_approval_rpc_id(trimmed)
+                            } else {
+                                None
+                            };
+                            let mut start_oneshot_watcher = false;
+                            {
+                                let mut guard = lock_or_recover(&proc_ref);
+                                guard.push_raw_line(trimmed.to_string());
+                                if let Some((req_id, rpc_id_raw)) = codex_rpc_id {
+                                    guard.pending_codex_rpc_ids.insert(req_id, rpc_id_raw);
+                                }
+
+                                if parsed_events.is_empty() {
+                                    // Do not leak unparsed internal JSON control frames as chat messages
+                                    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+                                        guard.push_event(StructuredSessionEvent::AgentMessage {
+                                            text: trimmed.to_string(),
+                                        });
+                                    }
+                                } else {
+                                    for mut evt in parsed_events {
+                                        match &mut evt {
+                                            StructuredSessionEvent::SystemInit { session_id: ext_id, model, cwd, .. } => {
+                                                if !ext_id.trim().is_empty() {
+                                                    guard.external_session_id = Some(ext_id.trim().to_string());
+                                                }
+                                                if !model.trim().is_empty() {
+                                                    guard.system_model = Some(model.trim().to_string());
+                                                }
+                                                if cwd.is_empty() || cwd == "." {
+                                                    cwd.clone_from(&launch_cwd);
+                                                }
+                                            }
+                                            StructuredSessionEvent::ApprovalRequest { .. } => {
+                                                guard.status = SessionStatus::AwaitingApproval;
+                                            }
+                                            StructuredSessionEvent::TurnCompleted { .. } => {
+                                                // The one-shot Codex process can still be flushing child rollouts.
+                                                if is_oneshot_codex {
+                                                    if !spawned_exit_watcher {
+                                                        spawned_exit_watcher = true;
+                                                        start_oneshot_watcher = true;
+                                                    }
+                                                } else {
+                                                    guard.status = SessionStatus::Completed;
+                                                    guard.finished_seq =
+                                                        seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                }
+                                            }
+                                            StructuredSessionEvent::TurnFailed { .. } => {
+                                                // A one-shot CLI may report the cause on stderr after this event.
+                                                if !keep_stdin_open {
+                                                    deferred_failure = Some(evt);
+                                                    continue;
+                                                }
+                                                guard.status = SessionStatus::Failed;
+                                                guard.finished_seq =
+                                                    seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            }
+                                            _ => {}
+                                        }
+                                        guard.push_event(evt);
+                                    }
+                                }
+                            }
+                            if start_oneshot_watcher {
+                                let proc_watch = Arc::clone(&proc_ref);
+                                let seq_watch = Arc::clone(&seq_ref);
+                                thread::spawn(move || loop {
+                                    thread::sleep(Duration::from_millis(50));
+                                    let exited_status = {
+                                        let mut guard = lock_or_recover(&proc_watch);
+                                        if matches!(guard.status, SessionStatus::Completed | SessionStatus::Failed) {
+                                            break;
+                                        }
+                                        let exited = guard
+                                            .child
+                                            .as_mut()
+                                            .and_then(|c| c.try_wait().ok().flatten());
+                                        if let Some(status) = exited {
+                                            guard.child.take();
+                                            guard.group_terminated = true;
+                                            Some(status)
+                                        } else if guard.child.is_none() {
+                                            break;
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(status) = exited_status {
+                                        let has_rollouts = lock_or_recover(&proc_watch).codex_children.is_some();
+                                        if has_rollouts {
+                                            thread::sleep(Duration::from_millis(150));
+                                        }
+                                        let (parent_opt, rollouts_opt, already_done) = {
+                                            let guard = lock_or_recover(&proc_watch);
+                                            (
+                                                guard.external_session_id.clone(),
+                                                guard.codex_children.clone(),
+                                                matches!(guard.status, SessionStatus::Completed | SessionStatus::Failed),
+                                            )
+                                        };
+                                        if already_done {
+                                            break;
+                                        }
+                                        let rollout_events = if let (Some(parent), Some(rollouts_arc)) = (parent_opt, rollouts_opt) {
+                                            lock_or_recover(&rollouts_arc).poll(&parent, true)
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let mut guard = lock_or_recover(&proc_watch);
+                                        if matches!(guard.status, SessionStatus::Completed | SessionStatus::Failed) {
+                                            break;
+                                        }
+                                        for ev in rollout_events {
+                                            guard.push_event(ev);
+                                        }
+                                        guard.group_terminated = true;
+                                        guard.finished_seq = seq_watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if status.success() {
+                                            guard.status = SessionStatus::Completed;
+                                            guard.notify_change();
+                                        } else {
+                                            guard.status = SessionStatus::Failed;
+                                            if !guard.events.iter().any(|e| matches!(e, StructuredSessionEvent::TurnFailed { .. })) {
+                                                guard.push_event(StructuredSessionEvent::TurnFailed {
+                                                    error: format!(
+                                                        "プロセスが終了コード {} で終了しました",
+                                                        status.code().unwrap_or(-1)
+                                                    ),
+                                                });
+                                            } else {
+                                                guard.notify_change();
+                                            }
+                                        }
+                                        break;
+                                    }
+                                });
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                // Terminate any remaining background members of `-pgid` and mark `group_terminated`
+                // BEFORE reaping `child.wait()` to prevent OS PID-reuse races.
+                let (pid, child_opt, should_terminate_group) = {
+                    let mut guard = lock_or_recover(&proc_ref);
+                    let child_opt = guard.child.take();
+                    let should_terminate_group = !guard.group_terminated && child_opt.is_some();
+                    if child_opt.is_some() {
+                        guard.group_terminated = true;
+                    }
+                    (guard.pid, child_opt, should_terminate_group)
+                };
+                if let Some(mut child_proc) = child_opt {
+                    if should_terminate_group {
+                        crate::terminate_pid_tree(pid);
+                    }
+                    if let Ok(status) = child_proc.wait() {
+                        let failed_turn = deferred_failure.is_some() || !status.success();
+                        if failed_turn {
+                            if let Some(done) = stderr_done {
+                                // Drain the cause before publishing the exit code, even if a descendant holds stderr open.
+                                let _ = done.recv_timeout(Duration::from_millis(250));
+                            }
+                        }
+                        let rollout_events = if is_oneshot_codex {
+                            let (parent_opt, rollouts_opt) = {
+                                let guard = lock_or_recover(&proc_ref);
+                                (guard.external_session_id.clone(), guard.codex_children.clone())
+                            };
+                            if let (Some(parent), Some(rollouts_arc)) = (parent_opt, rollouts_opt) {
+                                thread::sleep(Duration::from_millis(150));
+                                lock_or_recover(&rollouts_arc).poll(&parent, true)
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let mut guard = lock_or_recover(&proc_ref);
+                        for ev in rollout_events {
+                            guard.push_event(ev);
+                        }
+                        guard.group_terminated = true;
+                        if let Some(event) = deferred_failure.take() {
+                            guard.push_event(event);
+                        }
+                        guard.finished_seq =
+                            seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if failed_turn {
+                            if guard.status != SessionStatus::Failed {
+                                guard.status = SessionStatus::Failed;
+                                let already_failed = guard
+                                    .events
+                                    .iter()
+                                    .any(|e| matches!(e, StructuredSessionEvent::TurnFailed { .. }));
+                                if !already_failed {
+                                    guard.push_event(StructuredSessionEvent::TurnFailed {
+                                        error: format!(
+                                            "プロセスが終了コード {} で終了しました",
+                                            status.code().unwrap_or(-1)
+                                        ),
+                                    });
+                                }
+                            }
+                        } else if matches!(
+                            guard.status,
+                            SessionStatus::Running | SessionStatus::AwaitingApproval
+                        ) {
+                            guard.status = SessionStatus::Completed;
+                        }
+                        guard.notify_change();
+                    }
+                } else if let Some(event) = deferred_failure.take() {
+                    let rollout_events = if is_oneshot_codex {
+                        let (parent_opt, rollouts_opt) = {
+                            let guard = lock_or_recover(&proc_ref);
+                            (guard.external_session_id.clone(), guard.codex_children.clone())
+                        };
+                        if let (Some(parent), Some(rollouts_arc)) = (parent_opt, rollouts_opt) {
+                            thread::sleep(Duration::from_millis(150));
+                            lock_or_recover(&rollouts_arc).poll(&parent, true)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let mut guard = lock_or_recover(&proc_ref);
+                    for ev in rollout_events {
+                        guard.push_event(ev);
+                    }
+                    guard.push_event(event);
+                    guard.status = SessionStatus::Failed;
+                    guard.finished_seq =
+                        seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+
+        if !initial_stdin_lines.is_empty() {
+            write_stdin_lines(&stdin_arc, initial_stdin_lines);
+        }
+        if !keep_stdin_open {
+            *lock_or_recover(&stdin_arc) = None;
+        }
+
+        Ok(pid)
+    }
+
+    /// Writes a raw line (e.g., JSON-RPC 2.0 `turn/start` or interactive input) to a running session's `stdin`.
+    pub fn send_stdin_line(&self, session_id: &str, line: &str) -> Result<(), String> {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id)
+                .cloned()
+                .ok_or_else(|| format!("session '{}' is not running", session_id))?
+        };
+        let stdin_arc = {
+            let mut guard = lock_or_recover(&proc_arc);
+            guard.push_raw_line(format!("-> {}", line));
+            Arc::clone(&guard.stdin)
+        };
+        write_stdin_line(&stdin_arc, line)
+    }
+
+    /// Sends a JSON-RPC 2.0 approval response to a live `codex app-server` session and updates the event state.
+    pub fn respond_codex_approval(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        approved: bool,
+    ) -> Result<(), String> {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id)
+                .cloned()
+                .ok_or_else(|| format!("session '{}' is not running", session_id))?
+        };
+
+        let (rpc_line, stdin_arc) = {
+            let mut guard = lock_or_recover(&proc_arc);
+            let has_pending = guard.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    StructuredSessionEvent::ApprovalRequest {
+                        request_id: rid,
+                        resolved: false,
+                        ..
+                    } if rid == request_id
+                )
+            });
+            if !has_pending {
+                return Err(format!("no pending Codex approval '{}'", request_id));
+            }
+            let rpc_line = match guard.pending_codex_rpc_ids.remove(request_id) {
+                Some(rpc_id_raw) => CodexAdapter::build_jsonrpc_approval_response(&rpc_id_raw, approved),
+                None => CodexAdapter::build_approval_response(request_id, approved),
+            };
+            guard.push_raw_line(format!("-> {}", rpc_line));
+            (rpc_line, Arc::clone(&guard.stdin))
+        };
+
+        write_stdin_line(&stdin_arc, &rpc_line)?;
+
+        let mut guard = lock_or_recover(&proc_arc);
+        let mut any_unresolved = false;
+        for ev in &mut guard.events {
+            if let StructuredSessionEvent::ApprovalRequest {
+                request_id: ref rid,
+                ref mut resolved,
+                ..
+            } = ev
+            {
+                if rid == request_id {
+                    *resolved = true;
+                } else if !*resolved {
+                    any_unresolved = true;
+                }
+            }
+        }
+        if !any_unresolved && guard.status == SessionStatus::AwaitingApproval {
+            guard.status = SessionStatus::Running;
+        }
+        Ok(())
+    }
+
+    /// Returns a snapshot of the session's live streamed events, raw terminal lines, and process status.
+    pub fn snapshot(&self, session_id: &str) -> Option<SessionStreamSnapshot> {
+        self.snapshot_with_seq(session_id).map(|s| s.snapshot)
+    }
+
+    /// Returns a snapshot bundled with monotonic `base_event_seq` and `base_raw_line_seq`.
+    pub fn snapshot_with_seq(&self, session_id: &str) -> Option<SessionStreamSnapshotWithSeq> {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id).cloned()?
+        };
+        let (parent_opt, finished, rollouts_opt) = {
+            let guard = lock_or_recover(&proc_arc);
+            let finished = matches!(guard.status, SessionStatus::Completed | SessionStatus::Failed);
+            (
+                guard.external_session_id.clone(),
+                finished,
+                guard.codex_children.clone(),
+            )
+        };
+        let rollout_events = if let (Some(parent), Some(rollouts_arc)) = (parent_opt, rollouts_opt) {
+            lock_or_recover(&rollouts_arc).poll(&parent, finished)
+        } else {
+            Vec::new()
+        };
+        let mut guard = lock_or_recover(&proc_arc);
+        for event in rollout_events {
+            guard.push_event(event);
+        }
+        Some(SessionStreamSnapshotWithSeq {
+            snapshot: SessionStreamSnapshot {
+                session_id: session_id.to_string(),
+                agent: guard.agent.clone(),
+                origin: guard.origin,
+                pid: Some(guard.pid),
+                external_session_id: guard.external_session_id.clone(),
+                system_model: guard.system_model.clone(),
+                status: guard.status.clone(),
+                events: guard.events.iter().cloned().collect(),
+                raw_lines: guard.raw_lines.iter().cloned().collect(),
+                turn_seq: guard.turn_seq,
+            },
+            base_event_seq: guard.base_event_seq,
+            base_raw_line_seq: guard.base_raw_line_seq,
+        })
+    }
+
+    /// Returns only the delta of events with `seq >= since_event_seq` along with current status,
+    /// pid, external session id, the next event sequence number, and raw line count.
+    pub fn snapshot_delta_since(
+        &self,
+        session_id: &str,
+        since_event_seq: u64,
+    ) -> Option<(
+        SessionStatus,
+        Option<u32>,
+        Option<String>,
+        u64,
+        Vec<StructuredSessionEvent>,
+        usize,
+    )> {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id).cloned()?
+        };
+        let (parent_opt, finished, rollouts_opt) = {
+            let guard = lock_or_recover(&proc_arc);
+            let finished = matches!(guard.status, SessionStatus::Completed | SessionStatus::Failed);
+            (
+                guard.external_session_id.clone(),
+                finished,
+                guard.codex_children.clone(),
+            )
+        };
+        let rollout_events = if let (Some(parent), Some(rollouts_arc)) = (parent_opt, rollouts_opt) {
+            lock_or_recover(&rollouts_arc).poll(&parent, finished)
+        } else {
+            Vec::new()
+        };
+        let mut guard = lock_or_recover(&proc_arc);
+        for event in rollout_events {
+            guard.push_event(event);
+        }
+        let next_event_seq = guard.base_event_seq.saturating_add(guard.events.len() as u64);
+        let skip = if since_event_seq <= guard.base_event_seq {
+            0
+        } else {
+            (since_event_seq - guard.base_event_seq) as usize
+        };
+        let delta_events: Vec<StructuredSessionEvent> =
+            guard.events.iter().skip(skip).cloned().collect();
+        Some((
+            guard.status.clone(),
+            Some(guard.pid),
+            guard.external_session_id.clone(),
+            next_event_seq,
+            delta_events,
+            guard.raw_lines.len(),
+        ))
+    }
+
+    /// Blocks until the session's change generation advances beyond `seen_gen` or `timeout` elapses,
+    /// returning the latest observed generation counter.
+    pub fn wait_for_session_change(
+        &self,
+        session_id: &str,
+        seen_gen: u64,
+        timeout: Duration,
+    ) -> u64 {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            match map.get(session_id).cloned() {
+                Some(p) => p,
+                None => return seen_gen,
+            }
+        };
+        let notifier = {
+            let guard = lock_or_recover(&proc_arc);
+            Arc::clone(&guard.change_notifier)
+        };
+        let (ref lock, ref cvar) = *notifier;
+        let mut gen = lock_or_recover(lock);
+        let start = Instant::now();
+        while *gen == seen_gen {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                break;
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            let (next_gen, wait_res) = cvar
+                .wait_timeout(gen, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            gen = next_gen;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        *gen
+    }
+
+    /// Terminates a running agent child process tree cleanly.
+    pub fn kill_session(&self, session_id: &str) -> Result<(), String> {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id)
+                .cloned()
+                .ok_or_else(|| format!("session '{}' not found", session_id))?
+        };
+        Self::terminate_managed_process(&proc_arc);
+        Ok(())
+    }
+
+    /// Lists all known session IDs currently tracked by this runner.
+    pub fn list_session_ids(&self) -> Vec<String> {
+        lock_or_recover(&self.inner.processes)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the number of currently active (Running or AwaitingApproval) agent sessions.
+    pub fn running_session_count(&self) -> usize {
+        let proc_arcs: Vec<Arc<Mutex<ManagedProcess>>> = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.values().cloned().collect()
+        };
+        proc_arcs
+            .into_iter()
+            .filter(|proc_arc| {
+                let guard = lock_or_recover(proc_arc);
+                matches!(
+                    guard.status,
+                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                )
+            })
+            .count()
+    }
+
+    fn send_acp_rpc_sync<F>(
+        proc_arc: &Arc<Mutex<ManagedProcess>>,
+        timeout: Duration,
+        build_req: F,
+    ) -> Result<JsonValue, String>
+    where
+        F: FnOnce(u64) -> String,
+    {
+        let (req_id, req_line, rx, stdin_arc) = {
+            let mut guard = lock_or_recover(proc_arc);
+            let acp = guard
+                .acp
+                .as_mut()
+                .ok_or_else(|| "session is not an ACP runtime".to_string())?;
+            let id = acp.next_rpc_id;
+            acp.next_rpc_id += 1;
+            let (tx, rx) = mpsc::channel();
+            acp.pending_sync_rpc.insert(id, tx);
+            let req_line = build_req(id);
+            let log_preview = crate::truncate_utf8_bytes(&req_line, 400).to_string();
+            guard.push_raw_line(format!("-> {}", log_preview));
+            (id, req_line, rx, Arc::clone(&guard.stdin))
+        };
+
+        if let Err(e) = write_stdin_line(&stdin_arc, &req_line) {
+            let mut guard = lock_or_recover(proc_arc);
+            if let Some(ref mut acp_mut) = guard.acp {
+                acp_mut.pending_sync_rpc.remove(&req_id);
+            }
+            return Err(format!("ACP {}", e));
+        }
+
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(err) => {
+                let mut guard = lock_or_recover(proc_arc);
+                if let Some(ref mut acp) = guard.acp {
+                    acp.pending_sync_rpc.remove(&req_id);
+                }
+                Err(format!("ACP RPC id={} timed out or closed: {}", req_id, err))
+            }
+        }
+    }
+
+    fn apply_acp_config_options(
+        proc_arc: &Arc<Mutex<ManagedProcess>>,
+        acp_session_id: &str,
+        model_id: Option<&str>,
+        thought_level: Option<&str>,
+        mode_val: &str,
+        force_all: bool,
+    ) {
+        let (need_model, need_thought, need_mode) = {
+            let guard = lock_or_recover(proc_arc);
+            let Some(ref acp) = guard.acp else {
+                return;
+            };
+            let m = model_id
+                .filter(|v| !v.is_empty() && (force_all || acp.last_model_id.as_deref() != Some(*v)))
+                .map(|v| v.to_string());
+            let t = thought_level
+                .filter(|v| {
+                    !v.is_empty() && (force_all || acp.last_thought_level.as_deref() != Some(*v))
+                })
+                .map(|v| v.to_string());
+            let md = if force_all || acp.last_mode.as_deref() != Some(mode_val) {
+                Some(mode_val.to_string())
+            } else {
+                None
+            };
+            (m, t, md)
+        };
+
+        for (config_id, opt_val) in [
+            ("model", need_model),
+            ("thought_level", need_thought),
+            ("mode", need_mode),
+        ] {
+            let Some(val) = opt_val else {
+                continue;
+            };
+            let rpc_res = Self::send_acp_rpc_sync(proc_arc, Duration::from_secs(10), |id| {
+                acp::build_set_config_option_request(id, acp_session_id, config_id, &val)
+            });
+            let mut guard = lock_or_recover(proc_arc);
+            match rpc_res {
+                Ok(_) => {
+                    if let Some(ref mut acp) = guard.acp {
+                        match config_id {
+                            "model" => acp.last_model_id = Some(val),
+                            "thought_level" => acp.last_thought_level = Some(val),
+                            "mode" => acp.last_mode = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => {
+                    guard.push_raw_line(format!(
+                        "[acp] set_config_option {}={} skipped: {}",
+                        config_id, val, e
+                    ));
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "レガシー関数：段階的リファクタリング対象"
+    )]
+    fn spawn_acp_stdout_reader(
+        proc_ref: Arc<Mutex<ManagedProcess>>,
+        stdout_handle: std::process::ChildStdout,
+        seq_ref: Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout_handle);
+            let mut buf = Vec::with_capacity(4096);
+            loop {
+                match read_bounded_line(&mut reader, &mut buf, MAX_STREAM_LINE_BYTES) {
+                    Ok(0) => break,
+                    Ok(total_read) => {
+                        if total_read > MAX_STREAM_LINE_BYTES {
+                            let mut guard = lock_or_recover(&proc_ref);
+                            guard.push_raw_line(format!(
+                                "[truncated ACP stdout line: {} bytes > {} byte limit]",
+                                total_read, MAX_STREAM_LINE_BYTES
+                            ));
+                            continue;
+                        }
+                        let line_cow = String::from_utf8_lossy(&buf);
+                        let trimmed = line_cow.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let msg = acp::parse_acp_incoming_line(trimmed);
+                        let mut outgoing_reply: Option<(Arc<Mutex<Option<ChildStdin>>>, String)> = None;
+                        let sync_reply = {
+                            let mut guard = lock_or_recover(&proc_ref);
+                            guard.push_raw_line(trimmed.to_string());
+                            let mut pending_send = None;
+                            match msg {
+                                AcpIncomingMessage::RpcResponse { id, result, error } => {
+                                    let sync_tx = guard
+                                        .acp
+                                        .as_mut()
+                                        .and_then(|a| a.pending_sync_rpc.remove(&id));
+                                    if let Some(tx) = sync_tx {
+                                        let res = match error {
+                                            Some(e) => Err(e),
+                                            None => Ok(result.unwrap_or(JsonValue::Null)),
+                                        };
+                                        pending_send = Some((tx, res));
+                                    } else {
+                                        let is_active_prompt = guard
+                                            .acp
+                                            .as_ref()
+                                            .is_some_and(|a| a.active_prompt_req_id == Some(id));
+                                        if is_active_prompt {
+                                            let duration_ms = guard
+                                                .acp
+                                                .as_mut()
+                                                .and_then(|a| {
+                                                    a.active_prompt_req_id = None;
+                                                    a.pending_permissions.clear();
+                                                    a.active_prompt_started_at
+                                                        .take()
+                                                        .map(|t| t.elapsed().as_millis() as u64)
+                                                })
+                                                .unwrap_or(0);
+                                            let was_cancelled = guard
+                                                .acp
+                                                .as_mut()
+                                                .map(|a| std::mem::take(&mut a.cancel_requested))
+                                                .unwrap_or(false);
+                                            if let Some(err_msg) = error {
+                                                guard.status = SessionStatus::Failed;
+                                                guard.finished_seq = seq_ref.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                guard.push_event(
+                                                    StructuredSessionEvent::TurnFailed {
+                                                        error: err_msg,
+                                                    },
+                                                );
+                                            } else if was_cancelled {
+                                                guard.status = SessionStatus::Failed;
+                                                guard.finished_seq = seq_ref.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                guard.push_event(
+                                                    StructuredSessionEvent::TurnFailed {
+                                                        error: "cancelled".to_string(),
+                                                    },
+                                                );
+                                            } else {
+                                                guard.status = SessionStatus::Completed;
+                                                guard.finished_seq = seq_ref.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                guard.push_event(
+                                                    StructuredSessionEvent::TurnCompleted {
+                                                        duration_ms,
+                                                        cost_usd_micros: None,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                AcpIncomingMessage::SessionUpdate { events, .. } => {
+                                    for ev in events {
+                                        guard.push_event(ev);
+                                    }
+                                }
+                                AcpIncomingMessage::PermissionRequest { pending, event } => {
+                                    let auto_allow = guard
+                                        .acp
+                                        .as_ref()
+                                        .is_some_and(|a| a.auto_allow_permissions);
+                                    if auto_allow {
+                                        let reply =
+                                            acp::build_permission_response(&pending, true, false);
+                                        guard.push_raw_line(format!("-> {}", reply));
+                                        outgoing_reply = Some((Arc::clone(&guard.stdin), reply));
+                                    } else {
+                                        if let Some(ref mut acp) = guard.acp {
+                                            acp.pending_permissions
+                                                .insert(pending.request_id.clone(), pending);
+                                        }
+                                        guard.status = SessionStatus::AwaitingApproval;
+                                        guard.push_event(event);
+                                    }
+                                }
+                                AcpIncomingMessage::UnsupportedServerRequest {
+                                    rpc_id_raw,
+                                    method,
+                                } => {
+                                    let reply = acp::build_method_not_found_response(
+                                        &rpc_id_raw,
+                                        &method,
+                                    );
+                                    guard.push_raw_line(format!("-> {}", reply));
+                                    outgoing_reply = Some((Arc::clone(&guard.stdin), reply));
+                                }
+                                AcpIncomingMessage::Ignored => {}
+                            }
+                            pending_send
+                        };
+                        if let Some((stdin_arc, reply)) = outgoing_reply {
+                            let _ = write_stdin_line(&stdin_arc, &reply);
+                        }
+                        if let Some((tx, res)) = sync_reply {
+                            let _ = tx.send(res);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            let (pid, stdin_arc, child_opt, should_terminate_group, waiters, was_turn_active) = {
+                let mut guard = lock_or_recover(&proc_ref);
+                let mut waiters = Vec::new();
+                let mut was_turn_active =
+                    matches!(guard.status, SessionStatus::Running | SessionStatus::AwaitingApproval);
+                if let Some(ref mut acp) = guard.acp {
+                    if acp.active_prompt_req_id.is_some() {
+                        was_turn_active = true;
+                    }
+                    acp.active_prompt_req_id = None;
+                    acp.pending_permissions.clear();
+                    for (_, tx) in acp.pending_sync_rpc.drain() {
+                        waiters.push(tx);
+                    }
+                }
+                let child_opt = guard.child.take();
+                let should_terminate_group = !guard.group_terminated && child_opt.is_some();
+                if child_opt.is_some() {
+                    guard.group_terminated = true;
+                }
+                (
+                    guard.pid,
+                    Arc::clone(&guard.stdin),
+                    child_opt,
+                    should_terminate_group,
+                    waiters,
+                    was_turn_active,
+                )
+            };
+            *lock_or_recover(&stdin_arc) = None;
+            for tx in waiters {
+                let _ = tx.send(Err("ACP process closed stdout before responding".to_string()));
+            }
+            if let Some(mut child_proc) = child_opt {
+                if should_terminate_group {
+                    crate::terminate_pid_tree(pid);
+                }
+                if let Ok(exit_status) = child_proc.wait() {
+                    let mut guard = lock_or_recover(&proc_ref);
+                    guard.group_terminated = true;
+                    if was_turn_active && !matches!(guard.status, SessionStatus::Completed | SessionStatus::Failed) {
+                        guard.finished_seq =
+                            seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        guard.status = SessionStatus::Failed;
+                        let already_failed = guard
+                            .events
+                            .iter()
+                            .any(|e| matches!(e, StructuredSessionEvent::TurnFailed { .. }));
+                        if !already_failed {
+                            let reason = if exit_status.success() {
+                                "ACP サーバーが応答完了前に終了しました".to_string()
+                            } else {
+                                format!(
+                                    "ACP プロセスが終了コード {} で終了しました",
+                                    exit_status.code().unwrap_or(-1)
+                                )
+                            };
+                            guard.push_event(StructuredSessionEvent::TurnFailed { error: reason });
+                        } else {
+                            guard.notify_change();
+                        }
+                    } else {
+                        guard.notify_change();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Runs an ACP prompt turn (`agy acp`), keeping the child process resident across turns.
+    /// Returns `(pid, external_acp_session_id, reused_resident)`.
+    pub fn run_acp_turn(
+        &self,
+        session_id: &str,
+        launch_cmd: &AgentLaunchCommand,
+        config: &AcpPromptConfig,
+    ) -> Result<(u32, String, bool), String> {
+        self.run_acp_turn_with_origin(session_id, launch_cmd, config, SessionOrigin::Direct)
+    }
+
+    pub fn run_acp_turn_with_origin(
+        &self,
+        session_id: &str,
+        launch_cmd: &AgentLaunchCommand,
+        config: &AcpPromptConfig,
+        origin: SessionOrigin,
+    ) -> Result<(u32, String, bool), String> {
+        self.run_acp_turn_with_resident_prompt(session_id, launch_cmd, config, origin, None)
+    }
+
+    /// Use the shorter prompt only if the process that received the prior context is reused.
+    pub fn run_acp_turn_with_resident_prompt(
+        &self,
+        session_id: &str,
+        launch_cmd: &AgentLaunchCommand,
+        config: &AcpPromptConfig,
+        origin: SessionOrigin,
+        resident_prompt: Option<(u32, &str)>,
+    ) -> Result<(u32, String, bool), String> {
+        let cwd_path = Path::new(&config.cwd);
+        if !cwd_path.exists() || !cwd_path.is_dir() {
+            return Err(format!(
+                "working directory '{}' does not exist",
+                config.cwd
+            ));
+        }
+        let target_mode = acp::map_approval_mode_to_acp(config.approval_mode.as_deref());
+        let model_label = config
+            .model_id
+            .clone()
+            .unwrap_or_else(|| "antigravity-acp".to_string());
+
+        let launch = lock_or_recover(&self.inner.launch_lock);
+        if self.session_busy(session_id) {
+            return Err(SESSION_BUSY.into());
+        }
+        // 1. Reuse existing idle resident ACP process for this session_id when compatible
+        let reuse_candidate: Option<(Arc<Mutex<ManagedProcess>>, u32, String)> = {
+            let existing = {
+                let map = lock_or_recover(&self.inner.processes);
+                map.get(session_id).cloned()
+            };
+            if let Some(proc_arc) = existing {
+                let mut guard = lock_or_recover(&proc_arc);
+                let stdin_open = lock_or_recover(&guard.stdin).is_some();
+                let alive = guard
+                    .child
+                    .as_mut()
+                    .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+                let normalized_resume = config
+                    .resume_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let compatible = !matches!(
+                    guard.status,
+                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                ) && guard.origin == origin
+                    && stdin_open
+                    && alive
+                    && guard.acp.as_ref().is_some_and(|a| {
+                        a.cwd == config.cwd
+                            && a.harness_mode == config.harness_mode
+                            && a.active_prompt_req_id.is_none()
+                            && !a.acp_session_id.is_empty()
+                            && match normalized_resume {
+                                Some(r) => r == a.acp_session_id,
+                                None => config.resume_session_id.is_none(),
+                            }
+                    });
+                if compatible {
+                    let ext_id = guard
+                        .acp
+                        .as_ref()
+                        .map(|a| a.acp_session_id.clone())
+                        .unwrap_or_default();
+                    let pid = guard.pid;
+                    // Clear previous turn events so SSE (which starts at cursor=0) streams only the new turn
+                    guard.events.clear();
+                    guard.base_event_seq = 0;
+                    guard.seen_tool_call_ids.clear();
+                    if let Some(ref mut acp) = guard.acp {
+                        acp.pending_permissions.clear();
+                        acp.cancel_requested = false;
+                        acp.auto_allow_permissions = target_mode == "auto";
+                    }
+                    guard.status = SessionStatus::Running;
+                    guard.turn_seq = self
+                        .inner
+                        .seq_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    guard.push_event(StructuredSessionEvent::SystemInit {
+                        session_id: ext_id.clone(),
+                        model: model_label.clone(),
+                        cwd: config.cwd.clone(),
+                    });
+                    Some((Arc::clone(&proc_arc), pid, ext_id))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((proc_arc, pid, acp_session_id)) = reuse_candidate {
+            drop(launch);
+            Self::apply_acp_config_options(
+                &proc_arc,
+                &acp_session_id,
+                config.model_id.as_deref(),
+                config.thought_level.as_deref(),
+                target_mode,
+                false,
+            );
+            let req_id = {
+                let mut guard = lock_or_recover(&proc_arc);
+                let acp = guard
+                    .acp
+                    .as_mut()
+                    .ok_or_else(|| "missing ACP state during reuse".to_string())?;
+                let id = acp.next_rpc_id;
+                acp.next_rpc_id += 1;
+                acp.active_prompt_req_id = Some(id);
+                acp.active_prompt_started_at = Some(Instant::now());
+                id
+            };
+            // Build prompt (image fs::read + base64) outside ManagedProcess lock
+            let prompt_line = acp::build_session_prompt_request(
+                req_id,
+                &acp_session_id,
+                resident_prompt
+                    .filter(|(previous_pid, _)| *previous_pid == pid)
+                    .map_or(config.prompt.as_str(), |(_, prompt)| prompt),
+                &config.image_paths,
+            );
+            let stdin_arc = {
+                let mut guard = lock_or_recover(&proc_arc);
+                let log_preview = crate::truncate_utf8_bytes(&prompt_line, 400).to_string();
+                guard.push_raw_line(format!("-> {}", log_preview));
+                Arc::clone(&guard.stdin)
+            };
+            if let Err(err) = write_stdin_line(&stdin_arc, &prompt_line).map_err(|e| format!("ACP prompt {}", e)) {
+                let mut guard = lock_or_recover(&proc_arc);
+                if let Some(ref mut acp) = guard.acp {
+                    acp.active_prompt_req_id = None;
+                }
+                guard.status = SessionStatus::Failed;
+                guard.push_event(StructuredSessionEvent::TurnFailed { error: err.clone() });
+                return Err(err);
+            }
+            return Ok((pid, acp_session_id, true));
+        }
+
+        // 2. Cold start: terminate any prior incompatible process and spawn resident ACP server
+        let prev_proc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id).cloned()
+        };
+        if let Some(prev) = prev_proc {
+            Self::terminate_managed_process(&prev);
+        }
+
+        let acp_env = config
+            .mcp_servers
+            .first()
+            .map(|m| m.env.as_slice())
+            .unwrap_or(&[]);
+        let mut child = Self::spawn_piped_child(launch_cmd, cwd_path, acp_env)?;
+        let pid = child.id();
+        let stdin_arc = Arc::new(Mutex::new(child.stdin.take()));
+        let stdout_handle = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to capture ACP stdout".to_string())?;
+        let stderr_handle = child.stderr.take();
+
+        let managed = Arc::new(Mutex::new(ManagedProcess {
+            pid,
+            agent: AgentKind::Antigravity,
+            origin,
+            external_session_id: None,
+            system_model: None,
+            status: SessionStatus::Running,
+            events: VecDeque::new(),
+            raw_lines: VecDeque::from([format!(
+                "$ {} {} (pid={})",
+                launch_cmd.program,
+                launch_cmd.args.join(" "),
+                pid
+            )]),
+            base_event_seq: 0,
+            base_raw_line_seq: 0,
+            seen_tool_call_ids: std::collections::HashSet::new(),
+            stdin: stdin_arc,
+            child: Some(child),
+            group_terminated: false,
+            finished_seq: 0,
+            turn_seq: self
+                .inner
+                .seq_counter
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            codex_children: None,
+            pending_codex_rpc_ids: HashMap::new(),
+            change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+            acp: Some(AcpRuntimeState {
+                cwd: config.cwd.clone(),
+                harness_mode: config.harness_mode,
+                acp_session_id: String::new(),
+                next_rpc_id: 1,
+                active_prompt_req_id: None,
+                active_prompt_started_at: None,
+                cancel_requested: false,
+                last_model_id: None,
+                last_thought_level: None,
+                last_mode: None,
+                auto_allow_permissions: target_mode == "auto",
+                pending_permissions: HashMap::new(),
+                pending_sync_rpc: HashMap::new(),
+            }),
+        }));
+
+        {
+            let mut map = lock_or_recover(&self.inner.processes);
+            map.insert(session_id.to_string(), Arc::clone(&managed));
+        }
+        drop(launch);
+        self.prune_finished_sessions();
+
+        Self::spawn_acp_stdout_reader(
+            Arc::clone(&managed),
+            stdout_handle,
+            Arc::clone(&self.inner.seq_counter),
+        );
+        let _ = Self::spawn_stderr_reader(Arc::clone(&managed), stderr_handle);
+
+        let handshake_res: Result<String, String> = (|| {
+            // 2a. initialize
+            let _init = Self::send_acp_rpc_sync(&managed, Duration::from_secs(15), |id| {
+                acp::build_initialize_request(id)
+            })?;
+
+            // 2b. session/resume (with fallback to session/new) or session/new
+            let mut prompt = config.prompt.as_str();
+            let mut resumed_ext_id: Option<&str> = None;
+            let sess_result = if let Some(ext_id) = config
+                .resume_session_id
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                match Self::send_acp_rpc_sync(&managed, Duration::from_secs(15), |id| {
+                    acp::build_session_resume_request(id, ext_id, &config.cwd, &config.mcp_servers)
+                }) {
+                    Ok(val) => {
+                        resumed_ext_id = Some(ext_id);
+                        val
+                    }
+                    Err(resume_err) => {
+                        prompt = config.resume_recovery_prompt.as_deref().unwrap_or(prompt);
+                        {
+                            let mut guard = lock_or_recover(&managed);
+                            guard.push_raw_line(format!(
+                                "[acp] session/resume failed ({}), falling back to session/new",
+                                resume_err
+                            ));
+                        }
+                        Self::send_acp_rpc_sync(&managed, Duration::from_secs(15), |id| {
+                            acp::build_session_new_request(
+                                id,
+                                &config.cwd,
+                                &config.mcp_servers,
+                                config.system_prompt_append.as_deref(),
+                            )
+                        })?
+                    }
+                }
+            } else {
+                Self::send_acp_rpc_sync(&managed, Duration::from_secs(15), |id| {
+                    acp::build_session_new_request(
+                        id,
+                        &config.cwd,
+                        &config.mcp_servers,
+                        config.system_prompt_append.as_deref(),
+                    )
+                })?
+            };
+
+            let acp_session_id = sess_result
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| resumed_ext_id.map(|s| s.to_string()))
+                .ok_or_else(|| "ACP session/new returned missing sessionId".to_string())?;
+
+            {
+                let mut guard = lock_or_recover(&managed);
+                guard.external_session_id = Some(acp_session_id.clone());
+                if let Some(ref mut acp) = guard.acp {
+                    acp.acp_session_id = acp_session_id.clone();
+                }
+                guard.push_event(StructuredSessionEvent::SystemInit {
+                    session_id: acp_session_id.clone(),
+                    model: model_label,
+                    cwd: config.cwd.clone(),
+                });
+            }
+
+            // 2c. Apply initial model, thought_level, mode options
+            Self::apply_acp_config_options(
+                &managed,
+                &acp_session_id,
+                config.model_id.as_deref(),
+                config.thought_level.as_deref(),
+                target_mode,
+                true,
+            );
+
+            // 2d. Start first prompt turn (async streaming until RpcResponse resolves active_prompt_req_id)
+            let req_id = {
+                let mut guard = lock_or_recover(&managed);
+                let acp = guard
+                    .acp
+                    .as_mut()
+                    .ok_or_else(|| "missing ACP state".to_string())?;
+                if acp.cancel_requested {
+                    return Err("ACP session cancelled".to_string());
+                }
+                let id = acp.next_rpc_id;
+                acp.next_rpc_id += 1;
+                acp.active_prompt_req_id = Some(id);
+                acp.active_prompt_started_at = Some(Instant::now());
+                id
+            };
+            // Build prompt (image fs::read + base64) outside ManagedProcess lock
+            let prompt_line = acp::build_session_prompt_request(
+                req_id,
+                &acp_session_id,
+                prompt,
+                &config.image_paths,
+            );
+            let stdin_arc = {
+                let mut guard = lock_or_recover(&managed);
+                let log_preview = crate::truncate_utf8_bytes(&prompt_line, 400).to_string();
+                guard.push_raw_line(format!("-> {}", log_preview));
+                Arc::clone(&guard.stdin)
+            };
+            write_stdin_line(&stdin_arc, &prompt_line)
+                .map_err(|e| format!("ACP prompt {}", e))?;
+
+            Ok(acp_session_id)
+        })();
+
+        match handshake_res {
+            Ok(acp_session_id) => Ok((pid, acp_session_id, false)),
+            Err(err) => {
+                {
+                    let mut guard = lock_or_recover(&managed);
+                    guard.finished_seq = self
+                        .inner
+                        .seq_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    guard.status = SessionStatus::Failed;
+                    guard.push_event(StructuredSessionEvent::TurnFailed { error: err.clone() });
+                }
+                Self::terminate_managed_process(&managed);
+                Err(err)
+            }
+        }
+    }
+
+    /// Responds to a pending approval request for either an ACP session or a Codex app-server session.
+    pub fn respond_approval(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        approved: bool,
+        allow_always: bool,
+    ) -> Result<(), String> {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id)
+                .cloned()
+                .ok_or_else(|| format!("session '{}' is not running", session_id))?
+        };
+        let is_acp = lock_or_recover(&proc_arc).acp.is_some();
+        if !is_acp {
+            return self.respond_codex_approval(session_id, request_id, approved);
+        }
+
+        let (reply, stdin_arc, pending) = {
+            let mut guard = lock_or_recover(&proc_arc);
+            let pending = guard
+                .acp
+                .as_mut()
+                .and_then(|a| a.pending_permissions.remove(request_id))
+                .ok_or_else(|| format!("no pending ACP approval '{}'", request_id))?;
+
+            let reply = acp::build_permission_response(&pending, approved, allow_always);
+            guard.push_raw_line(format!("-> {}", reply));
+            (reply, Arc::clone(&guard.stdin), pending)
+        };
+
+        if let Err(err) = write_stdin_line(&stdin_arc, &reply) {
+            let mut guard = lock_or_recover(&proc_arc);
+            if let Some(ref mut acp) = guard.acp {
+                acp.pending_permissions.insert(request_id.to_string(), pending);
+            }
+            return Err(format!("ACP approval {}", err));
+        }
+
+        let mut guard = lock_or_recover(&proc_arc);
+        for ev in &mut guard.events {
+            if let StructuredSessionEvent::ApprovalRequest {
+                request_id: ref rid,
+                ref mut resolved,
+                ..
+            } = ev
+            {
+                if rid == request_id {
+                    *resolved = true;
+                }
+            }
+        }
+        let no_pending = guard
+            .acp
+            .as_ref()
+            .is_some_and(|a| a.pending_permissions.is_empty());
+        if no_pending && guard.status == SessionStatus::AwaitingApproval {
+            guard.status = SessionStatus::Running;
+        }
+        Ok(())
+    }
+
+    /// Gracefully cancels an active ACP turn via `session/cancel` (keeping the resident process alive
+    /// if it settles within 800ms), or falls back to terminating the process tree.
+    pub fn cancel_or_kill_session(&self, session_id: &str) -> Result<(), String> {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id)
+                .cloned()
+                .ok_or_else(|| format!("session '{}' not found", session_id))?
+        };
+
+        let (sent_cancel, stdin_arc, cancel_lines, sync_waiters) = {
+            let mut guard = lock_or_recover(&proc_arc);
+            let mut sync_waiters = Vec::new();
+            if let Some(ref mut acp_mut) = guard.acp {
+                acp_mut.cancel_requested = true;
+            }
+            let should_cancel = guard.acp.as_ref().is_some_and(|a| {
+                a.active_prompt_req_id.is_some() || !a.pending_permissions.is_empty()
+            });
+            if should_cancel {
+                let mut cancel_lines = Vec::new();
+                let ext_sid = if let Some(ref mut acp_mut) = guard.acp {
+                    for (_, perm) in acp_mut.pending_permissions.drain() {
+                        cancel_lines.push(acp::build_permission_cancelled_response(
+                            &perm.rpc_id_raw,
+                        ));
+                    }
+                    acp_mut.acp_session_id.clone()
+                } else {
+                    String::new()
+                };
+                if !ext_sid.is_empty() {
+                    cancel_lines.push(acp::build_session_cancel_notification(&ext_sid));
+                }
+                for line in &cancel_lines {
+                    guard.push_raw_line(format!("-> {}", line));
+                }
+                (true, Some(Arc::clone(&guard.stdin)), cancel_lines, sync_waiters)
+            } else {
+                if let Some(ref mut acp_mut) = guard.acp {
+                    for (_, tx) in acp_mut.pending_sync_rpc.drain() {
+                        sync_waiters.push(tx);
+                    }
+                }
+                (false, None, Vec::new(), sync_waiters)
+            }
+        };
+        for tx in sync_waiters {
+            let _ = tx.send(Err("ACP session cancelled".to_string()));
+        }
+        if let Some(stdin_arc) = stdin_arc {
+            if !cancel_lines.is_empty() {
+                write_stdin_lines(&stdin_arc, &cancel_lines);
+            }
+        }
+
+        if sent_cancel {
+            for _ in 0..20 {
+                let active = {
+                    let guard = lock_or_recover(&proc_arc);
+                    guard
+                        .acp
+                        .as_ref()
+                        .is_some_and(|a| a.active_prompt_req_id.is_some())
+                };
+                if !active {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+
+        Self::terminate_managed_process(&proc_arc);
+        Ok(())
+    }
+
+    fn parse_events_for_agent(agent: &AgentKind, line: &str) -> Vec<StructuredSessionEvent> {
+        match agent {
+            AgentKind::ClaudeCode => ClaudeCodeAdapter.parse_stream_events(line),
+            AgentKind::Codex => CodexAdapter.parse_stream_events(line),
+            AgentKind::Antigravity | AgentKind::Custom(_) => {
+                AntigravityAdapter.parse_stream_events(line)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::SessionMode;
+    use std::time::Duration;
+
+    #[test]
+    fn test_codex_version_order_prefers_newer_runtime() {
+        let older = AgentToolchainProbe::codex_version_key("codex-cli 0.163.0");
+        let newer = AgentToolchainProbe::codex_version_key("codex-cli 0.171.0-alpha.13");
+        let stable = AgentToolchainProbe::codex_version_key("codex-cli 0.171.0");
+        assert!(newer > older);
+        assert!(stable > newer);
+    }
+
+    #[test]
+    fn test_toolchain_probe_detects_git() {
+        let toolchains = AgentToolchainProbe::detect_all();
+        let git = toolchains.iter().find(|t| t.id == "git").unwrap();
+        assert!(git.available);
+        assert!(git.binary_path.is_some());
+    }
+
+    #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "テストケース：段階的分割対象"
+    )]
+    fn test_live_process_runner_claude_and_codex_bidirectional_stream() {
+        let runner = LiveProcessRunner::new();
+
+        // 1. Test live Claude Code `stream-json` subprocess streaming
+        let claude_cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"type":"system","session_id":"claude-live-1","model":"claude-sonnet-4-5","cwd":"/tmp"}';
+                   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Live stream-json message from subprocess."}]}}';
+                   echo '{"type":"result","duration_ms":120,"total_cost_usd":0.0045}'"#
+                    .to_string(),
+            ],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+
+        let pid = runner
+            .spawn_session_process("sess-claude-test", AgentKind::ClaudeCode, &claude_cmd, &[])
+            .expect("should spawn claude stream process");
+        assert!(pid > 0);
+
+        // Wait briefly for stdout reader thread to process all NDJSON lines
+        for _ in 0..30 {
+            if let Some(snap) = runner.snapshot("sess-claude-test") {
+                if snap.status == SessionStatus::Completed && snap.events.len() >= 3 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let snap = runner
+            .snapshot("sess-claude-test")
+            .expect("snapshot should exist");
+        assert_eq!(snap.status, SessionStatus::Completed);
+        assert_eq!(snap.external_session_id.as_deref(), Some("claude-live-1"));
+        assert!(snap.events.iter().any(|e| matches!(
+            e,
+            StructuredSessionEvent::AgentMessage { text }
+            if text == "Live stream-json message from subprocess."
+        )));
+
+        // 2. Test live Codex `app-server` JSON-RPC 2.0 bidirectional stdin/stdout approval flow
+        let codex_cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/commandExecution/requestApproval","params":{"requestId":"apr-42","command":"cargo test","reason":"Verify worktree"}}';
+                   read line;
+                   echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"Approval received over stdin! All tests passed."}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":85}}'"#
+                    .to_string(),
+            ],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+
+        runner
+            .spawn_session_process("sess-codex-test", AgentKind::Codex, &codex_cmd, &[])
+            .expect("should spawn codex app-server mock process");
+
+        // Wait until the process emits the ApprovalRequest and transitions to AwaitingApproval
+        for _ in 0..30 {
+            if let Some(s) = runner.snapshot("sess-codex-test") {
+                if s.status == SessionStatus::AwaitingApproval {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let awaiting = runner.snapshot("sess-codex-test").unwrap();
+        assert_eq!(awaiting.status, SessionStatus::AwaitingApproval);
+
+        // Send approval response over stdin to the live subprocess
+        runner
+            .respond_codex_approval("sess-codex-test", "apr-42", true)
+            .expect("should write approval JSON-RPC over stdin");
+
+        // Wait for subprocess to read stdin and emit completion
+        for _ in 0..30 {
+            if let Some(s) = runner.snapshot("sess-codex-test") {
+                if s.status == SessionStatus::Completed {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let final_snap = runner.snapshot("sess-codex-test").unwrap();
+        assert_eq!(final_snap.status, SessionStatus::Completed);
+        assert!(final_snap.events.iter().any(|e| matches!(
+            e,
+            StructuredSessionEvent::AgentMessage { text }
+            if text.contains("Approval received over stdin!")
+        )));
+    }
+
+    #[test]
+    fn test_master_model_catalog_and_environment_filter() {
+        let toolchains = AgentToolchainProbe::detect_all();
+        let (catalog, _ignored) =
+            AgentToolchainProbe::resolve_environment_model_catalog(&toolchains);
+        assert!(!catalog.is_empty());
+        // Every returned model must belong to Chiasma's Master Catalog
+        let master_ids: Vec<String> = AgentToolchainProbe::master_model_catalog()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        for entry in &catalog {
+            assert!(master_ids.contains(&entry.id));
+            assert!(!entry.resolved_cli_model.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_oneshot_closes_stdin_handles_non_utf8_and_rejects_missing_cwd() {
+        let runner = LiveProcessRunner::new();
+
+        let missing_cwd_cmd = AgentLaunchCommand {
+            program: "/bin/echo".to_string(),
+            args: vec!["hi".to_string()],
+            cwd: "/definitely/missing/chiasma/worktree".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+        assert!(runner
+            .spawn_session_process_with_stdin_mode(
+                "sess-missing",
+                AgentKind::ClaudeCode,
+                &missing_cwd_cmd,
+                &[],
+                false,
+            )
+            .is_err());
+
+        // Process that reads stdin until EOF (`cat`) and emits invalid UTF-8 bytes + trailing line
+        let cat_cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"cat >/dev/null; printf '\377\376bad-utf8\n'; echo '{"type":"assistant","message":{"content":[{"type":"text","text":"after-bad-utf8"}]}}'"#
+                    .to_string(),
+            ],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+        runner
+            .spawn_session_process_with_stdin_mode(
+                "sess-eof-utf8",
+                AgentKind::ClaudeCode,
+                &cat_cmd,
+                &[],
+                false,
+            )
+            .expect("should spawn");
+
+        for _ in 0..40 {
+            if let Some(s) = runner.snapshot("sess-eof-utf8") {
+                if s.status == SessionStatus::Completed {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let snap = runner.snapshot("sess-eof-utf8").unwrap();
+        assert_eq!(snap.status, SessionStatus::Completed);
+        assert!(snap.events.iter().any(|e| matches!(
+            e,
+            StructuredSessionEvent::AgentMessage { text } if text == "after-bad-utf8"
+        )));
+    }
+
+    fn wait_for_snapshot(
+        runner: &LiveProcessRunner,
+        session_id: &str,
+        ready: impl Fn(&SessionStreamSnapshot) -> bool,
+    ) -> SessionStreamSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = runner.snapshot(session_id).unwrap();
+            if ready(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {snapshot:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn test_codex_oneshot_collects_child_result_after_turn_completed() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "chiasma-codex-oneshot-{}-{}",
+            std::process::id(),
+            started.as_nanos()
+        ));
+        let timestamp = crate::format_unix_secs_iso8601_utc(started.as_secs() as i64);
+        let rollout_dir = root.join(timestamp[..10].replace('-', "/"));
+        fs::create_dir_all(&rollout_dir).unwrap();
+        let runner = LiveProcessRunner::new();
+        let launch_cmd = AgentLaunchCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-ec".into(),
+                r#"
+wait_for_file() {
+    attempts=0
+    until [ -f "$1" ]; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 250 ] || exit 99
+        sleep 0.02
+    done
+}
+wait_for_file start
+printf '%s\n' \
+    '{"type":"thread.started","thread_id":"01234567-89ab-cdef-0123-456789abcdef"}' \
+    '{"type":"turn.completed"}'
+wait_for_file finish
+cat >> "$1" <<'EOF'
+{"type":"event_msg","payload":{"type":"exec_command_end","turn_id":"child-turn","call_id":"late-command","aggregated_output":"first line\nsecond line\n","exit_code":0}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"child-turn","last_agent_message":"late child result"}}
+EOF
+"#
+                .into(),
+                "mock-codex".into(),
+                rollout_dir
+                    .join("child.jsonl")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            cwd: root.to_string_lossy().into_owned(),
+            mode: SessionMode::StructuredStream,
+        };
+        let session_id = "codex-late-child";
+        runner
+            .spawn_session_process_with_stdin_mode(
+                session_id,
+                AgentKind::Codex,
+                &launch_cmd,
+                &[],
+                false,
+            )
+            .unwrap();
+        let process = lock_or_recover(&runner.inner.processes)[session_id].clone();
+        lock_or_recover(&process).codex_children = Some(Arc::new(Mutex::new(
+            CodexSubagentRollouts::from_sessions_root(root.clone()),
+        )));
+        fs::write(
+            rollout_dir.join("child.jsonl"),
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"child-id","multi_agent_version":"v2","parent_thread_id":"01234567-89ab-cdef-0123-456789abcdef","timestamp":"{timestamp}"}}}}
+{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"child-turn","root_turn_id":"parent-turn"}}}}
+{{"type":"event_msg","payload":{{"type":"exec_command_begin","turn_id":"child-turn","call_id":"late-command","command":["pwd"]}}}}
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("start"), b"").unwrap();
+        let before_exit = wait_for_snapshot(&runner, session_id, |snapshot| {
+            snapshot.events.iter().any(|event| matches!(event, StructuredSessionEvent::TurnCompleted { .. }))
+                && snapshot.events.iter().any(|event| matches!(
+                    event,
+                    StructuredSessionEvent::SubagentUpdate { log: Some(log), .. }
+                        if matches!(log.as_ref(), StructuredSessionEvent::ToolCall { id, .. } if id == "late-command")
+                ))
+        });
+        fs::write(root.join("finish"), b"").unwrap();
+        // Leave the appended rows unread until the first snapshot after exit.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            lock_or_recover(&process).status,
+            SessionStatus::Completed | SessionStatus::Failed
+        ) {
+            assert!(Instant::now() < deadline, "mock Codex did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let completed = runner.snapshot(session_id).unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(before_exit.status, SessionStatus::Running);
+        assert_eq!(completed.status, SessionStatus::Completed);
+        assert!(completed.events.iter().any(|event| matches!(
+            event,
+            StructuredSessionEvent::SubagentUpdate { id, log: Some(log), .. }
+                if id == "child-id" && matches!(
+                    log.as_ref(),
+                    StructuredSessionEvent::ToolResult { tool_use_id, output, is_error: false }
+                        if tool_use_id == "late-command" && output == "first line\nsecond line\n"
+                )
+        )));
+        assert!(completed.events.iter().any(|event| matches!(
+            event,
+            StructuredSessionEvent::SubagentUpdate { id, status, result, .. }
+                if id == "child-id" && status == "completed" && result == "late child result"
+        )));
+    }
+
+    #[test]
+    fn test_codex_oneshot_without_children_reports_exit_status() {
+        let runner = LiveProcessRunner::new();
+        for (session_id, code, expected) in [
+            ("codex-success", "0", SessionStatus::Completed),
+            ("codex-failure", "7", SessionStatus::Failed),
+        ] {
+            let launch_cmd = AgentLaunchCommand {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"printf '%s\n' '{"type":"turn.completed"}'; exit "$1""#.into(),
+                    "mock-codex".into(),
+                    code.into(),
+                ],
+                cwd: ".".into(),
+                mode: SessionMode::StructuredStream,
+            };
+            runner
+                .spawn_session_process_with_stdin_mode(
+                    session_id,
+                    AgentKind::Codex,
+                    &launch_cmd,
+                    &[],
+                    false,
+                )
+                .unwrap();
+            let snapshot = wait_for_snapshot(&runner, session_id, |snapshot| {
+                matches!(
+                    snapshot.status,
+                    SessionStatus::Completed | SessionStatus::Failed
+                )
+            });
+            assert_eq!(snapshot.status, expected);
+            assert!(!snapshot.events.iter().any(|event| matches!(
+                event, StructuredSessionEvent::SubagentUpdate { .. }
+            )));
+            if code != "0" {
+                assert!(snapshot.events.iter().any(|event| matches!(
+                    event, StructuredSessionEvent::TurnFailed { error } if error.contains("7")
+                )));
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "テストケース：段階的分割対象"
+    )]
+    fn test_acp_resident_lifecycle_reuse_permission_and_cancel() {
+        let runner = LiveProcessRunner::new();
+        let py_script = r#"
+import sys, json
+
+active_prompt_id = None
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rpc_id,"result":{"protocolVersion":1}}) + "\n")
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rpc_id,"result":{"sessionId":"mock-acp-1"}}) + "\n")
+    elif method == "session/resume":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rpc_id,"error":{"code":-32000,"message":"session not found"}}) + "\n")
+    elif method == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rpc_id,"result":{"configOptions":[]}}) + "\n")
+    elif method == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if text == "TURN1":
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"mock-acp-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","name":"run_command","title":"echo t1"}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"mock-acp-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed","rawOutput":{"output":"t1-out"}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"mock-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"TURN1_OK"}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rpc_id,"result":{"stopReason":"end_turn"}}) + "\n")
+        elif text == "TURN2":
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"mock-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"TURN2_OK"}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rpc_id,"result":{"stopReason":"end_turn"}}) + "\n")
+        elif text == "PERM":
+            active_prompt_id = rpc_id
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"sessionId":"mock-acp-1","toolCall":{"title":"rm foo","kind":"execute"},"options":[{"optionId":"opt-once","kind":"allow_once"},{"optionId":"opt-always","kind":"allow_always"},{"optionId":"opt-no","kind":"reject_once"}]}}) + "\n")
+        elif text == "CANCEL":
+            active_prompt_id = rpc_id
+    elif method == "session/cancel":
+        if active_prompt_id is not None:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":active_prompt_id,"result":{"stopReason":"cancelled"}}) + "\n")
+            active_prompt_id = None
+    elif rpc_id == 99 and "result" in msg:
+        opt = msg["result"]["outcome"].get("optionId", "")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"mock-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"PERM:" + opt}}}}) + "\n")
+        if active_prompt_id is not None:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":active_prompt_id,"result":{"stopReason":"end_turn"}}) + "\n")
+            active_prompt_id = None
+    sys.stdout.flush()
+"#;
+        let launch_cmd = AgentLaunchCommand {
+            program: "python3".to_string(),
+            args: vec!["-u".to_string(), "-c".to_string(), py_script.to_string()],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+        let cfg = |prompt: &str| AcpPromptConfig {
+            cwd: ".".to_string(),
+            prompt: prompt.to_string(),
+            image_paths: Vec::new(),
+            model_id: Some("gemini-3.8-flash".to_string()),
+            thought_level: Some("low".to_string()),
+            approval_mode: Some("ask_permission".to_string()),
+            system_prompt_append: Some("sys context".to_string()),
+            mcp_servers: Vec::new(),
+            resume_session_id: None,
+            resume_recovery_prompt: None,
+            harness_mode: HarnessMode::NativeFirst,
+        };
+
+        // Cold Turn 1
+        let (pid1, ext1, reused1) = runner
+            .run_acp_turn("acp-test", &launch_cmd, &cfg("TURN1"))
+            .expect("turn 1 should succeed");
+        assert!(!reused1);
+        assert_eq!(ext1, "mock-acp-1");
+
+        for _ in 0..80 {
+            if runner
+                .snapshot("acp-test")
+                .is_some_and(|s| s.status == SessionStatus::Completed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let s1 = runner.snapshot("acp-test").unwrap();
+        assert_eq!(s1.status, SessionStatus::Completed);
+        assert!(s1
+            .events
+            .iter()
+            .any(|e| matches!(e, StructuredSessionEvent::AgentDelta { text } if text == "TURN1_OK")));
+        assert!(s1
+            .events
+            .iter()
+            .any(|e| matches!(e, StructuredSessionEvent::ToolCall { tool_name, .. } if tool_name == "run_command")));
+        assert!(s1
+            .events
+            .iter()
+            .any(|e| matches!(e, StructuredSessionEvent::ToolResult { output, is_error: false, .. } if output == "t1-out")));
+
+        // Warm Turn 2 (same session_id & PID, events cleared so TURN1_OK is not replayed)
+        let (pid2, ext2, reused2) = runner
+            .run_acp_turn_with_resident_prompt(
+                "acp-test",
+                &launch_cmd,
+                &cfg("full context for turn 2"),
+                SessionOrigin::Direct,
+                Some((pid1, "TURN2")),
+            )
+            .expect("turn 2 should reuse resident");
+        assert!(reused2);
+        assert_eq!(pid1, pid2);
+        assert_eq!(ext2, "mock-acp-1");
+
+        for _ in 0..80 {
+            if runner
+                .snapshot("acp-test")
+                .is_some_and(|s| s.status == SessionStatus::Completed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let s2 = runner.snapshot("acp-test").unwrap();
+        assert_eq!(s2.status, SessionStatus::Completed);
+        assert!(s2
+            .events
+            .iter()
+            .any(|e| matches!(e, StructuredSessionEvent::AgentDelta { text } if text == "TURN2_OK")));
+        assert!(!s2
+            .events
+            .iter()
+            .any(|e| matches!(e, StructuredSessionEvent::AgentDelta { text } if text == "TURN1_OK")));
+
+        // Permission turn -> AwaitingApproval -> respond_approval(allow_always=true) -> Completed
+        let (pid3, _, reused3) = runner
+            .run_acp_turn("acp-test", &launch_cmd, &cfg("PERM"))
+            .expect("perm turn should reuse");
+        assert!(reused3);
+        assert_eq!(pid3, pid1);
+
+        let mut req_id = None;
+        for _ in 0..80 {
+            if let Some(s) = runner.snapshot("acp-test") {
+                if s.status == SessionStatus::AwaitingApproval {
+                    req_id = s.events.iter().find_map(|e| match e {
+                        StructuredSessionEvent::ApprovalRequest { request_id, .. } => {
+                            Some(request_id.clone())
+                        }
+                        _ => None,
+                    });
+                    if req_id.is_some() {
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let req_id = req_id.expect("permission request must arrive");
+        runner
+            .respond_approval("acp-test", &req_id, true, true)
+            .expect("approval reply should succeed");
+
+        for _ in 0..80 {
+            if runner
+                .snapshot("acp-test")
+                .is_some_and(|s| s.status == SessionStatus::Completed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let s3 = runner.snapshot("acp-test").unwrap();
+        assert_eq!(s3.status, SessionStatus::Completed);
+        assert!(s3.events.iter().any(|e| matches!(
+            e,
+            StructuredSessionEvent::AgentDelta { text } if text == "PERM:opt-always"
+        )));
+
+        // Auto mode: the permission request is answered (allow_once) without surfacing to the user
+        let auto_cfg = AcpPromptConfig {
+            approval_mode: Some("auto_approve".to_string()),
+            ..cfg("PERM")
+        };
+        let (pid_auto, _, reused_auto) = runner
+            .run_acp_turn("acp-test", &launch_cmd, &auto_cfg)
+            .expect("auto perm turn should reuse");
+        assert!(reused_auto);
+        assert_eq!(pid_auto, pid1);
+        for _ in 0..80 {
+            if runner
+                .snapshot("acp-test")
+                .is_some_and(|s| s.status == SessionStatus::Completed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let s_auto = runner.snapshot("acp-test").unwrap();
+        assert_eq!(s_auto.status, SessionStatus::Completed);
+        assert!(!s_auto
+            .events
+            .iter()
+            .any(|e| matches!(e, StructuredSessionEvent::ApprovalRequest { .. })));
+        assert!(s_auto.events.iter().any(|e| matches!(
+            e,
+            StructuredSessionEvent::AgentDelta { text } if text == "PERM:opt-once"
+        )));
+
+        // Cancel turn -> marks turn as Failed (cancelled) while keeping resident alive, then kills cleanly
+        let _ = runner
+            .run_acp_turn("acp-test", &launch_cmd, &cfg("CANCEL"))
+            .expect("cancel turn should start");
+        runner
+            .cancel_or_kill_session("acp-test")
+            .expect("cancel should settle cleanly");
+        let s4 = runner.snapshot("acp-test").unwrap();
+        assert_eq!(s4.status, SessionStatus::Failed);
+        assert!(s4
+            .events
+            .iter()
+            .any(|e| matches!(e, StructuredSessionEvent::TurnFailed { .. })));
+        let (managed_pid, _, reused) = runner
+            .run_acp_turn_with_resident_prompt(
+                "acp-test",
+                &launch_cmd,
+                &cfg("TURN1"),
+                SessionOrigin::Managed,
+                Some((pid1, "TURN2")),
+            )
+            .expect("managed turn should start its own resident");
+        assert!(!reused);
+        assert_ne!(managed_pid, pid1);
+        assert_eq!(
+            runner.snapshot("acp-test").unwrap().origin,
+            SessionOrigin::Managed
+        );
+        for _ in 0..80 {
+            if runner
+                .snapshot("acp-test")
+                .is_some_and(|s| s.status == SessionStatus::Completed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(runner.snapshot("acp-test").unwrap().events.iter().any(
+            |event| matches!(event, StructuredSessionEvent::AgentDelta { text } if text == "TURN1_OK")
+        ));
+
+        let recovered = AcpPromptConfig {
+            resume_session_id: Some("missing-session".to_string()),
+            resume_recovery_prompt: Some("TURN2".to_string()),
+            ..cfg("native resume prompt")
+        };
+        let (recovered_pid, _, reused) = runner
+            .run_acp_turn("acp-test", &launch_cmd, &recovered)
+            .expect("rejected resume should start a fresh session");
+        assert!(!reused);
+        for _ in 0..80 {
+            if runner
+                .snapshot("acp-test")
+                .is_some_and(|s| s.status == SessionStatus::Completed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = runner.snapshot("acp-test").unwrap();
+        assert_eq!(snapshot.status, SessionStatus::Completed);
+        assert!(snapshot.events.iter().any(
+            |event| matches!(event, StructuredSessionEvent::AgentDelta { text } if text == "TURN2_OK")
+        ));
+
+        let fresh = AcpPromptConfig {
+            resume_session_id: Some(String::new()),
+            ..cfg("TURN1")
+        };
+        let (fresh_pid, _, reused) = runner
+            .run_acp_turn("acp-test", &launch_cmd, &fresh)
+            .expect("explicit fresh start should bypass the resident session");
+        assert!(!reused);
+        assert_ne!(fresh_pid, recovered_pid);
+        runner.kill_session("acp-test").expect("kill cleanup");
+
+        // Probe run_command_with_timeout must drain >64KiB stdout+stderr without deadlock
+        let mut probe_cmd = Command::new("python3");
+        probe_cmd.args([
+            "-c",
+            "import sys; sys.stdout.write('X'*131072); sys.stderr.write('Y'*131072)",
+        ]);
+        let probe_out = AgentToolchainProbe::run_command_with_timeout(
+            probe_cmd,
+            Duration::from_secs(5),
+        )
+        .expect("large probe output should not deadlock");
+        assert!(probe_out.status.success());
+        assert_eq!(probe_out.stdout.len(), 131072);
+    }
+
+    #[test]
+    fn test_base_event_seq_advances_and_tool_calls_deduplicate_and_acp_survives_prune() {
+        let runner = LiveProcessRunner::new();
+        let (stdin_tx, _stdin_rx) = mpsc::channel::<String>();
+        drop(stdin_tx);
+
+        // 1. Verify base_event_seq increments past MAX_EVENTS_PER_SESSION and ToolCall ids deduplicate
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let stdin_arc = Arc::new(Mutex::new(None));
+        let proc_arc = Arc::new(Mutex::new(ManagedProcess {
+            pid,
+            agent: AgentKind::Antigravity,
+            origin: SessionOrigin::Direct,
+            external_session_id: None,
+            system_model: None,
+            status: SessionStatus::Completed,
+            events: VecDeque::new(),
+            raw_lines: VecDeque::new(),
+            base_event_seq: 0,
+            base_raw_line_seq: 0,
+            seen_tool_call_ids: std::collections::HashSet::new(),
+            stdin: Arc::clone(&stdin_arc),
+            child: Some(child),
+            group_terminated: false,
+            finished_seq: 1,
+            turn_seq: 1,
+            acp: Some(AcpRuntimeState {
+                cwd: ".".into(),
+                harness_mode: HarnessMode::NativeFirst,
+                acp_session_id: "acp-live".into(),
+                next_rpc_id: 1,
+                active_prompt_req_id: None,
+                active_prompt_started_at: None,
+                cancel_requested: false,
+                last_model_id: None,
+                last_thought_level: None,
+                last_mode: None,
+                auto_allow_permissions: false,
+                pending_permissions: HashMap::new(),
+                pending_sync_rpc: HashMap::new(),
+            }),
+            codex_children: None,
+            pending_codex_rpc_ids: HashMap::new(),
+            change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+        }));
+        {
+            let mut g = lock_or_recover(&proc_arc);
+            g.push_event(StructuredSessionEvent::ToolCall {
+                id: "dup-1".into(),
+                tool_name: "run_command".into(),
+                input_summary: "ls".into(),
+            });
+            g.push_event(StructuredSessionEvent::ToolCall {
+                id: "dup-1".into(),
+                tool_name: "run_command".into(),
+                input_summary: "ls".into(),
+            });
+            assert_eq!(g.events.len(), 1);
+            for i in 0..(MAX_EVENTS_PER_SESSION + 5) {
+                g.push_event(StructuredSessionEvent::AgentMessage {
+                    text: format!("msg-{}", i),
+                });
+            }
+            assert_eq!(g.events.len(), MAX_EVENTS_PER_SESSION);
+            assert_eq!(g.base_event_seq, 6);
+        }
+
+        // 2. Verify prune_finished_sessions does NOT evict live resident ACP even when >64 finished sessions exist
+        let dummy_stdin = Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut dummy_child = dummy_stdin;
+        *lock_or_recover(&stdin_arc) = dummy_child.stdin.take();
+        {
+            let mut map = lock_or_recover(&runner.inner.processes);
+            map.insert("live-acp".into(), Arc::clone(&proc_arc));
+            for i in 0..70 {
+                let p = Arc::new(Mutex::new(ManagedProcess {
+                    pid: 10000 + i,
+                    agent: AgentKind::Codex,
+                    origin: SessionOrigin::Direct,
+                    external_session_id: None,
+                    system_model: None,
+                    status: SessionStatus::Completed,
+                    events: VecDeque::new(),
+                    raw_lines: VecDeque::new(),
+                    base_event_seq: 0,
+                    base_raw_line_seq: 0,
+                    seen_tool_call_ids: std::collections::HashSet::new(),
+                    stdin: Arc::new(Mutex::new(None)),
+                    child: None,
+                    group_terminated: true,
+                    finished_seq: (i + 10) as u64,
+                    turn_seq: 1,
+                    acp: None,
+                    codex_children: None,
+                    pending_codex_rpc_ids: HashMap::new(),
+                    change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+                }));
+                map.insert(format!("done-{}", i), p);
+            }
+        }
+        runner.prune_finished_sessions();
+        assert!(runner.snapshot_with_seq("live-acp").is_some());
+        assert_eq!(runner.snapshot_with_seq("live-acp").unwrap().base_event_seq, 6);
+
+        LiveProcessRunner::terminate_managed_process(&proc_arc);
+        let _ = dummy_child.kill();
+        let _ = dummy_child.wait();
+    }
+
+    #[test]
+    fn test_snapshot_delta_since_and_wait_for_session_change() {
+        let runner = LiveProcessRunner::new();
+        let proc_arc = Arc::new(Mutex::new(ManagedProcess {
+            pid: 99999,
+            agent: AgentKind::ClaudeCode,
+            origin: SessionOrigin::Direct,
+            external_session_id: Some("ext-1".into()),
+            system_model: Some("claude-sonnet-4".into()),
+            status: SessionStatus::Running,
+            events: VecDeque::new(),
+            raw_lines: VecDeque::new(),
+            base_event_seq: 0,
+            base_raw_line_seq: 0,
+            seen_tool_call_ids: std::collections::HashSet::new(),
+            stdin: Arc::new(Mutex::new(None)),
+            child: None,
+            group_terminated: true,
+            finished_seq: 0,
+            turn_seq: 1,
+            acp: None,
+            codex_children: None,
+            pending_codex_rpc_ids: HashMap::new(),
+            change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+        }));
+        {
+            let mut map = lock_or_recover(&runner.inner.processes);
+            map.insert("delta-sess".into(), Arc::clone(&proc_arc));
+        }
+        {
+            let mut g = lock_or_recover(&proc_arc);
+            g.push_event(StructuredSessionEvent::AgentMessage { text: "one".into() });
+            g.push_event(StructuredSessionEvent::AgentMessage { text: "two".into() });
+        }
+
+        let (status, pid, ext_id, next_seq, evts, _) =
+            runner.snapshot_delta_since("delta-sess", 1).unwrap();
+        assert_eq!(status, SessionStatus::Running);
+        assert_eq!(pid, Some(99999));
+        assert_eq!(ext_id.as_deref(), Some("ext-1"));
+        assert_eq!(next_seq, 2);
+        assert_eq!(evts.len(), 1);
+        assert!(matches!(&evts[0], StructuredSessionEvent::AgentMessage { text } if text == "two"));
+
+        let snap = runner.snapshot("delta-sess").unwrap();
+        assert_eq!(snap.system_model.as_deref(), Some("claude-sonnet-4"));
+
+        // Verify wait_for_session_change wakes immediately when a new event is pushed
+        let proc_bg = Arc::clone(&proc_arc);
+        let gen_before = {
+            let g = lock_or_recover(&proc_arc);
+            let x = *lock_or_recover(&g.change_notifier.0);
+            x
+        };
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let mut g = lock_or_recover(&proc_bg);
+            g.push_event(StructuredSessionEvent::AgentMessage { text: "three".into() });
+        });
+        let gen_after = runner.wait_for_session_change(
+            "delta-sess",
+            gen_before,
+            Duration::from_millis(1000),
+        );
+        handle.join().unwrap();
+        assert!(gen_after > gen_before);
+    }
+
+    #[test]
+    fn test_read_bounded_line_truncation_does_not_leak_partial_json_into_agent_message() {
+        let oversized_json = format!("{{\"type\":\"assistant\",\"text\":\"{}\"}}\n", "a".repeat(MAX_STREAM_LINE_BYTES + 128));
+        let mut reader = BufReader::new(oversized_json.as_bytes());
+        let mut buf = Vec::new();
+        let total = read_bounded_line(&mut reader, &mut buf, MAX_STREAM_LINE_BYTES).unwrap();
+        assert!(total > MAX_STREAM_LINE_BYTES);
+        assert_eq!(buf.len(), MAX_STREAM_LINE_BYTES);
+
+        // Verify spawning a real process emitting an oversized JSON line does NOT emit AgentMessage
+        let runner = LiveProcessRunner::new();
+        let cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!(
+                    "printf '{{\"type\":\"assistant\",\"text\":\"%*s\"}}\\n' {} ''",
+                    MAX_STREAM_LINE_BYTES + 64
+                ),
+            ],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+        runner
+            .spawn_session_process_with_stdin_mode("trunc-sess", AgentKind::ClaudeCode, &cmd, &[], false)
+            .unwrap();
+        let snap = wait_for_snapshot(&runner, "trunc-sess", |s| {
+            matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+        });
+        assert!(snap.turn_seq >= 1);
+        assert!(
+            !snap
+                .events
+                .iter()
+                .any(|e| matches!(e, StructuredSessionEvent::AgentMessage { .. })),
+            "truncated JSON fragment must not leak into AgentMessage"
+        );
+        assert!(
+            snap.raw_lines
+                .iter()
+                .any(|l| l.contains("[truncated stdout line:")),
+            "expected truncated diagnostic note in raw_lines"
+        );
+    }
+
+    #[test]
+    fn test_turn_seq_increments_across_respawns() {
+        let runner = LiveProcessRunner::new();
+        let cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo hello".to_string()],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+        runner
+            .spawn_session_process_with_stdin_mode("seq-sess", AgentKind::ClaudeCode, &cmd, &[], false)
+            .unwrap();
+        let snap1 = wait_for_snapshot(&runner, "seq-sess", |s| {
+            matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+        });
+        runner
+            .spawn_session_process_with_stdin_mode("seq-sess", AgentKind::ClaudeCode, &cmd, &[], false)
+            .unwrap();
+        let snap2 = wait_for_snapshot(&runner, "seq-sess", |s| {
+            matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+        });
+        assert!(snap2.turn_seq > snap1.turn_seq);
+    }
+}

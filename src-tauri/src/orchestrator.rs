@@ -1,0 +1,5530 @@
+use crate::goals::{
+    collect_assistant_texts, launch_agent_turn, launch_agent_turn_with_harness, live, n, now,
+    number, obj, parse_image_paths, process_alive_since, report_from_messages,
+    result_from_messages, result_json, s, text, worker_failure, worker_report,
+};
+use crate::subagents::{native_model, SubagentOverrides};
+use crate::{server::LocalBridgeServer, DesktopAppState};
+use agent_kanban_core::{
+    atomic_write_string,
+    json::JsonValue as J,
+    lock_or_recover,
+    models::{HarnessMode, SessionStatus, StructuredSessionEvent},
+    runner::{SessionOrigin, SessionStreamSnapshot},
+    truncate_utf8_bytes,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
+
+static ORCH_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+static ORCH_REV_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_rev() -> u64 {
+    ORCH_REV_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn sync_rev_seq(records: &[OrchestratorRun]) {
+    let max_rev = records.iter().map(|r| r.updated_at).max().unwrap_or(0);
+    let target = max_rev.saturating_add(1).max(1);
+    ORCH_REV_SEQ.fetch_max(target, Ordering::Relaxed);
+}
+const LEGACY_REVIEW_LIMIT_ERROR: &str = "追加作業の上限に達しました。残作業の進め方を確認してください。";
+const ADDITIONAL_INSTRUCTION: &str = "\n追加指示:\n";
+const MAX_ACTIVITY_EVENTS: usize = 256;
+const MAX_RUN_ACTIVITIES: usize = 32;
+const MAX_STORED_RUNS: usize = 40;
+const MAX_REVIEW_ROUNDS: u64 = 12;
+
+fn compact_persisted_event(mut parsed: J) -> J {
+    if let J::Object(ref mut fields) = parsed {
+        let kind = fields.get("kind").and_then(J::as_str).unwrap_or("");
+        match kind {
+            "tool_result" => {
+                if let Some(output) = fields.get("output").and_then(J::as_str) {
+                    if output.len() > 2048 {
+                        let truncated = truncate_utf8_bytes(output, 2048).to_string();
+                        fields.insert("output".into(), s(&truncated));
+                    }
+                }
+            }
+            "file_diff" => {
+                if let Some(diff) = fields.get("diff").and_then(J::as_str) {
+                    if diff.len() > 2048 {
+                        let truncated = truncate_utf8_bytes(diff, 2048).to_string();
+                        fields.insert("diff".into(), s(&truncated));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    parsed
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Activity {
+    phase: String,
+    task_id: String,
+    after_log_id: String,
+    external_session_id: Option<String>,
+    pub(crate) pid: u32,
+    status: String,
+    model: String,
+    events: Vec<J>,
+    processed_event_seq: u64,
+    pub(crate) last_progress_at: u64,
+    answer_len: Option<u64>,
+    reported_tasks: Vec<String>,
+}
+
+impl Activity {
+    pub(crate) fn json(&self) -> J {
+        obj(vec![
+            ("phase", s(&self.phase)),
+            ("task_id", s(&self.task_id)),
+            ("after_log_id", s(&self.after_log_id)),
+            ("external_session_id", self.external_session_id.as_deref().map_or(J::Null, s)),
+            ("pid", n(self.pid as u64)),
+            ("status", s(&self.status)),
+            ("model", s(&self.model)),
+            ("events", J::Array(self.events.clone())),
+            ("processed_event_seq", n(self.processed_event_seq)),
+            ("last_progress_at", n(self.last_progress_at)),
+            ("answer_len", self.answer_len.map_or(J::Null, n)),
+            (
+                "reported_tasks",
+                J::Array(self.reported_tasks.iter().map(|id| s(id)).collect()),
+            ),
+        ])
+    }
+
+    pub(crate) fn read(value: &J) -> Self {
+        let events = value
+            .get("events")
+            .and_then(J::as_array)
+            .unwrap_or(&[])
+            .to_vec();
+        let processed_event_seq = value
+            .get("processed_event_seq")
+            .and_then(J::as_u64)
+            .unwrap_or(events.len() as u64);
+        Self {
+            phase: text(value, "phase").into(),
+            task_id: text(value, "task_id").into(),
+            after_log_id: text(value, "after_log_id").into(),
+            external_session_id: value.get("external_session_id").and_then(J::as_str).map(str::to_owned),
+            pid: number(value, "pid") as u32,
+            status: text(value, "status").into(),
+            model: text(value, "model").into(),
+            events,
+            processed_event_seq,
+            last_progress_at: number(value, "last_progress_at"),
+            answer_len: value.get("answer_len").and_then(J::as_u64),
+            reported_tasks: value
+                .get("reported_tasks")
+                .and_then(J::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(J::as_str)
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    pub(crate) fn new(phase: &str, task_id: String, pid: u32) -> Self {
+        Self {
+            phase: phase.into(),
+            task_id,
+            after_log_id: String::new(),
+            external_session_id: None,
+            pid,
+            status: "running".into(),
+            model: String::new(),
+            events: vec![],
+            processed_event_seq: 0,
+            last_progress_at: now(),
+            answer_len: None,
+            reported_tasks: vec![],
+        }
+    }
+
+    pub(crate) fn mark_interrupted(&mut self) {
+        self.status = "interrupted".into();
+    }
+
+    fn messages(&self) -> Vec<String> {
+        collect_assistant_texts(self.events.iter().map(|e| (text(e, "kind"), text(e, "text"))))
+    }
+
+    pub(crate) fn is_worker(&self) -> bool {
+        self.phase == "worker"
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "awaiting_approval")
+    }
+
+    pub(crate) fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    pub(crate) fn capture(
+        &mut self,
+        snapshot: Option<&SessionStreamSnapshot>,
+        origin: SessionOrigin,
+    ) -> bool {
+        if let Some(snapshot) =
+            snapshot.filter(|snap| snap.pid == Some(self.pid) && snap.origin == origin)
+        {
+            self.record(snapshot)
+        } else {
+            self.status = "interrupted".into();
+            true
+        }
+    }
+
+    pub(crate) fn capture_with_seq(
+        &mut self,
+        snapshot_seq: Option<&agent_kanban_core::runner::SessionStreamSnapshotWithSeq>,
+        origin: SessionOrigin,
+    ) -> bool {
+        if let Some(ss) = snapshot_seq
+            .filter(|ss| ss.snapshot.pid == Some(self.pid) && ss.snapshot.origin == origin)
+        {
+            self.record_with_seq(&ss.snapshot, ss.base_event_seq)
+        } else {
+            self.status = "interrupted".into();
+            true
+        }
+    }
+
+    pub(crate) fn record(&mut self, snapshot: &SessionStreamSnapshot) -> bool {
+        self.record_with_seq(snapshot, 0)
+    }
+
+    pub(crate) fn record_with_seq(
+        &mut self,
+        snapshot: &SessionStreamSnapshot,
+        base_event_seq: u64,
+    ) -> bool {
+        let status = match snapshot.status {
+            SessionStatus::Idle => "interrupted",
+            SessionStatus::Running => "running",
+            SessionStatus::AwaitingApproval => "awaiting_approval",
+            SessionStatus::Completed => "completed",
+            SessionStatus::Failed => "failed",
+        };
+        let external_session_id = snapshot.external_session_id.as_ref().or(self.external_session_id.as_ref());
+        let total_seq = base_event_seq.saturating_add(snapshot.events.len() as u64);
+        if total_seq < self.processed_event_seq {
+            self.events.clear();
+            self.processed_event_seq = 0;
+        }
+        let has_new_events = self.processed_event_seq < total_seq;
+        if !has_new_events
+            && self.status == status
+            && self.external_session_id.as_ref() == external_session_id
+        {
+            return false;
+        }
+        let start_idx = self
+            .processed_event_seq
+            .saturating_sub(base_event_seq)
+            .min(snapshot.events.len() as u64) as usize;
+        for event in snapshot.events[start_idx..]
+            .iter()
+            .filter(|event| !matches!(event, StructuredSessionEvent::SystemInit { .. }))
+        {
+            let Ok(parsed) = J::parse(&LocalBridgeServer::serialize_event(event)) else {
+                continue;
+            };
+            let parsed = compact_persisted_event(parsed);
+            if text(&parsed, "kind") == "agent_delta" {
+                if let Some(prev) = self.events.last_mut().filter(|e| text(e, "kind") == "agent_delta") {
+                    let appended = text(&parsed, "text");
+                    if let J::Object(fields) = prev {
+                        let existing = fields.get("text").and_then(J::as_str).unwrap_or("");
+                        let combined = format!("{existing}{appended}");
+                        fields.insert("text".into(), s(&combined));
+                        continue;
+                    }
+                }
+            }
+            self.events.push(parsed);
+        }
+        if self.events.len() > MAX_ACTIVITY_EVENTS {
+            let excess = self.events.len() - MAX_ACTIVITY_EVENTS;
+            self.events.drain(0..excess);
+        }
+        self.processed_event_seq = total_seq;
+        self.last_progress_at = now();
+        self.external_session_id = external_session_id.cloned();
+        self.status = status.into();
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OrchestratorSubtask {
+    pub id: String,
+    pub title: String,
+    pub role: String,
+    pub prompt: String,
+    pub status: String,
+    pub summary: String,
+    source: Option<SubtaskSource>,
+    context_from: Option<Vec<u64>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SubtaskSource {
+    Plan,
+    Review,
+}
+
+impl OrchestratorSubtask {
+    fn json(&self) -> J {
+        obj(vec![
+            ("id", s(&self.id)),
+            ("title", s(&self.title)),
+            ("role", s(&self.role)),
+            ("prompt", s(&self.prompt)),
+            ("status", s(&self.status)),
+            ("summary", s(&self.summary)),
+            (
+                "source",
+                match self.source {
+                    Some(SubtaskSource::Plan) => s("orchestrator_plan"),
+                    Some(SubtaskSource::Review) => s("orchestrator_review"),
+                    None => J::Null,
+                },
+            ),
+            (
+                "after",
+                self.context_from.as_ref().map_or(J::Null, |items| {
+                    J::Array(items.iter().copied().map(n).collect())
+                }),
+            ),
+        ])
+    }
+
+    fn read(v: &J) -> Self {
+        Self {
+            id: text(v, "id").into(),
+            title: text(v, "title").into(),
+            role: text(v, "role").into(),
+            prompt: text(v, "prompt").into(),
+            status: text(v, "status").into(),
+            summary: text(v, "summary").into(),
+            source: match text(v, "source") {
+                "orchestrator_plan" => Some(SubtaskSource::Plan),
+                "orchestrator_review" => Some(SubtaskSource::Review),
+                _ => None,
+            },
+            context_from: read_context_from(v),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OrchestratorRun {
+    pub id: String,
+    pub session_id: String,
+    pub trigger_log_id: String,
+    pub title: String,
+    pub objective: String,
+    pub repo: String,
+    pub cwd: String,
+    pub branch: String,
+    pub orchestrator_agent: String,
+    pub orchestrator_model: String,
+    pub worker_agent: String,
+    pub worker_model: String,
+    pub approval: String,
+    pub status: String,
+    paused_status: String,
+    pub plan_summary: String,
+    pub subtasks: Vec<OrchestratorSubtask>,
+    pub active_subtask_idx: usize,
+    pub review_summary: String,
+    pub question: String,
+    pub answer: String,
+    last_answer_start: Option<usize>,
+    pub last_error: String,
+    requires_user_decision: bool,
+    pub rounds: u64,
+    pub worker_pid: u64,
+    pub started_at: u64,
+    pub updated_at: u64,
+    pub managed_by: String,
+    pub harness_mode: String,
+    pub limit_policy: String,
+    pub verifier_agent: String,
+    pub verifier_model: String,
+    pub verification_gate_summary: String,
+    pub image_paths: Vec<String>,
+    activity: Vec<Activity>,
+    submissions: Vec<J>,
+    conversation_history: String,
+    wait_for_direct_turn: bool,
+    parallel_workers: Vec<(usize, String, u64)>,
+    recorded_spine_status: String,
+    last_failure_prefix: String,
+    consecutive_same_failures: u32,
+}
+
+impl OrchestratorRun {
+    pub fn json(&self) -> J {
+        let images: Vec<J> = self.image_paths.iter().map(|p| s(p)).collect();
+        obj(vec![
+            ("id", s(&self.id)),
+            ("session_id", s(&self.session_id)),
+            ("trigger_log_id", s(&self.trigger_log_id)),
+            ("title", s(&self.title)),
+            ("objective", s(&self.objective)),
+            ("repo", s(&self.repo)),
+            ("worktree_path", s(&self.cwd)),
+            ("branch", s(&self.branch)),
+            ("orchestrator_agent", s(&self.orchestrator_agent)),
+            ("orchestrator_model", s(&self.orchestrator_model)),
+            ("worker_agent", s(&self.worker_agent)),
+            ("worker_model", s(&self.worker_model)),
+            ("approval", s(&self.approval)),
+            ("status", s(&self.status)),
+            ("paused_status", s(&self.paused_status)),
+            ("resume_requires_answer", J::Bool(self.requires_answer())),
+            ("plan_summary", s(&self.plan_summary)),
+            (
+                "subtasks",
+                J::Array(self.subtasks.iter().map(OrchestratorSubtask::json).collect()),
+            ),
+            ("active_subtask_idx", n(self.active_subtask_idx as u64)),
+            ("review_summary", s(&self.review_summary)),
+            ("question", s(&self.question)),
+            ("answer", s(&self.answer)),
+            (
+                "last_answer_start",
+                self.last_answer_start.map_or(J::Null, |start| n(start as u64)),
+            ),
+            ("last_error", s(&self.last_error)),
+            ("requires_user_decision", J::Bool(self.requires_user_decision)),
+            ("rounds", n(self.rounds)),
+            ("worker_pid", n(self.worker_pid)),
+            ("started_at", n(self.started_at)),
+            ("updated_at", n(self.updated_at)),
+            ("managed_by", s(&self.managed_by)),
+            ("harness_mode", s(&self.harness_mode)),
+            ("limit_policy", s(&self.limit_policy)),
+            ("verifier_agent", s(&self.verifier_agent)),
+            ("verifier_model", s(&self.verifier_model)),
+            ("verification_gate_summary", s(&self.verification_gate_summary)),
+            ("planner_session_id", s(&self.planner_sid())),
+            ("image_paths", J::Array(images)),
+            ("submissions", J::Array(self.submissions.clone())),
+            ("conversation_history", s(&self.conversation_history)),
+            ("wait_for_direct_turn", J::Bool(self.wait_for_direct_turn)),
+            (
+                "activity",
+                J::Array(self.activity.iter().map(Activity::json).collect()),
+            ),
+        ])
+    }
+
+    fn read(v: &J) -> Result<Self, String> {
+        if text(v, "id").is_empty()
+            || text(v, "session_id").is_empty()
+            || text(v, "objective").is_empty()
+        {
+            return Err("保存されたオーケストレーター実行データが不正です".into());
+        }
+        Ok(Self {
+            id: text(v, "id").into(),
+            session_id: text(v, "session_id").into(),
+            trigger_log_id: text(v, "trigger_log_id").into(),
+            title: text(v, "title").into(),
+            objective: text(v, "objective").into(),
+            repo: text(v, "repo").into(),
+            cwd: text(v, "worktree_path").into(),
+            branch: text(v, "branch").into(),
+            orchestrator_agent: text(v, "orchestrator_agent").into(),
+            orchestrator_model: text(v, "orchestrator_model").into(),
+            worker_agent: text(v, "worker_agent").into(),
+            worker_model: text(v, "worker_model").into(),
+            approval: text(v, "approval").into(),
+            status: text(v, "status").into(),
+            paused_status: text(v, "paused_status").into(),
+            plan_summary: text(v, "plan_summary").into(),
+            subtasks: v
+                .get("subtasks")
+                .and_then(J::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .map(OrchestratorSubtask::read)
+                .collect(),
+            active_subtask_idx: number(v, "active_subtask_idx") as usize,
+            review_summary: text(v, "review_summary").into(),
+            question: text(v, "question").into(),
+            answer: text(v, "answer").into(),
+            last_answer_start: v
+                .get("last_answer_start")
+                .and_then(J::as_u64)
+                .and_then(|start| usize::try_from(start).ok()),
+            last_error: text(v, "last_error").into(),
+            requires_user_decision: v
+                .get("requires_user_decision")
+                .and_then(J::as_bool)
+                .unwrap_or_else(|| {
+                    text(v, "status") == "needs_input"
+                        && text(v, "last_error").is_empty()
+                        && !text(v, "question").is_empty()
+                }),
+            rounds: number(v, "rounds"),
+            worker_pid: number(v, "worker_pid"),
+            started_at: number(v, "started_at"),
+            updated_at: number(v, "updated_at"),
+            managed_by: {
+                let raw = text(v, "managed_by");
+                if raw.is_empty() { "orchestrator".into() } else { raw.into() }
+            },
+            harness_mode: {
+                let raw = text(v, "harness_mode");
+                if raw.is_empty() { "native_first".into() } else { raw.into() }
+            },
+            limit_policy: {
+                let raw = text(v, "limit_policy");
+                if raw.is_empty() { "manual".into() } else { raw.into() }
+            },
+            verifier_agent: text(v, "verifier_agent").into(),
+            verifier_model: text(v, "verifier_model").into(),
+            verification_gate_summary: text(v, "verification_gate_summary").into(),
+            image_paths: parse_image_paths(v),
+            submissions: v
+                .get("submissions")
+                .and_then(J::as_array)
+                .unwrap_or(&[])
+                .to_vec(),
+            conversation_history: text(v, "conversation_history").into(),
+            wait_for_direct_turn: v.get("wait_for_direct_turn") == Some(&J::Bool(true)),
+            parallel_workers: Vec::new(),
+            recorded_spine_status: {
+                let st = text(v, "status");
+                if matches!(st, "complete" | "needs_input" | "failed") {
+                    st.into()
+                } else {
+                    String::new()
+                }
+            },
+            last_failure_prefix: String::new(),
+            consecutive_same_failures: 0,
+            activity: v
+                .get("activity")
+                .and_then(J::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .map(Activity::read)
+                .collect(),
+        })
+    }
+
+    fn question_sid(&self) -> String {
+        format!("{}-orch-question", self.id)
+    }
+
+    fn planner_sid(&self) -> String {
+        format!("{}-orch-plan", self.id)
+    }
+
+    fn pause(&mut self) {
+        if self.status == "queued" && !self.paused_status.is_empty() {
+            self.status = "paused".into();
+        } else if self.status != "paused" {
+            self.paused_status = std::mem::replace(&mut self.status, "paused".into());
+        }
+    }
+
+    fn add_answer(&mut self, answer: &str, distinct_message: bool) {
+        let previous = if self.answer.is_empty() {
+            self.objective.rsplit(ADDITIONAL_INSTRUCTION).next().unwrap_or("")
+        } else {
+            self.answer.get(self.last_answer_start.unwrap_or(0)..).unwrap_or(&self.answer)
+        };
+        if answer.is_empty() || (!distinct_message && answer == previous.trim()) {
+            return;
+        }
+        if !self.answer.is_empty() {
+            self.answer.push('\n');
+        }
+        self.last_answer_start = Some(self.answer.len());
+        self.answer.push_str(answer);
+    }
+
+    fn resume(&mut self) {
+        self.question.clear();
+        self.last_error.clear();
+        self.requires_user_decision = false;
+        self.status = match std::mem::take(&mut self.paused_status).as_str() {
+            status @ ("planning" | "planning_active" | "ready_subtask" | "executing_subtask"
+                | "ready_review" | "reviewing") => status.into(),
+            _ if self.subtasks.is_empty() => "planning".into(),
+            _ if self.subtasks.iter().any(|task| task.status == "running") => {
+                "executing_subtask".into()
+            }
+            _ if self.subtasks.iter().any(|task| task.status == "pending") => "ready_subtask".into(),
+            _ => "ready_review".into(),
+        };
+    }
+
+    fn waiting_for_answer(&self) -> bool {
+        self.status == "needs_input"
+            || (self.status == "paused" && self.paused_status == "needs_input")
+    }
+
+    fn waiting_on_direct_turn(&self, state: &DesktopAppState) -> bool {
+        (self.status == "ready_subtask" || (self.status == "planning" && self.wait_for_direct_turn))
+            && state.runner.busy_origin(&self.session_id) == Some(SessionOrigin::Direct)
+    }
+
+    fn requires_answer(&self) -> bool {
+        self.waiting_for_answer()
+            && self.last_error != LEGACY_REVIEW_LIMIT_ERROR
+            && (self.requires_user_decision || self.last_error.is_empty())
+    }
+
+    fn is_direct_managed(&self) -> bool {
+        self.managed_by == "direct"
+    }
+
+    fn blocks_session_queue(&self) -> bool {
+        !self.is_direct_managed()
+            && matches!(
+                self.status.as_str(),
+                "planning" | "planning_active" | "ready_subtask" | "executing_subtask" | "ready_review" | "reviewing"
+            )
+    }
+
+    fn add_review_tasks(&mut self, review: &J) -> Result<(), String> {
+        if self.rounds >= MAX_REVIEW_ROUNDS {
+            return Err(LEGACY_REVIEW_LIMIT_ERROR.into());
+        }
+        let tasks = parse_plan(self, review, SubtaskSource::Review)?;
+        if let Some(pending_pos) = self.subtasks.iter().position(|t| t.status == "pending") {
+            self.subtasks.splice(pending_pos..pending_pos, tasks);
+        } else {
+            self.subtasks.extend(tasks);
+        }
+        self.rounds = self.rounds.saturating_add(1);
+        self.status = "ready_subtask".into();
+        Ok(())
+    }
+
+    fn continue_on_request(&mut self, use_proposed_work: bool) {
+        let saved_review = if use_proposed_work && self.last_error == LEGACY_REVIEW_LIMIT_ERROR {
+            self.saved_planner_result("review", "verdict").and_then(Result::ok)
+        } else {
+            None
+        };
+        self.resume();
+        if self.status == "ready_review" {
+            if let Some(review) = saved_review.filter(|v| text(v, "verdict") == "continue") {
+                // Older bridges saved the proposed work before stopping at their
+                // round limit. If it cannot be read, ask the reviewer again.
+                let _ = self.add_review_tasks(&review);
+            }
+        }
+    }
+
+    fn queue_continuation(&mut self, use_proposed_work: bool) {
+        self.continue_on_request(use_proposed_work);
+        self.paused_status = std::mem::replace(&mut self.status, "queued".into());
+    }
+
+    fn has_submission(&self, id: &str) -> bool {
+        !id.is_empty()
+            && (self.trigger_log_id == id
+                || self.submissions.iter().any(|entry| text(entry, "id") == id))
+    }
+
+    fn progress_reply(&self, waiting_on_direct: bool) -> String {
+        let completed = self.subtasks.iter().filter(|task| task.status == "completed").count();
+        let next = self.subtasks.iter().find(|task| task.status == "pending");
+        let active = self.subtasks.get(self.active_subtask_idx).filter(|task| task.status == "running");
+        let mut reply = match self.status.as_str() {
+            "queued" => "先行する作業の完了を待っています。".into(),
+            "planning" if waiting_on_direct => "通常会話の終了後に計画の作成を始めます。".into(),
+            "planning" | "planning_active" => "実行計画を作成しています。".into(),
+            "ready_subtask" => next.map_or_else(
+                || "未着手のサブタスクはありません。".into(),
+                |task| if waiting_on_direct {
+                    format!("通常会話の終了後に「{}」を開始します。", task.title)
+                } else {
+                    format!("次は「{}」です。", task.title)
+                },
+            ),
+            "executing_subtask" => active.map_or_else(
+                || "実行中のサブタスク名を取得できませんでした。".into(),
+                |task| format!("「{}」を実行しています。", task.title),
+            ),
+            "ready_review" => "全体レビューの開始待ちです。".into(),
+            "reviewing" => "全体レビュー中です。".into(),
+            "needs_input" => "判断を待っています。".into(),
+            "paused" => active.map_or_else(
+                || "実行は一時停止中です。".into(),
+                |task| format!("実行は「{}」の段階で一時停止中です。", task.title),
+            ),
+            "complete" => "実行は完了しています。".into(),
+            _ => format!("保存されている実行状態は「{}」です。", self.status),
+        };
+        if !self.subtasks.is_empty() {
+            reply.push_str(&format!(" サブタスクは{}件中{completed}件が完了しました。", self.subtasks.len()));
+        }
+        if matches!(self.status.as_str(), "planning_active" | "executing_subtask" | "reviewing")
+            && self.activity.last().is_some_and(|activity| activity.status == "awaiting_approval")
+        {
+            reply.push_str(" 承認待ちです。");
+        }
+        if matches!(self.status.as_str(), "needs_input" | "paused") {
+            let reason = if self.question.trim().is_empty() { &self.last_error } else { &self.question };
+            if !reason.trim().is_empty() {
+                reply.push_str(&format!("\n\n{}", reason.trim()));
+            } else {
+                reply.push_str(" 停止理由は記録されていません。");
+            }
+        }
+        let has_result = |task: &OrchestratorSubtask| {
+            matches!(task.status.as_str(), "completed" | "failed") && !task.summary.trim().is_empty()
+        };
+        let latest_task = self.activity.iter().rev()
+            .filter(|activity| activity.is_worker())
+            .find_map(|activity| self.subtasks.iter().find(|task| task.id == activity.task_id && has_result(task)))
+            .or_else(|| self.subtasks.iter().rev().find(|task| has_result(task)));
+        let has_current_review = self.status == "complete"
+            || (self.waiting_for_answer() && self.activity.last().is_none_or(|activity| {
+                activity.phase == "review" && activity.status == "completed"
+            }));
+        let result = if has_current_review && !self.review_summary.trim().is_empty() {
+            format!("全体レビューの結果\n{}", self.review_summary.trim())
+        } else if let Some(task) = latest_task {
+            let outcome = if task.status == "completed" { "完了" } else { "失敗" };
+            format!("「{}」の{}時の報告\n{}", task.title, outcome, task.summary.trim())
+        } else if !self.plan_summary.trim().is_empty() {
+            format!("保存済みの実行方針\n{}", self.plan_summary.trim())
+        } else {
+            String::new()
+        };
+        if !result.is_empty() {
+            reply.push_str("\n\n");
+            reply.push_str(truncate_utf8_bytes(&result, 1500));
+        }
+        reply
+    }
+
+    fn start_activity(&mut self, phase: &str, task_id: String, pid: u32, reported_tasks: Vec<String>) {
+        let mut activity = Activity::new(phase, task_id, pid);
+        activity.model = if phase == "worker" {
+            self.worker_model.clone()
+        } else {
+            self.orchestrator_model.clone()
+        };
+        activity.after_log_id = self.submissions.iter().rev()
+            .find(|entry| text(entry, "question").is_empty() && text(entry, "reply").is_empty())
+            .map_or(self.trigger_log_id.as_str(), |entry| text(entry, "id")).into();
+        activity.answer_len = Some(self.answer.len() as u64);
+        activity.reported_tasks = reported_tasks;
+        self.activity.push(activity);
+        if self.activity.len() > MAX_RUN_ACTIVITIES {
+            let excess = self.activity.len() - MAX_RUN_ACTIVITIES;
+            self.activity.drain(0..excess);
+        }
+    }
+
+    fn planner_context_changed(&self) -> bool {
+        self.activity
+            .iter()
+            .rev()
+            .find(|activity| matches!(activity.phase.as_str(), "plan" | "review"))
+            .and_then(|activity| activity.answer_len)
+            .is_some_and(|len| len != self.answer.len() as u64)
+    }
+
+    fn capture_activity(&mut self, state: &DesktopAppState) -> bool {
+        let planner_sid = self.planner_sid();
+        let Some(activity) = self.activity.last_mut() else {
+            return false;
+        };
+        if !activity.is_live() {
+            return false;
+        }
+        let (sid, origin) = if activity.is_worker() {
+            (&self.session_id, SessionOrigin::OrchestratorWorker)
+        } else {
+            (&planner_sid, SessionOrigin::Managed)
+        };
+        activity.capture_with_seq(state.runner.snapshot_with_seq(sid).as_ref(), origin)
+    }
+
+    fn record_finished_activity(&mut self, snapshot: &SessionStreamSnapshot) {
+        if let Some(activity) = self
+            .activity
+            .last_mut()
+            .filter(|activity| snapshot.pid == Some(activity.pid))
+        {
+            activity.record(snapshot);
+        }
+    }
+
+    fn normalize_error_prefix(err: &str) -> String {
+        err.trim().chars().take(120).collect()
+    }
+
+    fn record_failure_for_antithrash(&mut self, err: &str) {
+        let prefix = Self::normalize_error_prefix(err);
+        if prefix.is_empty() {
+            return;
+        }
+        if self.last_failure_prefix == prefix {
+            self.consecutive_same_failures = self.consecutive_same_failures.saturating_add(1);
+        } else {
+            self.last_failure_prefix = prefix;
+            self.consecutive_same_failures = 1;
+        }
+    }
+
+    fn reset_antithrash(&mut self) {
+        self.last_failure_prefix.clear();
+        self.consecutive_same_failures = 0;
+    }
+
+    fn finish_subtask(&mut self, succeeded: bool, summary: String) {
+        if let Some(task) = self.subtasks.get_mut(self.active_subtask_idx) {
+            task.status = if succeeded { "completed" } else { "failed" }.into();
+            task.summary = if summary.trim().is_empty() {
+                if succeeded { "完了" } else { "実行エラーで中断" }.into()
+            } else {
+                summary
+            };
+        }
+        let next = if succeeded && self.subtasks.iter().any(|task| task.status == "pending") {
+            "ready_subtask"
+        } else {
+            "ready_review"
+        };
+        if self.status == "paused" {
+            self.paused_status = next.into();
+        } else {
+            self.status = next.into();
+        }
+        self.updated_at = next_rev();
+    }
+
+    fn phase_idle_timeout(&self, snapshot: &SessionStreamSnapshot, limit: u64) -> bool {
+        if snapshot.status == SessionStatus::AwaitingApproval {
+            return false;
+        }
+        let last_progress = self.activity.last()
+            .filter(|activity| Some(activity.pid) == snapshot.pid)
+            .map_or(self.started_at, |activity| self.started_at.max(activity.last_progress_at));
+        last_progress > 0 && now().saturating_sub(last_progress) >= limit
+    }
+
+    fn saved_planner_result(&self, phase: &str, key: &str) -> Option<Result<J, String>> {
+        let activity = self.activity.last().filter(|a| a.phase == phase && a.status == "completed")?;
+        Some(result_from_messages(activity.messages().iter().rev().map(String::as_str), key))
+    }
+
+    fn apply_config_overrides(&mut self, state: &DesktopAppState, body: &J) {
+        let orch_agent = text(body, "orchestrator_agent");
+        if matches!(orch_agent, "codex" | "claude_code" | "antigravity") {
+            self.orchestrator_agent = orch_agent.into();
+        }
+        let orch_model = text(body, "orchestrator_model");
+        if !orch_model.is_empty() {
+            self.orchestrator_model = orch_model.into();
+        }
+        let overrides =
+            SubagentOverrides::read(body, "worker_agent", "worker_model", "worker_effort");
+        if !overrides.is_empty() && overrides.validate().is_ok() {
+            let child = state.resolve_subagent(&overrides, &self.orchestrator_agent);
+            if matches!(child.agent.as_str(), "codex" | "claude_code" | "antigravity") {
+                self.worker_agent = child.agent;
+                self.worker_model = child.model;
+            }
+        }
+        let approval = text(body, "approval_mode");
+        if !approval.is_empty() {
+            self.approval = approval.into();
+        }
+        let harness = text(body, "harness_mode");
+        if !harness.is_empty() {
+            self.harness_mode = harness.into();
+        }
+        let policy = text(body, "limit_policy");
+        if !policy.is_empty() {
+            self.limit_policy = policy.into();
+        }
+        let ver_agent = text(body, "verifier_agent");
+        if matches!(ver_agent, "codex" | "claude_code" | "antigravity") {
+            self.verifier_agent = ver_agent.into();
+        }
+        if body.get("verifier_model").is_some() {
+            self.verifier_model = text(body, "verifier_model").into();
+        }
+        let model_spec = text(body, "model_spec");
+        if !model_spec.is_empty() {
+            self.worker_model = model_spec.into();
+        }
+    }
+
+    fn recover_finished_subtask(&mut self) -> bool {
+        let Some(task) = self.subtasks.get(self.active_subtask_idx) else {
+            return false;
+        };
+        let Some(activity) = self.activity.last().filter(|activity| {
+            task.status == "running"
+                && activity.is_worker()
+                && activity.task_id == task.id
+                && u64::from(activity.pid) == self.worker_pid
+                && matches!(activity.status.as_str(), "completed" | "failed")
+        }) else {
+            return false;
+        };
+        let succeeded = activity.status == "completed";
+        let mut summary = report_from_messages(&activity.messages());
+        if !succeeded {
+            if let Some(event) = activity.events.iter().rev().find(|e| text(e, "kind") == "turn_failed") {
+                let error = truncate_utf8_bytes(text(event, "error"), 1_000);
+                summary = format!("{error}\n{summary}").trim().to_owned();
+            }
+        }
+        self.finish_subtask(succeeded, summary);
+        true
+    }
+}
+
+fn load_from_repo(repo: &str) -> (Vec<OrchestratorRun>, Option<String>) {
+    let path = PathBuf::from(repo).join(".chiasma/orchestrator.json");
+    let loaded = if path.exists() {
+        fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| J::parse(&raw))
+            .and_then(|v| {
+                v.as_array()
+                    .ok_or_else(|| "オーケストレーターの保存形式が不正です".to_string())
+                    .map(|items| {
+                        let mut records = Vec::with_capacity(items.len());
+                        for item in items {
+                            match OrchestratorRun::read(item) {
+                                Ok(rec) => records.push(rec),
+                                Err(err) => {
+                                    eprintln!("[chiasma][orchestrator] skipping corrupt run record: {err}");
+                                }
+                            }
+                        }
+                        records
+                    })
+            })
+    } else {
+        Ok(vec![])
+    };
+    match loaded {
+        Ok(records) => (records, None),
+        Err(error) => (vec![], Some(error)),
+    }
+}
+
+struct OrchestratorInner {
+    repo: String,
+    records: Vec<OrchestratorRun>,
+    load_error: Option<String>,
+    dirty_save: bool,
+}
+
+pub struct OrchestratorStore {
+    inner: Mutex<OrchestratorInner>,
+    tick_lock: Mutex<()>,
+    save_lock: Mutex<()>,
+}
+
+fn is_progress_question(prompt: &str) -> bool {
+    let normalized = prompt
+        .trim()
+        .trim_end_matches(['?', '？', '。', '！', '!'])
+        .to_lowercase();
+    let normalized = normalized.trim_end();
+    if ["未着手", "サブエージェント", "サブタスク"].iter().any(|term| normalized.contains(term))
+        && ["どうなってるの", "どうなってる", "どうなっていますか", "進んでいますか"]
+            .iter().any(|ending| normalized.ends_with(ending))
+    {
+        return true;
+    }
+    matches!(
+        normalized,
+        "進捗" | "進捗は" | "進捗どう" | "進捗はどう" | "進捗報告"
+            | "進捗を教えて" | "進捗を教えてください" | "進捗を報告して"
+            | "現在の進捗を教えて" | "現在の進捗を教えてください"
+            | "進捗はどうですか" | "進捗どうですか" | "進捗状況を教えてください"
+            | "進捗はどうなっていますか" | "進捗どうなってる" | "進捗を報告してください"
+            | "どうなってる" | "どうなってますか" | "今どうなってる" | "今どうなっていますか" | "今どこまで進んだ"
+            | "いまどうなっていますか" | "今どんな状況" | "今の状況を教えてください"
+            | "どこまで進んだ" | "どこまで進んでる" | "どこまで進みましたか"
+            | "今どこまで進んでいますか" | "まだ作業中ですか"
+            | "止まってる" | "止まっていますか" | "まだ動いてる" | "まだ動いていますか"
+            | "status" | "progress" | "any updates" | "what's the status"
+            | "how's it going" | "how is it going" | "how is progress"
+    )
+}
+
+fn composer_message(message: &str) -> &str {
+    message
+        .strip_prefix("[添付コンテキスト: ")
+        .and_then(|rest| rest.split_once("] "))
+        .map_or(message, |(_, message)| message)
+}
+
+fn starts_separate_task(message: &str) -> bool {
+    let Some((label, objective)) = message.split_once([':', '：']) else {
+        return false;
+    };
+    !objective.trim().is_empty() && matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "別件" | "新しいタスク" | "新規タスク" | "new task" | "separate task" | "unrelated"
+    )
+}
+
+// Question punctuation can follow a direct request in the same message.
+// Check the user's own clauses, excluding quoted examples such as 「再開して」.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExecutionRequest {
+    Work,
+    Resume,
+    ResumeAll,
+}
+
+fn execution_request(message: &str) -> Option<ExecutionRequest> {
+    let mut visible = String::new();
+    let mut until = None;
+    for ch in message.chars() {
+        if let Some(end) = until {
+            if ch == end { until = None; }
+        } else {
+            until = match ch {
+                '「' => Some('」'), '『' => Some('』'), '“' => Some('”'),
+                '"' | '`' => Some(ch), _ => None,
+            };
+            visible.push(if until.is_some() { ' ' } else { ch });
+        }
+    }
+    let mut result = None;
+    for clause in visible.to_lowercase().split(['。', '.', '！', '!', '？', '?', '、', '\n', ';', '；']) {
+        let clause = clause.trim();
+        // Match a request attached to the verb. A polite question about how to
+        // resume ("再開の方法を教えてください") must leave the original pause intact.
+        let request_ending = |tail: &str| {
+            tail.is_empty() || (["ください", "下さい", "ほしい", "欲しい", "もらえ", "もらいた",
+                "くれる", "くれません", "いただけ", "いって", "おいて"]
+                .iter().any(|form| tail.starts_with(form))
+                && !["わけではな", "訳ではな", "とは言", "という意味", "とはどういう"]
+                    .iter().any(|qualification| tail.contains(qualification)))
+        };
+        let requests_verb = |verb: &str| clause.match_indices(verb).any(|(pos, _)| {
+            let rest = clause[pos + verb.len()..].trim_start();
+            let rest = rest.strip_prefix('を').unwrap_or(rest).trim_start();
+            let rest = ["そちらで", "順次", "順番に", "まず", "こちらで"]
+                .iter().find_map(|prefix| rest.strip_prefix(prefix)).unwrap_or(rest).trim_start();
+            let request = if verb.ends_with('て') { Some(rest) } else { rest.strip_prefix("して") };
+            request.is_some_and(request_ending)
+                || ["お願い", "頼みます"].iter().any(|form| rest.starts_with(form))
+                || clause == verb
+        });
+        let english = ["could you please ", "can you please ", "would you please ", "could you ",
+            "would you ", "can you ", "please "].iter().find_map(|p| clause.strip_prefix(p))
+            .unwrap_or(clause).split_whitespace().next().unwrap_or("");
+        let recovering_tasks = requests_verb("復旧") && ["タスク", "計画", "エージェント"]
+            .iter().any(|subject| clause.contains(subject));
+        if recovering_tasks || ["再開", "続行", "再実行", "再試行", "続けて"].into_iter().any(requests_verb)
+            || matches!(english, "resume" | "continue" | "retry" | "restart")
+        {
+            if ["順次", "順番に", "まとめて", "全部", "すべて", "全て", "resume all", "resume the remaining",
+                "continue all", "continue the remaining"].iter().any(|scope| clause.contains(scope))
+                || (recovering_tasks && clause.contains("これまでの")) {
+                return Some(ExecutionRequest::ResumeAll);
+            }
+            result = Some(ExecutionRequest::Resume);
+        } else if result.is_none() && (["実行", "修正", "追加", "変更", "実装", "削除", "対応", "復旧",
+            "直して", "進めて", "動かして", "調べて"].into_iter().any(requests_verb)
+            || (clause.rsplit_once("して").is_some_and(|(verb, tail)| {
+                request_ending(tail) && !["どう", "説明", "解説", "報告", "回答", "返答", "に関", "に対"]
+                    .iter().any(|question| verb.ends_with(question))
+            }))
+            || matches!(english, "run" | "fix" | "add" | "change" | "update" | "implement")) {
+            result = Some(ExecutionRequest::Work);
+        }
+    }
+    result
+}
+
+fn asks_about_work(message: &str) -> bool {
+    let message = message.trim_end_matches(['。', '！', '!']).to_lowercase();
+    message.ends_with(['?', '？'])
+        || [
+            "教えて",
+            "教えてください",
+            "説明して",
+            "説明してください",
+            "回答して",
+            "回答してください",
+            "どこまで進んだ",
+            "ですか",
+            "ましたか",
+        ]
+        .iter()
+        .any(|ending| message.ends_with(ending))
+        || [
+            "why ",
+            "what ",
+            "which ",
+            "how did ",
+            "how does ",
+            "explain ",
+        ]
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+}
+
+fn checked_image_paths(body: &J) -> Result<Vec<String>, String> {
+    let paths = parse_image_paths(body);
+    for path in &paths {
+        if !Path::new(path).is_file() {
+            return Err(format!("添付画像が見つかりません: {path}"));
+        }
+    }
+    Ok(paths)
+}
+
+impl OrchestratorStore {
+    pub fn blocks_direct_turn(&self, session: &str, after: Option<&str>) -> bool {
+        let inner = lock_or_recover(&self.inner);
+        let runs = &inner.records;
+        if let Some(previous) = after.and_then(|id| {
+            runs.iter().find(|run| run.session_id == session && run.id == id)
+        }) {
+            if previous.blocks_session_queue() {
+                return true;
+            }
+        }
+        runs.iter().any(|run| run.session_id == session && run.blocks_session_queue())
+    }
+
+    pub fn has_active_run_in(&self, session: Option<&str>) -> bool {
+        lock_or_recover(&self.inner).records.iter().any(|run| {
+            session.is_none_or(|id| id == run.session_id)
+                && (run.blocks_session_queue()
+                    || run.status == "queued"
+                    || run.submissions.iter().any(pending_question))
+        })
+    }
+
+    pub fn new(repo: &str) -> Self {
+        let (records, load_error) = load_from_repo(repo);
+        sync_rev_seq(&records);
+        Self {
+            inner: Mutex::new(OrchestratorInner {
+                repo: repo.to_string(),
+                records,
+                load_error,
+                dirty_save: false,
+            }),
+            tick_lock: Mutex::new(()),
+            save_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn switch_repo(&self, new_repo: &str) {
+        let _tick_guard = lock_or_recover(&self.tick_lock);
+        let _save_guard = lock_or_recover(&self.save_lock);
+        let (records, load_error) = load_from_repo(new_repo);
+        sync_rev_seq(&records);
+        let mut inner = lock_or_recover(&self.inner);
+        inner.repo = new_repo.to_string();
+        inner.records = records;
+        inner.load_error = load_error;
+        inner.dirty_save = false;
+    }
+
+    fn ready_inner(inner: &OrchestratorInner) -> Result<(), String> {
+        if let Some(error) = inner.load_error.as_ref() {
+            Err(format!("オーケストレーターを読み込めません: {}", error))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn ready(&self) -> Result<(), String> {
+        Self::ready_inner(&lock_or_recover(&self.inner))
+    }
+
+    pub fn has_records(&self) -> bool {
+        !lock_or_recover(&self.inner).records.is_empty()
+    }
+
+    fn save_payload(inner: &OrchestratorInner) -> Result<(String, String), String> {
+        Self::ready_inner(inner)?;
+        let payload = J::Array(inner.records.iter().map(OrchestratorRun::json).collect()).to_json_string();
+        Ok((inner.repo.clone(), payload))
+    }
+
+    fn write_payload(&self, repo: &str, payload: &str) -> Result<(), String> {
+        let _save_guard = lock_or_recover(&self.save_lock);
+        let path = PathBuf::from(repo).join(".chiasma/orchestrator.json");
+        atomic_write_string(&path, payload).map_err(|e| e.to_string())
+    }
+
+    fn save_inner(&self, inner: &OrchestratorInner) -> Result<(), String> {
+        let (repo, payload) = Self::save_payload(inner)?;
+        self.write_payload(&repo, &payload)
+    }
+
+    pub fn get_json(&self, id_or_session: &str) -> Option<J> {
+        lock_or_recover(&self.inner)
+            .records
+            .iter()
+            .find(|r| r.id == id_or_session || r.session_id == id_or_session)
+            .map(OrchestratorRun::json)
+    }
+
+    pub fn list(&self, state: &DesktopAppState, session_id: Option<&str>) -> Result<J, String> {
+        let inner = lock_or_recover(&self.inner);
+        Self::ready_inner(&inner)?;
+        Ok(J::Array(
+            inner
+                .records
+                .iter()
+                .filter(|run| session_id.is_none_or(|id| run.session_id == id))
+                .map(|run| {
+                    let mut json = run.json();
+                    if run.waiting_on_direct_turn(state) {
+                        if let J::Object(fields) = &mut json {
+                            fields.insert("waiting_on_direct_turn".into(), J::Bool(true));
+                        }
+                    }
+                    json
+                })
+                .collect(),
+        ))
+    }
+
+    #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
+    pub fn create(&self, state: &DesktopAppState, body: &J) -> Result<J, String> {
+        let sid = text(body, "session_id");
+        let prompt = text(body, "prompt");
+        let message = body
+            .get("message")
+            .and_then(J::as_str)
+            .unwrap_or(prompt)
+            .trim();
+        if sid.is_empty()
+            || prompt.trim().is_empty()
+            || prompt.len() > 64000
+            || message.is_empty()
+            || message.len() > 64000
+        {
+            return Err("オーケストレーターへの指示を入力してください".into());
+        }
+        let trigger_log_id = text(body, "trigger_log_id");
+        let mut inner = lock_or_recover(&self.inner);
+        Self::ready_inner(&inner)?;
+        if let Some(run) = inner
+            .records
+            .iter()
+            .find(|run| run.session_id == sid && run.has_submission(trigger_log_id))
+        {
+            return Ok(run.json());
+        }
+        let image_paths = checked_image_paths(body)?;
+        let intent = composer_message(message);
+        let separate = starts_separate_task(intent);
+        let history = truncate_utf8_bytes(text(body, "conversation_history"), 24_000);
+        let latest = inner.records.iter().rposition(|run| run.session_id == sid);
+        let execution = execution_request(intent);
+        let resume = matches!(execution, Some(ExecutionRequest::Resume | ExecutionRequest::ResumeAll));
+        let active = inner.records.iter().rposition(|r| r.session_id == sid && r.blocks_session_queue());
+        let resumable = |r: &OrchestratorRun| r.session_id == sid
+            && matches!(r.status.as_str(), "paused" | "needs_input") && !r.requires_answer();
+        if execution == Some(ExecutionRequest::ResumeAll) && !separate {
+            // Change only the explicitly requested session. Decisions requiring a
+            // user's answer remain attached to their own plan.
+            let indices: Vec<_> = inner.records.iter().enumerate().filter(|(_, r)| resumable(r))
+                .map(|(i, _)| i).collect();
+            if let Some(index) = indices.first().copied().or(active)
+                .or_else(|| inner.records.iter().position(|r| r.session_id == sid && r.status == "queued")).or(latest) {
+                let mut original: Vec<_> = indices.iter().map(|&i| (i, inner.records[i].clone())).collect();
+                if indices.is_empty() { original.push((index, inner.records[index].clone())); }
+                for &i in &indices { inner.records[i].queue_continuation(true); }
+                let queued = inner.records.iter().filter(|r| r.session_id == sid && r.status == "queued").count();
+                let decisions = inner.records.iter().filter(|r| r.session_id == sid && r.requires_answer()).count();
+                let run = &mut inner.records[index];
+                let mut reply = format!("再開待ちの計画は{queued}件です。");
+                if decisions > 0 { reply.push_str(&format!(" {decisions}件の計画で回答を待っています。")); }
+                if !indices.is_empty() || active.is_some() {
+                    run.add_answer(message, !trigger_log_id.is_empty());
+                    run.image_paths.extend(image_paths);
+                    if !history.is_empty() { run.conversation_history = history.into(); }
+                }
+                if !trigger_log_id.is_empty() {
+                    run.submissions.push(obj(vec![("id", s(trigger_log_id)), ("reply", s(&reply))]));
+                }
+                let json = run.json();
+                if let Err(error) = self.save_inner(&inner) {
+                    for (i, previous) in original { inner.records[i] = previous; }
+                    return Err(error);
+                }
+                inner.dirty_save = false;
+                return Ok(json);
+            }
+        }
+        let requested_pause = if resume { inner.records.iter().rposition(resumable) } else { None };
+        let current = requested_pause.or(active)
+            .or_else(|| inner.records.iter().rposition(|r| r.session_id == sid && r.status == "needs_input"))
+            .or_else(|| inner.records.iter().position(|r| r.session_id == sid && r.status == "queued"));
+        let progress_check = execution.is_none() && image_paths.is_empty() && is_progress_question(intent);
+        let after_direct_turn = body.get("after_direct_turn") == Some(&J::Bool(true));
+        let start_fresh_after_complete = !progress_check
+            && !separate
+            && current.is_none()
+            && latest.is_some_and(|idx| {
+                let r = &inner.records[idx];
+                let is_discussion_only = r.subtasks.is_empty()
+                    && r.activity.is_empty()
+                    && r.submissions.first().is_some_and(|e| !text(e, "question").is_empty());
+                r.status == "complete"
+                    && !is_discussion_only
+                    && (after_direct_turn || r.subtasks.is_empty() || r.is_direct_managed())
+            });
+        if let Some(index) = current
+            .or(latest.filter(|_| !start_fresh_after_complete))
+            .filter(|_| !separate)
+        {
+            let progress = progress_check;
+            let mut other_plans = String::new();
+            if progress {
+                for (status, label) in [("paused", "一時停止"), ("queued", "順番待ち"), ("needs_input", "判断待ち")] {
+                    let count = inner.records.iter().enumerate().filter(|(i, r)| *i != index && r.session_id == sid && r.status == status).count();
+                    if count > 0 { other_plans.push_str(&format!(" 別の計画{count}件が{label}です。")); }
+                }
+            }
+            let run = &mut inner.records[index];
+            let previous = run.clone();
+            if !progress {
+                run.apply_config_overrides(state, body);
+                run.updated_at = next_rev();
+            }
+            let discussion_only = run.status == "complete" && run.subtasks.is_empty()
+                && run.activity.is_empty() && run.submissions.first().is_some_and(|e| !text(e, "question").is_empty());
+            let progress_question = progress && !discussion_only;
+            let question = execution.is_none() && !progress_question && (progress || asks_about_work(intent));
+            if !progress_question && !history.is_empty() {
+                run.conversation_history = history.into();
+            }
+            let reply = if progress_question {
+                let mut reply = run.progress_reply(run.waiting_on_direct_turn(state));
+                reply.push_str(&other_plans);
+                reply
+            } else if resume && run.requires_answer()
+                && matches!(intent.trim_end_matches(['。', '！', '!']).trim(),
+                    "再開" | "再開して" | "再開してください" | "続けて" | "続行" | "resume" | "continue") {
+                run.question.clone()
+            } else if question {
+                String::new()
+            } else {
+                run.image_paths.extend(image_paths.iter().cloned());
+                if discussion_only {
+                    run.objective = prompt.into();
+                    run.status = "planning".into();
+                } else {
+                    run.add_answer(message, !trigger_log_id.is_empty());
+                }
+                if run.status == "complete" {
+                    run.rounds = 0;
+                    run.status = "ready_review".into();
+                } else if run.status == "needs_input" || (run.status == "paused" && !run.requires_answer()) || (run.status == "paused" && (execution.is_some() || run.requires_answer())) {
+                    if active.is_some_and(|i| i != index) {
+                        run.queue_continuation(resume);
+                    } else {
+                        run.continue_on_request(resume);
+                    }
+                }
+                if resume && matches!(previous.status.as_str(), "paused" | "needs_input") {
+                    let reason = if !previous.last_error.is_empty() { previous.last_error.as_str() }
+                        else if !previous.question.is_empty() { previous.question.as_str() }
+                        else { "停止理由は記録されていません。" };
+                    let action = if run.status == "queued" { "先行作業の後に元の計画を再開します。" }
+                        else { "元の計画から再開します。" };
+                    format!("{reason} {action}")
+                } else {
+                    String::new()
+                }
+            };
+            if !trigger_log_id.is_empty() || question {
+                let id = if trigger_log_id.is_empty() {
+                    format!("{}-question-{}", run.id, run.submissions.len())
+                } else {
+                    trigger_log_id.into()
+                };
+                let mut submission = vec![("id", s(&id)), ("reply", s(&reply))];
+                if question {
+                    submission.extend([
+                        ("question", s(message)),
+                        (
+                            "image_paths",
+                            J::Array(image_paths.iter().map(|path| s(path)).collect()),
+                        ),
+                    ]);
+                }
+                run.submissions.push(obj(submission));
+            }
+            let json = run.json();
+            if let Err(error) = self.save_inner(&inner) {
+                inner.records[index] = previous;
+                return Err(error);
+            }
+            inner.dirty_save = false;
+            return Ok(json);
+        }
+
+        let orch_agent = text(body, "orchestrator_agent");
+        let orch_model = text(body, "orchestrator_model");
+        let overrides =
+            SubagentOverrides::read(body, "worker_agent", "worker_model", "worker_effort");
+        overrides.validate()?;
+        let child = state.resolve_subagent(&overrides, orch_agent);
+        let worker_agent = child.agent.as_str();
+        if !matches!(orch_agent, "codex" | "claude_code" | "antigravity")
+            || !matches!(worker_agent, "codex" | "claude_code" | "antigravity")
+        {
+            return Err("Codex / Claude Code / Antigravity のいずれかを選択してください".into());
+        }
+        {
+            let tc = lock_or_recover(&state.toolchains);
+            if !tc.iter().any(|t| t.id == orch_agent && t.available) {
+                return Err(format!(
+                    "オーケストレーターCLI ({}) が見つかりません",
+                    orch_agent
+                ));
+            }
+            if !tc.iter().any(|t| t.id == worker_agent && t.available) {
+                return Err(format!(
+                    "サブエージェントCLI ({}) が見つかりません",
+                    worker_agent
+                ));
+            }
+        }
+        let manager = state.current_worktree_mgr();
+        let worker = state.runner.snapshot(sid);
+        let worker_cwd = worker.as_ref().and_then(|snapshot| {
+            snapshot.events.iter().rev().find_map(|ev| match ev {
+                StructuredSessionEvent::SystemInit { cwd, .. } if !cwd.is_empty() => {
+                    Some(cwd.as_str())
+                }
+                _ => None,
+            })
+        });
+        let existing = [
+            worker_cwd,
+            Some(text(body, "worktree_path")),
+            latest.map(|index| inner.records[index].cwd.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|path| !path.is_empty())
+        .find_map(|path| {
+            manager.inspect_worktree_by_branch_or_path(path).filter(|worktree| {
+                worker.is_some() || latest.is_some() || !history.is_empty()
+                    || fs::canonicalize(&worktree.path).ok()
+                        != fs::canonicalize(manager.repo_root()).ok()
+            })
+        });
+        let wait_for_direct_turn = !separate
+            && worker
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.origin == SessionOrigin::Direct);
+        let queued = inner.records.iter().any(|run| {
+            run.session_id == sid && (run.blocks_session_queue() || run.status == "queued")
+        });
+        let wt = if let Some(existing) = existing {
+            existing
+        } else if text(body, "worktree_mode") == "current_branch" {
+            let (_, _, detected_branch) = manager.detect_git_metadata();
+            let base_branch = text(body, "base_branch");
+            let branch = if !detected_branch.is_empty() && detected_branch != "HEAD" {
+                detected_branch
+            } else if !base_branch.is_empty() {
+                base_branch.to_string()
+            } else {
+                "main".to_string()
+            };
+            agent_kanban_core::models::WorktreeInfo {
+                branch: branch.clone(),
+                base_branch: if base_branch.is_empty() { branch } else { base_branch.to_string() },
+                path: state.current_repo_path(),
+                additions: 0,
+                deletions: 0,
+                modified_files: Vec::new(),
+                file_stats: Vec::new(),
+                is_clean: true,
+            }
+        } else {
+            let spec =
+                manager.compute_worktree_spec(sid, text(body, "title"), text(body, "base_branch"));
+            let created = manager
+                .ensure_worktree(&spec)
+                .map_err(|e| format!("Worktreeを準備できません: {:?}", e))?;
+            let dep_strategy = {
+                let raw = text(body, "worktree_dep_strategy");
+                if raw.trim().is_empty() { "auto" } else { raw.trim() }
+            };
+            DesktopAppState::provision_worktree_skills_and_deps(
+                Path::new(&inner.repo),
+                Path::new(&created.path),
+                &manager,
+                dep_strategy,
+            );
+            created
+        };
+
+        let seq = ORCH_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("orch-{}-{}-{}", now(), seq, sid);
+        // A question about the preceding direct turn can use the read-only question lane
+        // before this conversation has its first orchestration plan.
+        let discussion_only = execution.is_none() && !separate && (wait_for_direct_turn || !history.is_empty())
+            && (is_progress_question(intent) || asks_about_work(intent));
+        let mut submissions = Vec::new();
+        if discussion_only {
+            let question_id = if trigger_log_id.is_empty() { format!("{id}-question-0") } else { trigger_log_id.into() };
+            submissions.push(obj(vec![
+                ("id", s(&question_id)), ("question", s(message)), ("reply", s("")),
+                ("image_paths", J::Array(image_paths.iter().map(|path| s(path)).collect())),
+            ]));
+        }
+        let run = OrchestratorRun {
+            id,
+            session_id: sid.into(),
+            trigger_log_id: trigger_log_id.into(),
+            title: text(body, "title").into(),
+            objective: prompt.into(),
+            repo: inner.repo.clone(),
+            cwd: wt.path,
+            branch: wt.branch,
+            orchestrator_agent: orch_agent.into(),
+            orchestrator_model: orch_model.into(),
+            worker_agent: worker_agent.into(),
+            worker_model: child.model,
+            approval: {
+                let raw = text(body, "approval_mode");
+                if raw.is_empty() {
+                    "full_auto".into()
+                } else {
+                    raw.into()
+                }
+            },
+            status: if discussion_only { "complete" } else if queued { "queued" } else { "planning" }.into(),
+            paused_status: String::new(),
+            plan_summary: String::new(),
+            subtasks: Vec::new(),
+            active_subtask_idx: 0,
+            review_summary: String::new(),
+            question: String::new(),
+            answer: String::new(),
+            last_answer_start: None,
+            last_error: String::new(),
+            requires_user_decision: false,
+            rounds: 0,
+            worker_pid: 0,
+            started_at: 0,
+            updated_at: next_rev(),
+            managed_by: "orchestrator".into(),
+            harness_mode: {
+                let raw = text(body, "harness_mode");
+                if raw.is_empty() {
+                    "native_first".into()
+                } else {
+                    raw.into()
+                }
+            },
+            limit_policy: {
+                let raw = text(body, "limit_policy");
+                if raw.is_empty() { "manual".into() } else { raw.into() }
+            },
+            verifier_agent: {
+                let raw = text(body, "verifier_agent");
+                if matches!(raw, "codex" | "claude_code" | "antigravity") {
+                    raw.into()
+                } else {
+                    String::new()
+                }
+            },
+            verifier_model: text(body, "verifier_model").into(),
+            verification_gate_summary: String::new(),
+            image_paths: if discussion_only { Vec::new() } else { image_paths },
+            activity: Vec::new(),
+            submissions,
+            conversation_history: if separate {
+                String::new()
+            } else {
+                history.into()
+            },
+            wait_for_direct_turn,
+            parallel_workers: Vec::new(),
+            recorded_spine_status: String::new(),
+            last_failure_prefix: String::new(),
+            consecutive_same_failures: 0,
+        };
+        let json = run.json();
+        inner.records.push(run);
+        while inner.records.len() > MAX_STORED_RUNS {
+            if let Some(old_idx) = inner.records.iter().position(|r| r.status == "complete") {
+                inner.records.remove(old_idx);
+            } else {
+                break;
+            }
+        }
+        if let Err(err) = self.save_inner(&inner) {
+            inner.records.pop();
+            return Err(err);
+        }
+        inner.dirty_save = false;
+        Ok(json)
+    }
+
+    #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
+    pub fn action(&self, state: &DesktopAppState, body: &J) -> Result<J, String> {
+        let mut sids_to_kill = Vec::new();
+        let json = {
+            let mut inner = lock_or_recover(&self.inner);
+            Self::ready_inner(&inner)?;
+            let index = inner
+                .records
+                .iter()
+                .position(|run| run.id == text(body, "id"))
+                .ok_or("オーケストレーター実行が見つかりません")?;
+            let action = text(body, "action");
+            let answer = text(body, "answer").trim();
+            let run = &inner.records[index];
+            if matches!(action, "resume" | "review")
+                && run.status == "complete"
+                && inner.records[index + 1..]
+                    .iter()
+                    .any(|later| later.session_id == run.session_id && later.status != "queued")
+            {
+                return Err("この会話には新しいオーケストレーター実行があります".into());
+            }
+            let sibling_active = inner.records.iter().enumerate().any(|(i, other)| {
+                i != index && other.session_id == run.session_id && other.blocks_session_queue()
+            });
+            let run = &mut inner.records[index];
+            if action == "resume" && (run.status == "queued"
+                || (answer.is_empty() && !matches!(run.status.as_str(), "paused" | "needs_input" | "complete"))) {
+                return Ok(run.json());
+            }
+            if run.status == "queued" && action != "pause" {
+                return Err("先行する作業の完了を待っています".into());
+            }
+            if run.requires_answer() && action == "resume" && answer.is_empty() {
+                return Err("判断や補足を入力してください".into());
+            }
+            let previous = run.clone();
+            match action {
+                "pause" if run.status == "complete" => return Ok(run.json()),
+                "pause" => {
+                    if run.submissions.iter().any(pending_question) {
+                        sids_to_kill.push(run.question_sid());
+                        for entry in run.submissions.iter_mut().filter(|entry| pending_question(entry)) {
+                            if let J::Object(fields) = entry {
+                                fields.insert("reply".into(), s("回答を停止しました。"));
+                            }
+                        }
+                    }
+                    run.capture_activity(state);
+                    run.pause();
+                    let retry_phase = match run.paused_status.as_str() {
+                        "executing_subtask" if state.runner.snapshot(&run.session_id).is_some_and(|snapshot| {
+                            snapshot.pid.map(u64::from) == Some(run.worker_pid)
+                                && snapshot.origin == SessionOrigin::OrchestratorWorker
+                                && live(&snapshot)
+                        }) => {
+                            if let Some(task) = run.subtasks.get_mut(run.active_subtask_idx) {
+                                task.status = "pending".into();
+                            }
+                            run.worker_pid = 0;
+                            sids_to_kill.push(run.session_id.clone());
+                            Some("ready_subtask")
+                        }
+                        phase @ ("planning_active" | "reviewing")
+                            if state.runner.snapshot(&run.planner_sid()).as_ref().is_some_and(live) =>
+                        {
+                            sids_to_kill.push(run.planner_sid());
+                            Some(if phase == "planning_active" { "planning" } else { "ready_review" })
+                        }
+                        _ => None,
+                    };
+                    if let Some(phase) = retry_phase {
+                        run.paused_status = phase.into();
+                        if let Some(activity) = run.activity.last_mut().filter(|activity| activity.is_live()) {
+                            activity.mark_interrupted();
+                        }
+                    }
+                }
+                "resume" | "review" | "switch_model" => {
+                    run.add_answer(answer, false);
+                    run.apply_config_overrides(state, body);
+                    run.updated_at = next_rev();
+                    let force_switch = action == "switch_model"
+                        || (action == "resume"
+                            && (!text(body, "worker_agent").is_empty()
+                                || !text(body, "worker_model").is_empty()
+                                || !text(body, "orchestrator_agent").is_empty()
+                                || !text(body, "orchestrator_model").is_empty()
+                                || !text(body, "verifier_agent").is_empty()
+                                || !text(body, "model_spec").is_empty()));
+                    if !matches!(
+                        run.status.as_str(),
+                        "planning_active" | "executing_subtask" | "reviewing"
+                    ) && (!(run.status == "complete"
+                        && action == "resume"
+                        && run.answer == previous.answer)
+                        || force_switch)
+                    {
+                        let accept_proposal = answer.is_empty()
+                            || matches!(execution_request(answer), Some(ExecutionRequest::Resume | ExecutionRequest::ResumeAll));
+                        if sibling_active {
+                            run.queue_continuation(accept_proposal);
+                        } else {
+                            run.continue_on_request(accept_proposal);
+                        }
+                    }
+                }
+                "handoff" => {
+                    run.managed_by = "orchestrator".into();
+                    run.apply_config_overrides(state, body);
+                    run.updated_at = next_rev();
+                    for task in &mut run.subtasks {
+                        if task.status == "running" {
+                            task.status = "pending".into();
+                        }
+                    }
+                    run.worker_pid = 0;
+                    run.question.clear();
+                    run.last_error.clear();
+                    run.requires_user_decision = false;
+                    let next_status = if run.subtasks.is_empty() {
+                        "planning"
+                    } else if run.subtasks.iter().any(|t| t.status == "pending") {
+                        "ready_subtask"
+                    } else {
+                        "ready_review"
+                    };
+                    if sibling_active {
+                        run.paused_status = next_status.into();
+                        run.status = "queued".into();
+                    } else {
+                        run.status = next_status.into();
+                    }
+                }
+                _ => return Err("オーケストレーター操作が不正です".into()),
+            }
+            let json = run.json();
+            if let Err(error) = self.save_inner(&inner) {
+                inner.records[index] = previous;
+                return Err(error);
+            }
+            inner.dirty_save = false;
+            json
+        };
+        for kill_sid in sids_to_kill {
+            let _ = state.stop_session(&kill_sid);
+        }
+        Ok(json)
+    }
+
+    pub fn stop_session(&self, state: &DesktopAppState, sid: &str) {
+        let mut sids_to_kill = Vec::new();
+        {
+            let mut inner = lock_or_recover(&self.inner);
+            for run in inner.records.iter_mut().filter(|run| run.session_id == sid) {
+                if run.submissions.iter().any(pending_question) {
+                    sids_to_kill.push(run.question_sid());
+                    for entry in run.submissions.iter_mut().filter(|entry| pending_question(entry)) {
+                        if let J::Object(fields) = entry {
+                            fields.insert("reply".into(), s("回答を停止しました。"));
+                        }
+                    }
+                }
+                if run.status == "complete" {
+                    continue;
+                }
+                run.capture_activity(state);
+                run.pause();
+                let retry_phase = match run.paused_status.as_str() {
+                    "executing_subtask" if state.runner.snapshot(sid).is_some_and(|snapshot| {
+                        snapshot.pid.map(u64::from) == Some(run.worker_pid)
+                            && snapshot.origin == SessionOrigin::OrchestratorWorker
+                            && live(&snapshot)
+                    }) => {
+                        if let Some(task) = run.subtasks.get_mut(run.active_subtask_idx) {
+                            task.status = "pending".into();
+                        }
+                        run.worker_pid = 0;
+                        Some("ready_subtask")
+                    }
+                    phase @ ("planning_active" | "reviewing")
+                        if state.runner.snapshot(&run.planner_sid()).as_ref().is_some_and(live) =>
+                    {
+                        sids_to_kill.push(run.planner_sid());
+                        Some(if phase == "planning_active" { "planning" } else { "ready_review" })
+                    }
+                    _ => None,
+                };
+                if let Some(phase) = retry_phase {
+                    run.paused_status = phase.into();
+                    if let Some(activity) = run.activity.last_mut().filter(|activity| activity.is_live()) {
+                        activity.status = "interrupted".into();
+                    }
+                }
+            }
+            if self.save_inner(&inner).is_ok() {
+                inner.dirty_save = false;
+            }
+        }
+        for kill_sid in sids_to_kill {
+            let _ = state.stop_session(&kill_sid);
+        }
+        let _ = state.stop_session(sid);
+    }
+
+    #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
+    pub fn tick(&self, state: &DesktopAppState) {
+        let _tick_guard = lock_or_recover(&self.tick_lock);
+        let (repo_snapshot, orphan_checks, mut changed) = {
+            let mut inner = lock_or_recover(&self.inner);
+            if Self::ready_inner(&inner).is_err() {
+                return;
+            }
+            let mut changed = inner.dirty_save;
+            let mut orphan_checks = Vec::new();
+            let mut busy_sessions: std::collections::HashSet<_> = inner
+                .records
+                .iter()
+                .filter(|run| run.blocks_session_queue())
+                .map(|run| run.session_id.clone())
+                .collect();
+            for run in inner.records.iter_mut() {
+                if run.is_direct_managed() {
+                    continue;
+                }
+                changed |= check_question_status(state, run);
+                changed |= run.capture_activity(state);
+                if run.status == "queued" {
+                    if !busy_sessions.insert(run.session_id.clone()) {
+                        continue;
+                    }
+                    // A queued run may already have a saved plan and completed workers.
+                    run.resume();
+                    changed = true;
+                }
+                if run.status == "paused" && run.paused_status == "executing_subtask" {
+                    changed |= run.recover_finished_subtask();
+                }
+                if matches!(run.status.as_str(), "paused" | "complete" | "needs_input") {
+                    continue;
+                }
+                match run.status.as_str() {
+                    "planning_active" | "reviewing" => {
+                        let phase = if run.status == "planning_active" { "plan" } else { "review" };
+                        let sid = run.planner_sid();
+                        let last_pid = run.activity.last().filter(|a| a.phase == phase).map(|a| u64::from(a.pid));
+                        if state.runner.snapshot(&sid).filter(|s| {
+                            s.origin == SessionOrigin::Managed && last_pid.is_none_or(|p| Some(p as u32) == s.pid)
+                        }).is_none() {
+                            if let Some(pid) = last_pid {
+                                orphan_checks.push((run.id.clone(), pid, run.started_at));
+                            }
+                        }
+                    }
+                    "executing_subtask" => {
+                        if state.runner.snapshot(&run.session_id).filter(|snap| {
+                            snap.origin == SessionOrigin::OrchestratorWorker
+                                && snap.pid.map(u64::from) == Some(run.worker_pid)
+                        }).is_none() && run.worker_pid > 0 {
+                            orphan_checks.push((run.id.clone(), run.worker_pid, run.started_at));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (inner.repo.clone(), orphan_checks, changed)
+        };
+
+        let mut orphan_results = std::collections::HashMap::new();
+        for (run_id, pid, started_at) in orphan_checks {
+            orphan_results.insert(run_id, process_alive_since(pid, started_at));
+        }
+
+        let pending_gates: Vec<(String, String, String, String, String)> = {
+            let inner = lock_or_recover(&self.inner);
+            if inner.repo != repo_snapshot {
+                return;
+            }
+            inner
+                .records
+                .iter()
+                .filter(|run| {
+                    !run.is_direct_managed()
+                        && !matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
+                        && run.verification_gate_summary.is_empty()
+                        && run.subtasks.iter().any(|t| t.role == "implementer" && t.status == "completed")
+                        && std::path::Path::new(&run.cwd).join(".git").exists()
+                        && (run.status == "ready_review"
+                            || (run.status == "executing"
+                                && run.parallel_workers.is_empty()
+                                && run.subtasks.iter().all(|t| t.status != "pending" && t.status != "running")))
+                })
+                .map(|run| {
+                    (
+                        run.id.clone(),
+                        run.session_id.clone(),
+                        run.title.clone(),
+                        run.branch.clone(),
+                        run.cwd.clone(),
+                    )
+                })
+                .collect()
+        };
+        let mut computed_gates: Vec<(String, String)> = Vec::new();
+        for (run_id, sess_id, title, branch, cwd) in pending_gates {
+            if state.current_repo_path() != repo_snapshot {
+                break;
+            }
+            if let Some(summary) = compute_deterministic_verification_gate(
+                state,
+                &sess_id,
+                &title,
+                &branch,
+                &cwd,
+            ) {
+                computed_gates.push((run_id, summary));
+            }
+        }
+
+        let (question_launches, run_launches) = {
+            let mut inner = lock_or_recover(&self.inner);
+            if inner.repo != repo_snapshot {
+                return;
+            }
+            for (run_id, summary) in computed_gates {
+                if let Some(run) = inner.records.iter_mut().find(|r| r.id == run_id) {
+                    if run.verification_gate_summary.is_empty() {
+                        run.verification_gate_summary = summary;
+                        run.updated_at = next_rev();
+                        changed = true;
+                    }
+                }
+            }
+            let mut q_launches = Vec::new();
+            let mut r_launches = Vec::new();
+            for run in inner.records.iter_mut() {
+                if run.is_direct_managed() {
+                    continue;
+                }
+                if let Some(q_plan) = prepare_question_launch(state, run) {
+                    q_launches.push(q_plan);
+                }
+                if matches!(run.status.as_str(), "paused" | "complete" | "needs_input") {
+                    continue;
+                }
+                let orphan_alive = orphan_results.get(&run.id).copied().unwrap_or(false);
+                let before = run.status.clone();
+                match advance_or_plan(state, run, orphan_alive) {
+                    Ok(plans) => r_launches.extend(plans),
+                    Err(err) => {
+                        run.record_failure_for_antithrash(&err);
+                        if run.consecutive_same_failures >= 2 && run.limit_policy == "auto_failover" {
+                            if let Some(fb) = state.get_toolchains().into_iter().find(|t| {
+                                t.available
+                                    && matches!(t.id.as_str(), "claude_code" | "codex" | "antigravity")
+                                    && t.id != run.worker_agent
+                                    && state.is_model_in_cooldown(&t.id, "").is_none()
+                            }) {
+                                run.worker_agent = fb.id;
+                                run.worker_model.clear();
+                            }
+                        }
+                        run.last_error = err.clone();
+                        run.question = format!("オーケストレーターが停止しました: {}", err);
+                        run.requires_user_decision = false;
+                        run.status = "needs_input".into();
+                    }
+                }
+                changed |= before != run.status;
+                if before != run.status {
+                    run.updated_at = next_rev();
+                }
+            }
+            (q_launches, r_launches)
+        };
+
+        let mut q_outcomes = Vec::with_capacity(question_launches.len());
+        for q_plan in question_launches {
+            if state.current_repo_path() != repo_snapshot {
+                break;
+            }
+            let res = launch_agent_turn(
+                state,
+                &q_plan.agent,
+                &q_plan.model,
+                &q_plan.cwd,
+                &q_plan.sid,
+                &q_plan.prompt,
+                "plan_only",
+                None,
+                &q_plan.image_paths,
+                None,
+                SessionOrigin::Managed,
+                None,
+            );
+            q_outcomes.push((q_plan, res));
+        }
+
+        let mut r_outcomes = Vec::with_capacity(run_launches.len());
+        for mut plan in run_launches {
+            if state.current_repo_path() != repo_snapshot {
+                break;
+            }
+            let spine_sync = if matches!(
+                plan.kind,
+                OrchLaunchKind::Planner
+                    | OrchLaunchKind::Worker { .. }
+                    | OrchLaunchKind::ParallelWorker { .. }
+            ) {
+                // Two-phase replacement for consume_spine_delta_capsule: commit only after spawn succeeds.
+                let (capsule, spine_seq, spine_rev) = state.peek_spine_delta_capsule(
+                    &plan.session_id,
+                    &plan.agent,
+                    false,
+                    &plan.cwd,
+                );
+                if !capsule.is_empty() {
+                    plan.prompt = format!("{capsule}\n\n{}", plan.prompt);
+                }
+                Some((plan.session_id.clone(), plan.agent.clone(), spine_seq, spine_rev))
+            } else {
+                None
+            };
+            let res = launch_agent_turn_with_harness(
+                state,
+                &plan.agent,
+                &plan.model,
+                &plan.cwd,
+                &plan.sid,
+                &plan.prompt,
+                &plan.approval,
+                None,
+                &plan.image_paths,
+                plan.subagent_model.as_deref(),
+                plan.origin,
+                plan.resident_prompt.as_ref().map(|(pid, p)| (*pid, p.as_str())),
+                plan.harness_mode,
+            );
+            if res.is_ok() {
+                if let Some((sess_id, agent_slug, spine_seq, spine_rev)) = spine_sync {
+                    state.commit_spine_provider_sync(&sess_id, &agent_slug, spine_seq, spine_rev);
+                }
+            }
+            r_outcomes.push((plan, res));
+        }
+
+        let save_target = {
+            let mut inner = lock_or_recover(&self.inner);
+            if inner.repo != repo_snapshot {
+                drop(inner);
+                for (q, res) in q_outcomes {
+                    if res.is_ok() {
+                        let _ = state.stop_session(&q.sid);
+                    }
+                }
+                for (p, res) in r_outcomes {
+                    if res.is_ok() {
+                        let _ = state.stop_session(&p.sid);
+                    }
+                }
+                return;
+            }
+            let mut stale_sids = Vec::new();
+            for (q_plan, res) in q_outcomes {
+                let Some(run) = inner.records.iter_mut().find(|r| r.id == q_plan.run_id) else {
+                    if res.is_ok() {
+                        stale_sids.push(q_plan.sid);
+                    }
+                    continue;
+                };
+                let Some(entry) = run.submissions.get_mut(q_plan.submission_idx) else {
+                    if res.is_ok() {
+                        stale_sids.push(q_plan.sid);
+                    }
+                    continue;
+                };
+                if !pending_question(entry) || number(entry, "pid") != 0 {
+                    if res.is_ok() {
+                        stale_sids.push(q_plan.sid);
+                    }
+                    continue;
+                }
+                changed = true;
+                if let J::Object(fields) = entry {
+                    match res {
+                        Ok(pid) => {
+                            fields.insert("pid".into(), n(pid as u64));
+                            fields.insert("started_at".into(), n(now()));
+                        }
+                        Err(error) => {
+                            fields.insert("reply".into(), s(&format!("質問への回答エラー: {error}")));
+                        }
+                    }
+                }
+            }
+            for (plan, res) in r_outcomes {
+                let Some(run) = inner.records.iter_mut().find(|r| r.id == plan.run_id) else {
+                    if res.is_ok() {
+                        stale_sids.push(plan.sid);
+                    }
+                    continue;
+                };
+                if run.status != plan.expected_status || run.answer.len() != plan.answer_len {
+                    if res.is_ok() {
+                        stale_sids.push(plan.sid);
+                    }
+                    continue;
+                }
+                match (plan.kind, res) {
+                    (OrchLaunchKind::Planner, Ok(pid)) => {
+                        changed = true;
+                        run.start_activity("plan", String::new(), pid, Vec::new());
+                        run.status = "planning_active".into();
+                        run.started_at = now();
+                    }
+                    (OrchLaunchKind::Worker { task_idx }, Ok(pid)) => {
+                        changed = true;
+                        let task_id = run.subtasks[task_idx].id.clone();
+                        if run.subtasks[task_idx].role == "implementer" {
+                            run.verification_gate_summary.clear();
+                        }
+                        run.start_activity("worker", task_id, pid, Vec::new());
+                        run.subtasks[task_idx].status = "running".into();
+                        run.active_subtask_idx = task_idx;
+                        run.worker_pid = pid as u64;
+                        run.started_at = now();
+                        run.status = "executing_subtask".into();
+                    }
+                    (OrchLaunchKind::ParallelWorker { task_idx }, Ok(pid)) => {
+                        changed = true;
+                        let task_id = run.subtasks[task_idx].id.clone();
+                        if run.subtasks[task_idx].role == "implementer" {
+                            run.verification_gate_summary.clear();
+                        }
+                        run.start_activity("worker", task_id, pid, Vec::new());
+                        run.subtasks[task_idx].status = "running".into();
+                        run.parallel_workers.push((task_idx, plan.sid.clone(), pid as u64));
+                        run.started_at = now();
+                    }
+                    (OrchLaunchKind::Worker { .. } | OrchLaunchKind::ParallelWorker { .. }, Err(error))
+                        if error == agent_kanban_core::runner::SESSION_BUSY => {}
+                    (OrchLaunchKind::Reviewer { reported_tasks }, Ok(pid)) => {
+                        changed = true;
+                        run.start_activity("review", String::new(), pid, reported_tasks);
+                        run.status = "reviewing".into();
+                        run.started_at = now();
+                    }
+                    (_, Err(err)) => {
+                        changed = true;
+                        run.last_error = err.clone();
+                        run.question = format!("オーケストレーターが停止しました: {}", err);
+                        run.requires_user_decision = false;
+                        run.status = "needs_input".into();
+                    }
+                }
+            }
+            if !stale_sids.is_empty() {
+                drop(inner);
+                for sid in stale_sids {
+                    let _ = state.stop_session(&sid);
+                }
+                inner = lock_or_recover(&self.inner);
+            }
+            let mut pending_spine_digests = Vec::new();
+            for run in inner.records.iter_mut() {
+                if matches!(run.status.as_str(), "complete" | "needs_input" | "failed") {
+                    if run.recorded_spine_status != run.status {
+                        run.recorded_spine_status = run.status.clone();
+                        let outcome = if !run.review_summary.trim().is_empty() {
+                            run.review_summary.clone()
+                        } else if !run.last_error.trim().is_empty() {
+                            run.last_error.clone()
+                        } else if !run.question.trim().is_empty() {
+                            run.question.clone()
+                        } else {
+                            run.plan_summary.clone()
+                        };
+                        let open_state = match run.status.as_str() {
+                            "complete" => "completed",
+                            "needs_input" => "needs_input",
+                            _ => "failed",
+                        };
+                        pending_spine_digests.push((
+                            run.session_id.clone(),
+                            run.worker_agent.clone(),
+                            run.worker_model.clone(),
+                            run.objective.clone(),
+                            outcome,
+                            open_state.to_string(),
+                        ));
+                    }
+                } else if !run.recorded_spine_status.is_empty() {
+                    run.recorded_spine_status.clear();
+                }
+            }
+            let save_payload = if changed {
+                Self::save_payload(&inner).ok()
+            } else {
+                None
+            };
+            (save_payload, pending_spine_digests)
+        };
+
+        for (session_id, agent_slug, model_id, intent, outcome, open_state) in save_target.1 {
+            state.record_managed_turn_digest(
+                &session_id,
+                &agent_slug,
+                &model_id,
+                "orchestrator",
+                &intent,
+                &outcome,
+                Vec::new(),
+                &open_state,
+            );
+        }
+
+        if let Some((repo, payload)) = save_target.0 {
+            match self.write_payload(&repo, &payload) {
+                Ok(()) => {
+                    let mut inner = lock_or_recover(&self.inner);
+                    if inner.repo == repo {
+                        inner.dirty_save = false;
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[chiasma][orchestrator] failed to persist orchestrator.json: {error}");
+                    let mut inner = lock_or_recover(&self.inner);
+                    if inner.repo == repo {
+                        inner.dirty_save = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn build_handoff_context_for_direct_turn(
+        &self,
+        session_id: &str,
+        last_seen_rev: u64,
+    ) -> (String, u64) {
+        let inner = lock_or_recover(&self.inner);
+        let relevant: Vec<&OrchestratorRun> = inner
+            .records
+            .iter()
+            .rev()
+            .filter(|run| {
+                run.session_id == session_id
+                    && (last_seen_rev == 0 || run.updated_at == 0 || run.updated_at > last_seen_rev)
+            })
+            .take(2)
+            .collect();
+        if relevant.is_empty() {
+            return (String::new(), last_seen_rev);
+        }
+        let max_rev = relevant
+            .iter()
+            .map(|r| r.updated_at)
+            .max()
+            .unwrap_or(last_seen_rev)
+            .max(last_seen_rev);
+        let mut out = String::from("[オーケストレーター・タスク計画からの引き継ぎ]\n");
+        for run in relevant.into_iter().rev() {
+            out.push_str(&format!(
+                "- Run `{}` [{}]: {}\n",
+                run.id,
+                run.status,
+                truncate_utf8_bytes(run.objective.trim(), 300)
+            ));
+            if !run.plan_summary.trim().is_empty() {
+                out.push_str(&format!(
+                    "  方針: {}\n",
+                    truncate_utf8_bytes(run.plan_summary.trim(), 300)
+                ));
+            }
+            for task in &run.subtasks {
+                let sum = task.summary.trim();
+                if sum.is_empty() {
+                    out.push_str(&format!("  * [{}] {} ({})\n", task.status, task.title, task.role));
+                } else {
+                    out.push_str(&format!(
+                        "  * [{}] {}: {}\n",
+                        task.status,
+                        task.title,
+                        truncate_utf8_bytes(sum, 240)
+                    ));
+                }
+            }
+            if !run.review_summary.trim().is_empty() {
+                out.push_str(&format!(
+                    "  結果・レビュー: {}\n",
+                    truncate_utf8_bytes(run.review_summary.trim(), 400)
+                ));
+            }
+            if !run.question.trim().is_empty() && run.status == "needs_input" {
+                out.push_str(&format!(
+                    "  確認待ち事項: {}\n",
+                    truncate_utf8_bytes(run.question.trim(), 240)
+                ));
+            }
+        }
+        out.push('\n');
+        (truncate_utf8_bytes(&out, 3500).to_string(), max_rev)
+    }
+
+    #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
+    pub fn plan_tasks_from_direct(&self, state: &DesktopAppState, body: &J) -> Result<J, String> {
+        let sid = text(body, "session_id").trim();
+        if sid.is_empty() {
+            return Err("session_id が必要です".into());
+        }
+        let auto_execute = body.get("auto_execute") == Some(&J::Bool(true));
+        let trigger_log_id = text(body, "trigger_log_id").trim().to_string();
+        let summary = text(body, "summary").trim().to_string();
+        let mut inner = lock_or_recover(&self.inner);
+        Self::ready_inner(&inner)?;
+
+        let existing_idx = if !trigger_log_id.is_empty() {
+            inner
+                .records
+                .iter()
+                .rposition(|r| r.session_id == sid && r.trigger_log_id == trigger_log_id)
+        } else {
+            None
+        };
+        if let Some(idx) = existing_idx {
+            let previous = inner.records[idx].clone();
+            let planned = parse_plan(&mut inner.records[idx], body, SubtaskSource::Plan)?;
+            let run = &mut inner.records[idx];
+            run.subtasks = planned;
+            run.active_subtask_idx = 0;
+            if !summary.is_empty() {
+                run.plan_summary = summary;
+            }
+            run.managed_by = if auto_execute { "orchestrator" } else { "direct" }.into();
+            run.status = if auto_execute { "ready_subtask" } else { "executing_subtask" }.into();
+            run.wait_for_direct_turn = auto_execute;
+            run.updated_at = next_rev();
+            let json = run.json();
+            if let Err(err) = self.save_inner(&inner) {
+                inner.records[idx] = previous;
+                return Err(err);
+            }
+            inner.dirty_save = false;
+            return Ok(json);
+        }
+
+        let latest_run = inner.records.iter().rev().find(|r| r.session_id == sid);
+        let mgr = state.current_worktree_mgr();
+        let snap = state.runner.snapshot(sid);
+        let snap_cwd = snap.as_ref().and_then(|s| {
+            s.events.iter().rev().find_map(|ev| match ev {
+                StructuredSessionEvent::SystemInit { cwd, .. } if !cwd.is_empty() => Some(cwd.as_str()),
+                _ => None,
+            })
+        });
+        let cwd = snap_cwd
+            .or_else(|| {
+                let p = text(body, "worktree_path");
+                (!p.is_empty()).then_some(p)
+            })
+            .or_else(|| latest_run.map(|r| r.cwd.as_str()))
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| state.current_repo_path());
+        let branch = mgr
+            .inspect_worktree_by_branch_or_path(&cwd)
+            .map(|wt| wt.branch)
+            .or_else(|| latest_run.map(|r| r.branch.clone()))
+            .unwrap_or_else(|| {
+                let (_, _, br) = mgr.detect_git_metadata();
+                if br.is_empty() { "main".into() } else { br }
+            });
+
+        let mut orch_agent = text(body, "orchestrator_agent").to_string();
+        let mut orch_model = text(body, "orchestrator_model").to_string();
+        let mut worker_agent = text(body, "worker_agent").to_string();
+        let mut worker_model = text(body, "worker_model").to_string();
+        if orch_agent.is_empty() {
+            if let Ok(global_raw) = fs::read_to_string(state.global_config_file_path()) {
+                if let Ok(global_json) = J::parse(&global_raw) {
+                    if let Some(planner) = global_json.pointer("/composerState/executionConfig/orchestrator/planner") {
+                        orch_agent = text(planner, "agent").into();
+                        let mid = text(planner, "modelId");
+                        let eff = text(planner, "effort");
+                        if !mid.is_empty() {
+                            orch_model = if eff.is_empty() { mid.into() } else { format!("{mid}@{eff}") };
+                        }
+                    }
+                    if worker_agent.is_empty() {
+                        if let Some(sub) = global_json.pointer("/composerState/executionConfig/subagent") {
+                            worker_agent = text(sub, "agent").into();
+                            let mid = text(sub, "modelId");
+                            let eff = text(sub, "effort");
+                            if !mid.is_empty() {
+                                worker_model = if eff.is_empty() { mid.into() } else { format!("{mid}@{eff}") };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if orch_agent.is_empty() {
+            orch_agent = snap
+                .as_ref()
+                .map(|s| match s.agent {
+                    agent_kanban_core::models::AgentKind::ClaudeCode => "claude_code",
+                    agent_kanban_core::models::AgentKind::Codex => "codex",
+                    agent_kanban_core::models::AgentKind::Antigravity
+                    | agent_kanban_core::models::AgentKind::Custom(_) => "antigravity",
+                })
+                .unwrap_or("claude_code")
+                .into();
+        }
+        if worker_agent.is_empty() {
+            let child = state.resolve_subagent(&SubagentOverrides::default(), &orch_agent);
+            worker_agent = child.agent;
+            if worker_model.is_empty() {
+                worker_model = child.model;
+            }
+        }
+
+        let seq = ORCH_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("orch-{}-{}-{}", now(), seq, sid);
+        let objective = {
+            let obj_text = text(body, "objective").trim();
+            if !obj_text.is_empty() {
+                obj_text.to_string()
+            } else if !summary.is_empty() {
+                summary.clone()
+            } else {
+                "タスク計画".to_string()
+            }
+        };
+        let mut run = OrchestratorRun {
+            id,
+            session_id: sid.into(),
+            trigger_log_id,
+            title: {
+                let t = text(body, "title").trim();
+                if t.is_empty() {
+                    truncate_utf8_bytes(&objective, 48).into()
+                } else {
+                    t.into()
+                }
+            },
+            objective,
+            repo: inner.repo.clone(),
+            cwd,
+            branch,
+            orchestrator_agent: orch_agent,
+            orchestrator_model: orch_model,
+            worker_agent,
+            worker_model,
+            approval: {
+                let raw = text(body, "approval_mode");
+                if raw.is_empty() { "auto_approve".into() } else { raw.into() }
+            },
+            status: if auto_execute { "ready_subtask" } else { "executing_subtask" }.into(),
+            paused_status: String::new(),
+            plan_summary: summary,
+            subtasks: Vec::new(),
+            active_subtask_idx: 0,
+            review_summary: String::new(),
+            question: String::new(),
+            answer: String::new(),
+            last_answer_start: None,
+            last_error: String::new(),
+            requires_user_decision: false,
+            rounds: 0,
+            worker_pid: 0,
+            started_at: now(),
+            updated_at: next_rev(),
+            managed_by: if auto_execute { "orchestrator" } else { "direct" }.into(),
+            harness_mode: "native_first".into(),
+            limit_policy: "manual".into(),
+            verifier_agent: String::new(),
+            verifier_model: String::new(),
+            verification_gate_summary: String::new(),
+            image_paths: Vec::new(),
+            activity: Vec::new(),
+            submissions: Vec::new(),
+            conversation_history: String::new(),
+            wait_for_direct_turn: auto_execute,
+            parallel_workers: Vec::new(),
+            recorded_spine_status: String::new(),
+            last_failure_prefix: String::new(),
+            consecutive_same_failures: 0,
+        };
+        run.subtasks = parse_plan(&mut run, body, SubtaskSource::Plan)?;
+        let json = run.json();
+        inner.records.push(run);
+        while inner.records.len() > MAX_STORED_RUNS {
+            if let Some(old_idx) = inner.records.iter().position(|r| r.status == "complete") {
+                inner.records.remove(old_idx);
+            } else {
+                break;
+            }
+        }
+        if let Err(err) = self.save_inner(&inner) {
+            inner.records.pop();
+            return Err(err);
+        }
+        inner.dirty_save = false;
+        Ok(json)
+    }
+
+    pub fn update_task_from_direct(&self, body: &J) -> Result<J, String> {
+        let run_id = text(body, "run_id").trim();
+        let sid = text(body, "session_id").trim();
+        if run_id.is_empty() && sid.is_empty() {
+            return Err("run_id または session_id が必要です".into());
+        }
+        let mut inner = lock_or_recover(&self.inner);
+        Self::ready_inner(&inner)?;
+        let idx = if !run_id.is_empty() {
+            inner.records.iter().position(|r| r.id == run_id)
+        } else {
+            inner.records.iter().rposition(|r| r.session_id == sid)
+        }
+        .ok_or("対象のタスク計画が見つかりません")?;
+        let previous = inner.records[idx].clone();
+
+        let task_id = text(body, "task_id").trim();
+        let task_status = text(body, "status").trim();
+        let task_summary = text(body, "summary").trim();
+        if !task_id.is_empty() {
+            let task = inner.records[idx]
+                .subtasks
+                .iter_mut()
+                .find(|t| t.id == task_id)
+                .ok_or("指定された task_id が見つかりません")?;
+            if matches!(task_status, "pending" | "running" | "completed" | "failed") {
+                task.status = task_status.into();
+            }
+            if !task_summary.is_empty() {
+                task.summary = task_summary.into();
+            }
+        }
+        if body.get("follow_up_subtasks").is_some() {
+            let follow_ups = parse_plan(&mut inner.records[idx], body, SubtaskSource::Review)?;
+            inner.records[idx].subtasks.extend(follow_ups);
+        }
+        let run = &mut inner.records[idx];
+        let run_status = text(body, "run_status").trim();
+        if !run_status.is_empty() {
+            match run_status {
+                "complete" => {
+                    run.status = "complete".into();
+                    if !task_summary.is_empty() && task_id.is_empty() {
+                        run.review_summary = task_summary.into();
+                    }
+                }
+                "needs_input" => {
+                    let q = text(body, "question").trim();
+                    run.question = if q.is_empty() {
+                        "確認が必要です。続行方針を入力してください。".into()
+                    } else {
+                        q.into()
+                    };
+                    run.requires_user_decision = true;
+                    run.status = "needs_input".into();
+                }
+                _ => {}
+            }
+        } else if !run.subtasks.is_empty()
+            && run.subtasks.iter().all(|t| matches!(t.status.as_str(), "completed" | "failed"))
+            && run.is_direct_managed()
+        {
+            run.status = "complete".into();
+        }
+        run.updated_at = next_rev();
+        let json = run.json();
+        if let Err(err) = self.save_inner(&inner) {
+            inner.records[idx] = previous;
+            return Err(err);
+        }
+        inner.dirty_save = false;
+        Ok(json)
+    }
+
+    pub fn reconcile_direct_turn_finished(&self, session_id: &str) {
+        let mut inner = lock_or_recover(&self.inner);
+        let mut changed = false;
+        for run in inner.records.iter_mut().filter(|r| {
+            r.session_id == session_id && r.is_direct_managed() && r.status == "executing_subtask"
+        }) {
+            for task in &mut run.subtasks {
+                if task.status == "running" {
+                    task.status = "completed".into();
+                }
+            }
+            if run.subtasks.iter().any(|t| t.status == "pending") {
+                run.paused_status = "ready_subtask".into();
+                run.status = "paused".into();
+            } else {
+                run.status = "complete".into();
+            }
+            run.updated_at = next_rev();
+            changed = true;
+        }
+        if changed && self.save_inner(&inner).is_ok() {
+            inner.dirty_save = false;
+        }
+    }
+}
+
+struct PendingQuestionLaunch {
+    run_id: String,
+    submission_idx: usize,
+    agent: String,
+    model: String,
+    cwd: String,
+    sid: String,
+    prompt: String,
+    image_paths: Vec<String>,
+}
+
+enum OrchLaunchKind {
+    Planner,
+    Worker { task_idx: usize },
+    ParallelWorker { task_idx: usize },
+    Reviewer { reported_tasks: Vec<String> },
+}
+
+struct PendingOrchLaunch {
+    run_id: String,
+    session_id: String,
+    expected_status: String,
+    answer_len: usize,
+    agent: String,
+    model: String,
+    cwd: String,
+    sid: String,
+    prompt: String,
+    approval: String,
+    image_paths: Vec<String>,
+    subagent_model: Option<String>,
+    origin: SessionOrigin,
+    resident_prompt: Option<(u32, String)>,
+    harness_mode: HarnessMode,
+    kind: OrchLaunchKind,
+}
+
+fn read_context_from(task: &J) -> Option<Vec<u64>> {
+    task.get("after")?.as_array()?.iter().map(J::as_u64).collect()
+}
+
+fn parse_plan(
+    run: &mut OrchestratorRun,
+    value: &J,
+    source: SubtaskSource,
+) -> Result<Vec<OrchestratorSubtask>, String> {
+    let base_idx = match source {
+        SubtaskSource::Plan => 0,
+        SubtaskSource::Review => run.subtasks.len(),
+    };
+    let items = value
+        .get("subtasks")
+        .or_else(|| value.get("follow_up_subtasks"))
+        .and_then(J::as_array)
+        .ok_or("サブタスク一覧を取得できませんでした")?;
+    if items.is_empty() || items.len() > 8 {
+        return Err("サブタスク数は1〜8件の範囲で指定してください".into());
+    }
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let title = text(item, "title").trim();
+        let prompt = text(item, "prompt").trim();
+        if title.is_empty() || prompt.is_empty() {
+            return Err("サブタスクのタイトルまたは指示が空です".into());
+        }
+        let role = match text(item, "role").trim() {
+            "researcher" | "implementer" | "verifier" => text(item, "role").trim().to_string(),
+            _ => "implementer".to_string(),
+        };
+        out.push(OrchestratorSubtask {
+            id: format!("subtask-{}", base_idx + i + 1),
+            title: title.into(),
+            role,
+            prompt: prompt.into(),
+            status: "pending".into(),
+            summary: String::new(),
+            source: Some(source),
+            context_from: read_context_from(item).map(|indices| {
+                indices
+                    .into_iter()
+                    .filter(|&index| index > 0 && index <= (base_idx + i) as u64)
+                    .collect()
+            }),
+        });
+    }
+    if base_idx == 0 {
+        let summary = text(value, "summary").trim();
+        if !summary.is_empty() {
+            run.plan_summary = summary.into();
+        }
+    }
+    Ok(out)
+}
+
+fn append_user_context(prompt: &mut String, run: &OrchestratorRun, previous: Option<&Activity>) {
+    if previous.is_none() {
+        if !run.conversation_history.is_empty() {
+            prompt.push_str("\nこの会話の履歴（背景資料）:\n");
+            prompt.push_str(&run.conversation_history);
+        }
+        prompt.push_str("\n目的:\n");
+        let mut sections = run.objective.split(ADDITIONAL_INSTRUCTION);
+        let mut previous = sections.next().unwrap_or("");
+        prompt.push_str(previous);
+        for section in sections {
+            // Keep a repeated instruction after a different one: it may reverse a correction.
+            if section.trim() != previous.trim() {
+                prompt.push_str(ADDITIONAL_INSTRUCTION);
+                prompt.push_str(section);
+            }
+            previous = section;
+        }
+    }
+    let answer = previous
+        .and_then(|activity| activity.answer_len)
+        .and_then(|len| usize::try_from(len).ok())
+        .and_then(|start| run.answer.get(start..))
+        .unwrap_or(&run.answer)
+        .trim_start_matches('\n');
+    if !answer.is_empty() {
+        prompt.push_str("\nユーザー補足:\n");
+        prompt.push_str(answer);
+    }
+}
+
+fn group_task_results<'a>(
+    tasks: impl Iterator<Item = &'a OrchestratorSubtask>,
+) -> Vec<(&'a str, Vec<&'a OrchestratorSubtask>)> {
+    let mut results: Vec<(&str, Vec<&OrchestratorSubtask>)> = Vec::new();
+    for task in tasks {
+        let summary = task.summary.trim();
+        if let Some((_, members)) = results.iter_mut().find(|(result, _)| *result == summary) {
+            members.push(task);
+        } else {
+            results.push((summary, vec![task]));
+        }
+    }
+    results
+}
+
+fn append_recent_answers(prompt: &mut String, run: &OrchestratorRun) {
+    let answers = run.submissions.iter().rev().filter(|entry| {
+        !text(entry, "question").is_empty() && !text(entry, "reply").is_empty()
+    }).take(2).collect::<Vec<_>>();
+    for entry in answers.into_iter().rev() {
+        prompt.push_str(&format!("\n以前の質問: {}\n回答: {}",
+            truncate_utf8_bytes(text(entry, "question"), 1_000),
+            truncate_utf8_bytes(text(entry, "reply"), 2_000)));
+    }
+}
+
+fn worker_prompt(run: &OrchestratorRun, task: &OrchestratorSubtask) -> String {
+    let mut prompt = String::new();
+    if run.consecutive_same_failures >= 2 {
+        prompt.push_str("[反復失敗ガード: 同一エラーが連続しています。前回と同じ変更を繰り返さず、最小再現と原因箇所の特定を先に行ってください]\n");
+    }
+    prompt.push_str("最新のユーザー指示を優先し、担当タスクだけを実行して、判断・検証結果・未解決事項を簡潔に報告してください。");
+    append_user_context(&mut prompt, run, None);
+    append_recent_answers(&mut prompt, run);
+    if let Some(attempt) = run.activity.iter().rev().find(|a| a.is_worker() && a.task_id == task.id)
+        .filter(|a| a.status == "interrupted") {
+        prompt.push_str("\nこのサブタスクは中断後の再開です。worktreeの差分と既存の成果を確認し、残りの作業を進めてください。");
+        if let Some(message) = attempt.messages().last() {
+            prompt.push_str("\n中断前の作業報告: ");
+            prompt.push_str(truncate_utf8_bytes(message, 1_500));
+        }
+    }
+    if !run.plan_summary.is_empty() {
+        prompt.push_str(&format!("\n方針: {}", run.plan_summary));
+    }
+
+    let results = group_task_results(run.subtasks.iter().enumerate().filter_map(|(index, prior)| {
+        let selected = task
+            .context_from
+            .as_ref()
+            .is_none_or(|indices| indices.contains(&(index as u64 + 1)));
+        (selected && matches!(prior.status.as_str(), "completed" | "failed")
+            && !prior.summary.trim().is_empty())
+        .then_some(prior)
+    }));
+    if !results.is_empty() {
+        prompt.push_str("\n先行結果:");
+        for (summary, tasks) in results {
+            let titles: Vec<_> = tasks
+                .iter()
+                .map(|prior| {
+                    if prior.status == "failed" {
+                        format!("{}（失敗）", prior.title)
+                    } else {
+                        prior.title.clone()
+                    }
+                })
+                .collect();
+            prompt.push_str(&format!("\n- {}: {}", titles.join("、"), summary));
+        }
+    }
+    prompt.push_str(&format!(
+        "\n担当 [{}] {}:\n{}",
+        task.role, task.title, task.prompt
+    ));
+    prompt
+}
+
+fn review_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
+    let mut prompt = "全要件を読み取り専用で検証し、最終判定をJSONのみで返してください。afterは参照する先行タスク番号（独立なら[]）。形式: {\"verdict\":\"complete|continue|needs_input\",\"summary\":\"根拠\",\"follow_up_subtasks\":[{\"title\":\"...\",\"role\":\"implementer|verifier\",\"prompt\":\"指示\",\"after\":[1]}],\"question\":\"判断が必要な場合の質問\"}".to_string();
+    prompt.push_str("\n通常の質問や補足を受けても作業を続けてください。ユーザーの判断がなければ進めない場合だけ verdict を needs_input とし、question に理由と質問を記載してください。");
+    prompt.push_str("\n補足と既存の結果を照合し、continue には未達要件を進める作業だけを挙げてください。質問には summary で答えてください。");
+    if previous.is_some() {
+        prompt.push_str("\n既出の結果も踏まえて判定してください。");
+    } else if !run.review_summary.is_empty() {
+        prompt.push_str("\n前回のレビュー結果:\n");
+        prompt.push_str(&run.review_summary);
+    }
+    append_user_context(&mut prompt, run, previous);
+    append_recent_answers(&mut prompt, run);
+    if !run.verification_gate_summary.is_empty() {
+        prompt.push_str("\n決定論的検証ゲート結果:\n");
+        prompt.push_str(&run.verification_gate_summary);
+    }
+    prompt.push_str("\nサブタスク結果:");
+    for (summary, tasks) in group_task_results(run.subtasks.iter().filter(|task| {
+        !previous.is_some_and(|activity| activity.reported_tasks.contains(&task.id))
+    })) {
+        let labels: Vec<_> = tasks
+            .iter()
+            .map(|task| format!("{} {} [{}]", task.id, task.title, task.status))
+            .collect();
+        prompt.push_str(&format!("\n- {}", labels.join("、")));
+        if !summary.is_empty() {
+            prompt.push_str(&format!(": {summary}"));
+        }
+    }
+    prompt
+}
+
+fn pending_question(entry: &J) -> bool {
+    !text(entry, "question").is_empty() && text(entry, "reply").is_empty()
+}
+
+fn check_question_status(state: &DesktopAppState, run: &mut OrchestratorRun) -> bool {
+    let Some(index) = run.submissions.iter().position(pending_question) else {
+        return false;
+    };
+    let pid = number(&run.submissions[index], "pid");
+    if pid == 0 {
+        return false;
+    }
+    let sid = run.question_sid();
+    let snapshot = state
+        .runner
+        .snapshot(&sid)
+        .filter(|snapshot| snapshot.pid.map(u64::from) == Some(pid));
+    let outcome: Result<String, String> = match snapshot {
+        Some(snapshot)
+            if live(&snapshot) && now().saturating_sub(number(&run.submissions[index], "started_at")) < 900 =>
+        {
+            return false;
+        }
+        Some(snapshot) if live(&snapshot) => {
+            let _ = state.runner.kill_session(&sid);
+            Err("回答がタイムアウトしました".into())
+        }
+        Some(snapshot) if snapshot.status == SessionStatus::Completed => {
+            let reply = worker_report(&snapshot);
+            if reply.is_empty() {
+                Err("回答を取得できませんでした".into())
+            } else {
+                Ok(reply)
+            }
+        }
+        Some(snapshot) => Err(worker_failure(&snapshot)
+            .unwrap_or("回答が中断されました")
+            .into()),
+        None => Err("回答が中断されました".into()),
+    };
+    if let J::Object(fields) = &mut run.submissions[index] {
+        let reply = outcome.unwrap_or_else(|error| format!("質問への回答エラー: {error}"));
+        fields.insert("reply".into(), s(&reply));
+    }
+    true
+}
+
+fn prepare_question_launch(state: &DesktopAppState, run: &OrchestratorRun) -> Option<PendingQuestionLaunch> {
+    let index = run.submissions.iter().position(pending_question)?;
+    let entry = &run.submissions[index];
+    if number(entry, "pid") != 0 {
+        return None;
+    }
+    let sid = run.question_sid();
+    let mut prompt = "オーケストレーターの質問への回答を担当します。ユーザーと同じ言語で、会話、保存済みの進捗、作業結果に基づいて答えてください。必要に応じてworktreeを読み取り、元の計画で実際にできたことと、続行を待っている理由を伝えてください。".to_string();
+    append_user_context(&mut prompt, run, None);
+    prompt.push_str(&format!(
+        "\n現在の実行状態: {}\n方針: {}\n直前のレビュー結果: {}",
+        run.status, run.plan_summary, run.review_summary
+    ));
+    if run.waiting_for_answer() {
+        prompt.push_str(&format!("\n判断待ちの確認事項: {}", run.question));
+    }
+    for task in run.subtasks.iter().filter(|task| !task.summary.is_empty()) {
+        prompt.push_str(&format!(
+            "\n{} [{}]: {}",
+            task.title, task.status, task.summary
+        ));
+    }
+    if run.status == "executing_subtask" || run.wait_for_direct_turn {
+        if let Some(snapshot) = state
+            .runner
+            .snapshot(&run.session_id)
+            .filter(|snapshot| match snapshot.origin {
+                SessionOrigin::Direct => run.wait_for_direct_turn,
+                SessionOrigin::OrchestratorWorker => snapshot.pid.map(u64::from) == Some(run.worker_pid),
+                _ => false,
+            })
+        {
+            let report = worker_report(&snapshot);
+            if !report.is_empty() {
+                prompt.push_str("\n実行中の報告:\n");
+                prompt.push_str(&report);
+            }
+        }
+    }
+    let earlier_questions = run.submissions[..index]
+        .iter()
+        .rev()
+        .filter(|earlier| !text(earlier, "question").is_empty())
+        .take(2)
+        .collect::<Vec<_>>();
+    for earlier in earlier_questions.into_iter().rev() {
+        prompt.push_str(&format!(
+            "\n以前の質問: {}\n回答: {}",
+            text(earlier, "question"),
+            text(earlier, "reply")
+        ));
+    }
+    prompt.push_str("\n今回の質問:\n");
+    prompt.push_str(text(entry, "question"));
+
+    Some(PendingQuestionLaunch {
+        run_id: run.id.clone(),
+        submission_idx: index,
+        agent: run.orchestrator_agent.clone(),
+        model: run.orchestrator_model.clone(),
+        cwd: run.cwd.clone(),
+        sid,
+        prompt,
+        image_paths: parse_image_paths(entry),
+    })
+}
+
+// The runner is in memory, while the phase result and its events survive a bridge restart.
+fn planner_result(
+    state: &DesktopAppState,
+    run: &mut OrchestratorRun,
+    phase: &str,
+    key: &str,
+    retry_phase: &str,
+    orphan_alive: bool,
+) -> Result<Option<J>, String> {
+    let sid = run.planner_sid();
+    let last = run.activity.last().filter(|a| a.phase == phase);
+    let result = if let Some(snap) = state.runner.snapshot(&sid).filter(|s| {
+        s.origin == SessionOrigin::Managed && last.is_none_or(|a| Some(a.pid) == s.pid)
+    }) {
+        if live(&snap) {
+            if run.phase_idle_timeout(&snap, 900) {
+                let _ = state.runner.kill_session(&sid);
+                return Err("オーケストレーターがタイムアウトしました".into());
+            }
+            return Ok(None);
+        }
+        run.record_finished_activity(&snap);
+        Some(result_json(&snap, key))
+    } else if let Some(result) = run.saved_planner_result(phase, key) {
+        Some(result)
+    } else {
+        if last.is_some() && orphan_alive {
+            if run.started_at == 0 || now().saturating_sub(run.started_at) >= 900 {
+                return Err("再起動前の計画・レビュープロセスの終了を確認できません。状態を確認して再開してください。".into());
+            }
+            return Ok(None);
+        }
+        None
+    };
+    if matches!(phase, "plan" | "review") && run.planner_context_changed() {
+        if let Some(activity) = run.activity.last_mut() {
+            activity.status = "superseded".into();
+        }
+    } else if let Some(result) = result {
+        return result.map(Some);
+    }
+    run.status = retry_phase.into();
+    Ok(None)
+}
+
+fn subtask_deps_satisfied(subtasks: &[OrchestratorSubtask], task: &OrchestratorSubtask) -> bool {
+    match &task.context_from {
+        Some(indices) => indices.iter().all(|&idx| {
+            idx > 0
+                && subtasks
+                    .get(idx as usize - 1)
+                    .is_some_and(|t| matches!(t.status.as_str(), "completed" | "failed"))
+        }),
+        None => true,
+    }
+}
+
+fn compute_deterministic_verification_gate(
+    state: &DesktopAppState,
+    session_id: &str,
+    title: &str,
+    branch: &str,
+    cwd: &str,
+) -> Option<String> {
+    let mgr = state.current_worktree_mgr();
+    let ts = agent_kanban_core::now_iso8601_utc();
+    let mut profile_snapshot = {
+        let profile = lock_or_recover(&state.harness_profile);
+        let has_scripts = profile
+            .get_component(&agent_kanban_core::harness2::HarnessComponentKind::Scripts)
+            .is_some_and(|c| !c.content.trim().is_empty());
+        if !has_scripts {
+            return None;
+        }
+        profile.clone()
+    };
+    let res = agent_kanban_core::harness2::Harness2Engine::verify_worktree_with_harness(
+        &mut profile_snapshot,
+        session_id,
+        title,
+        branch,
+        cwd,
+        &mgr,
+        &ts,
+    );
+    let status = if res.passed { "PASS" } else { "FAIL" };
+    let tail = agent_kanban_core::truncate_utf8_bytes(res.output_tail.trim(), 1200);
+    Some(if tail.is_empty() {
+        format!("status={} cmd={}", status, res.script_checked)
+    } else {
+        format!("status={} cmd={}\n{}", status, res.script_checked, tail)
+    })
+}
+
+fn run_deterministic_verification_gate(state: &DesktopAppState, run: &mut OrchestratorRun) {
+    if !run.verification_gate_summary.is_empty() {
+        return;
+    }
+    let has_completed_implementer = run
+        .subtasks
+        .iter()
+        .any(|t| t.role == "implementer" && t.status == "completed");
+    if !has_completed_implementer || !std::path::Path::new(&run.cwd).join(".git").exists() {
+        return;
+    }
+    if let Some(summary) = compute_deterministic_verification_gate(
+        state,
+        &run.session_id,
+        &run.title,
+        &run.branch,
+        &run.cwd,
+    ) {
+        run.verification_gate_summary = summary;
+    }
+}
+
+#[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
+fn advance_or_plan(
+    state: &DesktopAppState,
+    run: &mut OrchestratorRun,
+    orphan_alive: bool,
+) -> Result<Vec<PendingOrchLaunch>, String> {
+    match run.status.as_str() {
+        "planning" => {
+            if run.submissions.iter().any(pending_question) {
+                return Ok(Vec::new());
+            }
+            if run.wait_for_direct_turn {
+                if let Some(snapshot) = state.runner.snapshot(&run.session_id)
+                    .filter(|snapshot| snapshot.origin == SessionOrigin::Direct)
+                {
+                    if live(&snapshot) {
+                        return Ok(Vec::new());
+                    }
+                    let report = worker_report(&snapshot);
+                    if !report.is_empty() && !run.conversation_history.contains(&report) {
+                        run.conversation_history.push_str("\n直前の通常会話の結果:\n");
+                        run.conversation_history.push_str(&report);
+                    }
+                }
+                run.wait_for_direct_turn = false;
+            }
+            if state
+                .runner
+                .snapshot(&run.planner_sid())
+                .as_ref()
+                .map(live)
+                .unwrap_or(false)
+            {
+                return Ok(Vec::new());
+            }
+            let mut prompt = format!(
+                "読み取り専用で確認しJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら1件(軽微)または2〜6件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[]}}]}}\nWorktree: {}",
+                run.cwd
+            );
+            append_user_context(&mut prompt, run, None);
+            append_recent_answers(&mut prompt, run);
+            return Ok(vec![PendingOrchLaunch {
+                run_id: run.id.clone(),
+                session_id: run.session_id.clone(),
+                expected_status: run.status.clone(),
+                answer_len: run.answer.len(),
+                agent: run.orchestrator_agent.clone(),
+                model: run.orchestrator_model.clone(),
+                cwd: run.cwd.clone(),
+                sid: run.planner_sid(),
+                prompt,
+                approval: "plan_only".into(),
+                image_paths: run.image_paths.clone(),
+                subagent_model: native_model(
+                    state,
+                    &run.orchestrator_agent,
+                    &run.worker_agent,
+                    &run.worker_model,
+                ),
+                origin: SessionOrigin::Managed,
+                resident_prompt: None,
+                harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                kind: OrchLaunchKind::Planner,
+            }]);
+        }
+        "planning_active" => {
+            let Some(json) = planner_result(state, run, "plan", "subtasks", "planning", orphan_alive)? else {
+                return Ok(Vec::new());
+            };
+            let mode = text(&json, "mode").trim();
+            let empty_subtasks = json
+                .get("subtasks")
+                .and_then(J::as_array)
+                .is_none_or(|items| items.is_empty());
+            let question = text(&json, "question").trim().to_string();
+            let summary = text(&json, "summary").trim().to_string();
+            if mode == "direct" || (mode.is_empty() && empty_subtasks && question.is_empty()) {
+                run.plan_summary.clear();
+                run.subtasks.clear();
+                run.active_subtask_idx = 0;
+                run.review_summary = if summary.is_empty() {
+                    "確認が完了しました。".into()
+                } else {
+                    summary
+                };
+                run.status = "complete".into();
+                run.updated_at = next_rev();
+            } else if mode == "needs_input" || (empty_subtasks && !question.is_empty()) {
+                run.subtasks.clear();
+                run.active_subtask_idx = 0;
+                if !summary.is_empty() {
+                    run.plan_summary = summary;
+                }
+                run.question = if question.is_empty() {
+                    "Orchestrator から確認が必要です。続行方針を入力してください。".into()
+                } else {
+                    question
+                };
+                run.requires_user_decision = true;
+                run.status = "needs_input".into();
+                run.updated_at = next_rev();
+            } else {
+                let planned = parse_plan(run, &json, SubtaskSource::Plan)?;
+                run.subtasks = planned;
+                run.active_subtask_idx = 0;
+                run.status = "ready_subtask".into();
+                run.updated_at = next_rev();
+            }
+        }
+        "ready_subtask" => {
+            // Reap any finished parallel researcher workers first.
+            if !run.parallel_workers.is_empty() {
+                let mut still_running = Vec::new();
+                for (task_idx, pw_sid, pw_pid) in std::mem::take(&mut run.parallel_workers) {
+                    if let Some(snap) = state.runner.snapshot(&pw_sid).filter(|s| {
+                        s.origin == SessionOrigin::OrchestratorWorker
+                            && s.pid.map(u64::from) == Some(pw_pid)
+                    }) {
+                        if live(&snap) {
+                            still_running.push((task_idx, pw_sid, pw_pid));
+                        } else {
+                            run.record_finished_activity(&snap);
+                            let mut summary = worker_report(&snap);
+                            let succeeded = snap.status == SessionStatus::Completed;
+                            if let Some(error) = worker_failure(&snap) {
+                                state.record_model_cooldown(
+                                    &run.worker_agent,
+                                    &run.worker_model,
+                                    error,
+                                    "",
+                                );
+                                summary = if summary.is_empty() {
+                                    error.to_string()
+                                } else {
+                                    format!("{error}\n{summary}")
+                                };
+                            }
+                            if let Some(task) = run.subtasks.get_mut(task_idx) {
+                                task.status = if succeeded { "completed" } else { "failed" }.into();
+                                task.summary = summary;
+                            }
+                        }
+                    } else if let Some(task) = run.subtasks.get_mut(task_idx) {
+                        if task.status == "running" {
+                            task.status = "pending".into();
+                        }
+                    }
+                }
+                run.parallel_workers = still_running;
+            }
+
+            if state.runner.session_busy(&run.session_id)
+                || state.goals.has_active_run_in(Some(&run.session_id))
+            {
+                return Ok(Vec::new());
+            }
+
+            let ready_indices: Vec<usize> = run
+                .subtasks
+                .iter()
+                .enumerate()
+                .filter(|(_, st)| {
+                    st.status == "pending" && subtask_deps_satisfied(&run.subtasks, st)
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            if ready_indices.is_empty() {
+                if !run.parallel_workers.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if let Some(fallback_idx) = run.subtasks.iter().position(|st| st.status == "pending") {
+                    // Fallback if a dependency cycle/invalid index exists so run doesn't deadlock
+                    let sub = &run.subtasks[fallback_idx];
+                    let approval = if sub.role == "researcher" {
+                        "plan_only"
+                    } else if run.approval.is_empty() {
+                        "full_auto"
+                    } else {
+                        run.approval.as_str()
+                    };
+                    let prompt = worker_prompt(run, sub);
+                    return Ok(vec![PendingOrchLaunch {
+                        run_id: run.id.clone(),
+                        session_id: run.session_id.clone(),
+                        expected_status: run.status.clone(),
+                        answer_len: run.answer.len(),
+                        agent: run.worker_agent.clone(),
+                        model: run.worker_model.clone(),
+                        cwd: run.cwd.clone(),
+                        sid: run.session_id.clone(),
+                        prompt,
+                        approval: approval.to_string(),
+                        image_paths: run.image_paths.clone(),
+                        subagent_model: native_model(
+                            state,
+                            &run.worker_agent,
+                            &run.worker_agent,
+                            &run.worker_model,
+                        ),
+                        origin: SessionOrigin::OrchestratorWorker,
+                        resident_prompt: None,
+                        harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                        kind: OrchLaunchKind::Worker { task_idx: fallback_idx },
+                    }]);
+                }
+                run_deterministic_verification_gate(state, run);
+                run.status = "ready_review".into();
+                return Ok(Vec::new());
+            }
+
+            let ready_researchers: Vec<usize> = ready_indices
+                .iter()
+                .copied()
+                .filter(|&i| run.subtasks[i].role == "researcher")
+                .collect();
+            if !run.parallel_workers.is_empty() || ready_researchers.len() > 1 {
+                let slots = 3usize.saturating_sub(run.parallel_workers.len());
+                let mut launches = Vec::new();
+                for idx in ready_researchers.into_iter().take(slots) {
+                    let sub = &run.subtasks[idx];
+                    let pw_sid = format!("{}-w-{}", run.id, sub.id);
+                    let prompt = worker_prompt(run, sub);
+                    launches.push(PendingOrchLaunch {
+                        run_id: run.id.clone(),
+                        session_id: run.session_id.clone(),
+                        expected_status: run.status.clone(),
+                        answer_len: run.answer.len(),
+                        agent: run.worker_agent.clone(),
+                        model: run.worker_model.clone(),
+                        cwd: run.cwd.clone(),
+                        sid: pw_sid,
+                        prompt,
+                        approval: "plan_only".to_string(),
+                        image_paths: run.image_paths.clone(),
+                        subagent_model: native_model(
+                            state,
+                            &run.worker_agent,
+                            &run.worker_agent,
+                            &run.worker_model,
+                        ),
+                        origin: SessionOrigin::OrchestratorWorker,
+                        resident_prompt: None,
+                        harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                        kind: OrchLaunchKind::ParallelWorker { task_idx: idx },
+                    });
+                }
+                return Ok(launches);
+            }
+
+            let next_idx = ready_indices[0];
+            let sub = &run.subtasks[next_idx];
+            let approval = if sub.role == "researcher" {
+                "plan_only"
+            } else if run.approval.is_empty() {
+                "full_auto"
+            } else {
+                run.approval.as_str()
+            };
+            let prompt = worker_prompt(run, sub);
+            return Ok(vec![PendingOrchLaunch {
+                run_id: run.id.clone(),
+                session_id: run.session_id.clone(),
+                expected_status: run.status.clone(),
+                answer_len: run.answer.len(),
+                agent: run.worker_agent.clone(),
+                model: run.worker_model.clone(),
+                cwd: run.cwd.clone(),
+                sid: run.session_id.clone(),
+                prompt,
+                approval: approval.to_string(),
+                image_paths: run.image_paths.clone(),
+                subagent_model: native_model(
+                    state,
+                    &run.worker_agent,
+                    &run.worker_agent,
+                    &run.worker_model,
+                ),
+                origin: SessionOrigin::OrchestratorWorker,
+                resident_prompt: None,
+                harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                kind: OrchLaunchKind::Worker { task_idx: next_idx },
+            }]);
+        }
+        "executing_subtask" => {
+            let Some(snap) = state
+                .runner
+                .snapshot(&run.session_id)
+                .filter(|snap| {
+                    snap.origin == SessionOrigin::OrchestratorWorker
+                        && snap.pid.map(u64::from) == Some(run.worker_pid)
+                })
+            else {
+                if run.recover_finished_subtask() {
+                    return Ok(Vec::new());
+                }
+                if orphan_alive {
+                    if run.started_at == 0 || now().saturating_sub(run.started_at) >= 1200 {
+                        return Err("再起動前の作業プロセスの終了を確認できません。状態を確認して再開してください。".into());
+                    }
+                    return Ok(Vec::new());
+                }
+                let task = run.subtasks.get_mut(run.active_subtask_idx)
+                    .filter(|task| task.status == "running")
+                    .ok_or("再開するサブタスクを特定できませんでした")?;
+                task.status = "pending".into();
+                run.worker_pid = 0;
+                run.status = "ready_subtask".into();
+                return Ok(Vec::new());
+            };
+            if live(&snap) {
+                if run.phase_idle_timeout(&snap, 1200) {
+                    let _ = state.runner.kill_session(&run.session_id);
+                    run.finish_subtask(false, "タイムアウトしました".into());
+                }
+                return Ok(Vec::new());
+            }
+            run.record_finished_activity(&snap);
+            let mut summary = worker_report(&snap);
+            let succeeded = snap.status == SessionStatus::Completed;
+            if let Some(error) = worker_failure(&snap) {
+                run.record_failure_for_antithrash(error);
+                state.record_model_cooldown(&run.worker_agent, &run.worker_model, error, "");
+                let classified =
+                    agent_kanban_core::context_spine::RateLimitClassifier::classify_failure(
+                        error,
+                        "",
+                        crate::now_epoch_secs(),
+                    );
+                let is_limit = matches!(
+                    classified,
+                    agent_kanban_core::context_spine::ClassifiedFailure::QuotaExhausted { .. }
+                        | agent_kanban_core::context_spine::ClassifiedFailure::RateLimited { .. }
+                        | agent_kanban_core::context_spine::ClassifiedFailure::Overloaded
+                );
+                if (is_limit || run.consecutive_same_failures >= 2)
+                    && run.limit_policy == "auto_failover"
+                {
+                    let fallback = state.get_toolchains().into_iter().find(|t| {
+                        t.available
+                            && matches!(t.id.as_str(), "claude_code" | "codex" | "antigravity")
+                            && t.id != run.worker_agent
+                            && state.is_model_in_cooldown(&t.id, "").is_none()
+                    });
+                    if let Some(fb) = fallback {
+                        run.worker_agent = fb.id;
+                        run.worker_model.clear();
+                        if let Some(task) = run.subtasks.get_mut(run.active_subtask_idx) {
+                            task.status = "pending".into();
+                        }
+                        run.worker_pid = 0;
+                        run.status = "ready_subtask".into();
+                        return Ok(Vec::new());
+                    }
+                }
+                summary = if summary.is_empty() {
+                    error.to_string()
+                } else {
+                    format!("{error}\n{summary}")
+                };
+            } else if succeeded {
+                run.reset_antithrash();
+            } else {
+                run.record_failure_for_antithrash(&summary);
+            }
+            run.finish_subtask(succeeded, summary);
+        }
+        "ready_review" => {
+            run_deterministic_verification_gate(state, run);
+            let planner = state.runner.snapshot(&run.planner_sid());
+            if planner.as_ref().is_some_and(live) {
+                return Ok(Vec::new());
+            }
+            let review_agent = if !run.verifier_agent.is_empty() {
+                run.verifier_agent.clone()
+            } else {
+                run.orchestrator_agent.clone()
+            };
+            let review_model = if !run.verifier_model.is_empty() {
+                run.verifier_model.clone()
+            } else if !run.verifier_agent.is_empty() && run.verifier_agent != run.orchestrator_agent {
+                String::new()
+            } else {
+                run.orchestrator_model.clone()
+            };
+            let prompt = review_prompt(run, None);
+            let resident_prompt = planner
+                .as_ref()
+                .filter(|snapshot| review_agent == "antigravity" && snapshot.status == SessionStatus::Completed)
+                .and_then(|snapshot| snapshot.pid)
+                .and_then(|pid| {
+                    run.activity
+                        .iter()
+                        .rev()
+                        .find(|activity| matches!(activity.phase.as_str(), "plan" | "review"))
+                        .filter(|activity| {
+                            activity.pid == pid
+                                && matches!(activity.status.as_str(), "completed" | "superseded")
+                                && (activity.model.is_empty() || activity.model == review_model)
+                        })
+                })
+                .map(|activity| (activity.pid, review_prompt(run, Some(activity))))
+                .filter(|(_, shorter)| shorter.len() < prompt.len());
+            let reported_tasks = run.subtasks.iter()
+                .filter(|task| matches!(task.status.as_str(), "completed" | "failed"))
+                .map(|task| task.id.clone())
+                .collect();
+            return Ok(vec![PendingOrchLaunch {
+                run_id: run.id.clone(),
+                session_id: run.session_id.clone(),
+                expected_status: run.status.clone(),
+                answer_len: run.answer.len(),
+                agent: review_agent.clone(),
+                model: review_model,
+                cwd: run.cwd.clone(),
+                sid: run.planner_sid(),
+                prompt,
+                approval: "plan_only".into(),
+                image_paths: run.image_paths.clone(),
+                subagent_model: native_model(
+                    state,
+                    &review_agent,
+                    &run.worker_agent,
+                    &run.worker_model,
+                ),
+                origin: SessionOrigin::Managed,
+                resident_prompt,
+                harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                kind: OrchLaunchKind::Reviewer { reported_tasks },
+            }]);
+        }
+        "reviewing" => {
+            let Some(json) = planner_result(state, run, "review", "verdict", "ready_review", orphan_alive)? else {
+                return Ok(Vec::new());
+            };
+            let verdict = text(&json, "verdict");
+            let summary = text(&json, "summary").trim().to_string();
+            let question = text(&json, "question").trim().to_string();
+            if !summary.is_empty() {
+                run.review_summary = summary;
+            }
+            if verdict == "needs_input" {
+                run.question = if question.is_empty() {
+                    "Orchestrator から確認が必要です。続行方針を入力してください。".into()
+                } else {
+                    question
+                };
+                run.requires_user_decision = true;
+                run.status = "needs_input".into();
+                return Ok(Vec::new());
+            }
+            match verdict {
+                "complete" if run.subtasks.iter().any(|task| task.status == "pending") => {
+                    run.status = "ready_subtask".into();
+                }
+                "complete" => run.status = "complete".into(),
+                "continue" => run.add_review_tasks(&json)?,
+                _ => return Err("レビューの最終判定を取得できませんでした".into()),
+            }
+        }
+        _ => {}
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        process::Command,
+        sync::atomic::{AtomicU64, Ordering},
+        thread,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    static ORCH_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn fixture() -> (PathBuf, DesktopAppState) {
+        use std::os::unix::fs::PermissionsExt;
+        let seq = ORCH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "chiasma-test-orch-{}-{}-{}",
+            std::process::id(),
+            seq,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec![
+                "-c",
+                "user.name=QA",
+                "-c",
+                "user.email=qa@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(&args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        let script = root.join("orch_peer.py");
+        fs::write(
+            &script,
+            r##"#!/usr/bin/env python3
+import json, sys, pathlib, time
+args = sys.argv[1:]
+readonly = ("-s" in args and "read-only" in args)
+model = ""
+if "-m" in args:
+    idx = args.index("-m")
+    if idx + 1 < len(args):
+        model = args[idx + 1]
+prompt = args[-1] if args else ""
+log_path = pathlib.Path(".orch-calls.jsonl")
+def record(reply):
+    with log_path.open("a") as f:
+        f.write(json.dumps({"readonly": readonly, "model": model, "args": args[:-1], "cwd": str(pathlib.Path.cwd()), "prompt": prompt, "reply": reply, "resumed": any(a in args[:-1] for a in ("resume", "--fixture-resident"))}) + "\n")
+
+emit = lambda v: print(json.dumps(v, ensure_ascii=False), flush=True)
+progress = "成果物 artifacts/auth-check.txt。検証 cargo test auth は成功。"
+prior = "成果物 artifacts/compat.json。検証は2件成功。失敗理由: 旧APIがタイムアウト。"
+duplicate = f"実装完了。\n\n{progress}\n\n次の担当へ引き継ぐ。"
+correction = "訂正: 検証は1件成功。旧APIの互換性は未確認。"
+def worker_messages(previous, final):
+    for item_id, text in [("progress", previous), ("final", final)]:
+        emit({"type": "item.completed", "item": {"id": item_id, "type": "agent_message", "text": text}})
+emit({"type": "thread.started", "thread_id": "orch-thread" if readonly else "sub-thread"})
+review_count = pathlib.Path(".orch-reviews")
+selective = pathlib.Path(".orch-selective").exists()
+if "サブタスクへ分解" in prompt:
+    assert readonly
+    answer = {
+        "summary": "調査した上で軽量サブエージェントに実装を委譲します",
+        "subtasks": [
+            {"title": "既存コード調査", "role": "researcher", "prompt": "影響範囲を確認"},
+            {"title": "モジュール実装", "role": "implementer", "prompt": "機能を追加する"},
+        ],
+    }
+    if selective:
+        for task in answer["subtasks"]:
+            task["after"] = []
+    if pathlib.Path(".report-overlap").exists():
+        answer["subtasks"][1]["after"] = [1]
+elif "今回の質問:" in prompt:
+    assert readonly
+    answer = "既存APIとの互換性を保つためです。"
+elif "最終判定をJSONのみで返してください" in prompt:
+    assert readonly
+    n = (int(review_count.read_text()) if review_count.exists() else 0) + 1
+    review_count.write_text(str(n))
+    if n == 1:
+        answer = {
+            "verdict": "continue",
+            "summary": "テスト検証サブタスクを追加します",
+            "follow_up_subtasks": [
+                {"title": "テスト検証", "role": "verifier", "prompt": "回帰テストを実行"}
+            ],
+            "question": "追加の検証項目があれば教えてください",
+        }
+    else:
+        answer = {
+            "verdict": "complete",
+            "summary": "全サブタスクおよび検証が完了しました",
+            "follow_up_subtasks": [],
+            "question": "",
+        }
+    if pathlib.Path(".orch-follow-up").exists() and n == 3:
+        assert "その修正にもう一件追加して" in prompt
+        assert "全サブタスクおよび検証が完了しました" in prompt
+        answer = {
+            "verdict": "continue",
+            "summary": "追加の検証を行います",
+            "follow_up_subtasks": [
+                {"title": "追加検証", "role": "verifier", "prompt": "追加の一件を検証", "after": [2]}
+            ],
+        }
+    if selective and n == 1:
+        answer["follow_up_subtasks"][0]["after"] = [2]
+    if pathlib.Path(".orch-four-rounds").exists() and n <= 4:
+        answer = {"verdict": "continue", "follow_up_subtasks": [
+            {"role": "verifier", "title": f"確認項目{n}", "prompt": f"要件{n}の結果を検証する"}
+        ]}
+    if pathlib.Path(".orch-decision").exists():
+        answer = {"verdict": "needs_input", "question": "どの環境を使いますか？"}
+    if pathlib.Path(".orch-missing-followup").exists():
+        answer["follow_up_subtasks"] = []
+else:
+    hold = pathlib.Path(".orch-hold-worker")
+    for _ in range(500):
+        if not hold.exists():
+            break
+        time.sleep(0.01)
+    fail_marker = pathlib.Path(".orch-fail-worker")
+    if fail_marker.exists():
+        fail_marker.unlink()
+        text = "API互換性は未検証"
+        record(text)
+        emit({"type": "item.completed", "item": {"id": "w1", "type": "agent_message", "text": text}})
+        emit({"type": "turn.failed", "error": {"message": "fixture: authentication expired"}})
+        sys.exit(1)
+    if pathlib.Path(".report-overlap").exists():
+        if "担当 [researcher]" in prompt:
+            record(progress + duplicate)
+            worker_messages(progress, duplicate)
+            sys.exit(0)
+        if "担当 [implementer]" in prompt:
+            record(prior + correction)
+            worker_messages(prior, correction)
+            sys.exit(0)
+    text = f"完了: {pathlib.Path.cwd()}"
+    if selective:
+        text = "調査の成果物 AGENTS.md" if "影響範囲を確認" in prompt else (
+            "実装の成果物 src/auth.rs" if "機能を追加する" in prompt else "回帰テスト通過"
+        )
+    record(text)
+    emit({"type": "item.completed", "item": {"id": "w1", "type": "agent_message", "text": text}})
+    sys.exit(0)
+
+reply = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+record(reply)
+emit({"type": "item.completed", "item": {"id": "o1", "type": "agent_message", "text": reply}})
+"##,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = DesktopAppState::new(root.to_str().unwrap());
+        for tc in lock_or_recover(&state.toolchains).iter_mut() {
+            if tc.id == "codex" {
+                tc.available = true;
+                tc.binary_path = Some(script.to_string_lossy().into_owned());
+            }
+        }
+        (root, state)
+    }
+
+    fn pump(state: &DesktopAppState, pred: impl Fn(&OrchestratorRun) -> bool) -> OrchestratorRun {
+        for _ in 0..300 {
+            state.orchestrator.tick(state);
+            let run = lock_or_recover(&state.orchestrator.inner).records[0].clone();
+            if pred(&run) {
+                return run;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "orchestrator timed out: {:?}",
+            lock_or_recover(&state.orchestrator.inner).records[0]
+        );
+    }
+
+    const SUPPLEMENT: &str = "既存APIとの互換性を維持してください。";
+    const MEASUREMENT_OBJECTIVE: &str = "認証キャッシュを追加してテストを通して\n\n追加指示:\n本番の認証結果を保存しないでください。\n\n追加指示:\n本番の認証結果を保存しないでください。\n\n追加指示:\n訂正: テスト用の認証結果だけ保存してください。";
+    const CORRECTION: &str = "訂正: 互換性は公開APIだけが対象です。";
+
+    fn add_supplement(state: &DesktopAppState, planned: &OrchestratorRun) {
+        submit_supplement(state, planned, SUPPLEMENT);
+    }
+
+    fn submit_supplement(state: &DesktopAppState, planned: &OrchestratorRun, answer: &str) {
+        state
+            .orchestrator
+            .action(state, &obj(vec![
+                ("id", s(&planned.id)),
+                ("action", s("resume")),
+                ("answer", s(answer)),
+            ]))
+            .unwrap();
+    }
+
+    fn recorded_calls(run: &OrchestratorRun) -> Vec<J> {
+        fs::read_to_string(Path::new(&run.cwd).join(".orch-calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| J::parse(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn session_and_isolated_spawn_pass_subagent_settings_to_the_cli() {
+        let (root, state) = fixture();
+        state.save_workspace_state_json(
+            r#"{"quickSessions":[],"uiSessionState":{"executionConfig":{"orchestrator":{"worker":{"agent":"codex","modelId":"gpt-6-luna","effort":"low"}}}}}"#,
+        ).unwrap();
+        let route = |path, body| {
+            let json = J::parse(&LocalBridgeServer::route_request(
+                &state, "POST", path, body,
+            ))
+            .unwrap();
+            assert_eq!(text(&json, "status"), "ok", "{}", json.to_json_string());
+            json
+        };
+        let launch = |path, body| {
+            let json = route(path, body);
+            let cwd = PathBuf::from(text(&json, "worktree_path"));
+            let sid = text(&json, "session_id");
+            for _ in 0..300 {
+                if let Some(snapshot) = state.runner.snapshot(sid) {
+                    if !live(&snapshot) {
+                        assert_eq!(snapshot.status, SessionStatus::Completed);
+                        let log = fs::read_to_string(cwd.join(".orch-calls.jsonl")).unwrap();
+                        let call = J::parse(log.lines().last().unwrap()).unwrap();
+                        assert_eq!(
+                            Path::new(text(&call, "cwd")).canonicalize().unwrap(),
+                            cwd.canonicalize().unwrap()
+                        );
+                        let execution_id = text(&json, "execution_id");
+                        if path != "/api/session/run" {
+                            assert!(!execution_id.is_empty());
+                            let record = J::parse(&state.read_subagent_execution(execution_id).unwrap()).unwrap();
+                            assert_eq!(text(&record, "status"), "completed");
+                            assert_eq!(text(&record, "external_session_id"), "sub-thread");
+                            assert_eq!(text(&record, "task_id"), sid);
+                            assert_eq!(number(&record, "pid"), number(&json, "pid"));
+                            assert!(!record.get("events").and_then(J::as_array).unwrap().is_empty());
+                        }
+                        return (cwd, call);
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("missing launch record for {sid}");
+        };
+        let (parent_cwd, parent) = launch(
+            "/api/session/run",
+            r#"{"session_id":"parent","agent":"codex","model_id":"gpt-6-astra","effort":"high","worktree_mode":"current_branch"}"#,
+        );
+        assert_eq!(parent_cwd, root);
+        assert_eq!(text(&parent, "model"), "gpt-6-astra");
+        let parent_args = parent.get("args").unwrap().to_json_string();
+        assert!(parent_args.contains(r#"model_reasoning_effort=\"high\""#));
+        assert!(parent_args.contains(r#"agents.default_subagent_model=\"gpt-6-luna\""#));
+        assert!(parent_args.contains(r#"agents.default_subagent_reasoning_effort=\"low\""#));
+
+        let (manual_cwd, manual) = launch(
+            "/api/subagent/spawn",
+            r#"{"session_id":"manual-child","parent_session_id":"parent","prompt":"manual","effort":"medium"}"#,
+        );
+        let (mcp_cwd, mcp) = launch(
+            "/mcp",
+            r#"{"tool":"kanban_spawn_subagent","arguments":{"session_id":"mcp-child","parent_session_id":"parent","prompt":"delegated","model_id":"gpt-6-sol","effort":"high"}}"#,
+        );
+        assert!(manual_cwd.starts_with(root.join(".worktrees")));
+        assert!(mcp_cwd.starts_with(root.join(".worktrees")));
+        assert_ne!(manual_cwd, mcp_cwd);
+        assert_eq!(text(&manual, "model"), "gpt-6-luna");
+        assert_eq!(text(&mcp, "model"), "gpt-6-sol");
+        assert!(manual
+            .get("args")
+            .unwrap()
+            .to_json_string()
+            .contains(r#"model_reasoning_effort=\"medium\""#));
+        assert!(mcp
+            .get("args")
+            .unwrap()
+            .to_json_string()
+            .contains(r#"model_reasoning_effort=\"high\""#));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deduplication_preserves_a_reassertion_after_a_correction() {
+        let mut run = OrchestratorRun::read(&obj(vec![
+            ("id", s("orch-legacy")),
+            ("session_id", s("sess-legacy")),
+            ("objective", s("目的\n追加指示:\nA\n追加指示:\nA\n追加指示:\nB\n追加指示:\nA")),
+            ("answer", s("最初の補足\n詳細")),
+        ])).unwrap();
+        run.add_answer("最初の補足\n詳細", false);
+        run.add_answer("訂正\n補足", false);
+        let mut run = OrchestratorRun::read(&run.json()).unwrap();
+        run.add_answer("訂正\n補足", false);
+        run.add_answer("最初の補足\n詳細", false);
+        assert_eq!(run.answer, "最初の補足\n詳細\n訂正\n補足\n最初の補足\n詳細");
+        let mut prompt = String::new();
+        append_user_context(&mut prompt, &run, None);
+        assert!(prompt.contains("目的\n追加指示:\nA\n追加指示:\nB\n追加指示:\nA\n"));
+    }
+
+    fn enable_acp_fixture(root: &Path, state: &DesktopAppState) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = root.join("mock-agy");
+        fs::write(&path, r#"#!/usr/bin/env python3
+import json, pathlib, subprocess, sys
+
+emit = lambda **message: print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+received_objective = False
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1}
+    elif method == "session/new":
+        result = {"sessionId": "fixture-planner"}
+    elif method == "session/prompt":
+        prompt = msg["params"]["prompt"][0]["text"]
+        args = [str(pathlib.Path(__file__).with_name("orch_peer.py")), "-s", "read-only"]
+        if received_objective:
+            args.append("--fixture-resident")
+        else:
+            assert "認証キャッシュを追加" in prompt
+            received_objective = True
+        response = subprocess.check_output([*args, "--", prompt], text=True)
+        reply = json.loads(response.splitlines()[-1])["item"]["text"]
+        emit(method="session/update", params={"sessionId": "fixture-planner", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}
+        }})
+        result = {"stopReason": "end_turn"}
+    else:
+        result = {}
+    emit(id=msg["id"], result=result)
+"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut toolchains = lock_or_recover(&state.toolchains);
+        let tool = toolchains.iter_mut().find(|tool| tool.id == "antigravity").unwrap();
+        tool.available = true;
+        tool.binary_path = Some(path.to_string_lossy().into_owned());
+    }
+
+    #[test]
+    fn direct_turns_resume_only_the_direct_provider_session_after_orchestration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, state) = fixture();
+        let script = r#"#!/bin/sh
+session_id='direct-claude'
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        *"担当 ["*)
+            session_id='worker-only'
+            reply='worker finished'
+            break
+            ;;
+    esac
+    if [ "$1" = '--resume' ]; then
+        [ "$2" = 'direct-claude' ] || exit 1
+        reply='continued direct conversation'
+        break
+    fi
+    shift
+done
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session_id"
+printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "${reply:-started direct conversation}"
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
+"#;
+        {
+            let path = root.join("claude.sh");
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut toolchains = lock_or_recover(&state.toolchains);
+            let tool = toolchains.iter_mut().find(|t| t.id == "claude_code").unwrap();
+            tool.available = true;
+            tool.binary_path = Some(path.to_string_lossy().into_owned());
+        }
+
+        let sid = "sess-orch-to-direct";
+        // Exercise the same bridge routes used by the composer and its stream fallback.
+        let direct_turn = |session: &str, expected: &str, resume: Option<&str>| {
+            let mut request = vec![
+                ("session_id", s(session)),
+                ("title", s("mode-switch")),
+                ("prompt", s("Reply with test text")),
+                ("agent", s("claude_code")),
+                ("base_branch", s("main")),
+                ("worktree_dep_strategy", s("skip")),
+            ];
+            if let Some(id) = resume {
+                request.push(("resume_external_session_id", s(id)));
+            }
+            let response = crate::server::LocalBridgeServer::route_request(
+                &state,
+                "POST",
+                "/api/session/run",
+                &obj(request).to_json_string(),
+            );
+            assert!(response.contains(r#""status":"ok""#), "{response}");
+            let mut response = String::new();
+            for _ in 0..300 {
+                response = crate::server::LocalBridgeServer::route_request(
+                    &state,
+                    "GET",
+                    &format!("/api/session/stream/{session}?include_git=0"),
+                    "",
+                );
+                if response.contains(r#""process_status":"completed""#)
+                    || response.contains(r#""process_status":"failed""#)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                response.contains(r#""process_status":"completed""#),
+                "{response}"
+            );
+            assert_eq!(response.matches(&format!(r#""text":"{expected}""#)).count(), 1, "{response}");
+            assert_eq!(response.matches(r#""kind":"agent_message""#).count(), 1, "{response}");
+            assert_eq!(response.matches(r#""kind":"turn_completed""#).count(), 1, "{response}");
+            assert!(response.contains(r#""direct":true"#), "{response}");
+            assert!(
+                response.contains(r#""externalSessionId":"direct-claude""#),
+                "{response}"
+            );
+        };
+        direct_turn(sid, "started direct conversation", None);
+        direct_turn(sid, "continued direct conversation", None);
+
+        let request = obj(vec![
+            ("session_id", s(sid)),
+            ("title", s("mode-switch")),
+            ("prompt", s("Test switching modes")),
+            ("orchestrator_agent", s("codex")),
+            ("worker_agent", s("claude_code")),
+            ("base_branch", s("main")),
+        ]);
+        state.orchestrator.create(&state, &request).unwrap();
+        pump(&state, |run| run.status == "complete");
+        let worker_stream = crate::server::LocalBridgeServer::route_request(
+            &state, "GET", &format!("/api/session/stream/{sid}?include_git=0"), "",
+        );
+        assert!(worker_stream.contains(r#""direct":false"#), "{worker_stream}");
+        assert!(worker_stream.contains(r#""externalSessionId":"worker-only""#), "{worker_stream}");
+
+        direct_turn(sid, "continued direct conversation", Some("direct-claude"));
+        direct_turn(sid, "continued direct conversation", None);
+        direct_turn(sid, "started direct conversation", Some(""));
+        direct_turn("sess-new-direct", "started direct conversation", None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn orchestrator_plans_dispatches_worker_subagents_in_same_worktree_and_reviews_to_completion() {
+        measure_orchestrator_input("codex", false, false, false);
+    }
+
+    #[test]
+    fn orchestrator_reuses_prior_objective_only_on_a_resident_acp_planner() {
+        measure_orchestrator_input("antigravity", false, false, false);
+    }
+
+    #[test]
+    fn orchestrator_selects_worker_context_and_recovers_full_context_after_acp_loss() {
+        measure_orchestrator_input("antigravity", true, true, false);
+    }
+
+    #[test]
+    fn report_overlap_dependent_worker() {
+        measure_orchestrator_input("codex", true, false, true);
+    }
+
+    #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
+    fn measure_orchestrator_input(
+        planner: &str,
+        selective: bool,
+        lose_resident: bool,
+        report_overlap: bool,
+    ) {
+        let (root, state) = fixture();
+        let resident = planner == "antigravity";
+        if resident {
+            enable_acp_fixture(&root, &state);
+        }
+        let workspace_model = if selective { "gpt-6-luna" } else { "gpt-6-sol" };
+        state.save_workspace_state_json(&format!(
+            r#"{{"quickSessions":[],"uiSessionState":{{"executionConfig":{{"subagent":{{"agent":"codex","modelId":"{workspace_model}","effort":"low"}}}}}}}}"#
+        )).unwrap();
+        let req = obj(vec![
+            ("session_id", s("sess-orch-1")),
+            ("title", s("orch-task")),
+            ("prompt", s(MEASUREMENT_OBJECTIVE)),
+            ("orchestrator_agent", s(planner)),
+            ("orchestrator_model", s("gpt-6-astra@xhigh")),
+            (
+                "worker_model",
+                s(if selective { "" } else { "gpt-6-luna@low" }),
+            ),
+            ("base_branch", s("main")),
+        ]);
+        let created = state.orchestrator.create(&state, &req).unwrap();
+        if selective {
+            fs::write(Path::new(text(&created, "worktree_path")).join(".orch-selective"), "").unwrap();
+        }
+        if report_overlap {
+            fs::write(Path::new(text(&created, "worktree_path")).join(".report-overlap"), "").unwrap();
+        }
+        let planned = pump(&state, |r| r.status == "ready_subtask");
+        add_supplement(&state, &planned);
+        add_supplement(&state, &planned);
+        let correction_point = pump(&state, |run| {
+            if selective {
+                run.status == "executing_subtask" && run.active_subtask_idx == 1
+            } else {
+                run.status == "ready_review"
+            }
+        });
+        submit_supplement(&state, &correction_point, CORRECTION);
+        if lose_resident {
+            let next_round = pump(&state, |r| r.rounds == 1);
+            state.runner.kill_session(&next_round.planner_sid()).unwrap();
+        }
+        let done = pump(&state, |r| r.status == "complete");
+        state.orchestrator.action(&state, &obj(vec![("id", s(&done.id)), ("action", s("resume"))])).unwrap();
+        state.orchestrator.tick(&state);
+        assert_eq!(done.subtasks.len(), 3);
+        assert_eq!(done.rounds, 1);
+        let restored = OrchestratorRun::read(&done.json()).unwrap();
+        let sources: Vec<_> = restored.subtasks.iter().map(|task| task.json()).collect();
+        assert_eq!(
+            sources.iter().map(|task| text(task, "source")).collect::<Vec<_>>(),
+            ["orchestrator_plan", "orchestrator_plan", "orchestrator_review"]
+        );
+        assert_eq!(done.review_summary, "全サブタスクおよび検証が完了しました");
+        assert!(done.subtasks.iter().all(|st| st.status == "completed"));
+        assert_eq!(
+            done.activity.iter().map(|item| item.phase.as_str()).collect::<Vec<_>>(),
+            ["plan", "worker", "worker", "review", "worker", "review"]
+        );
+        for (task, activity) in done.subtasks.iter().zip(
+            done.activity.iter().filter(|item| item.phase == "worker")
+        ) {
+            assert_eq!(activity.task_id, task.id);
+            assert_eq!(activity.status, "completed");
+            let expected_messages = if report_overlap && task.id != "subtask-3" {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                activity
+                    .events
+                    .iter()
+                    .filter(|event| text(event, "kind") == "agent_message")
+                    .count(),
+                expected_messages
+            );
+        }
+
+        let calls = recorded_calls(&done);
+        // Plan (astra readonly) + Subtask1 (luna readonly because researcher) + Subtask2 (luna rw) + Review1 (astra readonly) + Subtask3 (luna rw) + Review2 (astra readonly)
+        assert_eq!(calls.len(), 6);
+        let fixture_cwd = "/fixture/chiasma/.worktrees/feat-orch-task";
+        let canonical_cwd = fs::canonicalize(&done.cwd).unwrap();
+        let sizes = |key| {
+            calls.iter().map(|call| {
+                text(call, key)
+                    .replace(canonical_cwd.to_str().unwrap(), fixture_cwd)
+                    .replace(&done.cwd, fixture_cwd)
+                    .len()
+            })
+            .collect::<Vec<_>>()
+        };
+        let prompt_sizes = sizes("prompt");
+        let total_bytes: usize = prompt_sizes.iter().sum();
+        let output_sizes = sizes("reply");
+        eprintln!("{planner}, selective={selective}, lose_resident={lose_resident}: {} calls, input {prompt_sizes:?} / {total_bytes}, output {output_sizes:?} / {}", calls.len(), output_sizes.iter().sum::<usize>());
+        assert!(report_overlap || total_bytes < 5_714);
+        for (i, call) in calls.iter().enumerate() {
+            let prompt = text(call, "prompt");
+            let reused = resident && (i == 3 || (i == 5 && !lose_resident));
+            assert_eq!(call.get("resumed").and_then(J::as_bool), Some(reused));
+            assert_eq!(prompt.matches("本番の認証結果を保存しないでください。").count(), usize::from(!reused));
+            assert_eq!(prompt.contains("訂正: テスト用の認証結果だけ保存してください。"), !reused);
+            let prior_review_retained = i == 5 && reused;
+            assert_eq!(prompt.matches(SUPPLEMENT).count(), usize::from(i > 0 && !prior_review_retained));
+            assert_eq!(prompt.contains(CORRECTION), i >= 3 && !prior_review_retained);
+        }
+        let verifier_prompt = text(&calls[4], "prompt");
+        assert!(verifier_prompt.contains("回帰テストを実行"));
+        if report_overlap {
+            let implementer = text(&calls[2], "prompt");
+            assert!(implementer.contains("先行結果:\n- 既存コード調査:"));
+            assert!(verifier_prompt.contains("先行結果:\n- モジュール実装:"));
+            assert!(!verifier_prompt.contains("artifacts/auth-check.txt"));
+            crate::goals::check_report_overlap(implementer, verifier_prompt);
+            for i in [3, 5] {
+                let review = text(&calls[i], "prompt");
+                crate::goals::check_report_overlap(review, review);
+            }
+        } else if selective {
+            let independent = text(&calls[2], "prompt");
+            assert!(!independent.contains("調査の成果物 AGENTS.md"));
+            assert!(!verifier_prompt.contains("調査の成果物 AGENTS.md"));
+            assert!(verifier_prompt.contains("実装の成果物 src/auth.rs"));
+            for i in [3, 5] {
+                let review = text(&calls[i], "prompt");
+                assert!(review.contains("調査の成果物 AGENTS.md"));
+                assert!(review.contains("実装の成果物 src/auth.rs"));
+            }
+        } else {
+            assert!(verifier_prompt.contains("既存コード調査、モジュール実装"));
+            assert_eq!(verifier_prompt.matches("完了: ").count(), 1);
+            for i in [3, 5] {
+                let review = text(&calls[i], "prompt");
+                assert_eq!(review.matches("完了: ").count(), 1);
+                assert_eq!(
+                    review.contains("既存コード調査 [completed]、subtask-2 モジュール実装 [completed]"),
+                    i == 3 || !resident,
+                );
+                assert_eq!(review.contains("subtask-3 テスト検証 [completed]"), i == 5);
+            }
+        }
+        for task in &done.subtasks {
+            assert!(!text(&calls[5], "prompt").contains(&task.prompt));
+        }
+        if !resident {
+            assert_eq!(calls[0].get("model").and_then(J::as_str), Some("gpt-6-astra"));
+        } else {
+            state.runner.kill_session(&done.planner_sid()).unwrap();
+        }
+        assert_eq!(calls[0].get("readonly").and_then(J::as_bool), Some(true));
+        assert_eq!(
+            calls[2].get("model").and_then(J::as_str),
+            Some("gpt-6-luna")
+        );
+        assert!(calls[2]
+            .get("args")
+            .and_then(J::as_array)
+            .unwrap()
+            .iter()
+            .any(|arg| arg.as_str() == Some(r#"model_reasoning_effort="low""#)));
+        assert_eq!(calls[2].get("readonly").and_then(J::as_bool), Some(false));
+        let unique_cwds: std::collections::HashSet<&str> = calls
+            .iter()
+            .filter_map(|c| c.get("cwd").and_then(J::as_str))
+            .collect();
+        assert_eq!(unique_cwds.len(), 1, "All subagents must share 1 worktree");
+
+        let restored = OrchestratorStore::new(root.to_str().unwrap());
+        let persisted = restored.get_json(&done.id).unwrap();
+        assert_eq!(text(&persisted, "status"), "complete");
+        assert_eq!(persisted.get("activity"), done.json().get("activity"));
+        assert_eq!(persisted.get("subtasks"), done.json().get("subtasks"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_receives_worker_failure_reason_and_latest_supplement() {
+        let (root, state) = fixture();
+        state
+            .orchestrator
+            .create(&state, &obj(vec![
+                ("session_id", s("sess-orch-failure")),
+                ("title", s("orch-failure")),
+                ("prompt", s("認証キャッシュを追加してテストを通して")),
+                ("orchestrator_agent", s("codex")),
+                ("worker_agent", s("codex")),
+                ("base_branch", s("main")),
+            ]))
+            .unwrap();
+        let planned = pump(&state, |run| run.status == "ready_subtask");
+        fs::write(Path::new(&planned.cwd).join(".orch-fail-worker"), "").unwrap();
+        add_supplement(&state, &planned);
+
+        let reviewed = pump(&state, |run| run.rounds == 1);
+        let calls = recorded_calls(&reviewed);
+        assert_eq!(calls.len(), 3);
+        let prompt = text(&calls[2], "prompt");
+        assert!(prompt.contains(SUPPLEMENT));
+        let (_, report) = prompt.split_once("\nサブタスク結果:").unwrap();
+        assert!(report.contains("subtask-1 既存コード調査 [failed]: fixture: authentication expired\nAPI互換性は未検証"));
+        assert!(report.contains("subtask-2 モジュール実装 [pending]"));
+        assert!(reviewed.subtasks.iter().all(|task| !report.contains(&task.prompt)));
+
+        let done = pump(&state, |run| run.status == "complete");
+        let calls = recorded_calls(&done);
+        let next_worker = text(&calls[3], "prompt");
+        assert!(next_worker.contains("既存コード調査（失敗）: fixture: authentication expired"));
+        assert!(next_worker.contains("API互換性は未検証"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_completion_keeps_the_remaining_planned_work() {
+        let (root, state) = fixture();
+        let created = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("premature-review")), ("prompt", s("実装して検証する")),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")),
+            ("base_branch", s("main")),
+        ])).unwrap();
+        let cwd = Path::new(text(&created, "worktree_path"));
+        fs::write(cwd.join(".orch-fail-worker"), "").unwrap();
+        fs::write(cwd.join(".orch-reviews"), "1").unwrap();
+        let done = pump(&state, |run| run.status == "complete");
+        assert_eq!(done.subtasks[0].status, "failed");
+        assert_eq!(done.subtasks[1].status, "completed");
+        assert_eq!(done.activity.iter().filter(|activity| activity.task_id == "subtask-2").count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queued_direct_turn_runs_once_while_reviewer_waits_for_an_answer() {
+        let (root, state) = fixture();
+        let sid = "review-decision";
+        let created = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s(sid)), ("prompt", s("実装して検証する")),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")),
+            ("base_branch", s("main")),
+        ])).unwrap();
+        let marker = Path::new(text(&created, "worktree_path")).join(".orch-decision");
+        assert!(state.orchestrator.blocks_direct_turn(sid, Some(text(&created, "id"))));
+        fs::write(&marker, "").unwrap();
+        let waiting = pump(&state, |run| run.status == "needs_input");
+        assert_eq!(waiting.question, "どの環境を使いますか？");
+        let queued = obj(vec![
+            ("session_id", s(sid)), ("after_orchestrator", s(&waiting.id)),
+            ("turn_request_id", s("queued-followup")), ("agent", s("codex")),
+            ("prompt", s("待っている理由を教えて")), ("worktree_mode", s("current_branch")),
+        ]).to_json_string();
+        let send = || J::parse(&LocalBridgeServer::route_request(&state, "POST", "/api/session/run", &queued)).unwrap();
+        let accepted = send();
+        assert_eq!(text(&accepted, "status"), "ok");
+        assert_eq!(send(), accepted);
+        assert_eq!(text(&state.orchestrator.get_json(&waiting.id).unwrap(), "status"), "needs_input");
+        assert!(!state.orchestrator.blocks_direct_turn(sid, None));
+        fs::remove_file(marker).unwrap();
+        state.orchestrator.action(&state, &obj(vec![
+            ("id", s(&waiting.id)), ("action", s("resume")), ("answer", s("開発環境")),
+        ])).unwrap();
+        let done = pump(&state, |run| run.status == "complete");
+        assert!(!state.orchestrator.blocks_direct_turn(sid, Some(&done.id)));
+        let stop = LocalBridgeServer::route_request(&state, "POST", "/api/session/stop",
+            &obj(vec![("session_id", s(sid))]).to_json_string());
+        assert_eq!(text(&J::parse(&stop).unwrap(), "last_started_request"), "queued-followup");
+        assert_eq!(send(), accepted);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_with_missing_followup_preserves_pending_work_and_requests_input() {
+        let (root, state) = fixture();
+        let created = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("sess-orch-invalid-followup")),
+            ("title", s("orch-invalid-followup")),
+            ("prompt", s("認証キャッシュを追加してテストを通して")),
+            ("orchestrator_agent", s("codex")),
+            ("base_branch", s("main")),
+        ])).unwrap();
+        let cwd = Path::new(text(&created, "worktree_path"));
+        fs::write(cwd.join(".orch-fail-worker"), "").unwrap();
+        fs::write(cwd.join(".orch-missing-followup"), "").unwrap();
+        let run = pump(&state, |run| run.status == "needs_input");
+        assert_eq!(run.subtasks[0].status, "failed");
+        assert_eq!(run.subtasks[1].status, "pending");
+        assert_eq!(recorded_calls(&run).len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn correction_during_resident_review_rechecks_with_only_new_context() {
+        let (root, state) = fixture();
+        enable_acp_fixture(&root, &state);
+        state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("sess-orch-review-correction")),
+            ("title", s("orch-review-correction")),
+            ("prompt", s(MEASUREMENT_OBJECTIVE)),
+            ("orchestrator_agent", s("antigravity")),
+            ("worker_agent", s("codex")),
+            ("base_branch", s("main")),
+        ])).unwrap();
+        let before_review = pump(&state, |run| run.status == "ready_review");
+        add_supplement(&state, &before_review);
+        let reviewing = pump(&state, |run| run.status == "reviewing");
+        for action in ["pause", "resume"] {
+            let updated = state.orchestrator.action(&state, &obj(vec![
+                ("id", s(&reviewing.id)), ("action", s(action)),
+            ])).unwrap();
+            let expected = if action == "pause" { "paused" } else { "ready_review" };
+            assert_eq!(text(&updated, "status"), expected);
+        }
+        let reviewing = pump(&state, |run| run.status == "reviewing");
+        submit_supplement(&state, &reviewing, CORRECTION);
+        submit_supplement(&state, &reviewing, CORRECTION);
+        let done = pump(&state, |run| run.status == "complete");
+        assert_eq!(done.rounds, 0, "the stale verdict must not launch a follow-up");
+        let calls = recorded_calls(&done);
+        assert_eq!(calls.len(), 6);
+        assert!(text(&calls[3], "prompt").contains(SUPPLEMENT));
+        assert!(!text(&calls[3], "prompt").contains(CORRECTION));
+        let latest = text(&calls[5], "prompt");
+        assert_eq!(latest.matches(CORRECTION).count(), 1);
+        assert!(!latest.contains(SUPPLEMENT));
+        assert!(!latest.contains("subtask-1"));
+        state.runner.kill_session(&done.planner_sid()).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn orchestrator_pause_resume_and_needs_input_handback() {
+        let (root, state) = fixture();
+        let req = obj(vec![
+            ("session_id", s("sess-orch-2")),
+            ("title", s("orch-pause")),
+            ("prompt", s("設計と実装を進める")),
+            ("orchestrator_agent", s("codex")),
+            ("orchestrator_model", s("gpt-6-astra@high")),
+            ("worker_agent", s("codex")),
+            ("worker_model", s("gpt-6-luna@low")),
+            ("base_branch", s("main")),
+        ]);
+        let created = state.orchestrator.create(&state, &req).unwrap();
+        let id = text(&created, "id").to_string();
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            inner.records[0].status = "needs_input".into();
+            inner.records[0].question = "本番と開発のどちらを優先しますか？".into();
+        }
+        assert!(state
+            .orchestrator
+            .action(&state, &obj(vec![("id", s(&id)), ("action", s("resume"))]))
+            .is_err());
+        let progress = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("sess-orch-2")),
+            ("trigger_log_id", s("question")),
+            ("prompt", s("進捗は？")),
+        ])).unwrap();
+        assert_eq!(text(&progress, "status"), "needs_input");
+        assert_eq!(text(&progress, "question"), "本番と開発のどちらを優先しますか？");
+        for _ in 0..3 {
+            state.orchestrator.tick(&state);
+        }
+        assert_eq!(state.orchestrator.get_json(&id), Some(progress));
+        let resumed = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("sess-orch-2")),
+            ("trigger_log_id", s("answer")),
+            ("prompt", s("まず開発環境のみ対応する")),
+        ])).unwrap();
+        assert_eq!(text(&resumed, "id"), id);
+        assert_eq!(text(&resumed, "status"), "planning");
+        assert_eq!(text(&resumed, "answer"), "まず開発環境のみ対応する");
+        assert!(text(&resumed, "question").is_empty());
+        state.orchestrator.stop_session(&state, "sess-orch-2");
+        assert_eq!(
+            lock_or_recover(&state.orchestrator.inner).records[0].status,
+            "paused"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn execution_requests_take_precedence_over_questions_in_the_same_message() {
+        use ExecutionRequest::*;
+        for (message, expected) in [
+            ("止まってますじゃなくて、再開をそちらでしてほしいんだけど。なぜ指示を無視する？", Some(Resume)),
+            ("今回はそちらで順次再開していってほしい。元のメッセージが見当たらないのはなぜ？", Some(ResumeAll)),
+            ("なぜ止まったの？ ここまでの問題点を一通り修正してほしい。", Some(Work)),
+            ("一覧をエクスポートして。何が変わった？", Some(Work)),
+            ("これまでのオーケストレーターのタスクやサブエージェントの中断・未着手タスクについて復旧してほしい。", Some(ResumeAll)),
+            ("Could you resume the remaining tasks? Why did they stop?", Some(ResumeAll)),
+            ("再開の方法を教えてください", None),
+            ("「再開して」とはどういう意味？", None),
+            ("再開しないで。理由は？", None),
+            ("再開してほしいわけではない。原因は？", None),
+            ("修正できるか説明してください", None),
+        ] {
+            assert_eq!(execution_request(message), expected, "{message}");
+        }
+    }
+
+    #[test]
+    fn concrete_review_followups_continue_past_three_rounds_without_user_input() {
+        let (root, state) = fixture();
+        let created = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("four-rounds")), ("prompt", s("実装と検証を完了させる")),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")), ("base_branch", s("main")),
+        ])).unwrap();
+        fs::write(Path::new(text(&created, "worktree_path")).join(".orch-four-rounds"), "").unwrap();
+        let done = pump(&state, |run| run.status == "complete" || run.status == "needs_input");
+        assert_eq!(done.status, "complete");
+        assert_eq!(done.rounds, 4);
+        assert_eq!(done.subtasks.len(), 6);
+        for task in &done.subtasks {
+            assert_eq!(task.status, "completed");
+            assert_eq!(done.activity.iter().filter(|a| a.is_worker() && a.task_id == task.id).count(), 1);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_resume_uses_capped_reviews_saved_followups_once() {
+        let (root, state) = fixture();
+        let sid = "resume-capped";
+        let send = |prompt: &str, id: &str| state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s(sid)), ("prompt", s(prompt)), ("trigger_log_id", s(id)),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")), ("base_branch", s("main")),
+        ])).unwrap();
+        send("作業して結果を確認する", "start");
+        let planned = pump(&state, |r| r.status == "ready_subtask");
+        fs::write(Path::new(&planned.cwd).join(".orch-reviews"), "1").unwrap();
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = &mut inner.records[0];
+            for task in &mut run.subtasks { task.status = "completed".into(); }
+            let mut review = Activity::new("review", String::new(), 42);
+            review.status = "completed".into();
+            review.events.push(obj(vec![("kind",s("agent_message")),("text",s(
+                r#"{"verdict":"continue","follow_up_subtasks":[{"role":"verifier","title":"追加検証","prompt":"実行結果を確かめる","after":[1]}]}"#
+            ))]));
+            run.activity.push(review);
+            run.status = "needs_input".into();
+            run.last_error = LEGACY_REVIEW_LIMIT_ERROR.into();
+            run.question = LEGACY_REVIEW_LIMIT_ERROR.into();
+            run.rounds = 3;
+            state.orchestrator.save_inner(&inner).unwrap();
+        }
+        state.orchestrator.switch_repo(root.to_str().unwrap());
+        let instruction = "止まってますじゃなくて、再開をそちらでしてほしいんだけど。なぜ指示を無視する？";
+        let resumed = send(instruction, "request");
+        assert_eq!(text(&resumed, "id"), planned.id);
+        assert_eq!(text(&resumed, "status"), "ready_subtask");
+        assert_eq!(number(&resumed, "rounds"), 4);
+        assert_eq!(text(&resumed, "answer"), instruction);
+        let receipt = &resumed.get("submissions").unwrap().as_array().unwrap()[0];
+        assert!(text(receipt, "question").is_empty());
+        assert!(text(receipt, "reply").contains(LEGACY_REVIEW_LIMIT_ERROR));
+        assert!(text(receipt, "reply").contains("元の計画から再開"));
+        assert_eq!(resumed, send(instruction, "request"));
+        let done = pump(&state, |r| r.status == "complete");
+        assert_eq!(done.subtasks.len(), planned.subtasks.len() + 1);
+        assert_eq!(done.subtasks.last().unwrap().context_from, Some(vec![1]));
+        let workers: Vec<_> = done.activity.iter().filter(|a| a.is_worker()).collect();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].task_id, done.subtasks.last().unwrap().id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[expect(clippy::cognitive_complexity, reason = "テストケース：段階的分割対象")]
+    fn sequential_resume_releases_only_requested_plans_and_preserves_decisions() {
+        let (root, state) = fixture();
+        let sid = "sequential-resume";
+        let send = |prompt: &str, id: &str| state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s(sid)), ("prompt", s(prompt)), ("trigger_log_id", s(id)),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")), ("base_branch", s("main")),
+        ])).unwrap();
+        send("依頼を進める", "start");
+        let planned = pump(&state, |r| r.status == "ready_subtask");
+        fs::write(Path::new(&planned.cwd).join(".orch-reviews"), "1").unwrap();
+        let original = {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            inner.records[0].pause();
+            for name in ["also-paused", "decision", "other-session"] {
+                let mut copy = inner.records[0].clone();
+                copy.id = name.into();
+                copy.trigger_log_id.clear();
+                if name == "decision" {
+                    copy.status = "needs_input".into();
+                    copy.question = "使用する環境を選んでください".into();
+                }
+                if name == "other-session" { copy.session_id = name.into(); }
+                inner.records.push(copy);
+            }
+            inner.records[0].subtasks[0].status = "completed".into();
+            state.orchestrator.save_inner(&inner).unwrap();
+            inner.records.clone()
+        };
+        let status = send("結局サブエージェント欄にある未着手のタスクが進んでないんだけどこれはどうなってるの？", "status");
+        assert_eq!(text(&status,"id"), "decision");
+        assert!(text(status.get("submissions").unwrap().as_array().unwrap().last().unwrap(), "reply").contains("2件が一時停止"));
+        let instruction = "今回はそちらで順次再開していってほしい。再開が押せないのはなぜ？";
+        let receipt = send(instruction, "request");
+        assert_eq!(text(&receipt,"id"), planned.id);
+        assert_eq!(send(instruction, "request"), receipt);
+        assert_eq!(text(&send(instruction, "another-request"), "status"), "queued");
+        state.orchestrator.switch_repo(root.to_str().unwrap());
+        {
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            let runs = &inner.records;
+            for i in 0..2 {
+                assert_eq!(runs[i].status, "queued");
+                assert_eq!(runs[i].paused_status, "ready_subtask");
+                assert_eq!(runs[i].json().get("subtasks"),original[i].json().get("subtasks"));
+            }
+            assert_eq!(runs[2].status, "needs_input");
+            assert_eq!(runs[2].question, original[2].question);
+            assert_eq!(runs[3].status, "paused");
+        }
+        let first = pump(&state, |r| r.status == "complete");
+        assert_eq!(first.activity.iter().filter(|a| a.is_worker()).count(), 1);
+        state.orchestrator.tick(&state);
+        assert_eq!(text(&state.orchestrator.get_json("also-paused").unwrap(), "status"), "executing_subtask");
+        state.orchestrator.stop_session(&state, sid);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[expect(clippy::cognitive_complexity, reason = "テストケース：段階的分割対象")]
+    fn paused_run_recovers_completed_worker_and_resumes_after_newer_run() {
+        let (root, state) = fixture();
+        let create = |prompt: &str| {
+            state.orchestrator.create(&state, &obj(vec![
+                ("session_id", s("recover-paused")),
+                ("prompt", s(prompt)),
+                ("orchestrator_agent", s("codex")),
+                ("worker_agent", s("codex")),
+                ("base_branch", s("main")),
+            ])).unwrap()
+        };
+        let first = create("サブタスクを順に実行する");
+        let hold = Path::new(text(&first, "worktree_path")).join(".orch-hold-worker");
+        fs::write(&hold, "").unwrap();
+        let running = pump(&state, |run| run.status == "executing_subtask");
+        let action = |action: &str| {
+            state.orchestrator.action(&state, &obj(vec![
+                ("id", s(&running.id)),
+                ("action", s(action)),
+            ]))
+        };
+        assert_eq!(text(&action("pause").unwrap(), "status"), "paused");
+        fs::remove_file(&hold).unwrap();
+        let paused = state.orchestrator.get_json(&running.id).unwrap();
+        assert_eq!(text(&paused, "status"), "paused");
+        assert_eq!(text(&paused, "paused_status"), "ready_subtask");
+        assert_eq!(text(&paused.get("subtasks").unwrap().as_array().unwrap()[0], "status"), "pending");
+        assert_eq!(text(&paused.get("subtasks").unwrap().as_array().unwrap()[1], "status"), "pending");
+
+        let newer = create("別件: 独立した作業を実行する");
+        let newer_id = text(&newer, "id");
+        assert_ne!(newer_id, running.id);
+        assert_eq!(text(&action("resume").unwrap(), "status"), "queued");
+        assert_eq!(text(&action("resume").unwrap(), "status"), "queued");
+        // An explicit pause cancels the queued continuation.
+        assert_eq!(text(&action("pause").unwrap(), "status"), "paused");
+        for _ in 0..300 {
+            state.orchestrator.tick(&state);
+            if text(&state.orchestrator.get_json(newer_id).unwrap(), "status") == "complete" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            text(&state.orchestrator.get_json(newer_id).unwrap(), "status"),
+            "complete"
+        );
+
+        // Reload the stored run after the newer run has replaced the old worker snapshot.
+        state.orchestrator.switch_repo(root.to_str().unwrap());
+        let restored = state.orchestrator.get_json(&running.id).unwrap();
+        assert_eq!(text(&restored, "status"), "paused");
+        assert_eq!(text(&action("resume").unwrap(), "status"), "ready_subtask");
+        let queued = create("別件: 再開した作業の後に実行する");
+        assert_eq!(text(&queued, "status"), "queued");
+        fs::write(&hold, "").unwrap();
+        let next = pump(&state, |run| run.status == "executing_subtask");
+        assert_eq!(next.active_subtask_idx, 0);
+        state.orchestrator.switch_repo(root.to_str().unwrap());
+        for _ in 0..5 {
+            let response = LocalBridgeServer::route_request(
+                &state, "GET", "/api/orchestrator?session_id=recover-paused", "",
+            );
+            assert_eq!(text(&J::parse(&response).unwrap(), "status"), "ok");
+        }
+        let restored = state.orchestrator.get_json(&running.id).unwrap();
+        assert_eq!(number(&restored, "worker_pid"), next.worker_pid);
+        let queued = state.orchestrator.get_json(text(&queued, "id")).unwrap();
+        assert_eq!(text(&queued, "status"), "queued");
+        assert!(action("resume").is_ok());
+        fs::remove_file(&hold).unwrap();
+        let done = pump(&state, |run| run.status == "complete");
+        let worker_attempts = |id: &str| {
+            done.activity.iter().filter(|activity| {
+                activity.is_worker() && activity.task_id == id
+            }).count()
+        };
+        assert_eq!(worker_attempts("subtask-1"), 2);
+        assert_eq!(worker_attempts("subtask-2"), 1);
+        assert!(done.subtasks.iter().all(|task| task.status == "completed"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn active_run_uses_saved_worker_completion_when_snapshot_is_gone() {
+        let (root, state) = fixture();
+        state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("recover-active")),
+            ("prompt", s("サブタスクを順に実行する")),
+            ("orchestrator_agent", s("codex")),
+            ("worker_agent", s("codex")),
+            ("base_branch", s("main")),
+        ])).unwrap();
+        let running = pump(&state, |run| run.status == "executing_subtask");
+        // Store the activity before the same tick can advance the parent.
+        for _ in 0..300 {
+            if state.runner.snapshot(&running.session_id)
+                .is_some_and(|snapshot| snapshot.status == SessionStatus::Completed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            assert!(inner.records[0].capture_activity(&state));
+            assert_eq!(inner.records[0].activity.last().unwrap().status, "completed");
+            state.orchestrator.save_inner(&inner).unwrap();
+        }
+        drop(state);
+
+        let restored = DesktopAppState::new(root.to_str().unwrap());
+        assert!(restored.runner.snapshot(&running.session_id).is_none());
+        restored.orchestrator.tick(&restored);
+        let next = lock_or_recover(&restored.orchestrator.inner).records[0].clone();
+        assert_eq!(next.status, "ready_subtask");
+        assert_eq!(next.subtasks[0].status, "completed");
+        assert!(next.subtasks[0].summary.starts_with("完了:"));
+        assert_eq!(next.subtasks[1].status, "pending");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queued_existing_plan_preserves_completed_workers_and_reaches_review() {
+        let (root, state) = fixture();
+        state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("queued-plan")), ("prompt", s("調査と実装")),
+            ("orchestrator_agent", s("codex")), ("base_branch", s("main")),
+        ])).unwrap();
+        let planned = pump(&state, |run| run.status == "ready_subtask");
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = &mut inner.records[0];
+            run.subtasks[0].status = "completed".into();
+            run.subtasks[0].summary = "先行実行の検証済み結果".into();
+            run.status = "queued".into();
+            run.paused_status = "ready_subtask".into();
+            state.orchestrator.save_inner(&inner).unwrap();
+        }
+        state.orchestrator.switch_repo(root.to_str().unwrap());
+        let done = pump(&state, |run| run.status == "complete");
+        assert_eq!(done.id, planned.id);
+        assert_eq!(done.subtasks[0].summary, "先行実行の検証済み結果");
+        assert_eq!(done.activity.iter().filter(|a| a.phase == "plan").count(), 1);
+        assert_eq!(done.activity.iter().filter(|a| a.task_id == "subtask-2").count(), 1);
+        assert!(done.subtasks.iter().all(|task| task.status == "completed"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn worker_timeout_uses_progress_and_excludes_approval_waits() {
+        let (root, state) = fixture();
+        let created = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("progress-timeout")), ("prompt", s("検証する")),
+            ("orchestrator_agent", s("codex")), ("base_branch", s("main")),
+        ])).unwrap();
+        let hold = Path::new(text(&created, "worktree_path")).join(".orch-hold-worker");
+        fs::write(&hold, "").unwrap();
+        let mut run = pump(&state, |run| run.status == "executing_subtask");
+        let mut snap = state.runner.snapshot(&run.session_id).unwrap();
+        run.started_at = now() - 3600;
+        run.activity.last_mut().unwrap().last_progress_at = run.started_at;
+        assert!(run.phase_idle_timeout(&snap, 1200));
+        snap.events.push(StructuredSessionEvent::AgentMessage { text: "続行中".into() });
+        run.record_finished_activity(&snap);
+        let restored = OrchestratorRun::read(&run.json()).unwrap();
+        assert!(!restored.phase_idle_timeout(&snap, 1200));
+        let timestamp = run.activity.last().unwrap().last_progress_at;
+        run.activity.last_mut().unwrap().last_progress_at = timestamp - 1300;
+        run.record_finished_activity(&snap);
+        assert!(run.phase_idle_timeout(&snap, 1200));
+        snap.status = SessionStatus::AwaitingApproval;
+        assert!(!run.phase_idle_timeout(&snap, 1200));
+        fs::remove_file(hold).unwrap();
+        pump(&state, |run| run.status == "complete");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_recovers_saved_plan_and_retries_only_the_interrupted_worker() {
+        let (root, state) = fixture();
+        state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("restart")), ("prompt", s("順に検証する")),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")),
+            ("base_branch", s("main")),
+        ])).unwrap();
+        let planned = pump(&state, |run| run.status == "ready_subtask");
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = &mut inner.records[0];
+            run.status = "planning_active".into();
+            run.subtasks.clear();
+            state.orchestrator.save_inner(&inner).unwrap();
+        }
+        let restored = DesktopAppState::new(root.to_str().unwrap());
+        *lock_or_recover(&restored.toolchains) = lock_or_recover(&state.toolchains).clone();
+        drop(state);
+        restored.orchestrator.tick(&restored);
+        {
+            let mut inner = lock_or_recover(&restored.orchestrator.inner);
+            let run = &mut inner.records[0];
+            assert_eq!(run.status, "ready_subtask");
+            assert_eq!(run.subtasks.len(), 2);
+            assert_eq!(run.plan_summary, planned.plan_summary);
+            run.subtasks[0].status = "completed".into();
+            run.subtasks[0].summary = "既に確認済み".into();
+            let mut last = run.subtasks[1].clone();
+            last.title = "後続検証".into();
+            last.id = "subtask-3".into();
+            run.subtasks.push(last);
+            run.subtasks[1].status = "running".into();
+            run.active_subtask_idx = 1;
+            run.worker_pid = u32::MAX.into();
+            run.start_activity("worker", "subtask-2".into(), u32::MAX, Vec::new());
+            let activity = run.activity.last_mut().unwrap();
+            activity.status = "interrupted".into();
+            activity.events.push(obj(vec![("kind", s("agent_delta")), ("text", s("途中まで実装済み"))]));
+            run.status = "executing_subtask".into();
+            run.pause();
+            restored.orchestrator.save_inner(&inner).unwrap();
+        }
+        restored.orchestrator.switch_repo(root.to_str().unwrap());
+        for _ in 0..3 { restored.orchestrator.tick(&restored); }
+        assert_eq!(recorded_calls(&planned).len(), 1);
+        let resume = obj(vec![("id", s(&planned.id)), ("action", s("resume"))]);
+        restored.orchestrator.action(&restored, &resume).unwrap();
+        let done = pump(&restored, |run| run.status == "complete");
+        assert_eq!(done.subtasks[0].summary, "既に確認済み");
+        assert!(done.subtasks.iter().all(|task| task.status == "completed"));
+        let calls = recorded_calls(&done);
+        let prompts: Vec<_> = calls.iter().map(|call| text(call, "prompt")).collect();
+        assert_eq!(prompts.iter().filter(|p| p.contains("サブタスクへ分解")).count(), 1);
+        assert_eq!(prompts.iter().filter(|p| p.contains("担当 [implementer] モジュール実装")).count(), 1);
+        assert_eq!(prompts.iter().filter(|p| p.contains("担当 [implementer] 後続検証")).count(), 1);
+        assert!(prompts[1].contains("途中まで実装済み"));
+        assert!(prompts[1].contains("既に確認済み"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[expect(clippy::cognitive_complexity, reason = "テストケース：段階的分割対象")]
+    fn composer_messages_preserve_run_and_deliver_context_once() {
+        let (root, state) = fixture();
+        let send = |trigger: &str, prompt: &str, images: &[String]| {
+            let body = obj(vec![
+                ("session_id", s("sess-orch-multi")),
+                ("trigger_log_id", s(trigger)),
+                ("title", s("orch-multi")),
+                ("prompt", s(prompt)),
+                ("orchestrator_agent", s("codex")),
+                ("worker_agent", s("codex")),
+                ("base_branch", s("main")),
+                ("image_paths", J::Array(images.iter().map(|path| s(path)).collect())),
+            ]);
+            let response = J::parse(&LocalBridgeServer::route_request(
+                &state, "POST", "/api/orchestrator", &body.to_json_string(),
+            )).unwrap();
+            assert_eq!(text(&response, "status"), "ok", "{response:?}");
+            response.get("run").unwrap().clone()
+        };
+
+        let initial = send("initial", "認証キャッシュを追加する", &[]);
+        let cwd = Path::new(text(&initial, "worktree_path"));
+        let hold = cwd.join(".orch-hold-worker");
+        fs::write(&hold, "").unwrap();
+        let running = pump(&state, |run| run.status == "executing_subtask");
+        let progress = send("progress", "どうなってる？", &[]);
+        let reply = &progress.get("submissions").unwrap().as_array().unwrap()[0];
+        assert!(text(reply, "reply").contains("「既存コード調査」を実行しています"));
+        assert!(text(reply, "reply").contains(&running.plan_summary));
+        assert!(text(&progress, "answer").is_empty());
+
+        let question = send("active-question", "別の機能を検証する場合もこの方針ですか？", &[]);
+        assert_eq!(text(&question, "id"), running.id);
+        assert_eq!(number(&question, "worker_pid"), running.worker_pid);
+        let answered = pump(&state, |run| run.submissions.iter().any(|entry|
+            text(entry, "id") == "active-question" && !text(entry, "reply").is_empty()));
+        assert_eq!(answered.status, "executing_subtask");
+        assert_eq!(answered.worker_pid, running.worker_pid);
+        assert_eq!(answered.activity.last().unwrap().after_log_id, "initial");
+        let question_call = recorded_calls(&answered).pop().unwrap();
+        assert!(text(&question_call, "prompt").contains(&running.plan_summary));
+        assert!(text(&question_call, "prompt").contains("別の機能を検証する場合もこの方針ですか？"));
+
+        let image = cwd.join("requirements.png").to_string_lossy().into_owned();
+        fs::write(&image, "").unwrap();
+        let images = [image.clone()];
+        let supplement = send("supplement", SUPPLEMENT, &images);
+        let retried = send("supplement", SUPPLEMENT, &images);
+        assert_eq!(retried.get("submissions"), supplement.get("submissions"));
+        assert_eq!(text(&retried, "answer"), SUPPLEMENT);
+        assert_eq!(parse_image_paths(&retried), images);
+        assert_eq!(text(&supplement, "id"), running.id);
+        assert_eq!(text(&supplement, "objective"), running.objective);
+        assert_eq!(text(&supplement, "plan_summary"), running.plan_summary);
+        assert_eq!(supplement.get("subtasks"), running.json().get("subtasks"));
+        assert_eq!(number(&supplement, "worker_pid"), running.worker_pid);
+        assert_eq!(text(&supplement, "status"), "executing_subtask");
+        assert_eq!(text(&supplement, "answer"), SUPPLEMENT);
+        assert_eq!(parse_image_paths(&supplement), images);
+        assert!(state.runner.snapshot(&running.session_id).as_ref().is_some_and(live));
+
+        state.orchestrator.action(&state, &obj(vec![("id", s(&running.id)), ("action", s("pause"))])).unwrap();
+        let paused_progress = send("paused-progress", "止まってる？", &[]);
+        assert_eq!(text(&paused_progress, "status"), "paused");
+        let paused_reply = paused_progress.get("submissions").unwrap().as_array().unwrap().last().unwrap();
+        assert!(text(paused_reply, "reply").contains("実行は一時停止中です"));
+        let resumed = state.orchestrator.action(&state, &obj(vec![("id", s(&running.id)), ("action", s("resume"))])).unwrap();
+        assert_eq!(text(&resumed, "status"), "ready_subtask");
+
+        fs::remove_file(hold).unwrap();
+        let done = pump(&state, |run| run.status == "complete");
+        let calls = recorded_calls(&done);
+        assert_eq!(calls.iter().filter(|call| text(call, "prompt").contains("サブタスクへ分解")).count(), 1);
+        let calls: Vec<_> = calls.iter().filter(|call| !text(call, "prompt").contains("今回の質問:")).collect();
+        assert_eq!(text(calls[1], "prompt").matches(SUPPLEMENT).count(), 1);
+        for call in &calls[1..=2] {
+            assert!(text(call, "prompt").contains("別の機能を検証する場合もこの方針ですか？"));
+            assert!(text(call, "prompt").contains("既存APIとの互換性を保つためです。"));
+        }
+        assert!(calls[2].get("args").unwrap().to_json_string().contains(&image));
+        assert!(calls[3].get("args").unwrap().to_json_string().contains(&image));
+        assert!(calls.iter().all(|call| !text(call, "prompt").contains("どうなってる？")));
+
+        let restored = OrchestratorStore::new(root.to_str().unwrap());
+        assert_eq!(restored.get_json(&running.id), Some(done.json()));
+        assert_eq!(text(&send("supplement", SUPPLEMENT, &images), "id"), running.id);
+        let finished_progress = send("finished-progress", "進捗は？", &[]);
+        assert_eq!(text(&finished_progress, "id"), running.id);
+        let finished_reply = finished_progress.get("submissions").unwrap().as_array().unwrap().last().unwrap();
+        assert!(text(finished_reply, "reply").contains("実行は完了しています"));
+        assert!(text(finished_reply, "reply").contains(&done.review_summary));
+        let mut stopped = done.clone();
+        stopped.status = "needs_input".into();
+        stopped.question = "共有ファイルへの書き込み権限が必要です。".into();
+        assert!(stopped.progress_reply(false).contains(&stopped.question));
+        let question = send("why", "さっきの変更の理由は？", &[]);
+        assert_eq!(text(&question, "status"), "complete");
+        assert_eq!(text(&send("why", "さっきの変更の理由は？", &[]), "id"), running.id);
+        let answered = pump(&state, |run| run.submissions.iter().any(|entry|
+            text(entry, "id") == "why" && text(entry, "reply") == "既存APIとの互換性を保つためです。"));
+        assert_eq!(answered.status, "complete");
+        let calls = recorded_calls(&answered);
+        let reason = calls.iter().filter(|call| text(call, "prompt").contains("さっきの変更の理由は？"));
+        let reason_calls: Vec<_> = reason.collect();
+        assert_eq!(reason_calls.len(), 1);
+        let question_prompt = text(reason_calls[0], "prompt");
+        assert!(question_prompt.contains("現在の実行状態: complete"));
+        assert!(question_prompt.contains(&done.review_summary));
+        assert!(question_prompt.contains(&done.subtasks[1].summary));
+
+        fs::write(cwd.join(".orch-follow-up"), "").unwrap();
+        let resumed = send("follow-up", "その修正にもう一件追加して", &[]);
+        assert_eq!(text(&resumed, "id"), running.id);
+        assert_eq!(text(&resumed, "status"), "ready_review");
+        let retried = send("follow-up", "その修正にもう一件追加して", &[]);
+        assert_eq!(retried.get("submissions"), resumed.get("submissions"));
+        let follow_up = pump(&state, |run| run.status == "complete");
+        assert_eq!(follow_up.subtasks.len(), done.subtasks.len() + 1);
+        assert_eq!(follow_up.subtasks[..done.subtasks.len()].iter().map(|task| task.json()).collect::<Vec<_>>(),
+            done.subtasks.iter().map(|task| task.json()).collect::<Vec<_>>());
+        let calls = recorded_calls(&follow_up);
+        assert_eq!(calls.iter().filter(|call| text(call, "prompt").contains("サブタスクへ分解")).count(), 1);
+        assert_eq!(calls.iter().filter(|call| text(call, "prompt").contains("担当 [verifier] 追加検証")).count(), 1);
+
+        let next = send("next", "別件：別の機能を実装する", &[]);
+        assert_ne!(text(&next, "id"), running.id);
+        assert_eq!(
+            Path::new(text(&next, "worktree_path")).canonicalize().unwrap(),
+            Path::new(&done.cwd).canonicalize().unwrap(),
+        );
+        assert_eq!(text(&next, "objective"), "別件：別の機能を実装する");
+        assert_eq!(text(&state.orchestrator.get_json(&running.id).unwrap(), "status"), "complete");
+        let _ = state.runner.kill_session(&format!("{}-orch-plan", text(&next, "id")));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[expect(clippy::cognitive_complexity, reason = "テストケース：段階的分割対象")]
+    fn direct_turn_handoff_waits_and_keeps_history_and_worktree() {
+        let (root, state) = fixture();
+        let hold = root.join(".orch-hold-worker");
+        fs::write(&hold, "").unwrap();
+        let normal = J::parse(&LocalBridgeServer::route_request(
+            &state, "POST", "/api/session/run",
+            r#"{"session_id":"direct","agent":"codex","worktree_mode":"current_branch","prompt":"通常会話の依頼"}"#,
+        )).unwrap();
+        assert_eq!(text(&normal, "status"), "ok", "{normal:?}");
+        let pid = number(&normal, "pid");
+        let question = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("direct")), ("trigger_log_id", s("question")),
+            ("prompt", s("進捗は？")), ("conversation_history", s("ユーザー: 通常会話の依頼")),
+            ("worktree_path", s(root.to_str().unwrap())),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")),
+        ])).unwrap();
+        let answered = pump(&state, |run| !text(&run.submissions[0], "reply").is_empty());
+        assert_eq!(answered.id, text(&question, "id"));
+        assert!(answered.activity.is_empty());
+        assert_eq!(recorded_calls(&answered).len(), 1);
+        assert!(text(&recorded_calls(&answered)[0], "prompt").contains("ユーザー: 通常会話の依頼"));
+        let body = obj(vec![
+            ("session_id", s("direct")),
+            ("trigger_log_id", s("handoff")),
+            ("prompt", s("その方針で進めて")),
+            ("conversation_history", s("ユーザー: 通常会話の依頼")),
+            ("worktree_path", s(root.to_str().unwrap())),
+            ("orchestrator_agent", s("codex")),
+            ("worker_agent", s("codex")),
+        ]);
+        let response = J::parse(&LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/orchestrator",
+            &body.to_json_string(),
+        ))
+        .unwrap();
+        let created = response.get("run").unwrap();
+        assert_eq!(text(created, "status"), "planning");
+        assert_eq!(text(created, "id"), answered.id);
+        assert_eq!(recorded_calls(&answered).len(), 1);
+        let separate = obj(vec![
+            ("session_id", s("direct")),
+            ("trigger_log_id", s("separate")),
+            ("prompt", s("別件: 独立したテストを実行する")),
+            ("orchestrator_agent", s("codex")),
+            ("worker_agent", s("codex")),
+        ]);
+        let queued = state.orchestrator.create(&state, &separate).unwrap();
+        assert_eq!(text(&queued, "status"), "queued");
+        assert_ne!(text(&queued, "id"), text(created, "id"));
+        assert_eq!(
+            state.orchestrator.create(&state, &separate).unwrap(),
+            queued
+        );
+        state.orchestrator.tick(&state);
+        assert_eq!(
+            state.orchestrator.get_json(text(&queued, "id")),
+            Some(queued.clone())
+        );
+        let listed = state.orchestrator.list(&state, Some("direct")).unwrap();
+        let selected = listed.as_array().unwrap().iter().find(|r| text(r, "id") == text(created, "id")).unwrap();
+        assert_eq!(selected.get("waiting_on_direct_turn"), Some(&J::Bool(true)));
+        let direct = state.runner.snapshot("direct").unwrap();
+        assert_eq!(direct.origin, SessionOrigin::Direct);
+        assert_eq!(direct.pid.map(u64::from), Some(pid));
+        assert!(live(&direct));
+
+        fs::remove_file(hold).unwrap();
+        let done = pump(&state, |run| run.status == "complete");
+        assert_eq!(done.session_id, "direct");
+        assert_eq!(
+            Path::new(&done.cwd).canonicalize().unwrap(),
+            root.canonicalize().unwrap()
+        );
+        let calls = recorded_calls(&done);
+        let planner = calls
+            .iter()
+            .find(|call| text(call, "prompt").contains("サブタスクへ分解"))
+            .unwrap();
+        let prompt = text(planner, "prompt");
+        assert!(prompt.contains("通常会話の依頼"));
+        assert!(prompt.contains("直前の通常会話の結果:\n完了:"));
+        assert!(prompt.contains("その方針で進めて"));
+        assert!(prompt.contains("既存APIとの互換性を保つためです。"));
+        assert!(text(&calls[0], "prompt").contains("今回の質問:"));
+        assert!(text(&calls[1], "prompt").contains("通常会話の依頼"));
+        let queued_id = text(&queued, "id");
+        for _ in 0..300 {
+            state.orchestrator.tick(&state);
+            if text(&state.orchestrator.get_json(queued_id).unwrap(), "status") == "complete" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            text(&state.orchestrator.get_json(queued_id).unwrap(), "status"),
+            "complete"
+        );
+        let calls = recorded_calls(&done);
+        let separate_plan = calls
+            .iter()
+            .find(|call| {
+                let prompt = text(call, "prompt");
+                prompt.contains("サブタスクへ分解")
+                    && prompt.contains("別件: 独立したテストを実行する")
+            })
+            .unwrap();
+        assert!(!text(separate_plan, "prompt").contains("通常会話の依頼"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transient_worker_launch_failure_stays_retryable_on_resume() {
+        let (root, state) = fixture();
+        state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s("retry-launch")),
+            ("prompt", s("サブタスクを順に実行する")),
+            ("orchestrator_agent", s("codex")),
+            ("worker_agent", s("codex")),
+            ("base_branch", s("main")),
+        ])).unwrap();
+        let planned = pump(&state, |run| run.status == "ready_subtask");
+        let saved_codex_bin = lock_or_recover(&state.toolchains)
+            .iter()
+            .find(|t| t.id == "codex")
+            .and_then(|t| t.binary_path.clone());
+        // Simulate transient unavailable worker CLI when ready_subtask tries to launch
+        for tc in lock_or_recover(&state.toolchains).iter_mut() {
+            if tc.id == "codex" {
+                tc.available = false;
+            }
+        }
+        state.orchestrator.tick(&state);
+        {
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            let run = &inner.records[0];
+            assert_eq!(run.status, "needs_input");
+            assert_eq!(
+                run.subtasks[0].status, "pending",
+                "transient launch failure must not mark subtask as failed"
+            );
+        }
+        // Restore CLI and resume; subtask-1 must be retried and completed
+        for tc in lock_or_recover(&state.toolchains).iter_mut() {
+            if tc.id == "codex" {
+                tc.available = true;
+                tc.binary_path = saved_codex_bin.clone();
+            }
+        }
+        let resumed = state
+            .orchestrator
+            .action(&state, &obj(vec![
+                ("id", s(&planned.id)),
+                ("action", s("resume")),
+                ("answer", s("CLIを復旧しました。続行してください")),
+            ]))
+            .unwrap();
+        assert_eq!(text(&resumed, "status"), "ready_subtask");
+        let done = pump(&state, |run| run.status == "complete");
+        assert!(done.subtasks.iter().all(|t| t.status == "completed"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn engine_p0_p1_pause_kill_retryable_needs_input_corrupt_store_and_review_order() {
+        let (root, state) = fixture();
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-p0-fixes")),
+                    ("title", s("p0-fixes")),
+                    ("prompt", s("修正とテストを進める")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("base_branch", s("main")),
+                ]),
+            )
+            .unwrap();
+        let id = text(&created, "id").to_string();
+
+        // 1. action("pause") must kill live worker/planner
+        let hold = Path::new(text(&created, "worktree_path")).join(".orch-hold-worker");
+        fs::write(&hold, "").unwrap();
+        let running = pump(&state, |run| run.status == "executing_subtask");
+        assert!(state.runner.snapshot(&running.session_id).as_ref().is_some_and(live));
+        state
+            .orchestrator
+            .action(&state, &obj(vec![("id", s(&id)), ("action", s("pause"))]))
+            .unwrap();
+        assert!(state.runner.snapshot(&running.session_id).is_none_or(|s| !live(&s)));
+        let _ = fs::remove_file(&hold);
+
+        // 2. Retryable error in needs_input must allow empty-answer resume
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = &mut inner.records[0];
+            run.status = "needs_input".into();
+            run.last_error = "timeout".into();
+            run.question = "タイムアウトしました".into();
+            run.requires_user_decision = false;
+            assert!(!run.requires_answer());
+            assert!(!run.blocks_session_queue());
+        }
+        let resumed = state
+            .orchestrator
+            .action(&state, &obj(vec![("id", s(&id)), ("action", s("resume"))]))
+            .unwrap();
+        assert_ne!(text(&resumed, "status"), "needs_input");
+
+        // 3. Legacy/unknown status ("failed") must not brick queue
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            inner.records[0].status = "failed".into();
+            assert!(!inner.records[0].blocks_session_queue());
+        }
+        assert!(!state.orchestrator.blocks_direct_turn("sess-p0-fixes", None));
+
+        // 4. add_review_tasks inserts followups before skipped pending tasks & caps rounds
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = &mut inner.records[0];
+            run.subtasks.push(OrchestratorSubtask {
+                id: "subtask-pending".into(),
+                title: "残タスク".into(),
+                role: "implementer".into(),
+                prompt: "残りを進める".into(),
+                status: "pending".into(),
+                summary: String::new(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+            });
+            let review_json = J::parse(r#"{"verdict":"continue","follow_up_subtasks":[{"title":"修正タスク","role":"implementer","prompt":"まず直す","after":[99]}]}"#).unwrap();
+            run.add_review_tasks(&review_json).unwrap();
+            let pending_titles: Vec<_> = run
+                .subtasks
+                .iter()
+                .filter(|t| t.status == "pending")
+                .map(|t| t.title.as_str())
+                .collect();
+            assert_eq!(
+                pending_titles,
+                vec!["修正タスク", "既存コード調査", "モジュール実装", "残タスク"]
+            );
+            // Invalid index in `after` should filter to empty Some(vec![]) rather than None
+            let fix_task = run.subtasks.iter().find(|t| t.title == "修正タスク").unwrap();
+            assert_eq!(fix_task.context_from, Some(vec![]));
+            run.rounds = MAX_REVIEW_ROUNDS;
+            assert!(run.add_review_tasks(&review_json).is_err());
+        }
+
+        // 5. Corrupt record in orchestrator.json must be skipped without bricking store
+        let valid_json = {
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            inner.records[0].json()
+        };
+        let mixed = J::Array(vec![valid_json, obj(vec![("bad", s("record"))])]).to_json_string();
+        fs::write(root.join(".chiasma/orchestrator.json"), mixed).unwrap();
+        let reloaded = OrchestratorStore::new(root.to_str().unwrap());
+        assert!(reloaded.ready().is_ok());
+        assert!(reloaded.get_json(&id).is_some());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn planner_direct_and_needs_input_modes_skip_subtasks() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, state) = fixture();
+        let peer = root.join("smart_peer.py");
+        fs::write(
+            &peer,
+            r##"#!/usr/bin/env python3
+import json, pathlib, sys
+emit = lambda v: print(json.dumps(v, ensure_ascii=False), flush=True)
+emit({"type": "thread.started", "thread_id": "smart-thread"})
+if pathlib.Path(".need-input").exists():
+    msg = json.dumps({"mode": "needs_input", "summary": "確認背景", "question": "どちらにしますか？", "subtasks": []}, ensure_ascii=False)
+else:
+    msg = json.dumps({"mode": "direct", "summary": "直接の回答です", "subtasks": []}, ensure_ascii=False)
+emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": msg}})
+"##,
+        )
+        .unwrap();
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
+        {
+            let mut tc = lock_or_recover(&state.toolchains);
+            let codex = tc.iter_mut().find(|t| t.id == "codex").unwrap();
+            codex.binary_path = Some(peer.to_string_lossy().into_owned());
+        }
+
+        let r1 = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-direct-mode")),
+                    ("prompt", s("この設計の意図を教えて")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("worktree_mode", s("current_branch")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::canonicalize(text(&r1, "worktree_path")).unwrap(),
+            fs::canonicalize(&root).unwrap()
+        );
+        let done1 = pump(&state, |r| r.id == text(&r1, "id") && r.status == "complete");
+        assert!(done1.subtasks.is_empty());
+        assert_eq!(done1.review_summary, "直接の回答です");
+
+        fs::write(root.join(".need-input"), "").unwrap();
+        let r2 = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-needs-input-mode")),
+                    ("prompt", s("認証方式を変更して")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("worktree_mode", s("current_branch")),
+                ]),
+            )
+            .unwrap();
+        let waiting = {
+            let mut found = None;
+            for _ in 0..300 {
+                state.orchestrator.tick(&state);
+                let inner = lock_or_recover(&state.orchestrator.inner);
+                if let Some(r) = inner.records.iter().find(|r| r.id == text(&r2, "id") && r.status == "needs_input") {
+                    found = Some(r.clone());
+                    break;
+                }
+                drop(inner);
+                thread::sleep(Duration::from_millis(10));
+            }
+            found.expect("needs_input run timed out")
+        };
+        assert!(waiting.subtasks.is_empty());
+        assert_eq!(waiting.question, "どちらにしますか？");
+        assert!(waiting.requires_user_decision);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn existing_run_applies_config_overrides_and_direct_task_roundtrip() {
+        let (root, state) = fixture();
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-cfg-sync")),
+                    ("trigger_log_id", s("t1")),
+                    ("prompt", s("機能Aを実装して")),
+                    ("orchestrator_agent", s("codex")),
+                    ("orchestrator_model", s("gpt-6-astra@high")),
+                    ("worker_agent", s("codex")),
+                    ("worker_model", s("gpt-6-luna@low")),
+                    ("approval_mode", s("auto_approve")),
+                    ("worktree_mode", s("current_branch")),
+                ]),
+            )
+            .unwrap();
+        let id = text(&created, "id").to_string();
+        state
+            .orchestrator
+            .action(&state, &obj(vec![("id", s(&id)), ("action", s("pause"))]))
+            .unwrap();
+        let updated = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-cfg-sync")),
+                    ("trigger_log_id", s("t2")),
+                    ("prompt", s("再開して実装を進めて")),
+                    ("orchestrator_agent", s("codex")),
+                    ("orchestrator_model", s("gpt-6.2-sol@medium")),
+                    ("worker_agent", s("codex")),
+                    ("worker_model", s("gpt-6-sol@high")),
+                    ("approval_mode", s("ask_permission")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(text(&updated, "id"), id);
+        assert_eq!(text(&updated, "orchestrator_model"), "gpt-6.2-sol@medium");
+        assert_eq!(text(&updated, "worker_model"), "gpt-6-sol@high");
+        assert_eq!(text(&updated, "approval"), "ask_permission");
+
+        // Direct task planning -> update -> handoff -> handoff context -> after_direct_turn new run
+        let direct_plan = state
+            .orchestrator
+            .plan_tasks_from_direct(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-direct-tasks")),
+                    ("trigger_log_id", s("u-direct-1")),
+                    ("summary", s("通常モデルで2ステップ実行")),
+                    ("auto_execute", J::Bool(false)),
+                    (
+                        "subtasks",
+                        J::Array(vec![
+                            obj(vec![
+                                ("title", s("調査")),
+                                ("role", s("researcher")),
+                                ("prompt", s("対象ファイルを読む")),
+                            ]),
+                            obj(vec![
+                                ("title", s("修正")),
+                                ("role", s("implementer")),
+                                ("prompt", s("バグを修正する")),
+                            ]),
+                        ]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let direct_id = text(&direct_plan, "id").to_string();
+        assert_eq!(text(&direct_plan, "managed_by"), "direct");
+        assert_eq!(text(&direct_plan, "status"), "executing_subtask");
+        assert!(!state.orchestrator.blocks_direct_turn("sess-direct-tasks", None));
+
+        let after_update = state
+            .orchestrator
+            .update_task_from_direct(&obj(vec![
+                ("run_id", s(&direct_id)),
+                ("task_id", s("subtask-1")),
+                ("status", s("completed")),
+                ("summary", s("調査完了")),
+            ]))
+            .unwrap();
+        assert_eq!(
+            text(&after_update.get("subtasks").unwrap().as_array().unwrap()[0], "status"),
+            "completed"
+        );
+
+        let handed_off = state
+            .orchestrator
+            .action(&state, &obj(vec![("id", s(&direct_id)), ("action", s("handoff"))]))
+            .unwrap();
+        assert_eq!(text(&handed_off, "managed_by"), "orchestrator");
+        assert_eq!(text(&handed_off, "status"), "ready_subtask");
+
+        let (ctx, rev) = state
+            .orchestrator
+            .build_handoff_context_for_direct_turn("sess-direct-tasks", 0);
+        assert!(ctx.contains("通常モデルで2ステップ実行"));
+        assert!(ctx.contains("調査完了"));
+        let (ctx2, _) = state
+            .orchestrator
+            .build_handoff_context_for_direct_turn("sess-direct-tasks", rev);
+        assert!(ctx2.is_empty());
+
+        // Complete the run and verify after_direct_turn starts a fresh run
+        state
+            .orchestrator
+            .update_task_from_direct(&obj(vec![
+                ("run_id", s(&direct_id)),
+                ("run_status", s("complete")),
+            ]))
+            .unwrap();
+        let fresh = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-direct-tasks")),
+                    ("trigger_log_id", s("u-orch-next")),
+                    ("prompt", s("次のタスクを始めて")),
+                    ("after_direct_turn", J::Bool(true)),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                ]),
+            )
+            .unwrap();
+        assert_ne!(text(&fresh, "id"), direct_id);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn orchestrator_dag_parallel_researchers_and_cross_model_verifier() {
+        let (root, state) = fixture();
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            for tc in tcs.iter_mut() {
+                if matches!(tc.id.as_str(), "codex" | "claude_code") {
+                    tc.available = true;
+                    tc.binary_path = Some("/usr/bin/true".to_string());
+                }
+            }
+        }
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-dag")),
+                    ("trigger_log_id", s("u-dag")),
+                    ("prompt", s("Investigate and implement")),
+                    ("worktree_mode", s("current_branch")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("verifier_agent", s("claude_code")),
+                    ("verifier_model", s("claude-sonnet-4-5")),
+                    ("limit_policy", s("auto_failover")),
+                ]),
+            )
+            .unwrap();
+        let run_id = text(&created, "id").to_string();
+        assert_eq!(text(&created, "verifier_agent"), "claude_code");
+        assert_eq!(text(&created, "verifier_model"), "claude-sonnet-4-5");
+        assert_eq!(text(&created, "limit_policy"), "auto_failover");
+
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = inner.records.iter_mut().find(|r| r.id == run_id).unwrap();
+            run.status = "ready_subtask".into();
+            run.subtasks = vec![
+                OrchestratorSubtask {
+                    id: "subtask-1".into(),
+                    title: "Research A".into(),
+                    role: "researcher".into(),
+                    prompt: "Read A".into(),
+                    status: "pending".into(),
+                    summary: String::new(),
+                    source: Some(SubtaskSource::Plan),
+                    context_from: Some(vec![]),
+                },
+                OrchestratorSubtask {
+                    id: "subtask-2".into(),
+                    title: "Research B".into(),
+                    role: "researcher".into(),
+                    prompt: "Read B".into(),
+                    status: "pending".into(),
+                    summary: String::new(),
+                    source: Some(SubtaskSource::Plan),
+                    context_from: Some(vec![]),
+                },
+                OrchestratorSubtask {
+                    id: "subtask-3".into(),
+                    title: "Implement".into(),
+                    role: "implementer".into(),
+                    prompt: "Edit C".into(),
+                    status: "pending".into(),
+                    summary: String::new(),
+                    source: Some(SubtaskSource::Plan),
+                    context_from: Some(vec![1, 2]),
+                },
+            ];
+            let launches = advance_or_plan(&state, run, false).unwrap();
+            assert_eq!(launches.len(), 2, "expected 2 parallel researcher launches");
+            assert_eq!(launches[0].sid, format!("{}-w-subtask-1", run_id));
+            assert_eq!(launches[1].sid, format!("{}-w-subtask-2", run_id));
+
+            // Mark researchers done and verify subtask-3 is now ready
+            run.subtasks[0].status = "completed".into();
+            run.subtasks[1].status = "completed".into();
+            let next = advance_or_plan(&state, run, false).unwrap();
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].sid, "sess-dag");
+
+            // Mark implementer done and verify ready_review uses verifier_agent/verifier_model
+            run.subtasks[2].status = "completed".into();
+            run.status = "ready_review".into();
+            let rev = advance_or_plan(&state, run, false).unwrap();
+            assert_eq!(rev.len(), 1);
+            assert_eq!(rev[0].agent, "claude_code");
+            assert_eq!(rev[0].model, "claude-sonnet-4-5");
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

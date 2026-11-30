@@ -1,0 +1,508 @@
+import { useState, type Dispatch, type MouseEvent, type MutableRefObject, type SetStateAction } from "react";
+import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
+import {
+  appendPpcLessonToHarness,
+  applySelfHealToEpics,
+  applyVerifyDataToQuickSession,
+  applyVerifyDataToSubItem,
+  buildVerifyArtifacts,
+  collectAutoHealTargets,
+  isLiveWorktreeEntry,
+  isSyncedIssueItem,
+  isSyncedPrItem,
+  mergeGitHubItemsIntoEpic,
+  rescanToolchainsAndCatalog,
+  resolvePpcTargetTask,
+  runTwoPhasePpc,
+} from "../lib/harnessHelpers";
+import { AGENT_LABELS } from "../lib/modelCatalog";
+import {
+  asNumber,
+  asString,
+  filterArray,
+  isJsonRecord,
+  isToolchainStatus,
+  readJsonRecord,
+} from "../lib/workspaceGuards";
+import type {
+  AgentKind,
+  CenterMode,
+  EpicGroup,
+  EpicSubItem,
+  HarnessComponentItem,
+  HarnessComponentKind,
+  HarnessLessonItem,
+  HarnessPpcRunResult,
+  QuickStandaloneSession,
+  ReasoningEffort,
+  ToolchainStatus,
+  WorkspaceInfo,
+} from "../types/kanban";
+
+export interface UseHarnessAndGitHubParams {
+  stateLoaded: boolean;
+  isSwitchingRepoRef: MutableRefObject<boolean>;
+  repoEpochRef: MutableRefObject<number>;
+  epics: EpicGroup[];
+  setEpics: Dispatch<SetStateAction<EpicGroup[]>>;
+  activeEpic: EpicGroup | undefined;
+  activeQuickSession: QuickStandaloneSession | null;
+  focusedSubItem: EpicSubItem | null;
+  centerMode: CenterMode;
+  setQuickSessions: Dispatch<SetStateAction<QuickStandaloneSession[]>>;
+  workspaceInfo: WorkspaceInfo;
+  setWorkspaceInfo: Dispatch<SetStateAction<WorkspaceInfo>>;
+  defaultWorkerAgent: AgentKind;
+  defaultWorkerModelId: string;
+  defaultWorkerEffort: ReasoningEffort;
+  defaultReviewerAgent: AgentKind;
+  defaultReviewerModelId: string;
+  defaultReviewerEffort: ReasoningEffort;
+  shadowReviewEnabled: boolean;
+  autoSelfHealEnabled: boolean;
+  autoPushAfterHeal: boolean;
+  harnessComponents: HarnessComponentItem[];
+  setHarnessComponents: Dispatch<SetStateAction<HarnessComponentItem[]>>;
+  setHarnessLessons: Dispatch<SetStateAction<HarnessLessonItem[]>>;
+  latestDeltaNotice: { sessionId: string; lessonId: string; componentSlug: string; ruleText: string } | null;
+  setLatestDeltaNotice: (val: null) => void;
+  setLatestPpcResult: (val: HarnessPpcRunResult | null) => void;
+  setSyncingWorktrees: (val: boolean) => void;
+  setHealingTargetId: (val: string | null) => void;
+  setRunningPpc: (val: boolean) => void;
+  setToolchains: Dispatch<SetStateAction<ToolchainStatus[]>>;
+  setToastMessage: (msg: string | null) => void;
+  recordHarnessReflection: (
+    target: HarnessComponentKind,
+    source: string,
+    title: string,
+    content: string
+  ) => Promise<void>;
+  createPrFromWorktree: (opts: {
+    title: string;
+    branch: string;
+    sessionId?: string | undefined;
+    epicId?: string | undefined;
+  }) => Promise<void>;
+}
+
+export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
+  const {
+    stateLoaded,
+    isSwitchingRepoRef,
+    repoEpochRef,
+    epics,
+    setEpics,
+    activeEpic,
+    activeQuickSession,
+    focusedSubItem,
+    centerMode,
+    setQuickSessions,
+    workspaceInfo,
+    setWorkspaceInfo,
+    defaultWorkerAgent,
+    defaultWorkerModelId,
+    defaultWorkerEffort,
+    defaultReviewerAgent,
+    defaultReviewerModelId,
+    defaultReviewerEffort,
+    shadowReviewEnabled,
+    autoSelfHealEnabled,
+    autoPushAfterHeal,
+    harnessComponents,
+    setHarnessComponents,
+    setHarnessLessons,
+    latestDeltaNotice,
+    setLatestDeltaNotice,
+    setLatestPpcResult,
+    setSyncingWorktrees,
+    setHealingTargetId,
+    setRunningPpc,
+    setToolchains,
+    setToastMessage,
+    recordHarnessReflection,
+    createPrFromWorktree,
+  } = params;
+
+  const [rescanningToolchains, setRescanningToolchains] = useState<boolean>(false);
+
+  const handleRescanToolchains = async () => {
+    if (rescanningToolchains) return;
+    setRescanningToolchains(true);
+    try {
+      const ok = await rescanToolchainsAndCatalog();
+      const tcRes = await apiFetch(`${BRIDGE_BASE_URL}/api/toolchains`);
+      const tcData = await readJsonRecord(tcRes);
+      if (tcRes.ok && tcData && Array.isArray(tcData["toolchains"])) {
+        setToolchains(filterArray(tcData["toolchains"], isToolchainStatus));
+      }
+      setToastMessage(
+        ok ? "✓ CLI とモデル一覧を更新しました" : "⚠ CLI 再検出に失敗しました"
+      );
+    } catch {
+      setToastMessage("⚠ CLI 再検出に失敗しました");
+    } finally {
+      setRescanningToolchains(false);
+    }
+  };
+
+  const handleSyncGitHubIssuesAndPrs = async (
+    silentToast?: boolean
+  ): Promise<{ prCount: number; issueCount: number; ghAvailable: boolean }> => {
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/github/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await readJsonRecord(res);
+      if (!data || data["status"] !== "ok") {
+        return { prCount: 0, issueCount: 0, ghAvailable: false };
+      }
+      const syncedPrs = filterArray(data["prs"], isSyncedPrItem);
+      const syncedIssues = filterArray(data["issues"], isSyncedIssueItem);
+      if (syncedPrs.length > 0 || syncedIssues.length > 0) {
+        setEpics((prev) => {
+          const targetId = activeEpic?.id || prev[0]?.id;
+          return prev.map((ep) =>
+            ep.id === targetId
+              ? mergeGitHubItemsIntoEpic(ep, {
+                  syncedPrs,
+                  syncedIssues,
+                  repoName: workspaceInfo.repoName,
+                  defaultWorkerAgent,
+                  defaultWorkerModelId,
+                  defaultWorkerEffort,
+                })
+              : ep
+          );
+        });
+      }
+      if (!silentToast) {
+        const modeLabel = data["ghAvailable"] ? "gh CLI Connected" : "Local Git Bridge";
+        setToastMessage(
+          `✓ GitHub Issues (${syncedIssues.length}件) / PR・Worktree (${syncedPrs.length}件) を同期しました (${modeLabel})`
+        );
+      }
+      return {
+        prCount: syncedPrs.length,
+        issueCount: syncedIssues.length,
+        ghAvailable: Boolean(data["ghAvailable"]),
+      };
+    } catch {
+      if (!silentToast) setToastMessage("⚠ GitHub同期の呼び出しに失敗しました");
+      return { prCount: 0, issueCount: 0, ghAvailable: false };
+    }
+  };
+
+  const applySelfHealOutcome = async (
+    opts: {
+      targetId: string;
+      title: string;
+      branch: string;
+      originalWorker: AgentKind;
+      hasConflict: boolean;
+      epicId?: string | undefined;
+      changeId?: string | undefined;
+    },
+    conclusionLines: string[],
+    fixedSummary: string
+  ) => {
+    const complementaryHealer: AgentKind = opts.originalWorker === "claude_code" ? "codex" : "claude_code";
+    const healerLabel = AGENT_LABELS[complementaryHealer].name;
+    void recordHarnessReflection(
+      "guardrails",
+      "self_healing_pr",
+      `Self-Healing PR (${opts.title}) から再発防止ルールを追加`,
+      `ブランチ ${opts.branch} で発生した${opts.hasConflict ? "競合パターン" : "CI失敗パターン"}をHandoff前に自動検証する`
+    );
+    const targetEpicId = opts.epicId ?? activeEpic?.id;
+    if (targetEpicId) {
+      setEpics((prev) =>
+        applySelfHealToEpics(prev, {
+          targetEpicId,
+          targetId: opts.targetId,
+          changeId: opts.changeId,
+          branch: opts.branch,
+          autoPushAfterHeal,
+          healerShort: AGENT_LABELS[complementaryHealer].short,
+          conclusionLines,
+          fixedSummary,
+        })
+      );
+    }
+    if (autoPushAfterHeal) {
+      await createPrFromWorktree({ title: opts.title, branch: opts.branch, sessionId: opts.targetId, epicId: targetEpicId });
+    }
+    setHealingTargetId(null);
+    const pushNote = autoPushAfterHeal ? "（自動Push済）" : "";
+    setToastMessage(`✓ Self-Healing完了: ${healerLabel} が「${opts.title}」を修復しテスト通過を確認しました${pushNote}`);
+  };
+
+  const handleSelfHealPrOrItem = async (opts: {
+    targetId: string;
+    title: string;
+    branch: string;
+    originalWorker: AgentKind;
+    hasConflict: boolean;
+    ciFailed: boolean;
+    epicId?: string | undefined;
+    changeId?: string | undefined;
+  }) => {
+    setHealingTargetId(opts.targetId);
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/pr/self-heal`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_id: opts.targetId,
+          title: opts.title,
+          branch: opts.branch,
+          original_worker: opts.originalWorker,
+          has_conflict: opts.hasConflict,
+          ci_failed: opts.ciFailed,
+        }),
+      });
+      const data = await readJsonRecord(res);
+      if (!res.ok || !data || data["status"] !== "ok") {
+        setHealingTargetId(null);
+        setToastMessage(`Self-Healingに失敗しました: ${asString(data?.["error"], `HTTP ${res.status}`)}`);
+        return;
+      }
+      const conclusionLines = Array.isArray(data["conclusionLines"])
+        ? data["conclusionLines"].filter((l): l is string => typeof l === "string")
+        : [];
+      const fixedSummary = typeof data["fixedSummary"] === "string" ? data["fixedSummary"] : "";
+      await applySelfHealOutcome(opts, conclusionLines, fixedSummary);
+    } catch (err) {
+      setHealingTargetId(null);
+      setToastMessage(`Self-Healingに失敗しました: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleSyncAllWorktreesAndPrs = async () => {
+    if (!stateLoaded || isSwitchingRepoRef.current) return;
+    const syncEpoch = repoEpochRef.current;
+    setSyncingWorktrees(true);
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await readJsonRecord(res);
+      if (repoEpochRef.current !== syncEpoch || data?.["status"] !== "ok") return;
+      const liveWorktrees = filterArray(data["worktrees"], isLiveWorktreeEntry);
+      setWorkspaceInfo((prev) => ({
+        ...prev,
+        repoName: asString(data["repoName"], prev.repoName),
+        currentBranch: asString(data["currentBranch"], prev.currentBranch),
+        worktrees: liveWorktrees,
+      }));
+      const autoHealTargets = collectAutoHealTargets(epics, liveWorktrees, autoSelfHealEnabled);
+      setQuickSessions((prev) =>
+        prev.map((qs) => {
+          const wt = liveWorktrees.find((w) => w.branch === qs.worktreeBranch || (qs.worktreePath && w.path === qs.worktreePath));
+          return wt
+            ? { ...qs, worktreePath: wt.path, additions: wt.additions, deletions: wt.deletions, modifiedFiles: wt.modified_files, fileStats: wt.file_stats ?? qs.fileStats }
+            : qs;
+        })
+      );
+      setEpics((prev) =>
+        prev.map((ep) => ({
+          ...ep,
+          items: ep.items.map((it) => {
+            const wt = liveWorktrees.find((w) => w.branch === it.worktreeBranch || (it.worktreePath && w.path === it.worktreePath));
+            return wt
+              ? { ...it, worktreePath: wt.path, additions: wt.additions, deletions: wt.deletions, modifiedFiles: wt.modified_files, fileStats: wt.file_stats ?? it.fileStats, health: wt.has_conflicts ? "draft_conflict" : it.health }
+              : it;
+          }),
+        }))
+      );
+      await handleSyncGitHubIssuesAndPrs(true);
+      if (repoEpochRef.current !== syncEpoch) return;
+      for (const t of autoHealTargets) {
+        void handleSelfHealPrOrItem({ ...t, hasConflict: true, ciFailed: false });
+      }
+      setToastMessage(`✓ Git Worktree (${liveWorktrees.length}件) の差分・PR状態を同期しました`);
+    } catch {
+      // ignore
+    } finally {
+      setSyncingWorktrees(false);
+    }
+  };
+
+  const applyVerifyResultToState = (
+    opts: { sessionId?: string | undefined; epicId?: string | undefined; branch: string; silentToast?: boolean | undefined },
+    data: Record<string, unknown>
+  ): boolean => {
+    const shadowLabel = AGENT_LABELS[defaultReviewerAgent].short;
+    const { findings, passed, lesson, verifyEntry, shadowFixOption } = buildVerifyArtifacts(data, {
+      sessionId: opts.sessionId,
+      shadowReviewEnabled,
+      shadowLabel,
+    });
+    if (lesson) {
+      setHarnessLessons((prev) => [lesson, ...prev.filter((l) => l.id !== lesson.id)]);
+      setHarnessComponents((prev) =>
+        prev.map((c) =>
+          c.kind === lesson.targetComponent && !c.content.includes(lesson.appliedPatch)
+            ? { ...c, content: `${c.content.trimEnd()}\n• ${lesson.appliedPatch}`, version: c.version + 1, updatedBy: `Reflection (${lesson.triggerSource})` }
+            : c
+        )
+      );
+    }
+    const applyOpts = { findings, passed, shadowLabel, shadowFixOption, verifyEntry };
+    if (opts.epicId) {
+      setEpics((prev) =>
+        prev.map((ep) =>
+          ep.id === opts.epicId
+            ? { ...ep, items: ep.items.map((it) => (it.id === opts.sessionId ? applyVerifyDataToSubItem(it, data, applyOpts) : it)) }
+            : ep
+        )
+      );
+    } else {
+      setQuickSessions((prev) =>
+        prev.map((qs) => (qs.id === opts.sessionId ? applyVerifyDataToQuickSession(qs, data, applyOpts) : qs))
+      );
+    }
+    if (!opts.silentToast) {
+      setToastMessage(
+        passed
+          ? `✓ Harness² Worktree検証 (${opts.branch}): 全チェックPASS & Skillsへ還流しました`
+          : `⚠ Harness² Worktree検証 (${opts.branch}): 要確認項目をGuardrailsへ記録しました`
+      );
+    }
+    return passed;
+  };
+
+  const handleVerifyWorktreeWithHarness = async (opts: {
+    sessionId?: string | undefined;
+    changeId?: string | undefined;
+    title: string;
+    branch: string;
+    worktreePath?: string | undefined;
+    epicId?: string | undefined;
+    silentToast?: boolean | undefined;
+  }): Promise<boolean | undefined> => {
+    const verifyEpoch = repoEpochRef.current;
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/harness/verify-worktree`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: opts.sessionId,
+          title: opts.title,
+          branch: opts.branch,
+          worktree_path: opts.worktreePath || "",
+          shadow_review: shadowReviewEnabled,
+          reviewer_model_id: defaultReviewerModelId,
+          reviewer_effort: defaultReviewerEffort,
+        }),
+      });
+      const data = await readJsonRecord(res);
+      if (repoEpochRef.current !== verifyEpoch || data?.["status"] !== "ok") return;
+      return applyVerifyResultToState(opts, data);
+    } catch {
+      if (!opts.silentToast) setToastMessage("⚠ Harness² Worktree検証の実行に失敗しました");
+      return undefined;
+    }
+  };
+
+  const handleSyncHarnessComponentToBackend = async (
+    kindSlug: string,
+    content: string,
+    displayName: string
+  ) => {
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/harness/component`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ component: kindSlug, content, updated_by: "Manual Edit" }),
+      });
+      const data = await readJsonRecord(res);
+      const comp = isJsonRecord(data?.["component"]) ? data["component"] : null;
+      if (data?.["status"] === "ok" && comp) {
+        setHarnessComponents((prev) =>
+          prev.map((item) =>
+            item.kind === kindSlug
+              ? {
+                  ...item,
+                  content: asString(comp["content"], content),
+                  version: asNumber(comp["version"], item.version),
+                  updatedBy: asString(comp["updatedBy"], "Manual Edit"),
+                }
+              : item
+          )
+        );
+        setToastMessage(`✓ Harness² [${displayName}] を更新し、全Worktreeセッションへ自動注入しました`);
+      }
+    } catch {
+      // Offline state already updated in React state
+    }
+  };
+
+  const handleUndoDeltaReflection = (e?: MouseEvent) => {
+    if (e) e.stopPropagation();
+    if (!latestDeltaNotice) return;
+    const { lessonId, componentSlug, ruleText } = latestDeltaNotice;
+    setHarnessLessons((prev) => prev.filter((l) => l.id !== lessonId));
+    const currentComp = harnessComponents.find((c) => c.kind === componentSlug);
+    const revertedContent = currentComp ? currentComp.content.replace(`\n• ${ruleText}`, "") : "";
+    setHarnessComponents((prev) =>
+      prev.map((c) =>
+        c.kind === componentSlug
+          ? { ...c, content: c.content.replace(`\n• ${ruleText}`, ""), version: Math.max(1, c.version - 1) }
+          : c
+      )
+    );
+    if (currentComp) {
+      void handleSyncHarnessComponentToBackend(componentSlug, revertedContent, currentComp.displayName);
+    }
+    setLatestDeltaNotice(null);
+    setToastMessage("✓ Harness² への自動記憶を取り消しました");
+  };
+
+  const handleRunProposeProbeCompose = async () => {
+    const { taskId, taskTitle } = resolvePpcTargetTask({
+      centerMode,
+      focusedSubItem,
+      activeEpic,
+      activeQuickSession,
+    });
+    setRunningPpc(true);
+    try {
+      const outcome = await runTwoPhasePpc({
+        taskId,
+        taskTitle,
+        baseBranch: workspaceInfo.currentBranch || "main",
+      });
+      if (!outcome.ok) {
+        setToastMessage(`Propose–Probe–Composeに失敗しました: ${outcome.error}`);
+        return;
+      }
+      setLatestPpcResult(outcome.result);
+      setHarnessLessons((prev) => [outcome.result.lesson, ...prev]);
+      const patchText =
+        outcome.result.lesson.appliedPatch || `「${taskTitle}」ではProbe A最小差分＋Probe B境界値検証を合成適用`;
+      setHarnessComponents((prev) => appendPpcLessonToHarness(prev, patchText));
+      setToastMessage(`✓ Harness² Propose–Probe–Compose 完了: 「${taskTitle}」の最良ハーネスを合成しました`);
+    } catch (err) {
+      setToastMessage(`Propose–Probe–Composeに失敗しました: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRunningPpc(false);
+    }
+  };
+
+  return {
+    rescanningToolchains,
+    handleRescanToolchains,
+    handleSyncGitHubIssuesAndPrs,
+    handleSyncAllWorktreesAndPrs,
+    handleVerifyWorktreeWithHarness,
+    handleSyncHarnessComponentToBackend,
+    handleSelfHealPrOrItem,
+    handleUndoDeltaReflection,
+    handleRunProposeProbeCompose,
+  };
+}

@@ -1,0 +1,10 @@
+@import "./styles/01-base-sidebar-center.css";
+@import "./styles/02-chat-and-composer.css";
+@import "./styles/03-boards-and-navigation.css";
+@import "./styles/04-modals-and-settings.css";
+@import "./styles/05-right-dock-and-panels.css";
+@import "./styles/06-model-menus-and-browser.css";
+@import "./styles/07-markdown-timeline-terminal-files.css";
+@import "./styles/08-polish-overrides.css";
+@import "./styles/09-archive-and-projects.css";
+@import "./styles/10-a2ui.css";

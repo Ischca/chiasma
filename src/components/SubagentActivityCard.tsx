@@ -1,0 +1,130 @@
+import { useEffect, type Dispatch, type SetStateAction } from "react";
+import { apiJson } from "../lib/api";
+import { isAssistantReplyEntry, processIncomingStreamEvents, type DelegatedSubagent, type StreamRawEvent } from "../lib/sessionStream";
+import type { SubagentExecution } from "../lib/subagentTasks";
+import { MarkdownMessage } from "./MarkdownMessage";
+
+const statusLabels: Record<string, string> = {
+  pending: "未着手",
+  pending_init: "起動中",
+  launched: "起動済み",
+  running: "実行中",
+  awaiting_approval: "承認待ち",
+  completed: "完了",
+  failed: "失敗",
+  errored: "失敗",
+  interrupted: "中断",
+  stopped: "停止",
+  shutdown: "終了",
+  not_found: "実行を確認できません",
+};
+
+export const subagentStatusLabel = (status: string) => statusLabels[status] ?? "状態確認中";
+
+export function SubagentExecutionObserver({
+  executionId, onUpdate,
+}: {
+  executionId: string;
+  onUpdate: Dispatch<SetStateAction<Record<string, SubagentExecution>>>;
+}) {
+  useEffect(() => {
+    const abort = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const record = await apiJson<{ status: string; events?: StreamRawEvent[] | undefined; pid?: number | undefined; external_session_id?: string | null | undefined }>(
+          `/api/subagent/execution/${encodeURIComponent(executionId)}`, { signal: abort.signal },
+        );
+        if (abort.signal.aborted) return;
+        const logs = processIncomingStreamEvents({
+          sessionId: executionId,
+          batchKey: "child",
+          rawEvents: record.events ?? [],
+        }).newLogEntries;
+        const nextPid = record.pid || undefined;
+        const nextExternalSessionId = record.external_session_id || undefined;
+        onUpdate((previous) => {
+          const existing = previous[executionId];
+          if (
+            existing &&
+            existing.status === record.status &&
+            existing.logs.length === logs.length &&
+            existing.logs.at(-1)?.content === logs.at(-1)?.content &&
+            existing.pid === nextPid &&
+            existing.externalSessionId === nextExternalSessionId
+          ) {
+            return previous;
+          }
+          return {
+            ...previous,
+            [executionId]: {
+              status: record.status,
+              logs,
+              pid: nextPid,
+              externalSessionId: nextExternalSessionId,
+            },
+          };
+        });
+        if (!["pending", "pending_init", "launched", "running", "awaiting_approval"].includes(record.status)) return;
+      } catch {
+        if (abort.signal.aborted) return;
+      }
+      timeout = setTimeout(poll, 1500);
+    };
+    void poll();
+    return () => {
+      abort.abort();
+      clearTimeout(timeout);
+    };
+  }, [executionId, onUpdate]);
+  return null;
+}
+
+export function withSubagentExecution<Child extends DelegatedSubagent>(child: Child, record?: SubagentExecution): Child {
+  if (!record) return child;
+  const active = record.status === "running" || record.status === "awaiting_approval";
+  return {
+    ...child,
+    ...record,
+    result: (active ? undefined : record.logs.filter(isAssistantReplyEntry).at(-1)?.content) ?? child.result,
+  };
+}
+
+export function SubagentActivityCard({
+  child, onOpenDetails, showResult = true,
+}: {
+  child: DelegatedSubagent;
+  onOpenDetails?: (() => void) | undefined;
+  showResult?: boolean | undefined;
+}) {
+  return (
+    <div className="chat-subagent" data-subagent-id={child.id}>
+      <details className="chat-turn-history-fold">
+        <summary className="chat-turn-history-toggle">
+          <span className="chat-subagent-marker" aria-hidden="true" />
+          <span className="chat-turn-history-title">{child.title}</span>
+          <span className="chat-turn-history-count">{subagentStatusLabel(child.status)}</span>
+        </summary>
+        <div className="chat-turn-history-body">
+          {child.id && <code className="chat-subagent-id">{child.id}</code>}
+          {child.prompt && child.prompt !== child.title && <MarkdownMessage text={child.prompt} />}
+          {!!child.statusHistory?.length && (
+            <ol className="chat-subagent-status-history" aria-label="状態の履歴">
+              {child.statusHistory.map((status, index) => (
+                <li key={index}>{statusLabels[status] ?? status}</li>
+              ))}
+            </ol>
+          )}
+          {!showResult && child.result && <MarkdownMessage text={child.result} />}
+        </div>
+      </details>
+      {onOpenDetails && (
+        <button type="button" className="chat-subagent-open" onClick={onOpenDetails}
+          aria-label={`${child.title}の個別ログを開く`}>
+          個別ログを開く
+        </button>
+      )}
+      {showResult && child.result && <MarkdownMessage className="chat-subagent-result" text={child.result} />}
+    </div>
+  );
+}

@@ -1,0 +1,7 @@
+Chiasma
+Copyright 2026 Ischca and Chiasma Contributors
+
+This product includes a Rust-native architectural adaptation in
+crates/agent-kanban-core/src/harness2.rs of concepts from Google Research's
+Harness² (https://github.com/google-research/harness2), licensed under the
+Apache License, Version 2.0.

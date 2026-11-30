@@ -1,0 +1,491 @@
+/* ================= LIVE UNIFIED DIFF MODAL ================= */
+.diff-modal-card {
+  width: min(880px, 92vw);
+  max-height: 84vh;
+  background: #181920;
+  border: 1px solid #323442;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+.diff-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid #2a2b36;
+  background: #1e1f27;
+}
+
+.diff-modal-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.diff-file-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.diff-file-pill {
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: #232530;
+  border: 1px solid #343746;
+  color: #cbd5e1;
+  font-size: 11px;
+}
+
+.diff-code-pre {
+  margin: 0;
+  background: #121318;
+  border: 1px solid #262834;
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+
+.diff-line {
+  white-space: pre;
+  padding: 0 4px;
+}
+
+.diff-line.add {
+  background: rgba(34, 197, 94, 0.14);
+  color: #86efac;
+}
+
+.diff-line.del {
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+}
+
+.diff-line.hunk {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.1);
+}
+
+/* ================= ATTACHED CONTEXT CHIPS & STOP BUTTON ================= */
+.codex-attached-context-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.codex-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #d4d4d8;
+  font-size: 11px;
+  font-family: "SFMono-Regular", Consolas, Menlo, monospace;
+}
+
+.codex-context-chip-remove {
+  background: transparent;
+  border: none;
+  color: #9ca3af;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.codex-context-chip-remove:hover {
+  color: #f4f4f6;
+}
+
+button.codex-approval-mode {
+  background: transparent;
+  border: none;
+  font-family: inherit;
+}
+
+button.codex-approval-mode:hover {
+  color: #e4e4e7;
+}
+
+.codex-blue-send-circle.is-stop {
+  background: #e4e4e7;
+  color: #18181b;
+}
+
+.codex-blue-send-circle.is-stop:hover {
+  background: #ffffff;
+}
+
+.composer-run-status {
+  color: #a1a1aa;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* ================= SETTINGS CUSTOM SEGMENTED PILLS ================= */
+.settings-agent-pill-group {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.settings-agent-pill-btn {
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: #18181d;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #a1a1aa;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.12s ease;
+  text-align: center;
+}
+
+.settings-agent-pill-btn:hover {
+  color: #f4f4f6;
+  background: #222229;
+}
+
+.settings-agent-pill-btn.active {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(96, 165, 250, 0.5);
+  color: #93c5fd;
+  font-weight: 600;
+}
+
+/* ================= ⌘K GLOBAL COMMAND PALETTE MODAL ================= */
+.command-palette-card {
+  width: min(560px, 90vw);
+  max-height: 74vh;
+  background: #1e1e24;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.command-palette-search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  color: #a1a1aa;
+}
+
+.command-palette-search-row:focus-within {
+  border-bottom-color: rgba(255, 255, 255, 0.22);
+}
+
+.command-palette-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: #f4f4f6;
+  font-size: 13.5px;
+  outline: none;
+}
+
+.command-palette-kbd {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #9ca3af;
+}
+
+.command-palette-list {
+  padding: 6px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.command-palette-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: transparent;
+  border: none;
+  color: #e4e4e7;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.command-palette-item:hover,
+.command-palette-item.is-active {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+
+/* ================= 2-PANE LINEAR / CURSOR STYLE SETTINGS MODAL ================= */
+.settings-shell-card {
+  width: min(880px, 94vw);
+  height: min(640px, 86vh);
+  background: #18181d;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 14px;
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72);
+  display: grid;
+  grid-template-columns: 216px 1fr;
+  overflow: visible;
+}
+
+.settings-left-rail {
+  background: #121216;
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
+  border-top-left-radius: 14px;
+  border-bottom-left-radius: 14px;
+  padding: 16px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-rail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #f4f4f6;
+}
+
+.settings-rail-kbd {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #a1a1aa;
+  font-family: "SFMono-Regular", "JetBrains Mono", Menlo, monospace;
+}
+
+.settings-nav-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: transparent;
+  border: none;
+  color: #9ca3af;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.settings-nav-btn:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: #e4e4e7;
+}
+
+.settings-nav-btn.active {
+  background: rgba(255, 255, 255, 0.09);
+  color: #f4f4f6;
+  font-weight: 600;
+}
+
+.settings-nav-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.18);
+  color: #93c5fd;
+  font-weight: 600;
+}
+
+.settings-rail-footer {
+  margin-top: auto;
+  padding: 10px 10px 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 11px;
+  color: #a1a1aa;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.settings-right-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: visible;
+  background: #18181d;
+  border-top-right-radius: 14px;
+  border-bottom-right-radius: 14px;
+}
+
+.settings-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 24px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.settings-pane-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #f4f4f6;
+  margin: 0;
+}
+
+.settings-pane-subtitle {
+  font-size: 12px;
+  color: #8e8e96;
+  margin-top: 3px;
+}
+
+.settings-pane-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 24px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.settings-section-card {
+  background: #1d1d23;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #ececef;
+}
+
+.settings-scope-tag {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #a1a1aa;
+  font-family: "SFMono-Regular", "JetBrains Mono", Menlo, monospace;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 0;
+}
+
+.settings-row + .settings-row {
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  padding-top: 10px;
+}
+
+.settings-row-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #e4e4e7;
+}
+
+.settings-row-desc {
+  font-size: 11.5px;
+  color: #8e8e96;
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+/* Custom Pill Toggle Switch (No raw <input type="checkbox">) */
+.settings-toggle-switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: #2e2e38;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  outline: none;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.settings-toggle-switch.on {
+  background: #3b82f6;
+  border-color: #60a5fa;
+}
+
+.settings-toggle-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #f4f4f6;
+  transition: transform 0.15s ease;
+}
+
+.settings-toggle-switch.on .settings-toggle-knob {
+  transform: translateX(16px);
+}
+
+/* Collapsible Accordion for 8 Harness² Components */
+.settings-accordion-item {
+  background: #16161b;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.settings-accordion-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  background: transparent;
+  border: none;
+  color: #e4e4e7;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+}
+
+.settings-accordion-trigger:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+

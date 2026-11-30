@@ -1,0 +1,1326 @@
+use super::LocalBridgeServer;
+use crate::DesktopAppState;
+use agent_kanban_core::json::{escape_json_str, JsonValue};
+use std::path::Path;
+
+impl LocalBridgeServer {
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "HTTPルーター関数：段階的分割対象"
+    )]
+    pub(super) fn route_worktree(
+        state: &DesktopAppState,
+        method: &str,
+        path: &str,
+        _raw_target: &str,
+        body: &str,
+    ) -> Option<String> {
+        Some(match (method, path) {
+            ("POST", "/api/worktree/ensure") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let card_id = parsed
+                    .get("card_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("session");
+                let title = parsed
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("task");
+                let (_, _, default_br) = mgr.detect_git_metadata();
+                let base_branch = parsed
+                    .get("base_branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&default_br);
+
+                let dep_strategy = parsed
+                    .get("dependency_strategy")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto");
+                let spec = mgr.compute_worktree_spec(card_id, title, base_branch);
+                match mgr.ensure_worktree(&spec) {
+                    Ok(wt) => {
+                        let dep_note = mgr.provision_worktree_dependencies(
+                            std::path::Path::new(&wt.path),
+                            dep_strategy,
+                        );
+                        let files_json: Vec<String> = wt
+                            .modified_files
+                            .iter()
+                            .map(|f| format!("\"{}\"", escape_json_str(f)))
+                            .collect();
+                        let has_conflicts = mgr.has_unmerged_conflicts(&wt.path);
+                        format!(
+                            r#"{{"status":"ok","branch":"{}","path":"{}","worktree_path":"{}","additions":{},"deletions":{},"modified_files":[{}],"is_clean":{},"has_conflicts":{},"dependencyProvisioning":"{}"}}"#,
+                            escape_json_str(&wt.branch),
+                            escape_json_str(&wt.path),
+                            escape_json_str(&wt.path),
+                            wt.additions,
+                            wt.deletions,
+                            files_json.join(","),
+                            wt.is_clean,
+                            has_conflicts,
+                            escape_json_str(&dep_note)
+                        )
+                    }
+                    Err(e) => format!(
+                        r#"{{"status":"fallback","branch":"{}","path":"{}","worktree_path":"{}","additions":0,"deletions":0,"modified_files":[],"is_clean":true,"has_conflicts":false,"note":"{}"}}"#,
+                        escape_json_str(&spec.branch),
+                        escape_json_str(&spec.path),
+                        escape_json_str(&spec.path),
+                        escape_json_str(&e.to_string())
+                    ),
+                }
+            }
+            ("POST", "/api/worktree/sync") => {
+                let mgr = state.current_worktree_mgr();
+                let (_, repo_name, current_branch) = mgr.detect_git_metadata();
+                let worktrees = mgr.list_worktrees();
+                let wt_items: Vec<String> = worktrees
+                    .iter()
+                    .map(|wt| {
+                        let files_json: Vec<String> = wt
+                            .modified_files
+                            .iter()
+                            .map(|f| format!("\"{}\"", escape_json_str(f)))
+                            .collect();
+                        let stats_json: Vec<String> = wt
+                            .file_stats
+                            .iter()
+                            .map(|fs| {
+                                format!(
+                                    r#"{{"path":"{}","additions":{},"deletions":{},"status":"{}","uncommitted":{},"staged":{}}}"#,
+                                    escape_json_str(&fs.path),
+                                    fs.additions,
+                                    fs.deletions,
+                                    escape_json_str(&fs.status),
+                                    fs.uncommitted,
+                                    fs.staged
+                                )
+                            })
+                            .collect();
+                        let has_conflicts = mgr.has_unmerged_conflicts(&wt.path);
+                        format!(
+                            r#"{{"branch":"{}","path":"{}","worktree_path":"{}","additions":{},"deletions":{},"modified_files":[{}],"file_stats":[{}],"is_clean":{},"has_conflicts":{}}}"#,
+                            escape_json_str(&wt.branch),
+                            escape_json_str(&wt.path),
+                            escape_json_str(&wt.path),
+                            wt.additions,
+                            wt.deletions,
+                            files_json.join(","),
+                            stats_json.join(","),
+                            wt.is_clean,
+                            has_conflicts
+                        )
+                    })
+                    .collect();
+                let (prs_json, pr_err) = match mgr.probe_github_prs_result() {
+                    Ok(prs) => (prs, None),
+                    Err(e) => ("[]".to_string(), Some(e)),
+                };
+                format!(
+                    r#"{{"status":"ok","repoName":"{}","currentBranch":"{}","worktrees":[{}],"pullRequests":{},"prError":{}}}"#,
+                    escape_json_str(&repo_name),
+                    escape_json_str(&current_branch),
+                    wt_items.join(","),
+                    prs_json,
+                    pr_err
+                        .as_ref()
+                        .map(|e| format!("\"{}\"", escape_json_str(e)))
+                        .unwrap_or_else(|| "null".to_string())
+                )
+            }
+            ("POST", "/api/worktree/diff") | ("POST", "/api/git/worktree-diff") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let branch_or_path = parsed
+                    .get("path")
+                    .or_else(|| parsed.get("worktree_path"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| parsed.get("branch").and_then(|v| v.as_str()))
+                    .unwrap_or_default();
+
+                let target_wt = mgr.inspect_worktree_by_branch_or_path(branch_or_path);
+                let target_path = match target_wt.as_ref() {
+                    Some(w) => w.path.clone(),
+                    None => {
+                        if !branch_or_path.is_empty() && std::path::Path::new(branch_or_path).exists()
+                        {
+                            match Self::resolve_confined_base_dir(state, branch_or_path) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    return Some(format!(
+                                        r#"{{"status":"error","error":"{}"}}"#,
+                                        escape_json_str(&e)
+                                    ));
+                                }
+                            }
+                        } else {
+                            state.current_repo_path()
+                        }
+                    }
+                };
+                let target_branch = target_wt
+                    .as_ref()
+                    .map(|w| w.branch.clone())
+                    .unwrap_or_else(|| {
+                        parsed
+                            .get("branch")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("main")
+                            .to_string()
+                    });
+                let max_bytes = parsed
+                    .get("max_bytes")
+                    .and_then(|v| v.as_f64())
+                    .map(|n| (n as usize).clamp(1024, 1024 * 1024))
+                    .unwrap_or(262_144);
+                let file_path_opt = parsed
+                    .get("file_path")
+                    .or_else(|| parsed.get("path_rel"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let diff_text = if let Some(rel_file) = file_path_opt {
+                    let base_branch = target_wt
+                        .as_ref()
+                        .map(|w| w.base_branch.as_str())
+                        .unwrap_or("");
+                    mgr.capture_file_unified_diff(&target_path, base_branch, rel_file, max_bytes)
+                        .unwrap_or_default()
+                } else {
+                    mgr.capture_unified_diff(&target_path, max_bytes)
+                        .unwrap_or_default()
+                };
+                let (additions, deletions, files, file_stats) = match target_wt {
+                    Some(w) => (w.additions, w.deletions, w.modified_files, w.file_stats),
+                    None => {
+                        let (_, _, default_br) = mgr.detect_git_metadata();
+                        let mut ad_hoc = agent_kanban_core::models::WorktreeInfo {
+                            branch: target_branch.clone(),
+                            base_branch: default_br,
+                            path: target_path.clone(),
+                            additions: 0,
+                            deletions: 0,
+                            modified_files: Vec::new(),
+                            file_stats: Vec::new(),
+                            is_clean: true,
+                        };
+                        let _ = mgr.inspect_live_worktree(&mut ad_hoc);
+                        (
+                            ad_hoc.additions,
+                            ad_hoc.deletions,
+                            ad_hoc.modified_files,
+                            ad_hoc.file_stats,
+                        )
+                    }
+                };
+                let files_json: Vec<String> = files
+                    .iter()
+                    .map(|f| format!("\"{}\"", escape_json_str(f)))
+                    .collect();
+                let stats_json: Vec<String> = file_stats
+                    .iter()
+                    .map(|fs| {
+                        format!(
+                            r#"{{"path":"{}","additions":{},"deletions":{},"status":"{}","uncommitted":{},"staged":{}}}"#,
+                            escape_json_str(&fs.path),
+                            fs.additions,
+                            fs.deletions,
+                            escape_json_str(&fs.status),
+                            fs.uncommitted,
+                            fs.staged
+                        )
+                    })
+                    .collect();
+                let escaped_diff = escape_json_str(&diff_text);
+                format!(
+                    r#"{{"status":"ok","branch":"{}","path":"{}","worktree_path":"{}","diff":"{}","unified_diff":"{}","additions":{},"deletions":{},"modified_files":[{}],"file_stats":[{}]}}"#,
+                    escape_json_str(&target_branch),
+                    escape_json_str(&target_path),
+                    escape_json_str(&target_path),
+                    escaped_diff,
+                    escaped_diff,
+                    additions,
+                    deletions,
+                    files_json.join(","),
+                    stats_json.join(",")
+                )
+            }
+            ("POST", "/api/worktree/open") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let path = parsed
+                    .get("path")
+                    .or_else(|| parsed.get("worktree_path"))
+                    .or_else(|| parsed.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let branch = parsed
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let app = parsed
+                    .get("app")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("finder");
+                let file_path = parsed
+                    .get("file_path")
+                    .or_else(|| parsed.get("rel_file"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let line = parsed
+                    .get("line")
+                    .and_then(|v| v.as_f64())
+                    .filter(|&n| n > 0.0)
+                    .map(|n| n as u32);
+
+                if app == "external_browser" {
+                    if path.starts_with("http://") || path.starts_with("https://") {
+                        if !cfg!(test) {
+                            let mut cmd = std::process::Command::new("open");
+                            cmd.arg(path);
+                            let _ = agent_kanban_core::run_command_bounded(
+                                cmd,
+                                std::time::Duration::from_secs(5),
+                                64 * 1024,
+                            );
+                        }
+                        return Some(format!(
+                            r#"{{"status":"ok","path":"{}","target_path":"{}","message":"Opened URL in default browser"}}"#,
+                            escape_json_str(path),
+                            escape_json_str(path)
+                        ));
+                    }
+                    return Some(r#"{"status":"error","error":"external_browser requires an http:// or https:// URL"}"#.to_string());
+                }
+
+                let resolved_path = if !path.is_empty() {
+                    match Self::resolve_confined_base_dir(state, path) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Some(format!(
+                                r#"{{"status":"error","error":"{}"}}"#,
+                                escape_json_str(&e)
+                            ));
+                        }
+                    }
+                } else if !branch.is_empty() {
+                    mgr.inspect_worktree_by_branch_or_path(branch)
+                        .map(|w| w.path)
+                        .unwrap_or_else(|| state.current_repo_path())
+                } else {
+                    state.current_repo_path()
+                };
+
+                match mgr.open_in_external_app_at(&resolved_path, app, file_path, line) {
+                    Ok(msg) => format!(
+                        r#"{{"status":"ok","path":"{}","target_path":"{}","message":"{}"}}"#,
+                        escape_json_str(&resolved_path),
+                        escape_json_str(&resolved_path),
+                        escape_json_str(&msg)
+                    ),
+                    Err(e) => format!(
+                        r#"{{"status":"error","error":"{}"}}"#,
+                        escape_json_str(&e)
+                    ),
+                }
+            }
+            ("POST", "/api/worktree/commit") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let branch_or_path = parsed
+                    .get("worktree_path")
+                    .or_else(|| parsed.get("path"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| parsed.get("branch").and_then(|v| v.as_str()))
+                    .unwrap_or_default();
+                let message = parsed
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("chore: commit worktree session changes");
+
+                let resolved_path = match mgr.inspect_worktree_by_branch_or_path(branch_or_path) {
+                    Some(w) => w.path,
+                    None => {
+                        if !branch_or_path.is_empty() && std::path::Path::new(branch_or_path).exists()
+                        {
+                            match Self::resolve_confined_base_dir(state, branch_or_path) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    return Some(format!(
+                                        r#"{{"status":"error","error":"{}"}}"#,
+                                        escape_json_str(&e)
+                                    ));
+                                }
+                            }
+                        } else {
+                            state.current_repo_path()
+                        }
+                    }
+                };
+
+                match mgr.commit_worktree_changes(&resolved_path, message) {
+                    Ok((hash, wt)) => format!(
+                        r#"{{"status":"ok","commitHash":"{}","branch":"{}","path":"{}","is_clean":{}}}"#,
+                        escape_json_str(&hash),
+                        escape_json_str(&wt.branch),
+                        escape_json_str(&wt.path),
+                        wt.is_clean
+                    ),
+                    Err(e) => format!(
+                        r#"{{"status":"error","error":"{}"}}"#,
+                        escape_json_str(&e.to_string())
+                    ),
+                }
+            }
+            ("POST", "/api/worktree/stage") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let branch_or_path = parsed
+                    .get("worktree_path")
+                    .or_else(|| parsed.get("path"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| parsed.get("branch").and_then(|v| v.as_str()))
+                    .unwrap_or_default();
+                let stage = parsed
+                    .get("stage")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let mut paths: Vec<String> = parsed
+                    .get("paths")
+                    .and_then(|v| match v {
+                        JsonValue::Array(arr) => Some(
+                            arr.iter()
+                                .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    if let Some(single) = parsed
+                        .get("file_path")
+                        .or_else(|| parsed.get("path_rel"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        paths.push(single.to_string());
+                    }
+                }
+                let raw_dir = match mgr.inspect_worktree_by_branch_or_path(branch_or_path) {
+                    Some(w) => w.path,
+                    None if !branch_or_path.is_empty() && Path::new(branch_or_path).exists() => {
+                        branch_or_path.to_string()
+                    }
+                    None => state.current_repo_path(),
+                };
+                let resolved_dir = match Self::resolve_confined_base_dir(state, &raw_dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Some(format!(
+                            r#"{{"status":"error","error":"{}"}}"#,
+                            escape_json_str(&e)
+                        ));
+                    }
+                };
+                match mgr.stage_worktree_files(&resolved_dir, &paths, stage) {
+                    Ok(()) => format!(
+                        r#"{{"status":"ok","worktree_path":"{}","stage":{},"count":{}}}"#,
+                        escape_json_str(&resolved_dir),
+                        stage,
+                        paths.len()
+                    ),
+                    Err(e) => format!(
+                        r#"{{"status":"error","error":"{}"}}"#,
+                        escape_json_str(&e)
+                    ),
+                }
+            }
+            ("POST", "/api/worktree/merge-check") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let (_, _, default_br) = mgr.detect_git_metadata();
+                let branch = parsed
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let base_branch = parsed
+                    .get("base_branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&default_br);
+                match mgr.check_merge_conflicts(branch, base_branch) {
+                    Ok(conflicts) => {
+                        let conflicts_json: Vec<String> = conflicts
+                            .iter()
+                            .map(|c| format!("\"{}\"", escape_json_str(c)))
+                            .collect();
+                        format!(
+                            r#"{{"status":"ok","branch":"{}","baseBranch":"{}","has_conflicts":{},"conflicts":[{}]}}"#,
+                            escape_json_str(branch),
+                            escape_json_str(base_branch),
+                            !conflicts.is_empty(),
+                            conflicts_json.join(",")
+                        )
+                    }
+                    Err(e) => format!(
+                        r#"{{"status":"error","error":"{}"}}"#,
+                        escape_json_str(&e)
+                    ),
+                }
+            }
+            ("POST", "/api/worktree/merge") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let (_, _, default_br) = mgr.detect_git_metadata();
+                let branch = parsed
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let base_branch = parsed
+                    .get("base_branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&default_br);
+
+                if let Ok(conflicts) = mgr.check_merge_conflicts(branch, base_branch) {
+                    if !conflicts.is_empty() {
+                        let conflicts_json: Vec<String> = conflicts
+                            .iter()
+                            .map(|c| format!("\"{}\"", escape_json_str(c)))
+                            .collect();
+                        return Some(format!(
+                            r#"{{"status":"error","error":"マージコンフリクトが検出されました ({})","has_conflicts":true,"conflicts":[{}]}}"#,
+                            escape_json_str(&conflicts.join(", ")),
+                            conflicts_json.join(",")
+                        ));
+                    }
+                }
+
+                match mgr.merge_worktree_branch(branch, base_branch) {
+                    Ok(msg) => {
+                        let active_repo = state.current_repo_path();
+                        let repo_p = std::path::Path::new(&active_repo);
+                        let mut rebuilt_bundle = false;
+                        if repo_p.join("src-tauri/macos_window.swift").exists()
+                            && repo_p.join("src/main.tsx").exists()
+                            && repo_p.join("dist").exists()
+                        {
+                            let local_esbuild = repo_p.join("node_modules/.bin/esbuild");
+                            let esbuild_bin = if local_esbuild.exists() {
+                                local_esbuild.to_string_lossy().to_string()
+                            } else if let Some(home) = agent_kanban_core::env_config::home_dir() {
+                                let cached_esbuild = format!(
+                                    "{}/.bun/install/cache/@esbuild/darwin-arm64@0.25.12@@@1/bin/esbuild",
+                                    home
+                                );
+                                if std::path::Path::new(&cached_esbuild).exists() {
+                                    cached_esbuild
+                                } else {
+                                    "esbuild".to_string()
+                                }
+                            } else {
+                                "esbuild".to_string()
+                            };
+                            let mut cmd = std::process::Command::new(&esbuild_bin);
+                            cmd.current_dir(repo_p).args([
+                                "src/main.tsx",
+                                "--bundle",
+                                "--outfile=dist/bundle.js",
+                                "--jsx=automatic",
+                            ]);
+                            if let Ok(out) = agent_kanban_core::run_command_bounded(
+                                cmd,
+                                std::time::Duration::from_secs(30),
+                                256 * 1024,
+                            ) {
+                                if out.status.success() {
+                                    rebuilt_bundle = true;
+                                }
+                            }
+                        }
+                        format!(
+                            r#"{{"status":"ok","branch":"{}","baseBranch":"{}","message":"{}","rebuiltFrontendBundle":{}}}"#,
+                            escape_json_str(branch),
+                            escape_json_str(base_branch),
+                            escape_json_str(&msg),
+                            rebuilt_bundle
+                        )
+                    }
+                    Err(e) => format!(
+                        r#"{{"status":"error","error":"{}"}}"#,
+                        escape_json_str(&e.to_string())
+                    ),
+                }
+            }
+            ("POST", "/api/worktree/create-pr") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let (_, _, default_br) = mgr.detect_git_metadata();
+                let branch = parsed
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let base_branch = parsed
+                    .get("base_branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&default_br);
+                let title = parsed
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(branch);
+                let pr_body = parsed
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Created via Chiasma.");
+                let worktree_path = parsed
+                    .get("worktree_path")
+                    .or_else(|| parsed.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+
+                match mgr.create_pull_request(worktree_path, branch, base_branch, title, pr_body) {
+                    Ok(url) => format!(
+                        r#"{{"status":"ok","mode":"gh_pr","url":"{}","branch":"{}","baseBranch":"{}"}}"#,
+                        escape_json_str(&url),
+                        escape_json_str(branch),
+                        escape_json_str(base_branch)
+                    ),
+                    Err(e) => format!(
+                        r#"{{"status":"error","error":"{}","branch":"{}","baseBranch":"{}"}}"#,
+                        escape_json_str(&e),
+                        escape_json_str(branch),
+                        escape_json_str(base_branch)
+                    ),
+                }
+            }
+            ("POST", "/api/worktree/remove") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let mut path = parsed
+                    .get("path")
+                    .or_else(|| parsed.get("worktree_path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let branch = parsed
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let card_id = parsed
+                    .get("card_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let keep_branch = parsed
+                    .get("keep_branch")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let delete_branch = parsed
+                    .get("delete_branch")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!keep_branch);
+
+                if path.is_empty() && !branch.is_empty() {
+                    if let Some(found) = mgr.inspect_worktree_by_branch_or_path(branch) {
+                        path = found.path;
+                    }
+                }
+                if path.is_empty() && !card_id.is_empty() {
+                    let short_id: String = card_id
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .take(14)
+                        .collect();
+                    if let Some(found) = mgr
+                        .list_worktrees()
+                        .into_iter()
+                        .find(|w| w.branch.contains(&short_id) || w.path.contains(&short_id))
+                    {
+                        path = found.path;
+                    }
+                }
+                if path.is_empty() {
+                    return Some(r#"{"status":"ok","note":"no worktree on disk"}"#.to_string());
+                }
+                match Self::resolve_confined_base_dir(state, &path) {
+                    Ok(confined) => match mgr.remove_worktree_with_options(&confined, delete_branch) {
+                        Ok(()) => r#"{"status":"ok"}"#.to_string(),
+                        Err(e) => format!(
+                            r#"{{"status":"error","error":"{}"}}"#,
+                            escape_json_str(&e)
+                        ),
+                    },
+                    Err(e) => {
+                        let canon_candidate = Path::new(&path)
+                            .parent()
+                            .and_then(|p| std::fs::canonicalize(p).ok())
+                            .and_then(|cp| {
+                                Path::new(&path)
+                                    .file_name()
+                                    .map(|f| cp.join(f).to_string_lossy().to_string())
+                            });
+                        let stale_wt = mgr.list_worktrees().into_iter().find(|w| {
+                            w.path == path
+                                || canon_candidate.as_deref() == Some(w.path.as_str())
+                                || (!branch.is_empty() && w.branch == branch)
+                        });
+                        let Some(stale) = stale_wt else {
+                            return Some(format!(
+                                r#"{{"status":"error","error":"{}"}}"#,
+                                escape_json_str(&e)
+                            ));
+                        };
+                        match mgr.remove_worktree_with_options(&stale.path, delete_branch) {
+                            Ok(()) => r#"{"status":"ok","pruned":true}"#.to_string(),
+                            Err(rm_err) => {
+                                if !Path::new(&stale.path).exists()
+                                    && mgr.list_worktrees().iter().all(|w| w.path != stale.path)
+                                {
+                                    if delete_branch
+                                        && !stale.branch.is_empty()
+                                        && stale.branch != "main"
+                                        && stale.branch != "master"
+                                    {
+                                        let mut br_cmd = std::process::Command::new("git");
+                                        br_cmd
+                                            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                                            .args(["branch", "-D", &stale.branch])
+                                            .current_dir(state.current_repo_path());
+                                        let _ = agent_kanban_core::run_command_bounded(
+                                            br_cmd,
+                                            std::time::Duration::from_secs(5),
+                                            16 * 1024,
+                                        );
+                                    }
+                                    r#"{"status":"ok","pruned":true}"#.to_string()
+                                } else {
+                                    format!(
+                                        r#"{{"status":"error","error":"{}"}}"#,
+                                        escape_json_str(&rm_err)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ("POST", "/api/worktree/discard-file") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let branch_or_path = parsed
+                    .get("worktree_path")
+                    .or_else(|| parsed.get("path"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| parsed.get("branch").and_then(|v| v.as_str()))
+                    .unwrap_or_default();
+                let file_path = parsed
+                    .get("file_path")
+                    .or_else(|| parsed.get("path_rel"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+
+                let raw_dir = match mgr.inspect_worktree_by_branch_or_path(branch_or_path) {
+                    Some(w) => w.path,
+                    None if !branch_or_path.is_empty() && Path::new(branch_or_path).exists() => {
+                        branch_or_path.to_string()
+                    }
+                    None => state.current_repo_path(),
+                };
+                let resolved_dir = match Self::resolve_confined_base_dir(state, &raw_dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Some(format!(
+                            r#"{{"status":"error","error":"{}"}}"#,
+                            escape_json_str(&e)
+                        ));
+                    }
+                };
+                match mgr.discard_file_changes(&resolved_dir, file_path) {
+                    Ok(wt) => {
+                        let files_json: Vec<String> = wt
+                            .modified_files
+                            .iter()
+                            .map(|f| format!("\"{}\"", escape_json_str(f)))
+                            .collect();
+                        let stats_json: Vec<String> = wt
+                            .file_stats
+                            .iter()
+                            .map(|fs| {
+                                format!(
+                                    r#"{{"path":"{}","additions":{},"deletions":{},"status":"{}","uncommitted":{},"staged":{}}}"#,
+                                    escape_json_str(&fs.path),
+                                    fs.additions,
+                                    fs.deletions,
+                                    escape_json_str(&fs.status),
+                                    fs.uncommitted,
+                                    fs.staged
+                                )
+                            })
+                            .collect();
+                        format!(
+                            r#"{{"status":"ok","branch":"{}","path":"{}","worktree_path":"{}","additions":{},"deletions":{},"modified_files":[{}],"file_stats":[{}],"is_clean":{}}}"#,
+                            escape_json_str(&wt.branch),
+                            escape_json_str(&wt.path),
+                            escape_json_str(&wt.path),
+                            wt.additions,
+                            wt.deletions,
+                            files_json.join(","),
+                            stats_json.join(","),
+                            wt.is_clean
+                        )
+                    }
+                    Err(e) => format!(
+                        r#"{{"status":"error","error":"{}"}}"#,
+                        escape_json_str(&e)
+                    ),
+                }
+            }
+            ("POST", "/api/worktree/pr-details") => {
+                use agent_kanban_core::adapters::github::GitHubIssuesAdapter;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let branch = parsed
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .unwrap_or_default();
+                let worktree_path = parsed
+                    .get("worktree_path")
+                    .or_else(|| parsed.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                if branch.is_empty() || branch.starts_with('-') {
+                    return Some(r#"{"status":"error","error":"invalid branch name"}"#.to_string());
+                }
+                let base_dir = match Self::resolve_confined_base_dir(state, worktree_path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Some(format!(
+                            r#"{{"status":"error","error":"{}"}}"#,
+                            escape_json_str(&e)
+                        ));
+                    }
+                };
+                let args = GitHubIssuesAdapter::build_pr_view_args(branch);
+                let mut gh_cmd = std::process::Command::new("gh");
+                gh_cmd.current_dir(&base_dir).args(&args);
+                match agent_kanban_core::run_command_bounded(
+                    gh_cmd,
+                    std::time::Duration::from_secs(15),
+                    512 * 1024,
+                ) {
+                    Ok(out) if out.status.success() => {
+                        let raw = String::from_utf8_lossy(&out.stdout);
+                        match GitHubIssuesAdapter::parse_pr_details_json(&raw) {
+                            Ok(pr_json) => format!(r#"{{"status":"ok","pr":{}}}"#, pr_json),
+                            Err(e) => format!(
+                                r#"{{"status":"error","error":"{}"}}"#,
+                                escape_json_str(&e)
+                            ),
+                        }
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let msg = if err.is_empty() {
+                            format!("branch '{}' の PR が見つかりません", branch)
+                        } else {
+                            err
+                        };
+                        format!(
+                            r#"{{"status":"not_found","error":"{}"}}"#,
+                            escape_json_str(&msg)
+                        )
+                    }
+                    Err(e) => format!(
+                        r#"{{"status":"not_found","error":"gh CLI unavailable: {}"}}"#,
+                        escape_json_str(&e.to_string())
+                    ),
+                }
+            }
+            ("POST", "/api/worktree/pr-ready") => {
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let branch = parsed
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if branch.is_empty()
+                    || branch.starts_with('-')
+                    || branch.contains('\0')
+                    || branch.chars().any(char::is_whitespace)
+                {
+                    return Some(r#"{"status":"error","error":"invalid branch name"}"#.to_string());
+                }
+                let repo_dir = state.current_repo_path();
+                let mut gh_ok = false;
+                let mut gh_msg = String::new();
+                if std::path::Path::new(&repo_dir).exists() {
+                    let mut gh_cmd = std::process::Command::new("gh");
+                    gh_cmd.args(["pr", "ready", branch]).current_dir(&repo_dir);
+                    if let Ok(out) = agent_kanban_core::run_command_bounded(
+                        gh_cmd,
+                        std::time::Duration::from_secs(15),
+                        128 * 1024,
+                    ) {
+                        gh_ok = out.status.success();
+                        gh_msg = String::from_utf8_lossy(if gh_ok {
+                            &out.stdout
+                        } else {
+                            &out.stderr
+                        })
+                        .trim()
+                        .to_string();
+                    }
+                }
+                format!(
+                    r#"{{"status":"ok","ghExecuted":{},"branch":"{}","message":"{}"}}"#,
+                    gh_ok,
+                    escape_json_str(branch),
+                    escape_json_str(&gh_msg)
+                )
+            }
+            ("POST", "/api/github/sync") => {
+                let repo_dir = state.current_repo_path();
+                let mut synced_items: Vec<String> = Vec::new();
+                let mut prs_json: Vec<String> = Vec::new();
+                let mut issues_json: Vec<String> = Vec::new();
+                let mut gh_available = false;
+
+                // 1. Try `gh pr list` if available
+                let mut gh_pr_cmd = std::process::Command::new("gh");
+                gh_pr_cmd
+                    .args([
+                        "pr",
+                        "list",
+                        "--limit",
+                        "10",
+                        "--json",
+                        "number,title,headRefName,state",
+                    ])
+                    .current_dir(&repo_dir);
+                if let Ok(out) = agent_kanban_core::run_command_bounded(
+                    gh_pr_cmd,
+                    std::time::Duration::from_secs(15),
+                    256 * 1024,
+                ) {
+                    if out.status.success() {
+                        gh_available = true;
+                        if let Ok(JsonValue::Array(arr)) =
+                            JsonValue::parse(&String::from_utf8_lossy(&out.stdout))
+                        {
+                            for item in arr {
+                                let num = item.get("number").and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+                                let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("PR");
+                                let branch = item.get("headRefName").and_then(|v| v.as_str()).unwrap_or("main");
+                                let pr_state = item.get("state").and_then(|v| v.as_str()).unwrap_or("OPEN");
+                                if num > 0 {
+                                    let entry = format!(
+                                        "{{\"id\":\"gh-pr-{}\",\"number\":{},\"code\":\"#{}\",\"title\":\"{}\",\"branch\":\"{}\",\"state\":\"{}\",\"kind\":\"pr\"}}",
+                                        num,
+                                        num,
+                                        num,
+                                        escape_json_str(title),
+                                        escape_json_str(branch),
+                                        escape_json_str(pr_state)
+                                    );
+                                    prs_json.push(entry.clone());
+                                    synced_items.push(entry);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Try `gh issue list` if available
+                let mut gh_iss_cmd = std::process::Command::new("gh");
+                gh_iss_cmd
+                    .args([
+                        "issue",
+                        "list",
+                        "--limit",
+                        "10",
+                        "--json",
+                        "number,title,state",
+                    ])
+                    .current_dir(&repo_dir);
+                if let Ok(out) = agent_kanban_core::run_command_bounded(
+                    gh_iss_cmd,
+                    std::time::Duration::from_secs(15),
+                    256 * 1024,
+                ) {
+                    if out.status.success() {
+                        gh_available = true;
+                        if let Ok(JsonValue::Array(arr)) =
+                            JsonValue::parse(&String::from_utf8_lossy(&out.stdout))
+                        {
+                            for item in arr {
+                                let num = item.get("number").and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+                                let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("Issue");
+                                let iss_state = item.get("state").and_then(|v| v.as_str()).unwrap_or("OPEN");
+                                if num > 0 {
+                                    let entry = format!(
+                                        "{{\"id\":\"gh-issue-{}\",\"number\":{},\"code\":\"#{}\",\"title\":\"{}\",\"branch\":\"feat/issue-{}\",\"state\":\"{}\",\"kind\":\"issue\"}}",
+                                        num,
+                                        num,
+                                        num,
+                                        escape_json_str(title),
+                                        num,
+                                        escape_json_str(iss_state)
+                                    );
+                                    issues_json.push(entry.clone());
+                                    synced_items.push(entry);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Also inspect live Git worktrees and recent commits so local-first repos always sync real branches/items
+                let mgr = state.current_worktree_mgr();
+                for wt in mgr.list_worktrees() {
+                    if !wt.branch.is_empty() && wt.branch != "main" && wt.branch != "master" {
+                        let has_conflicts = mgr.has_unmerged_conflicts(&wt.path);
+                        let entry = format!(
+                            "{{\"id\":\"wt-{}\",\"code\":\"{}\",\"title\":\"Worktree: {}\",\"branch\":\"{}\",\"hasConflicts\":{},\"kind\":\"pr\"}}",
+                            escape_json_str(&wt.branch),
+                            escape_json_str(&wt.branch),
+                            escape_json_str(&wt.branch),
+                            escape_json_str(&wt.branch),
+                            has_conflicts
+                        );
+                        prs_json.push(entry.clone());
+                        synced_items.push(entry);
+                    }
+                }
+
+                if synced_items.is_empty() {
+                    let mut git_log_cmd = std::process::Command::new("git");
+                    git_log_cmd
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .args(["log", "-n", "3", "--pretty=format:%h|%s"])
+                        .current_dir(&repo_dir);
+                    if let Ok(out) = agent_kanban_core::run_command_bounded(
+                        git_log_cmd,
+                        std::time::Duration::from_secs(5),
+                        64 * 1024,
+                    ) {
+                        if out.status.success() {
+                            for (idx, line) in String::from_utf8_lossy(&out.stdout).lines().enumerate() {
+                                let mut parts = line.splitn(2, '|');
+                                let hash = parts.next().unwrap_or("HEAD").trim();
+                                let subj = parts.next().unwrap_or("Recent commit").trim();
+                                let entry = format!(
+                                    r#"{{"id":"commit-{}","code":"commit-{}","title":"{}","branch":"feat/sync-{}","kind":"commit"}}"#,
+                                    escape_json_str(hash),
+                                    escape_json_str(hash),
+                                    escape_json_str(subj),
+                                    idx + 1
+                                );
+                                prs_json.push(entry.clone());
+                                synced_items.push(entry);
+                            }
+                        }
+                    }
+                }
+
+                format!(
+                    r#"{{"status":"ok","ghAvailable":{},"count":{},"prs":[{}],"issues":[{}],"items":[{}]}}"#,
+                    gh_available,
+                    synced_items.len(),
+                    prs_json.join(","),
+                    issues_json.join(","),
+                    synced_items.join(",")
+                )
+            }
+            ("POST", "/api/worktree/commit-message") => {
+                let mgr = state.current_worktree_mgr();
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let branch_or_path = parsed
+                    .get("worktree_path")
+                    .or_else(|| parsed.get("path"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| parsed.get("branch").and_then(|v| v.as_str()))
+                    .unwrap_or_default();
+                let base_branch = parsed
+                    .get("base_branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main");
+                let (default_lw_model, _) =
+                    state.resolve_role_model(crate::subagents::ModelRole::Lightweight);
+                let model_id = parsed
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&default_lw_model);
+
+                let raw_dir = if branch_or_path.is_empty() {
+                    state.current_repo_path()
+                } else {
+                    match mgr.inspect_worktree_by_branch_or_path(branch_or_path) {
+                        Some(w) => w.path,
+                        None => branch_or_path.to_string(),
+                    }
+                };
+                let resolved_dir = match Self::resolve_confined_base_dir(state, &raw_dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Some(format!(
+                            r#"{{"status":"error","error":"{}"}}"#,
+                            escape_json_str(&e)
+                        ));
+                    }
+                };
+
+                let mut wt_info = mgr
+                    .inspect_worktree_by_branch_or_path(&resolved_dir)
+                    .unwrap_or_else(|| agent_kanban_core::models::WorktreeInfo {
+                        branch: base_branch.to_string(),
+                        base_branch: base_branch.to_string(),
+                        path: resolved_dir.clone(),
+                        additions: 0,
+                        deletions: 0,
+                        modified_files: Vec::new(),
+                        file_stats: Vec::new(),
+                        is_clean: true,
+                    });
+                let _ = mgr.inspect_live_worktree(&mut wt_info);
+                let diff = mgr
+                    .capture_unified_diff(&resolved_dir, 12 * 1024)
+                    .unwrap_or_default();
+
+                let mut llm_message: Option<String> = None;
+                if !cfg!(test) && (!wt_info.modified_files.is_empty() || !diff.trim().is_empty()) {
+                    let files_list = wt_info
+                        .modified_files
+                        .iter()
+                        .take(25)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let prompt = format!(
+                        "Generate a single-line Conventional Commit message (`feat:`, `fix:`, `chore:`, `refactor:`, `docs:`, or `test:`) under 72 characters for the following Git changes. Output ONLY the commit message with no quotes, markdown, or explanation.\nBranch: {}\nBase: {}\nModified files:\n{}\n\nDiff (truncated):\n{}",
+                        wt_info.branch, base_branch, files_list, diff
+                    );
+                    if let Some(raw_out) =
+                        state.invoke_cli_llm_oneshot(model_id, "low", &prompt, &resolved_dir)
+                    {
+                        let cleaned = raw_out
+                            .lines()
+                            .map(|l| l.trim().trim_matches('`').trim_matches('"').trim())
+                            .find(|l| !l.is_empty())
+                            .unwrap_or_default()
+                            .to_string();
+                        if !cleaned.is_empty() {
+                            llm_message = Some(
+                                agent_kanban_core::truncate_utf8_bytes(&cleaned, 120).to_string(),
+                            );
+                        }
+                    }
+                }
+
+                let (message, source) = if let Some(msg) = llm_message {
+                    (msg, "llm")
+                } else {
+                    let files = &wt_info.modified_files;
+                    let prefix = if wt_info.branch.starts_with("fix/")
+                        || wt_info.branch.starts_with("bugfix/")
+                    {
+                        "fix"
+                    } else if !files.is_empty()
+                        && files.iter().all(|f| f.ends_with(".md") || f.starts_with("docs/"))
+                    {
+                        "docs"
+                    } else if !files.is_empty()
+                        && files.iter().all(|f| {
+                            f.starts_with("tests/")
+                                || f.contains(".test.")
+                                || f.contains("_test.")
+                        })
+                    {
+                        "test"
+                    } else if wt_info.branch.starts_with("feat/")
+                        || files.iter().any(|f| f.starts_with("src/") || f.starts_with("src-tauri/"))
+                    {
+                        "feat"
+                    } else {
+                        "chore"
+                    };
+                    let summary = if files.is_empty() {
+                        format!("{prefix}: update workspace")
+                    } else {
+                        let names: Vec<String> = files
+                            .iter()
+                            .take(3)
+                            .map(|f| {
+                                Path::new(f)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(f.as_str())
+                                    .to_string()
+                            })
+                            .collect();
+                        if files.len() > 3 {
+                            format!("{prefix}: update {} (+{} more)", names.join(", "), files.len() - 3)
+                        } else {
+                            format!("{prefix}: update {}", names.join(", "))
+                        }
+                    };
+                    (summary, "heuristic")
+                };
+
+                format!(
+                    r#"{{"status":"ok","message":"{}","source":"{}"}}"#,
+                    escape_json_str(&message),
+                    source
+                )
+            }
+            ("POST", "/api/worktree/status") => {
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let wt_arg = parsed
+                    .get("worktree_path")
+                    .or_else(|| parsed.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let branch_arg = parsed
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let mgr = state.current_worktree_mgr();
+                let (_, _, base_branch) = mgr.detect_git_metadata();
+                let inspected = if !wt_arg.is_empty() {
+                    mgr.inspect_worktree_by_branch_or_path(wt_arg)
+                } else if !branch_arg.is_empty() {
+                    mgr.inspect_worktree_by_branch_or_path(branch_arg)
+                } else {
+                    mgr.inspect_worktree_by_branch_or_path(&state.current_repo_path())
+                };
+                match inspected {
+                    Some(wt) => {
+                        let has_conflicts = mgr.has_unmerged_conflicts(&wt.path);
+                        let files_json: Vec<String> = wt
+                            .file_stats
+                            .iter()
+                            .map(|f| {
+                                format!(
+                                    r#"{{"path":"{}","status":"{}","additions":{},"deletions":{},"staged":{},"uncommitted":{}}}"#,
+                                    escape_json_str(&f.path),
+                                    escape_json_str(&f.status),
+                                    f.additions,
+                                    f.deletions,
+                                    f.staged,
+                                    f.uncommitted
+                                )
+                            })
+                            .collect();
+                        format!(
+                            r#"{{"status":"ok","branch":"{}","baseBranch":"{}","worktreePath":"{}","additions":{},"deletions":{},"hasConflicts":{},"files":[{}]}}"#,
+                            escape_json_str(&wt.branch),
+                            escape_json_str(&base_branch),
+                            escape_json_str(&wt.path),
+                            wt.additions,
+                            wt.deletions,
+                            has_conflicts,
+                            files_json.join(",")
+                        )
+                    }
+                    None => format!(
+                        r#"{{"status":"error","error":"worktree not found","baseBranch":"{}"}}"#,
+                        escape_json_str(&base_branch)
+                    ),
+                }
+            }
+            ("POST", "/api/github/pr-checks") => {
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let branch_in = parsed
+                    .get("branch")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let wt_in = parsed
+                    .get("worktree_path")
+                    .or_else(|| parsed.get("path"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mgr = state.current_worktree_mgr();
+                let (_, _, default_branch) = mgr.detect_git_metadata();
+                let resolved_branch = branch_in
+                    .map(str::to_string)
+                    .or_else(|| {
+                        wt_in.and_then(|p| {
+                            mgr.inspect_worktree_by_branch_or_path(p)
+                                .map(|w| w.branch)
+                        })
+                    })
+                    .unwrap_or(default_branch);
+                let repo_dir = state.current_repo_path();
+                let mut cmd = std::process::Command::new("gh");
+                cmd.args([
+                    "pr",
+                    "checks",
+                    &resolved_branch,
+                    "--json",
+                    "name,state,bucket,link,workflow",
+                ])
+                .current_dir(&repo_dir);
+                match agent_kanban_core::run_command_bounded(
+                    cmd,
+                    std::time::Duration::from_secs(15),
+                    256 * 1024,
+                ) {
+                    Ok(out) if out.status.success() => {
+                        let raw = String::from_utf8_lossy(&out.stdout);
+                        let checks_arr = match JsonValue::parse(raw.trim()) {
+                            Ok(JsonValue::Array(arr)) => arr,
+                            _ => Vec::new(),
+                        };
+                        let mut passed_count = 0u64;
+                        let mut failed_count = 0u64;
+                        let mut pending_count = 0u64;
+                        for item in &checks_arr {
+                            match item.get("bucket").and_then(JsonValue::as_str).unwrap_or("") {
+                                "pass" | "skipping" => passed_count += 1,
+                                "fail" | "cancel" => failed_count += 1,
+                                _ => pending_count += 1,
+                            }
+                        }
+                        agent_kanban_core::json::JsonObjectBuilder::new()
+                            .str("status", "ok")
+                            .str("branch", &resolved_branch)
+                            .bool_val("ghAvailable", true)
+                            .num_u64("passedCount", passed_count)
+                            .num_u64("failedCount", failed_count)
+                            .num_u64("pendingCount", pending_count)
+                            .val("checks", JsonValue::Array(checks_arr))
+                            .build_string()
+                    }
+                    Ok(out) => {
+                        let note = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        agent_kanban_core::json::JsonObjectBuilder::new()
+                            .str("status", "ok")
+                            .str("branch", &resolved_branch)
+                            .bool_val("ghAvailable", false)
+                            .val("checks", JsonValue::Array(Vec::new()))
+                            .str("note", &note)
+                            .build_string()
+                    }
+                    Err(err) => agent_kanban_core::json::JsonObjectBuilder::new()
+                        .str("status", "ok")
+                        .str("branch", &resolved_branch)
+                        .bool_val("ghAvailable", false)
+                        .val("checks", JsonValue::Array(Vec::new()))
+                        .str("note", &err)
+                        .build_string(),
+                }
+            }
+            _ => return None,
+        })
+    }
+}

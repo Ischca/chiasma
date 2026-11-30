@@ -1,0 +1,67 @@
+# Chiasma
+
+**Multi-Agent Conductor & Git Worktree Desktop Orchestrator for Claude Code, OpenAI Codex, and Antigravity.**
+
+Built with **macOS Cocoa/WKWebView + Rust (`agent-kanban-desktop`, `agent-kanban-core`) + React/TypeScript**.
+
+---
+
+## Why Chiasma?
+
+Running multiple coding agents (**Claude Code**, **OpenAI Codex**, and **Antigravity**) in parallel breaks down when sessions collide on the same working tree or lose shared architectural context.
+
+Chiasma unifies execution around a **Single Continuum** and a **4-Layer Context Spine**:
+
+- **Single Continuum**: Seamlessly promote a **Quick Session** into an **Intra-Session Orchestrator**, a **Multi-Worktree Epic Kanban Board**, or a **Continuous Goal** without losing session identity or history.
+- **4-Layer Context Spine**:
+  - **L1 Global**: User preferences and Rate-Limit Cooldown Ledger (`0` prompt tokens).
+  - **L2 Repo Harness²**: Cache-safe auto-profiled scripts, guardrails, memory, and agent playbook.
+  - **L3 `EpicSharedBoard`**: Revisioned (`rev`) upsert-by-key `intent` / `contract` / `decision` sync across parallel worktrees.
+  - **L4 Session `TurnDigest`**: Per-provider `watermark_seq`, modified-file re-read alerts, and on-demand raw turn retrieval.
+- **Engine & Provider Parity**: Uniform capabilities across `Direct`, `Orchestrator`, `Goal`, and `Subagent` engines, and across `claude_code`, `codex`, and `antigravity` (ACP).
+- **25-Tool Built-in MCP Server**: Exposes Kanban board mutations, `EpicSharedBoard` sync, 2-stage worktree verification (`scope: "fast" | "full"`), live PTY/browser console inspection, `gh_pr_checks`, and subagent delegation.
+- **Universal A2UI Interactive Surfaces**: Rich interactive forms, option cards, and actions rendered consistently across every provider and model.
+
+---
+
+## Workspace Layout
+
+- [`crates/agent-kanban-core`](crates/agent-kanban-core/src/lib.rs) — Core Rust crate: `HarnessProfile` (`harness2.rs`), `KanbanMcpServer` (`mcp.rs`), `SessionRunner` (`runner.rs`), `WorktreeManager` (`worktree.rs`), provider adapters (`adapters/`), and ACP (`acp.rs`).
+- [`src-tauri/`](src-tauri/src/lib.rs) — Rust desktop host, local HTTP/MCP bridge (`src/server/`), orchestrator, continuous goals, PTY & isolated browser drivers, and macOS Cocoa/WKWebView shell (`macos_window.swift`).
+- [`src/`](src/App.tsx) — React + TypeScript desktop UI (`components/`, `hooks/`, `lib/`, `types/`, `styles/`).
+
+---
+
+## Quick Start
+
+### Prerequisites
+- [Bun](https://bun.sh/)
+- [Rust](https://www.rust-lang.org/tools/install) (stable toolchain with `clippy`)
+- macOS (for `Chiasma.app` desktop shell)
+
+### 1. Install Dependencies & Run Full Quality Checks
+```bash
+bun install
+CHIASMA_DIST_DIR="$(mktemp -d)" bun run check
+```
+
+### 2. Run UI Dev Server or Install Standalone `Chiasma.app`
+```bash
+# Development preview
+bun run dev
+
+# Build and install standalone ~/Applications/Chiasma.app
+bun run app:install
+open ~/Applications/Chiasma.app
+```
+
+---
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) for architecture guardrails, 2-stage lint/Clippy rules, and verification commands.
+
+## License & Attribution
+
+- Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)).
+- See [`NOTICE`](NOTICE) for attribution notices (including the Rust-native adaptation in [`crates/agent-kanban-core/src/harness2.rs`](crates/agent-kanban-core/src/harness2.rs) inspired by Google Research's [`google-research/harness2`](https://github.com/google-research/harness2), Apache-2.0).

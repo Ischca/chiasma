@@ -1,0 +1,11 @@
+[package]
+name = "agent-kanban-core"
+description = "Core multi-agent Kanban orchestrator, Git worktree manager, and protocol adapters for Claude Code, OpenAI Codex, and Antigravity."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

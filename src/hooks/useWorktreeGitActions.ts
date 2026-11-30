@@ -1,0 +1,433 @@
+import type { Dispatch, SetStateAction } from "react";
+import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
+import type { ExternalEditorApp } from "../lib/externalEditors";
+import { asNumber, asString, readJsonRecord } from "../lib/workspaceGuards";
+import type {
+  AgentKind,
+  ChangePrItem,
+  DiffModalState,
+  EpicGroup,
+  EpicSubItem,
+  QuickStandaloneSession,
+  WorkspaceInfo,
+} from "../types/kanban";
+
+export interface UseWorktreeGitActionsParams {
+  workspaceInfo: WorkspaceInfo;
+  epics: EpicGroup[];
+  setEpics: Dispatch<SetStateAction<EpicGroup[]>>;
+  quickSessions: QuickStandaloneSession[];
+  setQuickSessions: Dispatch<SetStateAction<QuickStandaloneSession[]>>;
+  activeEpicId: string | undefined;
+  selectedAgent: AgentKind;
+  autoCleanMergedWorktree: boolean;
+  autoSmartArchiveEnabled: boolean;
+  setDiffModalState: Dispatch<SetStateAction<DiffModalState | null>>;
+  setToastMessage: (msg: string | null) => void;
+  setRightCommitMessage: (val: string) => void;
+  appendSessionTurn: (
+    sessionId: string,
+    userPrompt: string,
+    agent: AgentKind,
+    assistantText: string,
+    command?: string
+  ) => void;
+  handleSyncAllWorktreesAndPrs: () => Promise<void>;
+  handleCompressSubItem: (epicId: string, sub: EpicSubItem, reason?: string) => void;
+  handleCompressQuickSession: (qs: QuickStandaloneSession, reason?: string) => void;
+}
+
+const APP_LABELS: Record<string, string> = {
+  antigravity: "Antigravity IDE",
+  cursor: "Cursor",
+  vscode: "VS Code",
+  zed: "Zed",
+  windsurf: "Windsurf",
+  ghostty: "Ghostty",
+  terminal: "ターミナル",
+  finder: "Finder",
+};
+
+interface CommitInput {
+  title: string;
+  branch: string;
+  worktreePath?: string | undefined;
+  sessionId?: string | undefined;
+  epicId?: string | undefined;
+  message?: string | undefined;
+}
+
+interface CreatePrInput {
+  title: string;
+  branch: string;
+  worktreePath?: string | undefined;
+  sessionId?: string | undefined;
+  epicId?: string | undefined;
+}
+
+interface MergeInput {
+  title?: string | undefined;
+  branch: string;
+  sessionId?: string | undefined;
+  epicId?: string | undefined;
+}
+
+function resolveBaseBranch(epics: EpicGroup[], workspaceInfo: WorkspaceInfo, epicId?: string): string {
+  const targetEpic = epicId ? epics.find((ep) => ep.id === epicId) : undefined;
+  return targetEpic?.epicBranch || workspaceInfo.baseBranch || workspaceInfo.currentBranch || "main";
+}
+
+function buildCreatedPrChange(
+  repoName: string,
+  opts: CreatePrInput,
+  mode: unknown
+): ChangePrItem {
+  const chgId = opts.sessionId ? `chg-${opts.sessionId}` : `chg-${Date.now()}`;
+  return {
+    id: chgId,
+    title: opts.title,
+    repoAndPr: `${repoName} (${opts.branch})`,
+    ciStatus: "passed",
+    ciStatusLabel: mode === "created" ? "PR作成済" : "Ready for Review",
+    readyMarked: true,
+  };
+}
+
+function normalizeCreatePrArgs(
+  arg1: CreatePrInput | string | undefined,
+  fallbackBranch: string,
+  rest: [string | undefined, string | undefined, string | undefined, string | undefined]
+): CreatePrInput {
+  if (typeof arg1 === "object") return arg1;
+  const [branchArg, titleArg, sessionIdArg, epicIdArg] = rest;
+  return {
+    worktreePath: arg1,
+    branch: branchArg || fallbackBranch,
+    title: titleArg || branchArg || "Pull Request",
+    sessionId: sessionIdArg,
+    epicId: epicIdArg,
+  };
+}
+
+function applyCreatedPrToEpicsList(
+  prev: EpicGroup[],
+  targetEpicId: string,
+  opts: CreatePrInput,
+  newChange: ChangePrItem
+): EpicGroup[] {
+  return prev.map((ep) =>
+    ep.id === targetEpicId
+      ? {
+          ...ep,
+          items: ep.items.map((it) =>
+            it.id === opts.sessionId || it.worktreeBranch === opts.branch
+              ? { ...it, stage: "in_review", health: "ready_for_review", stateSummary: "PR作成・レビュー準備完了" }
+              : it
+          ),
+          changes: [newChange, ...ep.changes.filter((c) => c.id !== newChange.id)],
+        }
+      : ep
+  );
+}
+
+export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
+  const {
+    workspaceInfo,
+    epics,
+    setEpics,
+    quickSessions,
+    setQuickSessions,
+    activeEpicId,
+    selectedAgent,
+    autoCleanMergedWorktree,
+    autoSmartArchiveEnabled,
+    setDiffModalState,
+    setToastMessage,
+    setRightCommitMessage,
+    appendSessionTurn,
+    handleSyncAllWorktreesAndPrs,
+    handleCompressSubItem,
+    handleCompressQuickSession,
+  } = params;
+
+  const handleOpenInExternalApp = async (
+    app: ExternalEditorApp,
+    worktreePath?: string,
+    branch?: string
+  ) => {
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/open`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          app,
+          worktree_path: worktreePath || workspaceInfo.repoPath,
+          branch,
+        }),
+      });
+      const data = await readJsonRecord(res);
+      if (res.ok && data?.["status"] === "ok") {
+        const label = APP_LABELS[app] || app;
+        setToastMessage(`✓ ${label} で Worktree (${asString(data["target_path"])}) を開きました`);
+        return;
+      }
+      setToastMessage(
+        `⚠ 外部アプリの起動に失敗しました: ${asString(data?.["error"] ?? data?.["message"], `HTTP ${res.status}`)}`
+      );
+    } catch (err) {
+      setToastMessage(`⚠ 外部アプリの起動に失敗しました: ${err instanceof Error ? err.message : "通信エラー"}`);
+    }
+  };
+
+  const handleOpenDiffModal = async (title: string, branch: string, worktreePath?: string) => {
+    const fallbackPath = worktreePath || workspaceInfo.repoPath;
+    setDiffModalState({
+      open: true,
+      loading: true,
+      title,
+      branch,
+      worktreePath: fallbackPath,
+      diffText: "",
+      additions: 0,
+      deletions: 0,
+      modifiedFiles: [],
+    });
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/diff`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ worktree_path: worktreePath, branch }),
+      });
+      const data = await readJsonRecord(res);
+      const rawDiff = typeof data?.["diff"] === "string" && data["diff"].trim()
+        ? data["diff"]
+        : "（差分はありません — Working tree clean）";
+      const modifiedFiles = Array.isArray(data?.["modified_files"])
+        ? data["modified_files"].filter((f): f is string => typeof f === "string")
+        : [];
+      setDiffModalState({
+        open: true,
+        loading: false,
+        title,
+        branch: asString(data?.["branch"], branch),
+        worktreePath: asString(data?.["worktree_path"], fallbackPath),
+        diffText: rawDiff,
+        additions: asNumber(data?.["additions"], 0),
+        deletions: asNumber(data?.["deletions"], 0),
+        modifiedFiles,
+      });
+    } catch {
+      setDiffModalState((prev) =>
+        prev ? { ...prev, loading: false, diffText: "（差分の取得に失敗しました）" } : null
+      );
+    }
+  };
+
+  const handleCommitWorktree = async (
+    arg1: CommitInput | string | undefined,
+    branchArg?: string,
+    titleArg?: string,
+    sessionIdArg?: string,
+    epicIdArg?: string,
+    messageArg?: string
+  ) => {
+    const opts: CommitInput =
+      typeof arg1 === "object"
+        ? arg1
+        : {
+            worktreePath: arg1,
+            branch: branchArg || workspaceInfo.currentBranch || "main",
+            title: titleArg || "Worktree changes",
+            sessionId: sessionIdArg,
+            epicId: epicIdArg,
+            message: messageArg,
+          };
+    const commitMsg = opts.message?.trim() || `feat: ${opts.title}`;
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/commit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ branch: opts.branch, worktree_path: opts.worktreePath, message: commitMsg }),
+      });
+      const data = await readJsonRecord(res);
+      if (data?.["status"] !== "ok") {
+        setToastMessage(`コミット失敗: ${asString(data?.["error"], "変更がありません")}`);
+        return;
+      }
+      const hash = asString(data["commitHash"], "HEAD");
+      if (opts.sessionId) {
+        appendSessionTurn(
+          opts.sessionId,
+          "Worktreeの変更をコミット",
+          selectedAgent,
+          `Worktree (${opts.branch}) の変更をコミットしました (commit: ${hash})。`,
+          `git add -A && git commit -m "${commitMsg}"`
+        );
+      }
+      setToastMessage(`✓ Worktree (${opts.branch}) にコミットしました [${hash}]`);
+      setRightCommitMessage("");
+      void handleSyncAllWorktreesAndPrs();
+    } catch {
+      setToastMessage("Worktreeコミットに失敗しました");
+    }
+  };
+
+  const notifyPrCreated = (opts: CreatePrInput, data: Record<string, unknown>) => {
+    if (opts.sessionId) {
+      const base = workspaceInfo.currentBranch || "main";
+      appendSessionTurn(
+        opts.sessionId,
+        "WorktreeからPRを作成",
+        selectedAgent,
+        `ブランチ ${opts.branch} から ${base} 向けのPRを準備しました (${asString(data["url"], "Ready")})。`,
+        `gh pr create --head ${opts.branch} --base ${base}`
+      );
+    }
+    const suffix = data["mode"] === "created" ? asString(data["url"]) : "Ready for Review";
+    setToastMessage(`✓ ブランチ ${opts.branch} のPRを準備しました (${suffix})`);
+  };
+
+  const handleCreatePrFromWorktree = async (
+    arg1: CreatePrInput | string | undefined,
+    branchArg?: string,
+    titleArg?: string,
+    sessionIdArg?: string,
+    epicIdArg?: string
+  ) => {
+    const opts = normalizeCreatePrArgs(arg1, workspaceInfo.currentBranch || "main", [
+      branchArg,
+      titleArg,
+      sessionIdArg,
+      epicIdArg,
+    ]);
+    const resolvedBaseBranch = resolveBaseBranch(epics, workspaceInfo, opts.epicId);
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/create-pr`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          branch: opts.branch,
+          base_branch: resolvedBaseBranch,
+          title: opts.title,
+          worktree_path: opts.worktreePath,
+        }),
+      });
+      const data = await readJsonRecord(res);
+      if (!res.ok || data?.["status"] !== "ok") {
+        setToastMessage(
+          `PR作成に失敗しました: ${asString(data?.["error"] ?? data?.["message"], `HTTP ${res.status}`)}`
+        );
+        return;
+      }
+      const targetEpicId = opts.epicId ?? activeEpicId;
+      if (targetEpicId) {
+        const newChange = buildCreatedPrChange(workspaceInfo.repoName, opts, data["mode"]);
+        setEpics((prev) => applyCreatedPrToEpicsList(prev, targetEpicId, opts, newChange));
+      }
+      notifyPrCreated(opts, data);
+    } catch {
+      setToastMessage("⚠ PR作成に失敗しました");
+    }
+  };
+
+  const markWorktreeMergedInState = (opts: MergeInput, base: string) => {
+    if (opts.epicId) {
+      const mergedSub = epics.find((e) => e.id === opts.epicId)?.items.find(
+        (it) => it.id === opts.sessionId || it.worktreeBranch === opts.branch
+      );
+      setEpics((prev) =>
+        prev.map((ep) =>
+          ep.id === opts.epicId
+            ? {
+                ...ep,
+                items: ep.items.map((it) =>
+                  it.id === opts.sessionId || it.worktreeBranch === opts.branch
+                    ? { ...it, stage: "done", health: "merged_unreleased", stateSummary: `${base} へマージ完了` }
+                    : it
+                ),
+              }
+            : ep
+        )
+      );
+      return { mergedSub, mergedQuick: undefined };
+    }
+    const mergedQuick = opts.sessionId ? quickSessions.find((q) => q.id === opts.sessionId) : undefined;
+    if (opts.sessionId) {
+      setQuickSessions((prev) =>
+        prev.map((qs) =>
+          qs.id === opts.sessionId ? { ...qs, stage: "done", status: "done", summary: `${base} へマージ完了` } : qs
+        )
+      );
+    }
+    return { mergedSub: undefined, mergedQuick };
+  };
+
+  const applyMergedWorktreeUpdates = (opts: MergeInput) => {
+    const base = workspaceInfo.currentBranch || "main";
+    const { mergedSub, mergedQuick } = markWorktreeMergedInState(opts, base);
+    if (autoCleanMergedWorktree) {
+      const mergedPath = mergedSub?.worktreePath || mergedQuick?.worktreePath;
+      apiFetch(`${BRIDGE_BASE_URL}/api/worktree/remove`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ worktree_path: mergedPath || undefined, branch: opts.branch, card_id: opts.sessionId }),
+      }).catch(() => {});
+    }
+    if (!autoSmartArchiveEnabled) return;
+    if (opts.epicId && mergedSub) {
+      handleCompressSubItem(opts.epicId, { ...mergedSub, stage: "done", health: "merged_unreleased" }, `${base} へマージ完了のため自動スマート圧縮`);
+    } else if (mergedQuick) {
+      handleCompressQuickSession({ ...mergedQuick, stage: "done", status: "done" }, `${base} へマージ完了のため自動スマート圧縮`);
+    }
+  };
+
+  const handleMergeWorktreeToBase = async (
+    arg1: MergeInput | string,
+    sessionIdArg?: string,
+    epicIdArg?: string
+  ) => {
+    const opts: MergeInput =
+      typeof arg1 === "object" ? arg1 : { branch: arg1, sessionId: sessionIdArg, epicId: epicIdArg };
+    const resolvedBaseBranch = resolveBaseBranch(epics, workspaceInfo, opts.epicId);
+    try {
+      const checkRes = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/merge-check`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ branch: opts.branch, base_branch: resolvedBaseBranch }),
+      });
+      const checkData = await readJsonRecord(checkRes);
+      const conflicts = Array.isArray(checkData?.["conflicts"])
+        ? checkData["conflicts"].filter((c): c is string => typeof c === "string")
+        : [];
+      if (conflicts.length > 0) {
+        const preview = conflicts.slice(0, 3).join(", ");
+        const extra = conflicts.length > 3 ? ` ほか${conflicts.length - 3}件` : "";
+        setToastMessage(`⚠ マージコンフリクトが検出されました (${conflicts.length}件): ${preview}${extra}`);
+        return;
+      }
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/merge`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ branch: opts.branch, base_branch: resolvedBaseBranch }),
+      });
+      const data = await readJsonRecord(res);
+      if (data?.["status"] !== "ok") {
+        setToastMessage(`⚠ マージ競合またはエラー: ${asString(data?.["error"], "手動確認が必要です")}`);
+        return;
+      }
+      applyMergedWorktreeUpdates(opts);
+      const cleanNote = autoCleanMergedWorktree ? "（Worktree自動クリーンアップ済）" : "";
+      setToastMessage(`✓ ${asString(data["message"], `${opts.branch} をマージしました`)}${cleanNote}`);
+    } catch {
+      setToastMessage("⚠ ブランチのマージに失敗しました");
+    }
+  };
+
+  return {
+    handleOpenInExternalApp,
+    handleOpenDiffModal,
+    handleCommitWorktree,
+    handleCreatePrFromWorktree,
+    handleMergeWorktreeToBase,
+  };
+}

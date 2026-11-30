@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agent-kanban-core",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Ischca"]
+repository = "https://github.com/Ischca/chiasma"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+dead_code = "warn"
+
+[workspace.lints.clippy]
+# ベースライン（個別指定で上書きできるよう priority = -1 を設定）
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# 1. 複雑度と行数（認知的複雑度はDeny、行数はWarn）
+cognitive_complexity = "deny"
+too_many_lines = "warn"
+too_many_arguments = "warn"
+type_complexity = "warn"
+
+# 2. 本番コードでのパニック・未実装残しの禁止
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+# 3. #[allow] による警告握りつぶしを禁止（理由付き #[expect] を強制）
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# 4. 定義元の追跡を悪化させるワイルドカードimport等の防止
+wildcard_imports = "deny"
+needless_pass_by_value = "warn"
+implicit_clone = "warn"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.agent-kanban-core]
+opt-level = 2

@@ -1,0 +1,15 @@
+[package]
+name = "agent-kanban-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "agent_kanban_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+agent-kanban-core = { path = "../crates/agent-kanban-core" }

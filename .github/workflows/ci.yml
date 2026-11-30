@@ -1,0 +1,47 @@
+name: Chiasma CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-and-wiring:
+    name: Frontend Lint, Typecheck & Wiring
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Architecture & Wiring Check
+        run: bun run check:wiring
+      - name: Frontend Lint & Quality Gates
+        run: bun run lint
+      - name: TypeScript Strict Typecheck
+        run: bun run typecheck
+      - name: Unit Tests
+        run: bun test scripts/test-subagent-tasks.test.ts scripts/test-a2ui.test.ts
+      - name: Desktop Bundle Check
+        run: CHIASMA_DIST_DIR="$(mktemp -d)" bun run desktop:build
+
+  rust-clippy-and-tests:
+    name: Rust Clippy (2-Stage) & Workspace Tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy 2-Stage Check (no -D warnings)
+        run: cargo clippy --workspace --all-targets --all-features
+      - name: Rust Workspace Tests
+        run: cargo test --workspace
