@@ -693,10 +693,7 @@ impl AgentToolchainProbe {
         let p_bytes = prefix.as_bytes();
         let mut buf = vec![0u8; 1024 * 1024];
         let mut carry: Vec<u8> = Vec::new();
-        loop {
-            let Ok(n) = file.read(&mut buf) else {
-                break;
-            };
+        while let Ok(n) = file.read(&mut buf) {
             if n == 0 {
                 break;
             }

@@ -567,11 +567,11 @@ impl DesktopAppState {
                     }
                 }
                 StructuredSessionEvent::FileDiff { file_path, .. }
-                    if !file_path.trim().is_empty() =>
+                    if !file_path.trim().is_empty()
+                        && touched_files.len() < 12
+                        && !touched_files.iter().any(|p| p == file_path) =>
                 {
-                    if touched_files.len() < 12 && !touched_files.iter().any(|p| p == file_path) {
-                        touched_files.push(file_path.clone());
-                    }
+                    touched_files.push(file_path.clone());
                 }
                 _ => {}
             }
