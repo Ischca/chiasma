@@ -181,6 +181,7 @@ impl CodexAdapter {
                 harness_mode: HarnessMode::NativeFirst,
                 append_system_prompt: None,
                 subagent_model: None,
+                chiasma_mcp_only: false,
             },
         )
     }
@@ -280,11 +281,13 @@ impl CodexAdapter {
         }
     }
 
-    /// Reads `<worktree_path>/.chiasma/mcp.json` and emits `-c mcp_servers.<key>...` flags
-    /// for servers not already defined in `<worktree_path>/.codex/config.toml`.
-    pub fn mcp_config_args_from_worktree(worktree_path: &str) -> Vec<String> {
+    fn mcp_config_args_from_json_path(
+        worktree_path: &str,
+        mcp_json_path: &std::path::Path,
+        skip_project_toml_dedup: bool,
+    ) -> Vec<String> {
         let wt = std::path::Path::new(worktree_path);
-        let Ok(raw_mcp) = std::fs::read_to_string(wt.join(".chiasma/mcp.json")) else {
+        let Ok(raw_mcp) = std::fs::read_to_string(mcp_json_path) else {
             return Vec::new();
         };
         let Ok(parsed) = JsonValue::parse(&raw_mcp) else {
@@ -293,19 +296,30 @@ impl CodexAdapter {
         let Some(servers) = parsed.get("mcpServers").and_then(JsonValue::as_object) else {
             return Vec::new();
         };
-        let existing_toml =
-            std::fs::read_to_string(wt.join(".codex/config.toml")).unwrap_or_default();
+        let existing_toml = if skip_project_toml_dedup {
+            String::new()
+        } else {
+            std::fs::read_to_string(wt.join(".codex/config.toml")).unwrap_or_default()
+        };
         let mut out = Vec::new();
         for (key, srv) in servers {
             let tkey = Self::format_toml_key(key);
-            if existing_toml.contains(&format!("[mcp_servers.{tkey}]"))
-                || existing_toml.contains(&format!("[mcp_servers.{key}]"))
+            if !skip_project_toml_dedup
+                && (existing_toml.contains(&format!("[mcp_servers.{tkey}]"))
+                    || existing_toml.contains(&format!("[mcp_servers.{key}]")))
             {
                 continue;
             }
             Self::append_single_mcp_server_args(&mut out, key, srv);
         }
         out
+    }
+
+    /// Reads `<worktree_path>/.chiasma/mcp.json` and emits `-c mcp_servers.<key>...` flags
+    /// for servers not already defined in `<worktree_path>/.codex/config.toml`.
+    pub fn mcp_config_args_from_worktree(worktree_path: &str) -> Vec<String> {
+        let wt = std::path::Path::new(worktree_path);
+        Self::mcp_config_args_from_json_path(worktree_path, &wt.join(".chiasma/mcp.json"), false)
     }
 
     /// Builds a `codex exec --json` command honoring `SessionLaunchOptions`, appending
@@ -409,7 +423,24 @@ impl CodexAdapter {
             args.extend(Self::subagent_config_args(spec));
         }
 
-        args.extend(Self::mcp_config_args_from_worktree(worktree_path));
+        if opts.chiasma_mcp_only {
+            args.push("-c".to_string());
+            args.push("mcp_servers={}".to_string());
+            let wt = std::path::Path::new(worktree_path);
+            let chiasma_only = wt.join(".chiasma/chiasma-only-mcp.json");
+            let mcp_path = if chiasma_only.exists() {
+                chiasma_only
+            } else {
+                wt.join(".chiasma/mcp.json")
+            };
+            args.extend(Self::mcp_config_args_from_json_path(
+                worktree_path,
+                &mcp_path,
+                true,
+            ));
+        } else {
+            args.extend(Self::mcp_config_args_from_worktree(worktree_path));
+        }
 
         let effective_prompt = if resume_session_id.is_none() {
             match opts
@@ -1038,5 +1069,22 @@ mod tests {
         assert!(joined.contains(r#"mcp_servers.chiasma-mcp.args=["--mcp-stdio"]"#));
         assert!(!joined.contains("already-in-toml"));
         let _ = std::fs::remove_dir_all(&tmp_wt);
+    }
+
+    #[test]
+    fn test_codex_chiasma_mcp_only_resets_global_mcp_servers() {
+        let mcp_only = CodexAdapter::build_exec_json_command_with_launch_options(
+            "/tmp/wt",
+            "Plan JSON",
+            &SessionLaunchOptions {
+                approval_mode: Some("plan_only"),
+                chiasma_mcp_only: true,
+                ..Default::default()
+            },
+        );
+        assert!(mcp_only
+            .args
+            .windows(2)
+            .any(|pair| pair == ["-c", "mcp_servers={}"]));
     }
 }

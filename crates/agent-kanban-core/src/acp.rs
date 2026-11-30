@@ -161,8 +161,19 @@ pub fn build_agy_acp_launch_command(
     harness_mode: HarnessMode,
     image_paths: &[String],
 ) -> AgentLaunchCommand {
+    build_agy_acp_launch_command_with_mcp_scope(binary_path, cwd, harness_mode, image_paths, false)
+}
+
+/// Builds the OS process command to start `agy acp`, optionally isolating away default global MCPs.
+pub fn build_agy_acp_launch_command_with_mcp_scope(
+    binary_path: &str,
+    cwd: &str,
+    harness_mode: HarnessMode,
+    image_paths: &[String],
+    chiasma_mcp_only: bool,
+) -> AgentLaunchCommand {
     let mut args = vec!["acp".to_string()];
-    if harness_mode == HarnessMode::Strict {
+    if harness_mode == HarnessMode::Strict || chiasma_mcp_only {
         args.push("--include-default-customizations=false".to_string());
     }
     let cwd_path = Path::new(cwd);
@@ -753,6 +764,18 @@ mod tests {
         );
         assert_eq!(
             cmd_strict.args,
+            vec!["acp", "--include-default-customizations=false"]
+        );
+
+        let cmd_mcp_only = build_agy_acp_launch_command_with_mcp_scope(
+            "/usr/local/bin/agy",
+            "/tmp/repo",
+            HarnessMode::NativeFirst,
+            &[],
+            true,
+        );
+        assert_eq!(
+            cmd_mcp_only.args,
             vec!["acp", "--include-default-customizations=false"]
         );
 

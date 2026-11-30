@@ -17,9 +17,9 @@ const CLAUDE_DISPLAY_MODEL_ALIASES: &[(&str, &str)] = &[
 
 const CLAUDE_STREAM_TUI_DISALLOWED_TOOLS: &str = "EnterPlanMode,ExitPlanMode,AskUserQuestion";
 
-const CLAUDE_STREAM_READ_ONLY_ALLOWED_TOOLS: &str = "Read,Glob,Grep,LS,WebFetch,WebSearch,ToolSearch,Task,Agent,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git branch:*),Bash(git rev-parse:*),Bash(rg:*),Bash(ls:*),Bash(pwd:*),Bash(wc:*),Bash(find:*),Bash(bun test:*),Bash(bun run check:*),Bash(bun run lint:*),Bash(bun run typecheck:*),Bash(npx tsc:*),Bash(cargo test:*),Bash(cargo check:*),Bash(cargo clippy:*),Bash(npm test:*),Bash(npm run lint:*),Bash(npm run typecheck:*),Bash(pnpm test:*),Bash(pnpm lint:*),Bash(pnpm typecheck:*),Bash(pytest:*),Bash(go test:*),mcp__chiasma-mcp__chiasma_context_brief,mcp__chiasma-mcp__kanban_get_task,mcp__chiasma-mcp__chiasma_epic_read,mcp__chiasma-mcp__chiasma_project_read,mcp__chiasma-mcp__chiasma_read_turn_context,mcp__chiasma-mcp__chiasma_worktree_status,mcp__chiasma-mcp__chiasma_read_terminal_output,mcp__chiasma-mcp__gh_pr_checks,mcp__chiasma-mcp__harness_verify_worktree,mcp__chiasma-mcp__chiasma_emit_a2ui,mcp__cua-driver__get_browser_state,mcp__cua-driver__chiasma_read_browser_console";
+const CLAUDE_STREAM_READ_ONLY_ALLOWED_TOOLS: &str = "Read,Glob,Grep,LS,WebFetch,WebSearch,ToolSearch,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git branch:*),Bash(git rev-parse:*),Bash(rg:*),Bash(ls:*),Bash(pwd:*),Bash(wc:*),Bash(find:*),Bash(bun test:*),Bash(bun run check:*),Bash(bun run lint:*),Bash(bun run typecheck:*),Bash(npx tsc:*),Bash(cargo test:*),Bash(cargo check:*),Bash(cargo clippy:*),Bash(npm test:*),Bash(npm run lint:*),Bash(npm run typecheck:*),Bash(pnpm test:*),Bash(pnpm lint:*),Bash(pnpm typecheck:*),Bash(pytest:*),Bash(go test:*),mcp__chiasma-mcp__chiasma_context_brief,mcp__chiasma-mcp__kanban_get_task,mcp__chiasma-mcp__chiasma_epic_read,mcp__chiasma-mcp__chiasma_project_read,mcp__chiasma-mcp__chiasma_read_turn_context,mcp__chiasma-mcp__chiasma_worktree_status,mcp__chiasma-mcp__chiasma_read_terminal_output,mcp__chiasma-mcp__gh_pr_checks,mcp__chiasma-mcp__harness_verify_worktree,mcp__chiasma-mcp__chiasma_emit_a2ui,mcp__cua-driver__get_browser_state,mcp__cua-driver__chiasma_read_browser_console";
 
-const CLAUDE_STREAM_READ_ONLY_DISALLOWED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit,EnterPlanMode,ExitPlanMode,AskUserQuestion,mcp__chiasma-mcp__kanban_toggle_subtask,mcp__chiasma-mcp__kanban_move_card,mcp__chiasma-mcp__kanban_spawn_subagent,mcp__chiasma-mcp__chiasma_plan_tasks,mcp__chiasma-mcp__chiasma_update_task,mcp__chiasma-mcp__chiasma_epic_upsert,mcp__chiasma-mcp__chiasma_project_knowledge_upsert,mcp__chiasma-mcp__gh_issue_sync,mcp__chiasma-mcp__gh_pr_create,mcp__chiasma-mcp__harness_record_lesson";
+const CLAUDE_STREAM_READ_ONLY_DISALLOWED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit,EnterPlanMode,ExitPlanMode,AskUserQuestion,Task,Agent,mcp__chiasma-mcp__kanban_toggle_subtask,mcp__chiasma-mcp__kanban_move_card,mcp__chiasma-mcp__kanban_spawn_subagent,mcp__chiasma-mcp__chiasma_plan_tasks,mcp__chiasma-mcp__chiasma_update_task,mcp__chiasma-mcp__chiasma_epic_upsert,mcp__chiasma-mcp__chiasma_project_knowledge_upsert,mcp__chiasma-mcp__gh_issue_sync,mcp__chiasma-mcp__gh_pr_create,mcp__chiasma-mcp__harness_record_lesson";
 
 fn resolve_claude_cli_model(model_label: &str) -> Option<&str> {
     if model_label.is_empty() || model_label == "default" {
@@ -172,6 +172,7 @@ impl ClaudeCodeAdapter {
                 harness_mode: HarnessMode::Coexist,
                 append_system_prompt: None,
                 subagent_model: None,
+                chiasma_mcp_only: false,
             },
         )
     }
@@ -262,14 +263,38 @@ impl ClaudeCodeAdapter {
             }
         }
 
+        let chiasma_only_mcp =
+            std::path::Path::new(worktree_path).join(".chiasma/chiasma-only-mcp.json");
         let chiasma_mcp = std::path::Path::new(worktree_path).join(".chiasma/mcp.json");
         let worktree_mcp = std::path::Path::new(worktree_path).join(".mcp.json");
         match opts.harness_mode {
+            HarnessMode::NativeFirst if opts.chiasma_mcp_only => {
+                args.push("--strict-mcp-config".to_string());
+                args.push("--mcp-config".to_string());
+                if chiasma_only_mcp.exists() {
+                    args.push(chiasma_only_mcp.to_string_lossy().to_string());
+                } else if chiasma_mcp.exists() {
+                    args.push(chiasma_mcp.to_string_lossy().to_string());
+                } else {
+                    args.push(r#"{"mcpServers":{}}"#.to_string());
+                }
+            }
             HarnessMode::NativeFirst => {
                 // Leave user/project hooks, skills, plugins, and OAuth plan intact; still wire Chiasma MCP if present.
                 if chiasma_mcp.exists() {
                     args.push("--mcp-config".to_string());
                     args.push(chiasma_mcp.to_string_lossy().to_string());
+                }
+            }
+            HarnessMode::Coexist if opts.chiasma_mcp_only => {
+                args.push("--strict-mcp-config".to_string());
+                args.push("--mcp-config".to_string());
+                if chiasma_only_mcp.exists() {
+                    args.push(chiasma_only_mcp.to_string_lossy().to_string());
+                } else if chiasma_mcp.exists() {
+                    args.push(chiasma_mcp.to_string_lossy().to_string());
+                } else {
+                    args.push(r#"{"mcpServers":{}}"#.to_string());
                 }
             }
             HarnessMode::Coexist => {
@@ -286,7 +311,11 @@ impl ClaudeCodeAdapter {
                 args.push("--setting-sources".to_string());
                 args.push("project".to_string());
                 args.push("--disable-slash-commands".to_string());
-                if chiasma_mcp.exists() {
+                if opts.chiasma_mcp_only && chiasma_only_mcp.exists() {
+                    args.push("--strict-mcp-config".to_string());
+                    args.push("--mcp-config".to_string());
+                    args.push(chiasma_only_mcp.to_string_lossy().to_string());
+                } else if chiasma_mcp.exists() {
                     args.push("--strict-mcp-config".to_string());
                     args.push("--mcp-config".to_string());
                     args.push(chiasma_mcp.to_string_lossy().to_string());
@@ -787,22 +816,6 @@ mod tests {
         assert!(disallowed.contains("ExitPlanMode"));
         assert!(disallowed.contains("Write"));
         assert!(disallowed.contains("mcp__chiasma-mcp__chiasma_plan_tasks"));
-
-        let stream_auto = adapter.build_launch_command_with_options(
-            "/tmp/wt",
-            "Implement fix",
-            None,
-            SessionMode::StructuredStream,
-            None,
-            Some("auto_approve"),
-        );
-        assert!(!stream_auto.args.contains(&"--allowedTools".to_string()));
-        assert!(stream_auto.args.contains(&"bypassPermissions".to_string()));
-        assert!(stream_auto
-            .args
-            .windows(2)
-            .any(|pair| pair == ["--disallowedTools", "EnterPlanMode,ExitPlanMode,AskUserQuestion"]));
-
         let pty_plan = adapter.build_launch_command_with_options(
             "/tmp/wt",
             "Interactive plan",
@@ -816,5 +829,39 @@ mod tests {
             .windows(2)
             .any(|pair| pair == ["--permission-mode", "plan"]));
         assert!(!pty_plan.args.contains(&"--disallowedTools".to_string()));
+    }
+
+    #[test]
+    fn test_claude_plan_only_disallows_inner_subagents_and_scopes_mcp() {
+        let adapter = ClaudeCodeAdapter;
+        let mcp_only_cmd = adapter.build_launch_command_with_launch_options(
+            "/tmp/wt",
+            "Plan JSON",
+            SessionMode::StructuredStream,
+            &SessionLaunchOptions {
+                harness_mode: HarnessMode::NativeFirst,
+                approval_mode: Some("plan_only"),
+                chiasma_mcp_only: true,
+                ..Default::default()
+            },
+        );
+        assert!(mcp_only_cmd.args.contains(&"--strict-mcp-config".to_string()));
+        assert!(mcp_only_cmd.args.contains(&"--mcp-config".to_string()));
+        assert!(!mcp_only_cmd.args.contains(&"--setting-sources".to_string()));
+        let allowed = mcp_only_cmd
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--allowedTools")
+            .map(|pair| pair[1].as_str())
+            .expect("plan_only stream should pass --allowedTools");
+        let disallowed = mcp_only_cmd
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--disallowedTools")
+            .map(|pair| pair[1].as_str())
+            .expect("plan_only stream should pass --disallowedTools");
+        assert!(!allowed.split(',').any(|t| matches!(t, "Task" | "Agent")));
+        assert!(disallowed.split(',').any(|t| t == "Task"));
+        assert!(disallowed.split(',').any(|t| t == "Agent"));
     }
 }

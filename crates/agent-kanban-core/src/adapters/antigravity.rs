@@ -184,6 +184,7 @@ impl AntigravityAdapter {
                 harness_mode: HarnessMode::NativeFirst,
                 append_system_prompt: None,
                 subagent_model: None,
+                chiasma_mcp_only: false,
             },
         )
     }
@@ -210,6 +211,7 @@ impl AntigravityAdapter {
                 harness_mode: HarnessMode::NativeFirst,
                 append_system_prompt: None,
                 subagent_model: None,
+                chiasma_mcp_only: false,
             },
         )
     }
@@ -273,6 +275,9 @@ impl AntigravityAdapter {
                             added_dirs.push(p_str);
                         }
                     }
+                }
+                if opts.harness_mode == HarnessMode::Strict || opts.chiasma_mcp_only {
+                    args.push("--include-default-customizations=false".to_string());
                 }
                 if opts.harness_mode == HarnessMode::Strict {
                     args.push("--disable-slash-commands".to_string());

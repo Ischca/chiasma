@@ -1387,9 +1387,11 @@ pub(crate) fn launch_agent_turn(
         origin,
         resident_prompt,
         HarnessMode::NativeFirst,
+        false,
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "既存オーケストレーター・ゴール共通起動関数")]
 pub(crate) fn launch_agent_turn_with_harness(
     state: &DesktopAppState,
     agent_id: &str,
@@ -1404,6 +1406,7 @@ pub(crate) fn launch_agent_turn_with_harness(
     origin: SessionOrigin,
     resident_prompt: Option<(u32, &str)>,
     harness_mode: HarnessMode,
+    chiasma_mcp_only: bool,
 ) -> Result<u32, String> {
     let kind = agent(agent_id);
     let binary = lock_or_recover(&state.toolchains)
@@ -1430,17 +1433,21 @@ pub(crate) fn launch_agent_turn_with_harness(
         let repo_mcp_existing = fs::read_to_string(Path::new(&repo_path).join(".mcp.json")).ok();
         let wt_mcp_existing = fs::read_to_string(cwd_path.join(".mcp.json")).ok();
         let existing_mcp = wt_mcp_existing.as_deref().or(repo_mcp_existing.as_deref());
-        let (kanban_mcp_enabled, merged_mcp_json) = {
+        let (kanban_mcp_enabled, merged_mcp_json, chiasma_only_mcp_json) = {
             let reg = lock_or_recover(&state.tool_registry);
             (
                 reg.is_enabled("kanban_mcp"),
                 reg.build_merged_mcp_json(existing_mcp, &cua_bin),
+                chiasma_mcp_only.then(|| reg.build_mcp_configs(&cua_bin).0),
             )
         };
         if kanban_mcp_enabled || harness_mode != HarnessMode::NativeFirst {
             let chiasma_dir = cwd_path.join(".chiasma");
             if fs::create_dir_all(&chiasma_dir).is_ok() {
                 let _ = atomic_write_string(&chiasma_dir.join("mcp.json"), &merged_mcp_json);
+                if let Some(only_json) = chiasma_only_mcp_json.as_deref() {
+                    let _ = atomic_write_string(&chiasma_dir.join("chiasma-only-mcp.json"), only_json);
+                }
             }
         }
     }
@@ -1470,6 +1477,7 @@ pub(crate) fn launch_agent_turn_with_harness(
         harness_mode,
         append_system_prompt,
         subagent_model,
+        chiasma_mcp_only,
     };
 
     let spawn_res = match kind {
@@ -1500,20 +1508,24 @@ pub(crate) fn launch_agent_turn_with_harness(
             {
                 let (acp_model_id, acp_thought_level) =
                     acp::split_antigravity_model_and_thought(opts.model_variant);
-                let launch_cmd = acp::build_agy_acp_launch_command(
+                let launch_cmd = acp::build_agy_acp_launch_command_with_mcp_scope(
                     &binary,
                     cwd,
                     harness_mode,
                     image_paths,
+                    chiasma_mcp_only,
                 );
                 let cua_bin = state.cua_binary_path();
-                let mcp_servers = if let Ok(exe_path) = std::env::current_exe() {
+                let mut mcp_servers = if let Ok(exe_path) = std::env::current_exe() {
                     let exe_str = exe_path.to_string_lossy().to_string();
                     lock_or_recover(&state.tool_registry)
                         .build_acp_mcp_servers(&cua_bin, &exe_str, &extra_env)
                 } else {
                     Vec::new()
                 };
+                if chiasma_mcp_only {
+                    mcp_servers.retain(|srv| srv.name == "chiasma-mcp");
+                }
                 let acp_cfg = AcpPromptConfig {
                     cwd: cwd.to_string(),
                     prompt: prompt.to_string(),
@@ -1599,6 +1611,7 @@ fn launch(
         SessionOrigin::Managed,
         None,
         goal.harness_mode,
+        review,
     )
 }
 
