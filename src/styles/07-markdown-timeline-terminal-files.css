@@ -1607,6 +1607,12 @@ details[open] > summary > .chat-subagent-marker {
   margin-top: 6px;
   color: var(--text-main);
 }
+.goal-question-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .goal-error,
 .goal-connection-error {
   font-size: 12px;

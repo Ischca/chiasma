@@ -17,7 +17,7 @@ const CLAUDE_DISPLAY_MODEL_ALIASES: &[(&str, &str)] = &[
 
 const CLAUDE_STREAM_TUI_DISALLOWED_TOOLS: &str = "EnterPlanMode,ExitPlanMode,AskUserQuestion";
 
-const CLAUDE_STREAM_READ_ONLY_ALLOWED_TOOLS: &str = "Read,Glob,Grep,LS,WebFetch,WebSearch,ToolSearch,Task,Agent,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git branch:*),Bash(git rev-parse:*),Bash(rg:*),Bash(ls:*),Bash(pwd:*),Bash(wc:*),Bash(find:*),mcp__chiasma-mcp__chiasma_context_brief,mcp__chiasma-mcp__kanban_get_task,mcp__chiasma-mcp__chiasma_epic_read,mcp__chiasma-mcp__chiasma_project_read,mcp__chiasma-mcp__chiasma_read_turn_context,mcp__chiasma-mcp__chiasma_worktree_status,mcp__chiasma-mcp__chiasma_read_terminal_output,mcp__chiasma-mcp__gh_pr_checks,mcp__chiasma-mcp__harness_verify_worktree,mcp__chiasma-mcp__chiasma_emit_a2ui,mcp__cua-driver__get_browser_state,mcp__cua-driver__chiasma_read_browser_console";
+const CLAUDE_STREAM_READ_ONLY_ALLOWED_TOOLS: &str = "Read,Glob,Grep,LS,WebFetch,WebSearch,ToolSearch,Task,Agent,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git branch:*),Bash(git rev-parse:*),Bash(rg:*),Bash(ls:*),Bash(pwd:*),Bash(wc:*),Bash(find:*),Bash(bun test:*),Bash(bun run check:*),Bash(bun run lint:*),Bash(bun run typecheck:*),Bash(npx tsc:*),Bash(cargo test:*),Bash(cargo check:*),Bash(cargo clippy:*),Bash(npm test:*),Bash(npm run lint:*),Bash(npm run typecheck:*),Bash(pnpm test:*),Bash(pnpm lint:*),Bash(pnpm typecheck:*),Bash(pytest:*),Bash(go test:*),mcp__chiasma-mcp__chiasma_context_brief,mcp__chiasma-mcp__kanban_get_task,mcp__chiasma-mcp__chiasma_epic_read,mcp__chiasma-mcp__chiasma_project_read,mcp__chiasma-mcp__chiasma_read_turn_context,mcp__chiasma-mcp__chiasma_worktree_status,mcp__chiasma-mcp__chiasma_read_terminal_output,mcp__chiasma-mcp__gh_pr_checks,mcp__chiasma-mcp__harness_verify_worktree,mcp__chiasma-mcp__chiasma_emit_a2ui,mcp__cua-driver__get_browser_state,mcp__cua-driver__chiasma_read_browser_console";
 
 const CLAUDE_STREAM_READ_ONLY_DISALLOWED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit,EnterPlanMode,ExitPlanMode,AskUserQuestion,mcp__chiasma-mcp__kanban_toggle_subtask,mcp__chiasma-mcp__kanban_move_card,mcp__chiasma-mcp__kanban_spawn_subagent,mcp__chiasma-mcp__chiasma_plan_tasks,mcp__chiasma-mcp__chiasma_update_task,mcp__chiasma-mcp__chiasma_epic_upsert,mcp__chiasma-mcp__chiasma_project_knowledge_upsert,mcp__chiasma-mcp__gh_issue_sync,mcp__chiasma-mcp__gh_pr_create,mcp__chiasma-mcp__harness_record_lesson";
 
@@ -775,6 +775,9 @@ mod tests {
             .map(|pair| pair[1].as_str())
             .expect("plan_only stream should pass --allowedTools");
         assert!(allowed.contains("mcp__chiasma-mcp__chiasma_context_brief"));
+        assert!(allowed.contains("Bash(bun test:*)"));
+        assert!(allowed.contains("Bash(cargo test:*)"));
+        assert!(allowed.contains("Bash(npx tsc:*)"));
         let disallowed = stream_plan
             .args
             .windows(2)
