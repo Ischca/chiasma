@@ -3107,7 +3107,7 @@ fn advance_or_plan(
                 return Ok(Vec::new());
             }
             let mut prompt = format!(
-                "読み取り専用で確認しJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら1件(軽微)または2〜6件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[]}}]}}\nWorktree: {}",
+                "読み取り専用で確認し、プラン用ツール(ExitPlanMode/chiasma_plan_tasks等)やファイル編集は使わずJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら1件(軽微)または2〜6件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[]}}]}}\nWorktree: {}",
                 run.cwd
             );
             append_user_context(&mut prompt, run, None);

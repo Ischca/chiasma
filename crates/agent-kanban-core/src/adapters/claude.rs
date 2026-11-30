@@ -15,6 +15,12 @@ const CLAUDE_DISPLAY_MODEL_ALIASES: &[(&str, &str)] = &[
     ("Haiku 4.5", "claude-haiku-4-5"),
 ];
 
+const CLAUDE_STREAM_TUI_DISALLOWED_TOOLS: &str = "EnterPlanMode,ExitPlanMode,AskUserQuestion";
+
+const CLAUDE_STREAM_READ_ONLY_ALLOWED_TOOLS: &str = "Read,Glob,Grep,LS,WebFetch,WebSearch,ToolSearch,Task,Agent,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git branch:*),Bash(git rev-parse:*),Bash(rg:*),Bash(ls:*),Bash(pwd:*),Bash(wc:*),Bash(find:*),mcp__chiasma-mcp__chiasma_context_brief,mcp__chiasma-mcp__kanban_get_task,mcp__chiasma-mcp__chiasma_epic_read,mcp__chiasma-mcp__chiasma_project_read,mcp__chiasma-mcp__chiasma_read_turn_context,mcp__chiasma-mcp__chiasma_worktree_status,mcp__chiasma-mcp__chiasma_read_terminal_output,mcp__chiasma-mcp__gh_pr_checks,mcp__chiasma-mcp__harness_verify_worktree,mcp__chiasma-mcp__chiasma_emit_a2ui,mcp__cua-driver__get_browser_state,mcp__cua-driver__chiasma_read_browser_console";
+
+const CLAUDE_STREAM_READ_ONLY_DISALLOWED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit,EnterPlanMode,ExitPlanMode,AskUserQuestion,mcp__chiasma-mcp__kanban_toggle_subtask,mcp__chiasma-mcp__kanban_move_card,mcp__chiasma-mcp__kanban_spawn_subagent,mcp__chiasma-mcp__chiasma_plan_tasks,mcp__chiasma-mcp__chiasma_update_task,mcp__chiasma-mcp__chiasma_epic_upsert,mcp__chiasma-mcp__chiasma_project_knowledge_upsert,mcp__chiasma-mcp__gh_issue_sync,mcp__chiasma-mcp__gh_pr_create,mcp__chiasma-mcp__harness_record_lesson";
+
 fn resolve_claude_cli_model(model_label: &str) -> Option<&str> {
     if model_label.is_empty() || model_label == "default" {
         return None;
@@ -43,6 +49,70 @@ fn resolve_claude_cli_model(model_label: &str) -> Option<&str> {
 pub struct ClaudeCodeAdapter;
 
 impl ClaudeCodeAdapter {
+    fn apply_approval_and_tool_guards(
+        args: &mut Vec<String>,
+        mode: &SessionMode,
+        approval_mode: Option<&str>,
+    ) {
+        if *mode == SessionMode::StructuredStream {
+            match approval_mode {
+                Some("plan_only" | "read_only") => {
+                    args.push("--permission-mode".to_string());
+                    args.push("dontAsk".to_string());
+                    args.push("--allowedTools".to_string());
+                    args.push(CLAUDE_STREAM_READ_ONLY_ALLOWED_TOOLS.to_string());
+                    args.push("--disallowedTools".to_string());
+                    args.push(CLAUDE_STREAM_READ_ONLY_DISALLOWED_TOOLS.to_string());
+                }
+                Some("auto_approve" | "full_auto" | "danger_full_access") => {
+                    args.push("--permission-mode".to_string());
+                    args.push("bypassPermissions".to_string());
+                    args.push("--allow-dangerously-skip-permissions".to_string());
+                    args.push("--disallowedTools".to_string());
+                    args.push(CLAUDE_STREAM_TUI_DISALLOWED_TOOLS.to_string());
+                }
+                Some("auto_edit") => {
+                    args.push("--permission-mode".to_string());
+                    args.push("acceptEdits".to_string());
+                    args.push("--disallowedTools".to_string());
+                    args.push(CLAUDE_STREAM_TUI_DISALLOWED_TOOLS.to_string());
+                }
+                Some("ask_permission") => {
+                    args.push("--permission-mode".to_string());
+                    args.push("default".to_string());
+                    args.push("--disallowedTools".to_string());
+                    args.push(CLAUDE_STREAM_TUI_DISALLOWED_TOOLS.to_string());
+                }
+                _ => {
+                    args.push("--disallowedTools".to_string());
+                    args.push(CLAUDE_STREAM_TUI_DISALLOWED_TOOLS.to_string());
+                }
+            }
+            return;
+        }
+
+        match approval_mode {
+            Some("auto_approve" | "full_auto" | "danger_full_access") => {
+                args.push("--permission-mode".to_string());
+                args.push("bypassPermissions".to_string());
+                args.push("--allow-dangerously-skip-permissions".to_string());
+            }
+            Some("plan_only" | "read_only") => {
+                args.push("--permission-mode".to_string());
+                args.push("plan".to_string());
+            }
+            Some("auto_edit") => {
+                args.push("--permission-mode".to_string());
+                args.push("acceptEdits".to_string());
+            }
+            Some("ask_permission") => {
+                args.push("--permission-mode".to_string());
+                args.push("default".to_string());
+            }
+            _ => {}
+        }
+    }
+
     pub fn apply_subagent_settings(args: &mut Vec<String>, spec: &str) {
         let model = spec.split_once('@').map_or(spec, |(model, _)| model).trim();
         if !model.is_empty() && model != "default" {
@@ -243,28 +313,7 @@ impl ClaudeCodeAdapter {
             }
         }
 
-        if let Some(approval) = approval_mode {
-            match approval {
-                "auto_approve" | "full_auto" => {
-                    args.push("--permission-mode".to_string());
-                    args.push("bypassPermissions".to_string());
-                    args.push("--allow-dangerously-skip-permissions".to_string());
-                }
-                "plan_only" | "read_only" => {
-                    args.push("--permission-mode".to_string());
-                    args.push("plan".to_string());
-                }
-                "auto_edit" => {
-                    args.push("--permission-mode".to_string());
-                    args.push("acceptEdits".to_string());
-                }
-                "ask_permission" => {
-                    args.push("--permission-mode".to_string());
-                    args.push("default".to_string());
-                }
-                _ => {}
-            }
-        }
+        Self::apply_approval_and_tool_guards(&mut args, &mode, approval_mode);
 
         if !prompt.is_empty() {
             args.push("--".to_string());
@@ -700,5 +749,69 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_wt);
+    }
+
+    #[test]
+    fn test_claude_structured_stream_avoids_interactive_plan_mode_trap() {
+        let adapter = ClaudeCodeAdapter;
+
+        let stream_plan = adapter.build_launch_command_with_options(
+            "/tmp/wt",
+            "Plan work",
+            None,
+            SessionMode::StructuredStream,
+            None,
+            Some("plan_only"),
+        );
+        assert!(!stream_plan.args.contains(&"plan".to_string()));
+        assert!(stream_plan
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "dontAsk"]));
+        let allowed = stream_plan
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--allowedTools")
+            .map(|pair| pair[1].as_str())
+            .expect("plan_only stream should pass --allowedTools");
+        assert!(allowed.contains("mcp__chiasma-mcp__chiasma_context_brief"));
+        let disallowed = stream_plan
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--disallowedTools")
+            .map(|pair| pair[1].as_str())
+            .expect("plan_only stream should pass --disallowedTools");
+        assert!(disallowed.contains("ExitPlanMode"));
+        assert!(disallowed.contains("Write"));
+        assert!(disallowed.contains("mcp__chiasma-mcp__chiasma_plan_tasks"));
+
+        let stream_auto = adapter.build_launch_command_with_options(
+            "/tmp/wt",
+            "Implement fix",
+            None,
+            SessionMode::StructuredStream,
+            None,
+            Some("auto_approve"),
+        );
+        assert!(!stream_auto.args.contains(&"--allowedTools".to_string()));
+        assert!(stream_auto.args.contains(&"bypassPermissions".to_string()));
+        assert!(stream_auto
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--disallowedTools", "EnterPlanMode,ExitPlanMode,AskUserQuestion"]));
+
+        let pty_plan = adapter.build_launch_command_with_options(
+            "/tmp/wt",
+            "Interactive plan",
+            None,
+            SessionMode::PtyTerminal,
+            None,
+            Some("plan_only"),
+        );
+        assert!(pty_plan
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "plan"]));
+        assert!(!pty_plan.args.contains(&"--disallowedTools".to_string()));
     }
 }
