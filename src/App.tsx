@@ -328,27 +328,27 @@ export function App() {
   const [defaultWorkerAgent, setDefaultWorkerAgent] =
     useState<AgentKind>("claude_code");
   const [defaultWorkerModelId, setDefaultWorkerModelId] =
-    useState<string>("claude-opus-4-6");
+    useState<string>("claude-opus-5-5");
   const [defaultWorkerEffort, setDefaultWorkerEffort] =
     useState<ReasoningEffort>("high");
 
   const [defaultConductorAgent, setDefaultConductorAgent] =
     useState<AgentKind>("claude_code");
   const [defaultConductorModelId, setDefaultConductorModelId] =
-    useState<string>("claude-opus-4-6");
+    useState<string>("claude-opus-5-5");
   const [defaultConductorEffort, setDefaultConductorEffort] =
     useState<ReasoningEffort>("xhigh");
 
   const [defaultReviewerAgent, setDefaultReviewerAgent] =
     useState<AgentKind>("codex");
   const [defaultReviewerModelId, setDefaultReviewerModelId] =
-    useState<string>("gpt-5.4");
+    useState<string>("gpt-6.2-sol");
   const [defaultReviewerEffort, setDefaultReviewerEffort] =
     useState<ReasoningEffort>("high");
 
   // Dedicated Lightweight Model + Effort for Session Titling, Branch Slug, 3-Line Digest & Smart Compression
   const [lightweightModelId, setLightweightModelId] =
-    useState<string>("claude-haiku-4-5");
+    useState<string>("claude-haiku-5-5");
   const [lightweightEffort, setLightweightEffort] =
     useState<ReasoningEffort>("low");
   const [autoLightweightSummarize, setAutoLightweightSummarize] =
@@ -892,7 +892,7 @@ export function App() {
   // Embedded Side Chat State (⌥⌘S) — starts with empty state matching Codex Desktop reference
   const [sideChatInput, setSideChatInput] = useState<string>("");
   const [sideChatModelId, setSideChatModelId] =
-    useState<string>("claude-opus-4-6");
+    useState<string>("claude-opus-5-5");
   const [sideChatEffort, setSideChatEffort] = useState<ReasoningEffort>("high");
   const [sideChatMenuOpen, setSideChatMenuOpen] = useState<
     "model" | "approval" | null
@@ -910,7 +910,7 @@ export function App() {
     executionConfig: createDefaultExecutionConfig({
       standard: {
         agent: defaultWorkerAgent,
-        modelId: "claude-opus-4-6",
+        modelId: "claude-opus-5-5",
         effort: "high",
       },
     }),
@@ -1630,7 +1630,12 @@ export function App() {
             setSideChatModelId((prev) => getModelSpecById(prev, getModelSpecById(prev).agent).id);
             setDefaultConductorModelId((prev) => getModelSpecById(prev, "claude_code").id);
             setDefaultReviewerModelId((prev) => getModelSpecById(prev, "codex").id);
-            setLightweightModelId((prev) => getModelSpecById(prev, "claude_code").id);
+            setLightweightModelId((prev) =>
+              getModelSpecById(
+                prev === "claude-opus-4-6" ? "claude-haiku-5-5" : prev,
+                "claude_code"
+              ).id
+            );
           }
           if (workspaceInfo.repoPath && workspaceInfo.repoPath !== repoPath) {
             resetRepoScopedState();
@@ -1944,8 +1949,12 @@ export function App() {
       setDefaultReviewerEffort(data.defaultReviewerEffort);
     }
     if (typeof data.lightweightModelId === "string" && data.lightweightModelId) {
+      const normalizedLightId =
+        data.lightweightModelId === "claude-opus-4-6"
+          ? "claude-haiku-5-5"
+          : data.lightweightModelId;
       setLightweightModelId(
-        getModelSpecById(data.lightweightModelId, "claude_code").id
+        getModelSpecById(normalizedLightId, "claude_code").id
       );
     }
     if (isReasoningEffort(data.lightweightEffort)) {
