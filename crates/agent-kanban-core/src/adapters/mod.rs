@@ -18,6 +18,7 @@ pub struct SessionLaunchOptions<'a> {
     pub harness_mode: HarnessMode,
     pub append_system_prompt: Option<&'a str>,
     pub subagent_model: Option<&'a str>,
+    pub chiasma_mcp_only: bool,
 }
 
 /// Command invocation specification for spawning an agent process in a card's Git worktree.

@@ -75,6 +75,7 @@ pub(crate) struct Activity {
     external_session_id: Option<String>,
     pub(crate) pid: u32,
     status: String,
+    agent: String,
     model: String,
     events: Vec<J>,
     processed_event_seq: u64,
@@ -92,6 +93,7 @@ impl Activity {
             ("external_session_id", self.external_session_id.as_deref().map_or(J::Null, s)),
             ("pid", n(self.pid as u64)),
             ("status", s(&self.status)),
+            ("agent", s(&self.agent)),
             ("model", s(&self.model)),
             ("events", J::Array(self.events.clone())),
             ("processed_event_seq", n(self.processed_event_seq)),
@@ -121,6 +123,7 @@ impl Activity {
             external_session_id: value.get("external_session_id").and_then(J::as_str).map(str::to_owned),
             pid: number(value, "pid") as u32,
             status: text(value, "status").into(),
+            agent: text(value, "agent").into(),
             model: text(value, "model").into(),
             events,
             processed_event_seq,
@@ -145,6 +148,7 @@ impl Activity {
             external_session_id: None,
             pid,
             status: "running".into(),
+            agent: String::new(),
             model: String::new(),
             events: vec![],
             processed_event_seq: 0,
@@ -807,13 +811,31 @@ impl OrchestratorRun {
         reply
     }
 
-    fn start_activity(&mut self, phase: &str, task_id: String, pid: u32, reported_tasks: Vec<String>) {
-        let mut activity = Activity::new(phase, task_id, pid);
-        activity.model = if phase == "worker" {
-            self.worker_model.clone()
+    fn review_agent_and_model(&self) -> (String, String) {
+        let agent = if !self.verifier_agent.is_empty() {
+            self.verifier_agent.clone()
+        } else {
+            self.orchestrator_agent.clone()
+        };
+        let model = if !self.verifier_model.is_empty() {
+            self.verifier_model.clone()
+        } else if !self.verifier_agent.is_empty() && self.verifier_agent != self.orchestrator_agent {
+            String::new()
         } else {
             self.orchestrator_model.clone()
         };
+        (agent, model)
+    }
+
+    fn start_activity(&mut self, phase: &str, task_id: String, pid: u32, reported_tasks: Vec<String>) {
+        let mut activity = Activity::new(phase, task_id, pid);
+        let (agent, model) = match phase {
+            "worker" => (self.worker_agent.clone(), self.worker_model.clone()),
+            "review" => self.review_agent_and_model(),
+            _ => (self.orchestrator_agent.clone(), self.orchestrator_model.clone()),
+        };
+        activity.agent = agent;
+        activity.model = model;
         activity.after_log_id = self.submissions.iter().rev()
             .find(|entry| text(entry, "question").is_empty() && text(entry, "reply").is_empty())
             .map_or(self.trigger_log_id.as_str(), |entry| text(entry, "id")).into();
@@ -2032,10 +2054,11 @@ impl OrchestratorStore {
                     | OrchLaunchKind::ParallelWorker { .. }
             ) {
                 // Two-phase replacement for consume_spine_delta_capsule: commit only after spawn succeeds.
+                let is_resume_turn = plan.resume_id.is_some() || plan.resident_prompt.is_some();
                 let (capsule, spine_seq, spine_rev) = state.peek_spine_delta_capsule(
                     &plan.session_id,
                     &plan.agent,
-                    false,
+                    is_resume_turn,
                     &plan.cwd,
                 );
                 if !capsule.is_empty() {
@@ -2053,12 +2076,13 @@ impl OrchestratorStore {
                 &plan.sid,
                 &plan.prompt,
                 &plan.approval,
-                None,
+                plan.resume_id.clone(),
                 &plan.image_paths,
                 plan.subagent_model.as_deref(),
                 plan.origin,
                 plan.resident_prompt.as_ref().map(|(pid, p)| (*pid, p.as_str())),
                 plan.harness_mode,
+                plan.chiasma_mcp_only,
             );
             if res.is_ok() {
                 if let Some((sess_id, agent_slug, spine_seq, spine_rev)) = spine_sync {
@@ -2657,11 +2681,13 @@ struct PendingOrchLaunch {
     sid: String,
     prompt: String,
     approval: String,
+    resume_id: Option<String>,
     image_paths: Vec<String>,
     subagent_model: Option<String>,
     origin: SessionOrigin,
     resident_prompt: Option<(u32, String)>,
     harness_mode: HarnessMode,
+    chiasma_mcp_only: bool,
     kind: OrchLaunchKind,
 }
 
@@ -2861,6 +2887,62 @@ fn review_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
         }
     }
     prompt
+}
+
+fn plan_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
+    let mut prompt = format!(
+        "読み取り専用で確認しJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら1件(軽微)または2〜6件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[]}}]}}\nWorktree: {}",
+        run.cwd
+    );
+    append_user_context(&mut prompt, run, previous);
+    append_recent_answers(&mut prompt, run);
+    prompt
+}
+
+fn resolve_planner_session_reuse(
+    state: &DesktopAppState,
+    run: &OrchestratorRun,
+    target_agent: &str,
+    target_model: &str,
+    build_prompt: impl Fn(&OrchestratorRun, Option<&Activity>) -> String,
+) -> (String, Option<String>, Option<(u32, String)>) {
+    let full_prompt = build_prompt(run, None);
+    let candidate = run
+        .activity
+        .iter()
+        .rev()
+        .find(|activity| matches!(activity.phase.as_str(), "plan" | "review"))
+        .filter(|activity| {
+            matches!(activity.status.as_str(), "completed" | "superseded")
+                && (activity.agent.is_empty() || activity.agent == target_agent)
+                && (activity.model.is_empty() || activity.model == target_model)
+        });
+    let Some(activity) = candidate else {
+        return (full_prompt, None, None);
+    };
+    let delta_prompt = build_prompt(run, Some(activity));
+    if delta_prompt.len() >= full_prompt.len() {
+        return (full_prompt, None, None);
+    }
+    if target_agent == "antigravity" {
+        let resident_ok = state
+            .runner
+            .snapshot(&run.planner_sid())
+            .is_some_and(|snap| snap.status == SessionStatus::Completed && snap.pid == Some(activity.pid));
+        if resident_ok {
+            return (full_prompt, None, Some((activity.pid, delta_prompt)));
+        }
+        return (full_prompt, None, None);
+    }
+    let ext_id = activity
+        .external_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    match ext_id {
+        Some(id) => (delta_prompt, Some(id.to_string()), None),
+        None => (full_prompt, None, None),
+    }
 }
 
 fn pending_question(entry: &J) -> bool {
@@ -3120,12 +3202,13 @@ fn advance_or_plan(
             {
                 return Ok(Vec::new());
             }
-            let mut prompt = format!(
-                "読み取り専用で確認しJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら1件(軽微)または2〜6件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[]}}]}}\nWorktree: {}",
-                run.cwd
+            let (prompt, resume_id, resident_prompt) = resolve_planner_session_reuse(
+                state,
+                run,
+                &run.orchestrator_agent,
+                &run.orchestrator_model,
+                plan_prompt,
             );
-            append_user_context(&mut prompt, run, None);
-            append_recent_answers(&mut prompt, run);
             return Ok(vec![PendingOrchLaunch {
                 run_id: run.id.clone(),
                 session_id: run.session_id.clone(),
@@ -3137,6 +3220,7 @@ fn advance_or_plan(
                 sid: run.planner_sid(),
                 prompt,
                 approval: "plan_only".into(),
+                resume_id,
                 image_paths: run.image_paths.clone(),
                 subagent_model: native_model(
                     state,
@@ -3145,8 +3229,9 @@ fn advance_or_plan(
                     &run.worker_model,
                 ),
                 origin: SessionOrigin::Managed,
-                resident_prompt: None,
+                resident_prompt,
                 harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                chiasma_mcp_only: true,
                 kind: OrchLaunchKind::Planner,
             }]);
         }
@@ -3278,6 +3363,7 @@ fn advance_or_plan(
                         sid: run.session_id.clone(),
                         prompt,
                         approval: approval.to_string(),
+                        resume_id: None,
                         image_paths: run.image_paths.clone(),
                         subagent_model: native_model(
                             state,
@@ -3288,6 +3374,7 @@ fn advance_or_plan(
                         origin: SessionOrigin::OrchestratorWorker,
                         resident_prompt: None,
                         harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                        chiasma_mcp_only: false,
                         kind: OrchLaunchKind::Worker { task_idx: fallback_idx },
                     }]);
                 }
@@ -3318,6 +3405,7 @@ fn advance_or_plan(
                         sid: pw_sid,
                         prompt,
                         approval: "plan_only".to_string(),
+                        resume_id: None,
                         image_paths: run.image_paths.clone(),
                         subagent_model: native_model(
                             state,
@@ -3328,6 +3416,7 @@ fn advance_or_plan(
                         origin: SessionOrigin::OrchestratorWorker,
                         resident_prompt: None,
                         harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                        chiasma_mcp_only: false,
                         kind: OrchLaunchKind::ParallelWorker { task_idx: idx },
                     });
                 }
@@ -3355,6 +3444,7 @@ fn advance_or_plan(
                 sid: run.session_id.clone(),
                 prompt,
                 approval: approval.to_string(),
+                resume_id: None,
                 image_paths: run.image_paths.clone(),
                 subagent_model: native_model(
                     state,
@@ -3365,6 +3455,7 @@ fn advance_or_plan(
                 origin: SessionOrigin::OrchestratorWorker,
                 resident_prompt: None,
                 harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                chiasma_mcp_only: false,
                 kind: OrchLaunchKind::Worker { task_idx: next_idx },
             }]);
         }
@@ -3459,36 +3550,14 @@ fn advance_or_plan(
             if planner.as_ref().is_some_and(live) {
                 return Ok(Vec::new());
             }
-            let review_agent = if !run.verifier_agent.is_empty() {
-                run.verifier_agent.clone()
-            } else {
-                run.orchestrator_agent.clone()
-            };
-            let review_model = if !run.verifier_model.is_empty() {
-                run.verifier_model.clone()
-            } else if !run.verifier_agent.is_empty() && run.verifier_agent != run.orchestrator_agent {
-                String::new()
-            } else {
-                run.orchestrator_model.clone()
-            };
-            let prompt = review_prompt(run, None);
-            let resident_prompt = planner
-                .as_ref()
-                .filter(|snapshot| review_agent == "antigravity" && snapshot.status == SessionStatus::Completed)
-                .and_then(|snapshot| snapshot.pid)
-                .and_then(|pid| {
-                    run.activity
-                        .iter()
-                        .rev()
-                        .find(|activity| matches!(activity.phase.as_str(), "plan" | "review"))
-                        .filter(|activity| {
-                            activity.pid == pid
-                                && matches!(activity.status.as_str(), "completed" | "superseded")
-                                && (activity.model.is_empty() || activity.model == review_model)
-                        })
-                })
-                .map(|activity| (activity.pid, review_prompt(run, Some(activity))))
-                .filter(|(_, shorter)| shorter.len() < prompt.len());
+            let (review_agent, review_model) = run.review_agent_and_model();
+            let (prompt, resume_id, resident_prompt) = resolve_planner_session_reuse(
+                state,
+                run,
+                &review_agent,
+                &review_model,
+                review_prompt,
+            );
             let reported_tasks = run.subtasks.iter()
                 .filter(|task| matches!(task.status.as_str(), "completed" | "failed"))
                 .map(|task| task.id.clone())
@@ -3504,6 +3573,7 @@ fn advance_or_plan(
                 sid: run.planner_sid(),
                 prompt,
                 approval: "plan_only".into(),
+                resume_id,
                 image_paths: run.image_paths.clone(),
                 subagent_model: native_model(
                     state,
@@ -3514,6 +3584,7 @@ fn advance_or_plan(
                 origin: SessionOrigin::Managed,
                 resident_prompt,
                 harness_mode: HarnessMode::from_str_opt(Some(&run.harness_mode)),
+                chiasma_mcp_only: true,
                 kind: OrchLaunchKind::Reviewer { reported_tasks },
             }]);
         }
@@ -3614,7 +3685,7 @@ prompt = args[-1] if args else ""
 log_path = pathlib.Path(".orch-calls.jsonl")
 def record(reply):
     with log_path.open("a") as f:
-        f.write(json.dumps({"readonly": readonly, "model": model, "args": args[:-1], "cwd": str(pathlib.Path.cwd()), "prompt": prompt, "reply": reply, "resumed": any(a in args[:-1] for a in ("resume", "--fixture-resident"))}) + "\n")
+        f.write(json.dumps({"readonly": readonly, "model": model, "args": args[:-1], "cwd": str(pathlib.Path.cwd()), "prompt": prompt, "reply": reply, "resumed": any(a in args[:-1] for a in ("resume", "--resume", "--fixture-resident"))}) + "\n")
 
 emit = lambda v: print(json.dumps(v, ensure_ascii=False), flush=True)
 progress = "成果物 artifacts/auth-check.txt。検証 cargo test auth は成功。"
@@ -3666,7 +3737,7 @@ elif "最終判定をJSONのみで返してください" in prompt:
         }
     if pathlib.Path(".orch-follow-up").exists() and n == 3:
         assert "その修正にもう一件追加して" in prompt
-        assert "全サブタスクおよび検証が完了しました" in prompt
+        assert ("全サブタスクおよび検証が完了しました" in prompt) or ("resume" in args[:-1])
         answer = {
             "verdict": "continue",
             "summary": "追加の検証を行います",
@@ -4162,7 +4233,8 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         assert!(report_overlap || total_bytes < 5_714);
         for (i, call) in calls.iter().enumerate() {
             let prompt = text(call, "prompt");
-            let reused = resident && (i == 3 || (i == 5 && !lose_resident));
+            let reused = matches!(planner, "antigravity" | "codex" | "claude_code")
+                && (i == 3 || (i == 5 && !lose_resident));
             assert_eq!(call.get("resumed").and_then(J::as_bool), Some(reused));
             assert_eq!(prompt.matches("本番の認証結果を保存しないでください。").count(), usize::from(!reused));
             assert_eq!(prompt.contains("訂正: テスト用の認証結果だけ保存してください。"), !reused);
@@ -4179,8 +4251,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
             assert!(!verifier_prompt.contains("artifacts/auth-check.txt"));
             crate::goals::check_report_overlap(implementer, verifier_prompt);
             for i in [3, 5] {
-                let review = text(&calls[i], "prompt");
-                crate::goals::check_report_overlap(review, review);
+                if i == 3 || lose_resident {
+                    let review = text(&calls[i], "prompt");
+                    crate::goals::check_report_overlap(review, review);
+                }
             }
         } else if selective {
             let independent = text(&calls[2], "prompt");
@@ -4200,7 +4274,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
                 assert_eq!(review.matches("完了: ").count(), 1);
                 assert_eq!(
                     review.contains("既存コード調査 [completed]、subtask-2 モジュール実装 [completed]"),
-                    i == 3 || !resident,
+                    i == 3 || lose_resident,
                 );
                 assert_eq!(review.contains("subtask-3 テスト検証 [completed]"), i == 5);
             }
@@ -5643,6 +5717,125 @@ emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "t
             let inner = lock_or_recover(&state.orchestrator.inner);
             assert!(!inner.records[0].waiting_for_answer());
         }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn read_claude_orch_calls(cwd: &str) -> Vec<J> {
+        fs::read_to_string(Path::new(cwd).join(".claude-orch-calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| J::parse(line).unwrap())
+            .collect()
+    }
+
+    fn setup_claude_orch_fixture(root: &Path, state: &DesktopAppState) {
+        use std::os::unix::fs::PermissionsExt;
+        let claude_script = r##"#!/usr/bin/env python3
+import json, sys, pathlib
+args = sys.argv[1:]
+prompt = args[-1] if args else ""
+log_path = pathlib.Path(".claude-orch-calls.jsonl")
+has_resume = "--resume" in args[:-1]
+resume_id = args[args.index("--resume") + 1] if has_resume else ""
+model = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
+strict_mcp = "--strict-mcp-config" in args[:-1]
+with log_path.open("a") as f:
+    f.write(json.dumps({"prompt": prompt, "has_resume": has_resume, "resume_id": resume_id, "model": model, "strict_mcp": strict_mcp}) + "\n")
+
+emit = lambda v: print(json.dumps(v, ensure_ascii=False), flush=True)
+emit({"type": "system", "subtype": "init", "session_id": "claude-orch-sess-1"})
+if "サブタスクへ分解" in prompt:
+    if not has_resume:
+        reply = json.dumps({"mode": "needs_input", "summary": "確認が必要", "question": "対象環境は？", "subtasks": []}, ensure_ascii=False)
+    else:
+        reply = json.dumps({"mode": "delegate", "summary": "実装します", "subtasks": [{"title": "実装", "role": "implementer", "prompt": "機能を追加"}]}, ensure_ascii=False)
+elif "最終判定をJSONのみで返してください" in prompt:
+    reply = json.dumps({"verdict": "complete", "summary": "完了しました", "follow_up_subtasks": []}, ensure_ascii=False)
+else:
+    reply = "ワーカー完了"
+emit({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}})
+emit({"type": "result", "subtype": "success", "is_error": False})
+"##;
+        let claude_bin = root.join("claude_orch.py");
+        fs::write(&claude_bin, claude_script).unwrap();
+        fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut toolchains = lock_or_recover(&state.toolchains);
+        let tool = toolchains.iter_mut().find(|t| t.id == "claude_code").unwrap();
+        tool.available = true;
+        tool.binary_path = Some(claude_bin.to_string_lossy().into_owned());
+    }
+
+    fn assert_claude_orch_call(
+        call: &J,
+        expected_resume: Option<&str>,
+        expected_substr: &str,
+        forbidden_substr: Option<&str>,
+    ) {
+        assert_eq!(call.get("has_resume").and_then(J::as_bool), Some(expected_resume.is_some()));
+        assert_eq!(call.get("strict_mcp").and_then(J::as_bool), Some(true));
+        if let Some(resume_id) = expected_resume {
+            assert_eq!(text(call, "resume_id"), resume_id);
+        }
+        assert!(text(call, "prompt").contains(expected_substr));
+        if let Some(forbidden) = forbidden_substr {
+            assert!(!text(call, "prompt").contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn planner_and_reviewer_resume_external_session_across_claude_and_codex_until_model_changes() {
+        let (root, state) = fixture();
+        setup_claude_orch_fixture(&root, &state);
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-claude-resume")),
+                    ("title", s("claude-resume")),
+                    ("prompt", s("認証キャッシュを実装してください")),
+                    ("orchestrator_agent", s("claude_code")),
+                    ("orchestrator_model", s("claude-opus-5-5@high")),
+                    ("worker_agent", s("codex")),
+                    ("worker_model", s("gpt-6.2-sol@low")),
+                    ("base_branch", s("main")),
+                ]),
+            )
+            .unwrap();
+        let id = text(&created, "id").to_string();
+
+        let waiting = pump(&state, |run| run.status == "needs_input");
+        assert_eq!(waiting.activity[0].external_session_id.as_deref(), Some("claude-orch-sess-1"));
+
+        state
+            .orchestrator
+            .action(&state, &obj(vec![("id", s(&id)), ("action", s("resume")), ("answer", s("ステージング環境のみ"))]))
+            .unwrap();
+        let done = pump(&state, |run| run.status == "complete");
+        let calls = read_claude_orch_calls(&done.cwd);
+        assert_eq!(calls.len(), 3);
+        assert_claude_orch_call(&calls[0], None, "目的:\n認証キャッシュを実装してください", None);
+        assert_claude_orch_call(&calls[1], Some("claude-orch-sess-1"), "ステージング環境のみ", Some("目的:\n認証キャッシュを実装してください"));
+        assert_claude_orch_call(&calls[2], Some("claude-orch-sess-1"), "最終判定", None);
+
+        state
+            .orchestrator
+            .action(
+                &state,
+                &obj(vec![
+                    ("id", s(&id)),
+                    ("action", s("switch_model")),
+                    ("orchestrator_agent", s("claude_code")),
+                    ("orchestrator_model", s("claude-sonnet-5-5@medium")),
+                    ("answer", s("追加で確認")),
+                ]),
+            )
+            .unwrap();
+        let done2 = pump(&state, |run| run.status == "complete");
+        let calls2 = read_claude_orch_calls(&done2.cwd);
+        assert_eq!(calls2.len(), 4);
+        assert_claude_orch_call(&calls2[3], None, "認証キャッシュを実装してください", None);
 
         let _ = fs::remove_dir_all(root);
     }

@@ -1793,6 +1793,7 @@ impl DesktopAppState {
             harness_mode,
             append_system_prompt: outer_context.as_deref(),
             subagent_model: native_model.as_deref(),
+            chiasma_mcp_only: false,
         };
 
         let bridge_port = self.bridge_port_number();
