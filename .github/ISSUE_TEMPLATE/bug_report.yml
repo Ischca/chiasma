@@ -1,0 +1,50 @@
+name: Bug Report (バグ報告)
+description: Chiasma の不具合・再現可能なバグを報告する / Report a reproducible bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 現象の概要 / Summary
+      description: 何が起きていて、本来どう動くべきかを簡潔に記載してください。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順 / Steps to Reproduce
+      description: 再現させるための操作やコマンドを順に記載してください。
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: 使用プロバイダー / Provider
+      options:
+        - claude_code
+        - codex
+        - antigravity
+        - その他 / N/A
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 環境情報 / Environment
+      description: OS・コミットハッシュまたはバージョン・CLI バージョンなど
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 事前確認 / Pre-flight Checks
+      options:
+        - label: 既存の Issue に同じ報告がないことを確認しました
+          required: true
+        - label: ログや本文に API キー・トークン・個人情報が含まれていないことを確認しました
+          required: true

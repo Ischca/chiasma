@@ -6,14 +6,24 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+  CARGO_TERM_COLOR: always
 
 jobs:
   frontend-and-wiring:
     name: Frontend Lint, Typecheck & Wiring
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -34,13 +44,17 @@ jobs:
 
   rust-clippy-and-tests:
     name: Rust Clippy (2-Stage) & Workspace Tests
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - name: Configure Git test identity
+        run: |
+          git config --global user.name "Chiasma CI"
+          git config --global user.email "ci@chiasma.local"
       - name: Clippy 2-Stage Check (no -D warnings)
         run: cargo clippy --workspace --all-targets --all-features
       - name: Rust Workspace Tests
