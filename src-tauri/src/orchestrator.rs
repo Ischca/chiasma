@@ -3896,8 +3896,11 @@ for line in sys.stdin:
         emit(method="session/update", params={"sessionId": "fixture-planner", "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}
         }})
-        if "最終判定をJSONのみで返してください" in prompt:
-            time.sleep(0.15)
+        hold = pathlib.Path(".orch-hold-review")
+        for _ in range(1000):
+            if not hold.exists():
+                break
+            time.sleep(0.01)
         result = {"stopReason": "end_turn"}
     else:
         result = {}
@@ -4352,14 +4355,16 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         ])).unwrap();
         let before_review = pump(&state, |run| run.status == "ready_review");
         add_supplement(&state, &before_review);
+        let hold = Path::new(&before_review.cwd).join(".orch-hold-review");
+        fs::write(&hold, "").unwrap();
         let reviewing = pump(&state, |run| run.status == "reviewing");
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if fs::read_to_string(Path::new(&reviewing.cwd).join(".orch-calls.jsonl"))
                 .is_ok_and(|s| s.lines().count() >= 4)
             {
                 break;
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(10));
         }
         for action in ["pause", "resume"] {
             let updated = state.orchestrator.action(&state, &obj(vec![
@@ -4368,6 +4373,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
             let expected = if action == "pause" { "paused" } else { "ready_review" };
             assert_eq!(text(&updated, "status"), expected);
         }
+        let _ = fs::remove_file(&hold);
         let reviewing = pump(&state, |run| run.status == "reviewing");
         submit_supplement(&state, &reviewing, CORRECTION);
         submit_supplement(&state, &reviewing, CORRECTION);
