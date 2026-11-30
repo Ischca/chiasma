@@ -681,7 +681,7 @@ pub fn build_token_safe_delta_capsule(
             compact_one_line(&board.intent, 140)
         )];
         let mut sorted_entries: Vec<&EpicBoardEntryRecord> = board.entries.iter().collect();
-        sorted_entries.sort_by(|a, b| b.rev.cmp(&a.rev));
+        sorted_entries.sort_by_key(|e| std::cmp::Reverse(e.rev));
         for e in sorted_entries.into_iter().take(8) {
             lines.push(format!(
                 "- [{}/{}] {}",
