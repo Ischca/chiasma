@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (非公開の脆弱性報告)
+    url: https://github.com/Ischca/chiasma/security/advisories/new
+    about: セキュリティ脆弱性は公開 Issue ではなく Private Vulnerability Reporting からご報告ください。

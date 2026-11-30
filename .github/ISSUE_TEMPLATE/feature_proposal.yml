@@ -1,0 +1,26 @@
+name: Feature / Adapter Proposal (機能・アダプター提案)
+description: 新機能・AgentAdapter・IssueTrackerAdapter・改善提案を起票する / Propose a feature or adapter
+title: "[Proposal]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 背景・解決したい課題 / Problem Statement
+      description: 現在の課題やユースケースを記載してください。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 提案内容 / Proposed Design
+      description: どのように解決したいか（4-Layer Context Spine / Engine & Provider Parity への影響など）を記載してください。
+    validations:
+      required: true
+  - type: checkboxes
+    id: ack
+    attributes:
+      label: 外部コントリビューション規約の確認 / Contribution Policy
+      options:
+        - label: 外部からの PR は、メンテナーが本 Issue に `accepted` ラベルを付与した後に作成する必要があることを理解しました
+          required: true
