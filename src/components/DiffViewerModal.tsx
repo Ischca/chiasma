@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { apiFetch, BRIDGE_BASE_URL } from "../lib/api";
+import { isImeComposingEvent } from "../lib/ime";
 import { useDialogFocus } from "../lib/useDialogFocus";
 import type { DiffModalState } from "../types/kanban";
 import {
@@ -196,6 +197,7 @@ export const DiffViewerModal: React.FC<DiffViewerModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

@@ -12,6 +12,36 @@ use std::path::Path;
 pub struct AntigravityAdapter;
 
 impl AntigravityAdapter {
+    fn wrap_nested_subagent_events(
+        val: &JsonValue,
+        events: Vec<StructuredSessionEvent>,
+    ) -> Vec<StructuredSessionEvent> {
+        let Some(parent) = val
+            .get("parent_tool_use_id")
+            .or_else(|| val.pointer("/step_update/parent_tool_use_id"))
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return events;
+        };
+        let agent_id = val
+            .get("agent_id")
+            .or_else(|| val.pointer("/step_update/agent_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        events
+            .into_iter()
+            .map(|event| StructuredSessionEvent::SubagentUpdate {
+                id: agent_id.into(),
+                call_id: parent.into(),
+                status: String::new(),
+                prompt: String::new(),
+                result: String::new(),
+                log: Some(Box::new(event)),
+            })
+            .collect()
+    }
+
     /// Resolves the Antigravity CLI binary (`agy` preferred over GUI app bundle).
     pub fn resolve_binary() -> String {
         if let Some(home) = crate::env_config::home_dir() {
@@ -587,7 +617,7 @@ impl AgentAdapter for AntigravityAdapter {
                 }
                 _ => {}
             }
-            return out;
+            return Self::wrap_nested_subagent_events(&val, out);
         }
 
         // Legacy / Claude-compatible fallback when `"event"` is absent.
@@ -850,6 +880,23 @@ mod tests {
         assert_eq!(
             settings.get("subagentModel").and_then(JsonValue::as_str),
             Some("gemini-3-flash")
+        );
+
+        let nested = adapter.parse_stream_events(
+            r#"{"event":"step_update","parent_tool_use_id":"toolu_agy_1","agent_id":"sub_agy_1","step_update":{"step_type":"assistant","text_delta":"nested subagent text"}}"#,
+        );
+        assert_eq!(
+            nested,
+            vec![StructuredSessionEvent::SubagentUpdate {
+                id: "sub_agy_1".to_string(),
+                call_id: "toolu_agy_1".to_string(),
+                status: String::new(),
+                prompt: String::new(),
+                result: String::new(),
+                log: Some(Box::new(StructuredSessionEvent::AgentDelta {
+                    text: "nested subagent text".to_string(),
+                })),
+            }]
         );
     }
 }

@@ -1,4 +1,5 @@
 import React from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type { AgentKind, CenterMode, EpicGroup, QuickStandaloneSession, WorkStage } from "../types/kanban";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import {
@@ -597,6 +598,7 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                               setCenterMode("table");
                             }}
                             onKeyDown={(e) => {
+                              if (isImeComposingEvent(e)) return;
                               if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                                 e.preventDefault();
                                 setSelectedQuickId(null);
@@ -667,6 +669,7 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                                   }
                                   onBlur={commitEditingTitle}
                                   onKeyDown={(e) => {
+                                    if (isImeComposingEvent(e)) return;
                                     if (e.key === "Enter") commitEditingTitle();
                                     if (e.key === "Escape")
                                       setEditingTitleTarget(null);
@@ -804,6 +807,7 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                                         setCenterMode("focus_card");
                                       }}
                                       onKeyDown={(e) => {
+                                        if (isImeComposingEvent(e)) return;
                                         if (e.key === "Enter" || e.key === " ") {
                                           e.preventDefault();
                                           e.stopPropagation();
@@ -877,6 +881,7 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                               setCenterMode("focus_card");
                             }}
                             onKeyDown={(e) => {
+                              if (isImeComposingEvent(e)) return;
                               if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                                 e.preventDefault();
                                 setSelectedQuickId(qs.id);

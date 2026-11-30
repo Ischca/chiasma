@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { isImeComposingEvent } from "./lib/ime";
 import type {
   AgentCapabilityItem,
   AgentKind,
@@ -126,6 +127,11 @@ import { ArchiveDrawer } from "./components/ArchiveDrawer";
 import { ProjectCreateModal } from "./components/ProjectCreateModal";
 import { ProjectHubView } from "./components/ProjectHubView";
 import { ProjectQuickJumpModal } from "./components/ProjectQuickJumpModal";
+import {
+  dequeueTargetTurnForImmediateSend,
+  findNextQueuedTurnEntry,
+  planImmediateQueuedTurnSend,
+} from "./lib/queuedTurns";
 import { ImagePreview } from "./components/ImagePreview";
 import type { ContinuousGoal } from "./components/GoalPanel";
 import type { OrchestratorRun } from "./components/OrchestratorPanel";
@@ -2353,6 +2359,7 @@ export function App() {
   const shortcutKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   shortcutKeyDownRef.current = (e: KeyboardEvent) => {
+    if (isImeComposingEvent(e)) return;
     const toggleRightDockTab = (kind: RightDockTab["kind"], title: string) => {
       const currentTab = rightTabs.find((t) => t.id === activeRightTabId);
       if (isRightSideOpen && currentTab?.kind === kind) {
@@ -5899,7 +5906,7 @@ export function App() {
   const pendingSessions = useMemo(() => {
     const sessions: { session: QuickStandaloneSession | EpicSubItem; epicId?: string | undefined; entry: SessionLogEntry }[] = [];
     const collect = (session: QuickStandaloneSession | EpicSubItem, epicId?: string  ) => {
-      const entry = session.sessionLogs?.find((log) => log.queuedTurn);
+      const entry = findNextQueuedTurnEntry(session.sessionLogs);
       if (entry) sessions.push({ session, epicId, entry });
     };
     quickSessions.forEach((session) => collect(session));
@@ -6340,6 +6347,170 @@ export function App() {
       setQuickSessions((sessions) => sessions.map((session) => session.id === sessionId
         ? { ...session, sessionLogs: requeue(session.sessionLogs) } : session));
     }
+  };
+
+  const managedBlockingStatuses = [
+    "planning", "planning_active", "planning_review", "ready_subtask", "executing_subtask",
+    "ready_review", "reviewing", "ready_work", "working", "ready_check", "checking",
+    "finishing", "retrying", "queued", "needs_input", "approval_wait",
+  ];
+
+  const isSessionManagedActive = (sessionId: string): boolean => {
+    const orchStatus = managedRunStates[`orchestrator:${sessionId}`];
+    const goalStatus = managedRunStates[`goal:${sessionId}`];
+    return (
+      (orchStatus !== undefined && managedBlockingStatuses.includes(orchStatus)) ||
+      (goalStatus !== undefined && managedBlockingStatuses.includes(goalStatus))
+    );
+  };
+
+  const stopSessionBeforeImmediateSend = async (
+    sessionId: string
+  ): Promise<{ ok: boolean; lastStartedRequest?: string | undefined }> => {
+    stopRequestedSessionsRef.current.add(sessionId);
+    setStoppingSessionId(sessionId);
+    let lastStartedRequest: string | undefined;
+    try {
+      const response = await apiFetch(`${BRIDGE_BASE_URL}/api/session/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const result = await readJsonRecord(response);
+      if (!response.ok || result?.["status"] !== "ok") {
+        throw new Error(asString(result?.["error"], "停止を確認できませんでした"));
+      }
+      if (typeof result["last_started_request"] === "string") {
+        lastStartedRequest = result["last_started_request"];
+      }
+    } catch (error) {
+      setToastMessage(
+        `中断して送信できませんでした: ${error instanceof Error ? error.message : String(error)}`
+      );
+      return { ok: false };
+    } finally {
+      stopRequestedSessionsRef.current.delete(sessionId);
+      setStoppingSessionId((id) => (id === sessionId ? undefined : id));
+    }
+    directTurnsInFlight.current.delete(sessionId);
+    streamGenerationsRef.current.delete(sessionId);
+    activePollingSessionsRef.current.delete(sessionId);
+    setManagedRunStates((previous) => ({
+      ...previous,
+      [`goal:${sessionId}`]: "paused",
+      [`orchestrator:${sessionId}`]: "paused",
+    }));
+    setGoalRefresh((value) => value + 1);
+    setOrchestratorRefresh((value) => value + 1);
+    return { ok: true, lastStartedRequest };
+  };
+
+  const updateSessionLogsForImmediateSend = (
+    sessionId: string,
+    turnId: string,
+    epicId: string | undefined,
+    interruptedRunningTurn: boolean,
+    lastStartedRequest: string | undefined
+  ) => {
+    const updateLogs = (logs: SessionLogEntry[] | undefined) =>
+      dequeueTargetTurnForImmediateSend(logs, turnId, {
+        interruptedRunningTurn,
+        lastStartedRequest,
+      });
+    if (epicId) {
+      setEpics((prev) =>
+        prev.map((ep) =>
+          ep.id !== epicId
+            ? ep
+            : {
+                ...ep,
+                items: ep.items.map((it) =>
+                  it.id === sessionId
+                    ? { ...it, pendingApproval: undefined, sessionLogs: updateLogs(it.sessionLogs) }
+                    : it
+                ),
+              }
+        )
+      );
+      return;
+    }
+    setQuickSessions((prev) =>
+      prev.map((qs) =>
+        qs.id === sessionId
+          ? { ...qs, pendingApproval: undefined, sessionLogs: updateLogs(qs.sessionLogs) }
+          : qs
+      )
+    );
+  };
+
+  const findQueuedTurnTarget = (
+    sessionId: string,
+    turnId: string,
+    epicId?: string
+  ) => {
+    const session = epicId
+      ? epics.find((e) => e.id === epicId)?.items.find((i) => i.id === sessionId)
+      : quickSessions.find((q) => q.id === sessionId);
+    const entry = session?.sessionLogs?.find((log) => log.id === turnId);
+    const config = entry?.queuedTurn;
+    if (!session || !entry || !config) return undefined;
+    return { session, entry, config };
+  };
+
+  const sendQueuedTurnNow = async (
+    sessionId: string,
+    turnId: string,
+    epicId?: string
+  ) => {
+    if (stopRequestedSessionsRef.current.has(sessionId)) return;
+    const target = findQueuedTurnTarget(sessionId, turnId, epicId);
+    if (!target) return;
+    const { session, entry, config } = target;
+
+    const isSessionRunning = epicId
+      ? "health" in session && session.health === "running_in_worktree"
+      : "status" in session && session.status === "running";
+    const plan = planImmediateQueuedTurnSend({
+      agent: config.agent,
+      isRunning: isSessionRunning,
+      hasActiveManagedRun: isSessionManagedActive(session.id),
+      hasDirectTurnInFlight: directTurnsInFlight.current.has(sessionId),
+      hasActivePoller: activePollingSessionsRef.current.has(sessionId),
+    });
+
+    let lastStartedRequest: string | undefined;
+    if (plan.interruptRunningTurn) {
+      const stopped = await stopSessionBeforeImmediateSend(sessionId);
+      if (!stopped.ok) return;
+      lastStartedRequest = stopped.lastStartedRequest;
+    }
+
+    updateSessionLogsForImmediateSend(
+      sessionId,
+      turnId,
+      epicId,
+      plan.interruptRunningTurn,
+      lastStartedRequest
+    );
+
+    if (lastStartedRequest === entry.id || lastStartedRequest === `${entry.id}-fresh`) {
+      return;
+    }
+    void runAgentSessionOnBackend(
+      session.id,
+      session.title,
+      config.agent,
+      entry.content,
+      epicId,
+      config,
+      {
+        turnId: entry.id,
+        queuedTurn: config,
+        includeHandoff: true,
+        worktreeMode: session.worktreeMode,
+      }
+    );
   };
 
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
@@ -8074,6 +8245,7 @@ export function App() {
     prepareModelRetry,
     resendCancelledTurn,
     runAgentSessionOnBackend,
+    sendQueuedTurnNow,
     setAttachedContextItems,
     setPromptInput,
     setRightChangesSelectedFile,
@@ -8100,6 +8272,7 @@ export function App() {
     prepareModelRetry,
     resendCancelledTurn,
     runAgentSessionOnBackend,
+    sendQueuedTurnNow,
     setAttachedContextItems,
     setPromptInput,
     setRightChangesSelectedFile,
@@ -8197,6 +8370,11 @@ export function App() {
     const qs = timelineHandlersRef.current.activeQuickSession;
     if (!qs) return;
     timelineHandlersRef.current.resendCancelledTurn(qs.id, id);
+  }, []);
+  const handleQuickSendQueuedNow = useCallback((id: string) => {
+    const qs = timelineHandlersRef.current.activeQuickSession;
+    if (!qs) return;
+    void timelineHandlersRef.current.sendQueuedTurnNow(qs.id, id);
   }, []);
   const quickLastPrompt = useMemo(
     () => (activeQuickSession ? findLastUserEntry(activeQuickSession.sessionLogs || []) : undefined),
@@ -8304,6 +8482,15 @@ export function App() {
     const sub = timelineHandlersRef.current.focusedSubItem;
     if (!sub) return;
     timelineHandlersRef.current.resendCancelledTurn(
+      sub.id,
+      id,
+      timelineHandlersRef.current.activeEpic?.id
+    );
+  }, []);
+  const handleFocusedSendQueuedNow = useCallback((id: string) => {
+    const sub = timelineHandlersRef.current.focusedSubItem;
+    if (!sub) return;
+    void timelineHandlersRef.current.sendQueuedTurnNow(
       sub.id,
       id,
       timelineHandlersRef.current.activeEpic?.id
@@ -8625,6 +8812,7 @@ export function App() {
               providerStatuses={providerStatuses}
               handleQuickSwitchModelAndRetry={handleQuickSwitchModelAndRetry}
               handleQuickResendCancelled={handleQuickResendCancelled}
+              handleQuickSendQueuedNow={handleQuickSendQueuedNow}
               handleQuickRetry={handleQuickRetry}
               handleQuickChooseModel={handleQuickChooseModel}
               handleTimelineCopyText={handleTimelineCopyText}
@@ -8786,6 +8974,7 @@ export function App() {
                 providerStatuses={providerStatuses}
                 handleFocusedSwitchModelAndRetry={handleFocusedSwitchModelAndRetry}
                 handleFocusedResendCancelled={handleFocusedResendCancelled}
+                handleFocusedSendQueuedNow={handleFocusedSendQueuedNow}
                 handleFocusedRetry={handleFocusedRetry}
                 handleFocusedChooseModel={handleFocusedChooseModel}
                 handleTimelineCopyText={handleTimelineCopyText}
@@ -8962,6 +9151,13 @@ export function App() {
                       composerMenuOpen={composerMenuOpen}
                       setComposerMenuOpen={setComposerMenuOpen}
                       handleSwitchRepository={handleSwitchRepository}
+                      currentWorktreePath={currentWorktreePath}
+                      onOpenInFinder={(targetPath) => {
+                        void handleOpenInExternalApp("finder", targetPath, "フォルダ");
+                      }}
+                      onOpenRightFiles={() =>
+                        openOrActivateRightTab("files", { title: "ファイル" })
+                      }
                     />
                     <TargetEpicTrigger
                       centerMode={centerMode}

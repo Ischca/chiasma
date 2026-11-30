@@ -1,4 +1,5 @@
 import React from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   AgentKind,
   CenterMode,
@@ -654,6 +655,7 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                                   setCenterMode("focus_card");
                                 }}
                                 onKeyDown={(e) => {
+                                  if (isImeComposingEvent(e)) return;
                                   if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                                     e.preventDefault();
                                     setSelectedSubItemId(item.id);
@@ -712,6 +714,7 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                                     }
                                     onBlur={commitEditingTitle}
                                     onKeyDown={(e) => {
+                                      if (isImeComposingEvent(e)) return;
                                       if (e.key === "Enter") commitEditingTitle();
                                       if (e.key === "Escape")
                                         setEditingTitleTarget(null);

@@ -1,4 +1,5 @@
 import React from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   CenterMode,
   EpicGroup,
@@ -64,6 +65,7 @@ const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => 
               onChange={(e) => props.setEditingTitleDraft(e.target.value)}
               onBlur={props.commitEditingTitle}
               onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
                 if (e.key === "Enter") props.commitEditingTitle();
                 if (e.key === "Escape") props.setEditingTitleTarget(null);
               }}
@@ -202,6 +204,7 @@ const SidebarEpicRowBody = React.memo<SidebarEpicRowBodyProps>(
               onChange={(e) => props.setEditingTitleDraft(e.target.value)}
               onBlur={props.commitEditingTitle}
               onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
                 if (e.key === "Enter") props.commitEditingTitle();
                 if (e.key === "Escape") props.setEditingTitleTarget(null);
               }}
@@ -389,6 +392,7 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
             onChange={(e) => props.setEditingTitleDraft(e.target.value)}
             onBlur={props.commitEditingTitle}
             onKeyDown={(e) => {
+              if (isImeComposingEvent(e)) return;
               if (e.key === "Enter") props.commitEditingTitle();
               if (e.key === "Escape") props.setEditingTitleTarget(null);
             }}

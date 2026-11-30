@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type React from "react";
+import { isImeComposingEvent } from "./ime";
 
 /**
  * Dismisses a floating popover when the user presses Escape or clicks/taps
@@ -41,7 +42,7 @@ export function useDismissPopover(
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing) return;
+      if (event.key !== "Escape" || isImeComposingEvent(event)) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();

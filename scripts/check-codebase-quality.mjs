@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -181,6 +182,107 @@ if (stylesIndexLines > 50) {
   );
 } else {
   pass("css-budget", `src/styles.css index is ${stylesIndexLines} lines across ${cssFiles.length} CSS files`);
+}
+
+// ---------------------------------------------------------------------------
+// 6. IME composition guard check for Enter key handlers & raw .isComposing
+// ---------------------------------------------------------------------------
+function isEnterKeyComparison(node) {
+  if (!ts.isBinaryExpression(node)) return false;
+  const op = node.operatorToken.kind;
+  if (
+    op !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+    op !== ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+    op !== ts.SyntaxKind.EqualsEqualsToken &&
+    op !== ts.SyntaxKind.ExclamationEqualsToken
+  ) {
+    return false;
+  }
+  const isKeyProp = (n) =>
+    ts.isPropertyAccessExpression(n) && n.name.text === "key";
+  const isEnterLit = (n) => ts.isStringLiteral(n) && n.text === "Enter";
+  return (
+    (isKeyProp(node.left) && isEnterLit(node.right)) ||
+    (isEnterLit(node.left) && isKeyProp(node.right))
+  );
+}
+
+function functionHasImeGuard(fnNode) {
+  let found = false;
+  function visit(n) {
+    if (found) return;
+    if (
+      ts.isCallExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      n.expression.text === "isImeComposingEvent"
+    ) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, visit);
+  }
+  if (fnNode.body) visit(fnNode.body);
+  return found;
+}
+
+let imeViolations = 0;
+for (const file of srcFiles) {
+  if (file === "src/lib/ime.ts") continue;
+  const text = readText(file);
+  const sf = ts.createSourceFile(
+    file,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  );
+  const fnStack = [];
+  const reportedFns = new Set();
+
+  function walkIme(node) {
+    const isFn =
+      ts.isArrowFunction(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isFunctionDeclaration(node) ||
+      ts.isMethodDeclaration(node);
+    if (isFn) fnStack.push(node);
+
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      node.name.text === "isComposing"
+    ) {
+      const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+      fail(
+        "ime-guard",
+        `${file}:${line + 1} accesses .isComposing directly; use isImeComposingEvent() from src/lib/ime.ts`
+      );
+      imeViolations += 1;
+    }
+
+    if (isEnterKeyComparison(node) && fnStack.length > 0) {
+      const enclosingFn = fnStack[fnStack.length - 1];
+      if (!reportedFns.has(enclosingFn) && !functionHasImeGuard(enclosingFn)) {
+        reportedFns.add(enclosingFn);
+        const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+        fail(
+          "ime-guard",
+          `${file}:${line + 1} handles key === "Enter" without calling isImeComposingEvent()`
+        );
+        imeViolations += 1;
+      }
+    }
+
+    ts.forEachChild(node, walkIme);
+    if (isFn) fnStack.pop();
+  }
+
+  walkIme(sf);
+}
+if (imeViolations === 0) {
+  pass(
+    "ime-guard",
+    "All Enter key handlers use isImeComposingEvent() and 0 raw .isComposing accesses"
+  );
 }
 
 console.log("");

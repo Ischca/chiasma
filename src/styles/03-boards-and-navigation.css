@@ -1246,6 +1246,69 @@ textarea:focus {
   letter-spacing: 0.04em;
 }
 
+.codex-info-popover-path {
+  padding: 5px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #d4d4d8;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 6px;
+  word-break: break-all;
+  user-select: text;
+  margin: 2px 4px 4px;
+}
+
+.codex-info-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.codex-info-popover-key {
+  color: #9ca3af;
+  flex-shrink: 0;
+}
+
+.codex-info-popover-badge {
+  color: #e4e4e7;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.codex-info-popover-code {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #f4f4f6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.codex-info-option-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.codex-info-popover-note {
+  padding: 4px 8px 3px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #8e8e96;
+}
+
 .codex-popover-option {
   display: flex;
   align-items: center;

@@ -8,8 +8,8 @@ import {
   detectComposerAutocompleteTrigger,
   getComposerAutocompleteItems,
   handleComposerAutocompleteKeyDown,
-  isImeComposingEvent,
 } from "./ComposerAutocompletePopover";
+import { isImeComposingEvent } from "../lib/ime";
 import {
   IconApproval,
   IconCheck,

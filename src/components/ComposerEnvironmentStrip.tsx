@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   CenterMode,
   ComposerMenuKind,
@@ -9,7 +10,16 @@ import type {
   WorkStage,
   WorkspaceInfo,
 } from "../types/kanban";
-import { IconCheck, IconChevronDown, IconFolder, IconLaptop } from "./Icons";
+import {
+  IconBranch,
+  IconCheck,
+  IconChevronDown,
+  IconCopy,
+  IconExternalIde,
+  IconFile,
+  IconFolder,
+  IconLaptop,
+} from "./Icons";
 
 export interface DraftSessionConfigState {
   targetEpicId: string | null;
@@ -54,6 +64,7 @@ const CustomRepoPathRow = React.memo<{
         value={props.customRepoPathInput}
         onChange={(e) => props.setCustomRepoPathInput(e.target.value)}
         onKeyDown={(e) => {
+          if (isImeComposingEvent(e)) return;
           if (e.key === "Enter") submitCustomPath();
         }}
       />
@@ -220,7 +231,195 @@ export interface ComposerEnvironmentStripProps
   activeQuickSession: QuickStandaloneSession | null | undefined;
   focusedSubItem: EpicSubItem | null | undefined;
   composerMenuOpen: ComposerMenuKind;
+  currentWorktreePath?: string | undefined;
+  onOpenInFinder?: ((targetPath: string) => void) | undefined;
+  onOpenRightFiles?: (() => void) | undefined;
 }
+
+function resolveSessionWorktreePath(props: ComposerEnvironmentStripProps): string {
+  if (props.activeQuickSession?.worktreePath) {
+    return props.activeQuickSession.worktreePath;
+  }
+  if (props.centerMode === "focus_card" && props.focusedSubItem?.worktreePath) {
+    return props.focusedSubItem.worktreePath;
+  }
+  return props.currentWorktreePath || props.workspaceInfo.repoPath;
+}
+
+function resolveSessionBranchName(props: ComposerEnvironmentStripProps): string {
+  if (props.activeQuickSession?.worktreeBranch) {
+    return props.activeQuickSession.worktreeBranch;
+  }
+  if (props.centerMode === "focus_card" && props.focusedSubItem?.worktreeBranch) {
+    return props.focusedSubItem.worktreeBranch;
+  }
+  return props.activeEpic?.epicBranch || props.workspaceInfo.currentBranch || "main";
+}
+
+function isIsolatedWorktreePath(
+  worktreePath: string,
+  repoPath: string
+): boolean {
+  if (!worktreePath) return false;
+  if (worktreePath.includes("/.worktrees/") || worktreePath.includes("\\.worktrees\\")) {
+    return true;
+  }
+  return Boolean(repoPath && worktreePath !== repoPath);
+}
+
+const RepoInfoPopover = React.memo<{
+  targetPath: string;
+  repoName: string;
+  setComposerMenuOpen: React.Dispatch<React.SetStateAction<ComposerMenuKind>>;
+  onOpenInFinder?: ((targetPath: string) => void) | undefined;
+  onOpenRightFiles?: (() => void) | undefined;
+}>((props) => {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const handleCopyPath = () => {
+    if (!props.targetPath) return;
+    void navigator.clipboard.writeText(props.targetPath).then(() => {
+      setCopied(true);
+    });
+  };
+
+  return (
+    <>
+      <div
+        className="popover-click-backdrop"
+        onClick={() => props.setComposerMenuOpen(null)}
+      />
+      <div
+        className="codex-inline-popover codex-info-popover"
+        style={{ minWidth: 280, maxWidth: 360 }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="codex-popover-section-label">作業フォルダ ({props.repoName})</div>
+        <div className="codex-info-popover-path" title={props.targetPath}>
+          {props.targetPath || "パス未設定"}
+        </div>
+        <div className="codex-menu-divider" />
+        <button
+          type="button"
+          className="codex-popover-option"
+          disabled={!props.targetPath || !props.onOpenInFinder}
+          onClick={() => {
+            if (!props.targetPath) return;
+            props.onOpenInFinder?.(props.targetPath);
+            props.setComposerMenuOpen(null);
+          }}
+        >
+          <span className="codex-info-option-label">
+            <IconExternalIde /> Finderで開く
+          </span>
+        </button>
+        <button
+          type="button"
+          className="codex-popover-option"
+          disabled={!props.targetPath}
+          onClick={handleCopyPath}
+        >
+          <span className="codex-info-option-label">
+            {copied ? <IconCheck /> : <IconCopy />}
+            {copied ? "パスをコピーしました" : "パスをコピー"}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="codex-popover-option"
+          disabled={!props.onOpenRightFiles}
+          onClick={() => {
+            props.onOpenRightFiles?.();
+            props.setComposerMenuOpen(null);
+          }}
+        >
+          <span className="codex-info-option-label">
+            <IconFile /> 右ペインのFilesで開く
+          </span>
+        </button>
+        <div className="codex-menu-divider" />
+        <div className="codex-info-popover-note">
+          セッション作成済みのため、実行中のリポジトリは切り替えられません。
+        </div>
+      </div>
+    </>
+  );
+});
+
+const WorktreeInfoPopover = React.memo<{
+  branchName: string;
+  worktreePath: string;
+  isIsolated: boolean;
+  setComposerMenuOpen: React.Dispatch<React.SetStateAction<ComposerMenuKind>>;
+}>((props) => {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const handleCopyBranch = () => {
+    if (!props.branchName) return;
+    void navigator.clipboard.writeText(props.branchName).then(() => {
+      setCopied(true);
+    });
+  };
+
+  return (
+    <>
+      <div
+        className="popover-click-backdrop"
+        onClick={() => props.setComposerMenuOpen(null)}
+      />
+      <div
+        className="codex-inline-popover codex-info-popover"
+        style={{ minWidth: 280, maxWidth: 360 }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="codex-popover-section-label">ブランチ・Worktree 情報</div>
+        <div className="codex-info-popover-row">
+          <span className="codex-info-popover-key">実行環境</span>
+          <span className="codex-info-popover-badge">
+            {props.isIsolated ? "独立 Worktree" : "ローカル（直接実行）"}
+          </span>
+        </div>
+        <div className="codex-info-popover-row">
+          <span className="codex-info-popover-key">ブランチ</span>
+          <span className="codex-info-popover-code" title={props.branchName}>
+            <IconBranch /> {props.branchName}
+          </span>
+        </div>
+        <div className="codex-info-popover-path" title={props.worktreePath}>
+          {props.worktreePath || "Worktreeパス未設定"}
+        </div>
+        <div className="codex-menu-divider" />
+        <button
+          type="button"
+          className="codex-popover-option"
+          disabled={!props.branchName}
+          onClick={handleCopyBranch}
+        >
+          <span className="codex-info-option-label">
+            {copied ? <IconCheck /> : <IconCopy />}
+            {copied ? "ブランチ名をコピーしました" : "ブランチ名をコピー"}
+          </span>
+        </button>
+        <div className="codex-menu-divider" />
+        <div className="codex-info-popover-note">
+          セッション作成済みのため、実行中のブランチ・Worktreeは切り替えられません。
+        </div>
+      </div>
+    </>
+  );
+});
 
 function resolveEnvironmentLabel(props: ComposerEnvironmentStripProps): string {
   if (props.activeQuickSession) {
@@ -237,40 +436,47 @@ function resolveEnvironmentLabel(props: ComposerEnvironmentStripProps): string {
   return `ローカル · ${formatBranchLabel(props.activeEpic?.epicBranch, props.workspaceInfo.currentBranch)}`;
 }
 
+function resolveRepoDisplayLabel(props: ComposerEnvironmentStripProps): string {
+  if (props.activeProject && !props.activeProject.primaryRepoPath) {
+    return "フォルダ未指定";
+  }
+  if (props.selectedSessionRepoPath) {
+    return props.selectedSessionRepoPath.split("/").pop() || props.workspaceInfo.repoName;
+  }
+  return props.workspaceInfo.repoName;
+}
+
 // eslint-disable-next-line complexity -- コンポーザー環境・Worktree設定ストリップの条件分岐のため許容
 export const ComposerEnvironmentStrip = React.memo<ComposerEnvironmentStripProps>((props) => {
   const canEdit = props.centerMode === "new_session" && !props.activeQuickSession;
-  const Trigger = canEdit ? "button" : "span";
   const envLabel = resolveEnvironmentLabel(props);
+  const repoDisplayLabel = resolveRepoDisplayLabel(props);
+  const sessionWorktreePath = resolveSessionWorktreePath(props);
+  const sessionBranchName = resolveSessionBranchName(props);
+  const isIsolated = isIsolatedWorktreePath(
+    sessionWorktreePath,
+    props.workspaceInfo.repoPath
+  );
 
   return (
     <>
       <div className="codex-inline-popover-anchor">
-        <Trigger
-          type={canEdit ? "button" : undefined}
-          className={`codex-strip-trigger${canEdit ? "" : " is-static"}`}
-          style={{ cursor: canEdit ? "pointer" : "default" }}
-          onClick={
-            canEdit
-              ? () => props.setComposerMenuOpen((prev) => (prev === "repo" ? null : "repo"))
-              : undefined
+        <button
+          type="button"
+          className="codex-strip-trigger"
+          onClick={() =>
+            props.setComposerMenuOpen((prev) => (prev === "repo" ? null : "repo"))
           }
           title={
             canEdit
               ? "作業リポジトリ（フォルダ）を選択"
-              : `対象リポジトリ: ${props.workspaceInfo.repoPath || props.workspaceInfo.repoName}`
+              : `対象リポジトリ: ${sessionWorktreePath || props.workspaceInfo.repoName}`
           }
         >
           <IconFolder />
-          <span>
-            {props.activeProject && !props.activeProject.primaryRepoPath
-              ? "フォルダ未指定"
-              : props.selectedSessionRepoPath
-              ? props.selectedSessionRepoPath.split("/").pop() || props.workspaceInfo.repoName
-              : props.workspaceInfo.repoName}
-          </span>
-          {canEdit && <IconChevronDown />}
-        </Trigger>
+          <span>{repoDisplayLabel}</span>
+          <IconChevronDown />
+        </button>
         {props.composerMenuOpen === "repo" && canEdit && (
           <RepoSelectorPopover
             activeProject={props.activeProject}
@@ -283,28 +489,47 @@ export const ComposerEnvironmentStrip = React.memo<ComposerEnvironmentStripProps
             handleSwitchRepository={props.handleSwitchRepository}
           />
         )}
+        {props.composerMenuOpen === "repo" && !canEdit && (
+          <RepoInfoPopover
+            targetPath={sessionWorktreePath || props.workspaceInfo.repoPath}
+            repoName={repoDisplayLabel}
+            setComposerMenuOpen={props.setComposerMenuOpen}
+            onOpenInFinder={props.onOpenInFinder}
+            onOpenRightFiles={props.onOpenRightFiles}
+          />
+        )}
       </div>
 
       <div className="codex-inline-popover-anchor">
-        <Trigger
-          type={canEdit ? "button" : undefined}
-          className={`codex-strip-trigger${canEdit ? "" : " is-static"}`}
-          onClick={
-            canEdit
-              ? () => props.setComposerMenuOpen((prev) => (prev === "worktree" ? null : "worktree"))
-              : undefined
+        <button
+          type="button"
+          className="codex-strip-trigger"
+          onClick={() =>
+            props.setComposerMenuOpen((prev) => (prev === "worktree" ? null : "worktree"))
           }
-          title="実行環境・Git Worktree分離モード"
+          title={
+            canEdit
+              ? "実行環境・Git Worktree分離モード"
+              : `ブランチ: ${sessionBranchName}`
+          }
         >
           <IconLaptop />
           <span>{envLabel}</span>
-          {canEdit && <IconChevronDown />}
-        </Trigger>
-        {props.composerMenuOpen === "worktree" && (
+          <IconChevronDown />
+        </button>
+        {props.composerMenuOpen === "worktree" && canEdit && (
           <WorktreeModePopover
             workspaceInfo={props.workspaceInfo}
             draftSessionConfig={props.draftSessionConfig}
             setDraftSessionConfig={props.setDraftSessionConfig}
+            setComposerMenuOpen={props.setComposerMenuOpen}
+          />
+        )}
+        {props.composerMenuOpen === "worktree" && !canEdit && (
+          <WorktreeInfoPopover
+            branchName={sessionBranchName}
+            worktreePath={sessionWorktreePath}
+            isIsolated={isIsolated}
             setComposerMenuOpen={props.setComposerMenuOpen}
           />
         )}

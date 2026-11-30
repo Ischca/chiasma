@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   EpicBoardEntry,
   EpicBoardSlot,
@@ -284,11 +285,8 @@ export const EpicSharedBoardPopover: React.FC<EpicSharedBoardPopoverProps> = ({
                   value={draftSummary}
                   onChange={(e) => setDraftSummary(e.target.value)}
                   onKeyDown={(e) => {
-                    if (
-                      e.key === "Enter" &&
-                      !e.nativeEvent.isComposing &&
-                      draftSummary.trim()
-                    ) {
+                    if (isImeComposingEvent(e)) return;
+                    if (e.key === "Enter" && draftSummary.trim()) {
                       e.preventDefault();
                       submitDraft();
                     }

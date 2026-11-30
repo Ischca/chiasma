@@ -1,4 +1,5 @@
 import React, { useId, useState } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import {
   type A2UIComponentNode,
   type A2UIRecord,
@@ -136,7 +137,7 @@ const A2UITextFieldElement: React.FC<TextFieldElementProps> = ({
       className="a2ui-input"
       onChange={(e) => onChangeValue(e.target.value)}
       onKeyDown={(e) => {
-        if (e.key === "Enter" && e.nativeEvent.isComposing) e.stopPropagation();
+        if (e.key === "Enter" && isImeComposingEvent(e)) e.stopPropagation();
       }}
       {...sharedProps}
     />

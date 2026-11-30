@@ -1,5 +1,6 @@
 import React from "react";
 import { apiFetch, BRIDGE_BASE_URL, withAuthUrl } from "../lib/api";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   BrowserHistoryEntry,
   PastedImageAttachment,
@@ -305,10 +306,8 @@ export const RightBrowserNavbar = React.memo<RightBrowserNavbarProps>((props) =>
                         setRightNavInput(e.target.value);
                       }}
                       onKeyDown={(e) => {
-                        if (
-                          e.key === "Enter" &&
-                          !e.nativeEvent.isComposing
-                        ) {
+                        if (isImeComposingEvent(e)) return;
+                        if (e.key === "Enter") {
                           e.preventDefault();
                           const q = rightNavInput.trim();
                           if (!q) return;

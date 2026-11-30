@@ -1,4 +1,5 @@
 import React from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import type {
   CompressedSessionCapsuleItem,
   EpicGroup,
@@ -778,6 +779,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                           onChange={(e) => setEditingTitleDraft(e.target.value)}
                           onBlur={commitEditingTitle}
                           onKeyDown={(e) => {
+                            if (isImeComposingEvent(e)) return;
                             if (e.key === "Enter") {
                               e.preventDefault();
                               commitEditingTitle();
@@ -1465,6 +1467,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                     value={spaceAddName}
                     onChange={(e) => setSpaceAddName(e.target.value)}
                     onKeyDown={(e) => {
+                      if (isImeComposingEvent(e)) return;
                       if (e.key === "Enter" && spaceAddName.trim()) {
                         e.preventDefault();
                         if (editingSpaceId) {

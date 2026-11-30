@@ -91,7 +91,7 @@ export function withSubagentExecution<Child extends DelegatedSubagent>(child: Ch
 }
 
 export function SubagentActivityCard({
-  child, onOpenDetails, showResult = true,
+  child, onOpenDetails, showResult = false,
 }: {
   child: DelegatedSubagent;
   onOpenDetails?: (() => void) | undefined;
