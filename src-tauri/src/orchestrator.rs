@@ -3112,7 +3112,7 @@ fn advance_or_plan(
                 return Ok(Vec::new());
             }
             let mut prompt = format!(
-                "読み取り専用で確認し、プラン用ツール(ExitPlanMode/chiasma_plan_tasks等)やファイル編集は使わずJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら1件(軽微)または2〜6件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[]}}]}}\nWorktree: {}",
+                "読み取り専用で確認しJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら1件(軽微)または2〜6件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[]}}]}}\nWorktree: {}",
                 run.cwd
             );
             append_user_context(&mut prompt, run, None);
@@ -3872,7 +3872,7 @@ emit({"type": "item.completed", "item": {"id": "o1", "type": "agent_message", "t
 
         let path = root.join("mock-agy");
         fs::write(&path, r#"#!/usr/bin/env python3
-import json, pathlib, subprocess, sys
+import json, pathlib, subprocess, sys, time
 
 emit = lambda **message: print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
 received_objective = False
@@ -3896,6 +3896,8 @@ for line in sys.stdin:
         emit(method="session/update", params={"sessionId": "fixture-planner", "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}
         }})
+        if "最終判定をJSONのみで返してください" in prompt:
+            time.sleep(0.15)
         result = {"stopReason": "end_turn"}
     else:
         result = {}
@@ -4351,6 +4353,14 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         let before_review = pump(&state, |run| run.status == "ready_review");
         add_supplement(&state, &before_review);
         let reviewing = pump(&state, |run| run.status == "reviewing");
+        for _ in 0..200 {
+            if fs::read_to_string(Path::new(&reviewing.cwd).join(".orch-calls.jsonl"))
+                .is_ok_and(|s| s.lines().count() >= 4)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         for action in ["pause", "resume"] {
             let updated = state.orchestrator.action(&state, &obj(vec![
                 ("id", s(&reviewing.id)), ("action", s(action)),
