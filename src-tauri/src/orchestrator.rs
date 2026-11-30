@@ -1854,13 +1854,18 @@ impl OrchestratorStore {
                             }
                         }
                     }
-                    "executing_subtask" => {
-                        if state.runner.snapshot(&run.session_id).filter(|snap| {
-                            snap.origin == SessionOrigin::OrchestratorWorker
-                                && snap.pid.map(u64::from) == Some(run.worker_pid)
-                        }).is_none() && run.worker_pid > 0 {
-                            orphan_checks.push((run.id.clone(), run.worker_pid, run.started_at));
-                        }
+                    "executing_subtask"
+                        if run.worker_pid > 0
+                            && state
+                                .runner
+                                .snapshot(&run.session_id)
+                                .filter(|snap| {
+                                    snap.origin == SessionOrigin::OrchestratorWorker
+                                        && snap.pid.map(u64::from) == Some(run.worker_pid)
+                                })
+                                .is_none() =>
+                    {
+                        orphan_checks.push((run.id.clone(), run.worker_pid, run.started_at));
                     }
                     _ => {}
                 }
