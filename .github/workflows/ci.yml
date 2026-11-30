@@ -38,7 +38,7 @@ jobs:
       - name: TypeScript Strict Typecheck
         run: bun run typecheck
       - name: Unit Tests
-        run: bun test scripts/test-subagent-tasks.test.ts scripts/test-a2ui.test.ts
+        run: bun test scripts/test-subagent-tasks.test.ts scripts/test-a2ui.test.ts scripts/test-model-catalog.test.ts
       - name: Desktop Bundle Check
         run: CHIASMA_DIST_DIR="$(mktemp -d)" bun run desktop:build
 

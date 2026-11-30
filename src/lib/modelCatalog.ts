@@ -566,17 +566,12 @@ function isReasoningEffort(value: unknown): value is ReasoningEffort {
 function buildEnvStatusMap(envModels: EnvModelInput[]): Map<string, EnvModelStatus> {
   const envMap = new Map<string, EnvModelStatus>();
   for (const item of envModels) {
-    if (typeof item.id !== "string") continue;
-    const normalizedId = normalizeCatalogModelId(item.id);
-    const isLegacy = normalizedId !== item.id;
-    const existing = envMap.get(normalizedId);
-    if (!existing || !isLegacy) {
-      envMap.set(normalizedId, {
-        supportedInEnv: item.supportedInEnv !== false,
-        resolvedCliModel: item.resolvedCliModel,
-        detectionSource: item.detectionSource,
-      });
-    }
+    if (typeof item.id !== "string" || !item.id) continue;
+    envMap.set(item.id, {
+      supportedInEnv: item.supportedInEnv !== false,
+      resolvedCliModel: item.resolvedCliModel,
+      detectionSource: item.detectionSource,
+    });
   }
   return envMap;
 }
@@ -666,18 +661,18 @@ export function syncEnvironmentModelCatalog(
 
   const seenIds = new Set(filtered.map((m) => m.id));
   for (const item of envModels) {
-    if (typeof item.id !== "string") continue;
-    const normalizedId = normalizeCatalogModelId(item.id);
+    if (typeof item.id !== "string" || !item.id) continue;
+    const rawId = item.id;
     if (
-      isExcludedCatalogModelId(normalizedId) ||
-      masterIds.has(normalizedId) ||
-      seenIds.has(normalizedId)
+      isExcludedCatalogModelId(rawId) ||
+      masterIds.has(rawId) ||
+      seenIds.has(rawId)
     ) {
       continue;
     }
-    const spec = toDynamicModelSpec(item, normalizedId);
+    const spec = toDynamicModelSpec(item, rawId);
     if (!spec) continue;
-    seenIds.add(normalizedId);
+    seenIds.add(rawId);
     filtered.push(spec);
   }
 
@@ -688,15 +683,27 @@ export function syncEnvironmentModelCatalog(
 }
 
 export const LEGACY_MODEL_ID_MAP: Record<string, string> = {
-  "claude-opus-5-5": "claude-opus-4-6",
-  "claude-opus-4-7": "claude-opus-4-6",
-  "claude-sonnet-5-5": "claude-sonnet-4-6",
-  "claude-haiku-5-5": "claude-haiku-4-5",
-  "gpt-6.1-sol": "gpt-5.4",
-  "gpt-6-astra": "gpt-5.3-codex",
-  "gpt-5.4-codex": "gpt-5.3-codex",
-  "o4-mini": "gpt-5.4-mini",
-  "gpt-6-luna": "gpt-5.4-mini",
+  "claude-opus-4-7": "claude-opus-5-5",
+  "claude-opus-4-6": "claude-opus-5-5",
+  "claude-opus-4-5": "claude-opus-5-5",
+  "claude-opus-4-1": "claude-opus-5-5",
+  "claude-opus-4-0": "claude-opus-5-5",
+  "claude-opus-4": "claude-opus-5-5",
+  "claude-sonnet-4-6": "claude-sonnet-5-5",
+  "claude-sonnet-4-5": "claude-sonnet-5-5",
+  "claude-sonnet-4-0": "claude-sonnet-5-5",
+  "claude-sonnet-4": "claude-sonnet-5-5",
+  "claude-sonnet-3-7": "claude-sonnet-5-5",
+  "claude-haiku-4-5": "claude-haiku-5-5",
+  "claude-haiku-3-55": "claude-haiku-5-5",
+  "claude-haiku-3-5": "claude-haiku-5-5",
+  "gpt-5.4": "gpt-6.2-sol",
+  "gpt-5.4-codex": "gpt-6.2-astra",
+  "gpt-5.3-codex": "gpt-6.2-astra",
+  "gpt-5.2-codex": "gpt-6.2-astra",
+  "gpt-5.1-codex-max": "gpt-6.2-astra",
+  "gpt-5.4-mini": "gpt-6-luna",
+  "o4-mini": "gpt-6-luna",
   "gemini-2.5-pro": "gemini-4-argon",
   "gemini-3.1-pro": "gemini-4-argon",
   "gemini-2.5-flash": "gemini-3.8-flash",
@@ -711,7 +718,7 @@ export function getModelSpecById(
   if (modelId) {
     const directFound = UNIFIED_MODEL_CATALOG.find((m) => m.id === modelId);
     if (directFound) return directFound;
-    const normalizedId = LEGACY_MODEL_ID_MAP[modelId] || modelId;
+    const normalizedId = normalizeCatalogModelId(modelId);
     const found = UNIFIED_MODEL_CATALOG.find((m) => m.id === normalizedId);
     if (found) return found;
   }
@@ -802,13 +809,13 @@ export function createDefaultExecutionConfig(overrides?: {
     mode: overrides?.mode === "orchestrator" ? "orchestrator" : "standard",
     standard: normalizeModelSelection(overrides?.standard, {
       agent: "claude_code",
-      modelId: "claude-opus-4-6",
+      modelId: "claude-opus-5-5",
       effort: "high",
     }),
     orchestrator: {
       planner: normalizeModelSelection(overrides?.planner, {
         agent: "claude_code",
-        modelId: "claude-opus-4-6",
+        modelId: "claude-opus-5-5",
         effort: "high",
       }),
     },
