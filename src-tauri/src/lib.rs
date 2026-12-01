@@ -1470,6 +1470,49 @@ impl DesktopAppState {
         subagent: Option<&subagents::SubagentOverrides>,
         target_repo_path: Option<&str>,
     ) -> Result<(String, u32, WorktreeInfo, String, u32), String> {
+        self.spawn_direct_worktree_session_full(
+            session_id,
+            title,
+            base_branch,
+            agent,
+            prompt,
+            model_variant,
+            approval_mode,
+            worktree_mode,
+            resume_external_session_id,
+            worktree_dep_strategy,
+            image_paths,
+            harness_mode,
+            recovery_context,
+            resume_handoff,
+            subagent,
+            target_repo_path,
+            None,
+        )
+    }
+
+    #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
+    #[expect(clippy::too_many_arguments, reason = "Direct実行の既存内部ディスパッチ")]
+    pub(crate) fn spawn_direct_worktree_session_full(
+        &self,
+        session_id: &str,
+        title: &str,
+        base_branch: &str,
+        agent: AgentKind,
+        prompt: &str,
+        model_variant: Option<&str>,
+        approval_mode: Option<&str>,
+        worktree_mode: Option<&str>,
+        resume_external_session_id: Option<&str>,
+        worktree_dep_strategy: Option<&str>,
+        image_paths: &[String],
+        harness_mode: HarnessMode,
+        recovery_context: &str,
+        resume_handoff: &str,
+        subagent: Option<&subagents::SubagentOverrides>,
+        target_repo_path: Option<&str>,
+        issue_number: Option<u64>,
+    ) -> Result<(String, u32, WorktreeInfo, String, u32), String> {
         let storage_root = self.current_repo_path();
         let active_repo = if let Some(req_repo) = target_repo_path.map(str::trim).filter(|s| !s.is_empty()) {
             let canon_req = fs::canonicalize(req_repo)
@@ -1519,7 +1562,12 @@ impl DesktopAppState {
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
-            let spec = mgr.compute_worktree_spec(session_id, title, base_branch);
+            let spec = mgr.compute_worktree_spec_with_issue(
+                session_id,
+                title,
+                base_branch,
+                issue_number,
+            );
             if is_git_repo {
                 mgr.ensure_worktree(&spec).map_err(|e| e.to_string())?
             } else {

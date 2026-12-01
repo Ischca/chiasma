@@ -289,3 +289,10 @@ export const IconCrosshair: React.FC = () => (
   </svg>
 );
 
+export const IconIssue: React.FC = () => (
+  <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <circle cx="8" cy="8" r="5.5" />
+    <circle cx="8" cy="8" r="1.3" fill="currentColor" stroke="none" />
+  </svg>
+);
+

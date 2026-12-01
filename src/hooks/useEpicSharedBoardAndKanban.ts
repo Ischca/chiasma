@@ -478,7 +478,8 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
       const m = it.prOrIssueCode.match(/^#(\d+)$/);
       return m ? Math.max(max, Number(m[1])) : max;
     }, 0);
-    const newCode = `#${maxNum + 1}`;
+    const preservedCode = quick.prOrIssueCode?.trim();
+    const newCode = preservedCode || `#${maxNum + 1}`;
     const wasFocused = centerMode === "focus_card" && selectedQuickId === quick.id;
     const newSubItem = buildBundledSubItem(quick, {
       newCode,

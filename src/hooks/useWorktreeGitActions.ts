@@ -1,6 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import type { ExternalEditorApp } from "../lib/externalEditors";
+import { resolveLinkedIssueNumberForPr } from "../lib/githubIssues";
 import { asNumber, asString, readJsonRecord } from "../lib/workspaceGuards";
 import type {
   AgentKind,
@@ -63,6 +64,7 @@ interface CreatePrInput {
   worktreePath?: string | undefined;
   sessionId?: string | undefined;
   epicId?: string | undefined;
+  issueNumber?: number | undefined;
 }
 
 interface MergeInput {
@@ -301,6 +303,13 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
       epicIdArg,
     ]);
     const resolvedBaseBranch = resolveBaseBranch(epics, workspaceInfo, opts.epicId);
+    const linkedIssueNumber = resolveLinkedIssueNumberForPr({
+      explicitIssueNumber: opts.issueNumber,
+      sessionId: opts.sessionId,
+      branch: opts.branch,
+      epics,
+      quickSessions,
+    });
     try {
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/create-pr`, {
         method: "POST",
@@ -310,6 +319,7 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
           base_branch: resolvedBaseBranch,
           title: opts.title,
           worktree_path: opts.worktreePath,
+          issue_number: linkedIssueNumber,
         }),
       });
       const data = await readJsonRecord(res);

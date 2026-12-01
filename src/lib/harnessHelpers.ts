@@ -32,8 +32,12 @@ export interface SyncedPrItem {
 
 export interface SyncedIssueItem {
   id?: string | undefined;
+  number?: number | undefined;
   code?: string | undefined;
   title?: string | undefined;
+  body?: string | undefined;
+  url?: string | undefined;
+  labels?: string[] | undefined;
   branch?: string | undefined;
 }
 
@@ -85,6 +89,60 @@ function mergePrsIntoChanges(
   return next;
 }
 
+function resolveSyncedIssueNumber(iss: SyncedIssueItem, fallbackId: string): number | undefined {
+  if (typeof iss.number === "number" && Number.isSafeInteger(iss.number) && iss.number > 0) {
+    return iss.number;
+  }
+  const codeMatch = iss.code?.match(/^#(\d+)$/) ?? fallbackId.match(/^gh-issue-(\d+)$/);
+  if (!codeMatch || !codeMatch[1]) return undefined;
+  const parsed = Number(codeMatch[1]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function buildSyncedIssueSubItem(
+  iss: SyncedIssueItem,
+  iid: string,
+  issueNumber: number | undefined,
+  opts: {
+    indexFallback: number;
+    repoName: string;
+    defaultWorkerAgent: AgentKind;
+    defaultWorkerModelId: string;
+    defaultWorkerEffort: ReasoningEffort;
+  }
+): EpicSubItem {
+  const code = iss.code || `#${opts.indexFallback}`;
+  const title = iss.title || "GitHub Issue";
+  return {
+    id: iid,
+    prOrIssueCode: code,
+    issueNumber,
+    issueBody: iss.body,
+    issueUrl: iss.url,
+    issueLabels: iss.labels,
+    title,
+    repo: opts.repoName || "workspace",
+    stage: "todo",
+    stateSummary: "GitHub Issue 未着手",
+    nextActionText: "Worktreeを起動して着手",
+    health: "ready_for_review",
+    worktreeBranch: iss.branch || (issueNumber ? `feat/issue-${issueNumber}` : `feat/${iid}`),
+    additions: 0,
+    deletions: 0,
+    assignedAgent: opts.defaultWorkerAgent,
+    modelId: opts.defaultWorkerModelId,
+    effort: opts.defaultWorkerEffort,
+    updatedAtRank: Date.now(),
+    createdAtRank: Date.now(),
+    dateGroup: "今日",
+    pulseDigest: {
+      conclusionLines: [`GitHub Issue (${iss.code || iid}): ${iss.title || ""}`],
+      blockerReason: "未着手",
+      options: [],
+    },
+  };
+}
+
 function mergeIssuesIntoItems(
   existing: EpicSubItem[],
   syncedIssues: SyncedIssueItem[],
@@ -98,32 +156,27 @@ function mergeIssuesIntoItems(
   const next = [...existing];
   for (const iss of syncedIssues) {
     const iid = iss.id || `iss-${iss.code || Date.now()}`;
-    const exists = next.some((it) => it.id === iid || (iss.code && it.prOrIssueCode === iss.code));
-    if (exists) continue;
-    next.push({
-      id: iid,
-      prOrIssueCode: iss.code || `#${next.length + 1}`,
-      title: iss.title || "GitHub Issue",
-      repo: opts.repoName || "workspace",
-      stage: "todo",
-      stateSummary: "GitHub Issueから同期",
-      nextActionText: "Worktreeを起動して着手",
-      health: "running_in_worktree",
-      worktreeBranch: iss.branch || `feat/${iid}`,
-      additions: 0,
-      deletions: 0,
-      assignedAgent: opts.defaultWorkerAgent,
-      modelId: opts.defaultWorkerModelId,
-      effort: opts.defaultWorkerEffort,
-      updatedAtRank: Date.now(),
-      createdAtRank: Date.now(),
-      dateGroup: "今日",
-      pulseDigest: {
-        conclusionLines: [`GitHub Issue (${iss.code || iid}): ${iss.title || ""}`],
-        blockerReason: "未着手",
-        options: [],
-      },
-    });
+    const issueNumber = resolveSyncedIssueNumber(iss, iid);
+    const existingIdx = next.findIndex(
+      (it) => it.id === iid || (iss.code && it.prOrIssueCode === iss.code)
+    );
+    const cur = existingIdx >= 0 ? next[existingIdx] : undefined;
+    if (cur) {
+      next[existingIdx] = {
+        ...cur,
+        issueNumber: cur.issueNumber ?? issueNumber,
+        issueBody: cur.issueBody || iss.body,
+        issueUrl: cur.issueUrl || iss.url,
+        issueLabels: cur.issueLabels ?? iss.labels,
+      };
+      continue;
+    }
+    next.push(
+      buildSyncedIssueSubItem(iss, iid, issueNumber, {
+        ...opts,
+        indexFallback: next.length + 1,
+      })
+    );
   }
   return next;
 }

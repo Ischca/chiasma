@@ -1508,3 +1508,148 @@ textarea:focus {
   padding: 4px 7px;
 }
 
+.codex-issue-trigger-active {
+  color: #f4f4f6;
+}
+
+.codex-issue-popover {
+  width: 340px;
+  max-width: 85vw;
+}
+
+.codex-issue-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 6px;
+}
+
+.codex-issue-search-input {
+  flex: 1;
+  min-width: 0;
+  background: #16171d;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  color: #f4f4f6;
+  font-size: 12px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.codex-issue-search-input:focus {
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.codex-issue-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: transparent;
+  color: #a1a1aa;
+  cursor: pointer;
+  outline: none;
+}
+
+.codex-issue-refresh-btn:hover:not(:disabled) {
+  color: #f4f4f6;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.codex-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.codex-issue-option {
+  justify-content: space-between;
+}
+
+.codex-issue-option-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.codex-issue-code-badge {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: #a1a1aa;
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.codex-issue-option-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: #e4e4e7;
+}
+
+.codex-issue-empty {
+  padding: 10px 8px;
+  font-size: 11.5px;
+  color: #8e8e98;
+  text-align: center;
+}
+
+.codex-issue-detail-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f4f4f6;
+  padding: 2px 8px 4px;
+  line-height: 1.4;
+}
+
+.codex-issue-label-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 8px 6px;
+}
+
+.codex-issue-label-pill {
+  font-size: 10.5px;
+  color: #a1a1aa;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.codex-issue-detail-body {
+  margin: 0 6px 6px;
+  padding: 7px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #d4d4d8;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  max-height: 160px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.codex-issue-detail-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.codex-issue-external-link {
+  text-decoration: none;
+}
+
