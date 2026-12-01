@@ -7,6 +7,7 @@ import type {
   EpicGroup,
   HarnessComponentItem,
   HarnessLessonItem,
+  LinkedPrInfo,
   PastedImageAttachment,
   PrDetailsData,
   ProjectsPayload,
@@ -293,4 +294,20 @@ export function isSignalAborted(signal: AbortSignal): boolean {
 
 export function isHarnessComponentItem(value: unknown): value is HarnessComponentItem {
   return isJsonRecord(value) && typeof value["id"] === "string" && typeof value["kind"] === "string";
+}
+
+export function parseLinkedPrInfo(value: unknown): LinkedPrInfo | undefined {
+  if (!isJsonRecord(value)) return undefined;
+  const num = value["number"];
+  if (typeof num !== "number" || !Number.isFinite(num) || num <= 0) return undefined;
+  const url = typeof value["url"] === "string" ? value["url"] : "";
+  const state = typeof value["state"] === "string" ? value["state"] : "OPEN";
+  const result: LinkedPrInfo = { number: num, url, state };
+  if (typeof value["isDraft"] === "boolean") result.isDraft = value["isDraft"];
+  if (typeof value["reviewDecision"] === "string") result.reviewDecision = value["reviewDecision"];
+  return result;
+}
+
+export function isLinkedPrInfo(value: unknown): value is LinkedPrInfo {
+  return parseLinkedPrInfo(value) !== undefined;
 }

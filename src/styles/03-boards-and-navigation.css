@@ -1000,12 +1000,114 @@
 }
 
 /* GitHub Issues Split View */
-.gh-issues-view {
-  display: grid;
-  grid-template-columns: 340px 1fr;
+.gh-hub-shell {
+  display: flex;
+  flex-direction: column;
   height: 100%;
   min-height: 0;
   overflow: hidden;
+}
+
+.gh-hub-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.gh-hub-cross-search {
+  width: 320px;
+  height: 32px;
+  min-height: 32px;
+  flex: 0 0 auto;
+}
+
+.gh-hub-cross-search .board-search-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.gh-issues-split-body,
+.gh-issues-view {
+  display: grid;
+  grid-template-columns: 340px 1fr;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.gh-issue-state-dot.merged {
+  background: #a371f7;
+}
+
+.gh-issue-state-dot.draft {
+  background: #8e8e98;
+}
+
+.gh-issue-state-pill.merged {
+  background: rgba(163, 113, 247, 0.16);
+  color: #bc8cff;
+  border: 1px solid rgba(163, 113, 247, 0.35);
+}
+
+.gh-issue-state-pill.draft {
+  background: rgba(255, 255, 255, 0.06);
+  color: #9a9aa6;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.gh-pr-review-pill {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted, #b4b4c0);
+}
+
+.gh-pr-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.gh-pr-checks-list,
+.gh-pr-files-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gh-pr-check-row,
+.gh-pr-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 12px;
+}
+
+.gh-pr-check-name,
+.gh-pr-file-path {
+  color: var(--text-primary, #e4e4ec);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gh-pr-check-status {
+  font-size: 11px;
+  color: var(--text-muted, #9a9aa6);
+  margin-left: auto;
 }
 
 .gh-issues-list-pane {
@@ -1391,6 +1493,205 @@
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary, #f4f4f6);
+}
+
+/* Epic Linked GitHub PR & Issue Panel */
+.epic-linked-gh-panel {
+  margin: 0 0 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  overflow: hidden;
+}
+
+.epic-linked-gh-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.epic-linked-gh-toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-primary, #f4f4f6);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+  outline: none;
+}
+
+.epic-linked-gh-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.epic-gh-summary-chip,
+.epic-tile-gh-summary {
+  font-size: 11px;
+  color: var(--text-muted, #9a9aa6);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 1px 8px;
+}
+
+.epic-linked-gh-table-wrap {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.epic-linked-gh-empty {
+  padding: 12px;
+  font-size: 12px;
+  color: var(--text-muted, #8e8e98);
+}
+
+.epic-linked-gh-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.epic-linked-gh-table th {
+  text-align: left;
+  font-weight: 500;
+  font-size: 11px;
+  color: var(--text-muted, #8e8e98);
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  white-space: nowrap;
+}
+
+.epic-linked-gh-table td {
+  padding: 7px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  vertical-align: middle;
+}
+
+.epic-gh-session-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-primary, #f4f4f6);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+  outline: none;
+}
+
+.epic-gh-session-btn:hover {
+  text-decoration: underline;
+}
+
+.epic-gh-cell-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.epic-gh-unlinked {
+  font-size: 11px;
+  color: var(--text-muted, #6f6f7b);
+  white-space: nowrap;
+}
+
+.epic-gh-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.epic-gh-pill.open {
+  color: #56d364;
+  background: rgba(63, 185, 80, 0.14);
+  border-color: rgba(63, 185, 80, 0.35);
+}
+
+.epic-gh-pill.merged {
+  color: #bc8cff;
+  background: rgba(163, 113, 247, 0.14);
+  border-color: rgba(163, 113, 247, 0.35);
+}
+
+.epic-gh-pill.closed {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.epic-gh-pill.draft {
+  color: #9a9aa6;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.epic-gh-code {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary, #e4e4ec);
+}
+
+.epic-gh-ci-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted, #9a9aa6);
+}
+
+.epic-gh-ci-pill.passed {
+  color: #56d364;
+}
+
+.epic-gh-ci-pill.failed {
+  color: #f87171;
+}
+
+.epic-gh-review-tag {
+  font-size: 10px;
+  color: var(--text-muted, #9a9aa6);
+}
+
+.epic-gh-link-btn,
+.epic-gh-ext-link {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted, #b4b4c0);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11px;
+  text-decoration: none;
+  cursor: pointer;
+  outline: none;
+}
+
+.epic-gh-link-btn:hover,
+.epic-gh-ext-link:hover {
+  color: var(--text-primary, #f4f4f6);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.mc-pr-badge {
+  text-decoration: none;
+  color: #bc8cff;
 }
 
 .lane-add-btn {

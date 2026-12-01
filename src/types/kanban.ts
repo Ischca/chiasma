@@ -222,6 +222,72 @@ export interface GitHubIssueDetail {
   commentsCount: number;
 }
 
+export interface GitHubPrSummaryItem {
+  id: string;
+  number: number;
+  code: string;
+  title: string;
+  state: string;
+  branch: string;
+  headRefName: string;
+  baseRefName: string;
+  author: string;
+  labels: GitHubIssueLabelDetail[];
+  isDraft: boolean;
+  reviewDecision: string;
+  updatedAt: string;
+  url: string;
+  additions: number;
+  deletions: number;
+  closingIssues: number[];
+}
+
+export interface GitHubPrReview {
+  author: string;
+  body: string;
+  state: string;
+  submittedAt: string;
+}
+
+export interface GitHubPrCheck {
+  name: string;
+  status: string;
+  conclusion: string;
+  detailsUrl: string;
+}
+
+export interface GitHubPrFile {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface GitHubPrDetail {
+  id: string;
+  number: number;
+  code: string;
+  title: string;
+  body: string;
+  state: string;
+  url: string;
+  branch: string;
+  headRefName: string;
+  baseRefName: string;
+  author: string;
+  labels: GitHubIssueLabelDetail[];
+  isDraft: boolean;
+  reviewDecision: string;
+  mergeable: string;
+  createdAt: string;
+  updatedAt: string;
+  mergedAt: string;
+  closingIssues: number[];
+  checks: GitHubPrCheck[];
+  comments: GitHubIssueComment[];
+  reviews: GitHubPrReview[];
+  files: GitHubPrFile[];
+}
+
 export interface LinkedGitHubIssue {
   number: number;
   code: string;
@@ -237,6 +303,14 @@ export interface LinkedGitHubIssue {
   commentsCount?: number | undefined;
 }
 
+export interface LinkedPrInfo {
+  number: number;
+  url: string;
+  state: string;
+  isDraft?: boolean | undefined;
+  reviewDecision?: string | undefined;
+}
+
 export interface EpicSubItem {
   id: string;
   prOrIssueCode: string;
@@ -245,6 +319,7 @@ export interface EpicSubItem {
   issueUrl?: string | undefined;
   issueLabels?: string[] | undefined;
   issueState?: string | undefined;
+  linkedPr?: LinkedPrInfo | undefined;
   title: string;
   repo: string;
   stage?: WorkStage | undefined; // 左→右へ一方向に進む工程（未着手 / 実装中 / PR・検証中 / 完了）
@@ -293,6 +368,9 @@ export interface ChangePrItem {
   id: string;
   title: string;
   repoAndPr: string;
+  prNumber?: number | undefined;
+  prUrl?: string | undefined;
+  sessionId?: string | undefined;
   worktreePath?: string | undefined;
   additions?: number | undefined;
   deletions?: number | undefined;
@@ -333,6 +411,7 @@ export interface QuickStandaloneSession {
   issueUrl?: string | undefined;
   issueLabels?: string[] | undefined;
   issueState?: string | undefined;
+  linkedPr?: LinkedPrInfo | undefined;
   title: string;
   agent: AgentKind;
   modelId?: string | undefined;

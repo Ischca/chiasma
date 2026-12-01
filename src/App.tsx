@@ -173,6 +173,7 @@ import {
   isWorktreeFileStat,
   parseJsonRecord,
   parseJsonUnknown,
+  parseLinkedPrInfo,
   readJsonRecord,
   stripSavedImageDataUrls,
 } from "./lib/workspaceGuards";
@@ -2095,6 +2096,8 @@ export function App() {
               issueBody: typeof item.issueBody === "string" ? item.issueBody : undefined,
               issueUrl: typeof item.issueUrl === "string" ? item.issueUrl : undefined,
               issueLabels: Array.isArray(item.issueLabels) ? item.issueLabels : undefined,
+              issueState: typeof item.issueState === "string" ? item.issueState : undefined,
+              linkedPr: parseLinkedPrInfo(item.linkedPr),
               pulseDigest: {
                 conclusionLines: Array.isArray(item.pulseDigest.conclusionLines)
                   ? item.pulseDigest.conclusionLines
@@ -2127,6 +2130,8 @@ export function App() {
           issueBody: typeof q.issueBody === "string" ? q.issueBody : undefined,
           issueUrl: typeof q.issueUrl === "string" ? q.issueUrl : undefined,
           issueLabels: Array.isArray(q.issueLabels) ? q.issueLabels : undefined,
+          issueState: typeof q.issueState === "string" ? q.issueState : undefined,
+          linkedPr: parseLinkedPrInfo(q.linkedPr),
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
           pulseDigest: {
@@ -7673,6 +7678,9 @@ export function App() {
     handleAssignIssueToEpicLane,
     handleStartQuickSessionFromIssue,
     handleStartIssueSubSession,
+    handleLinkIssueToCurrentSession,
+    handleUnlinkIssueFromCurrentSession,
+    handleLinkPrToSession,
     handleSyncAllWorktreesAndPrs,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,
@@ -8942,6 +8950,8 @@ export function App() {
           promptInput={promptInput}
           pastedImages={pastedImages}
           attachedContextItems={attachedContextItems}
+          onLinkIssueToCurrentSession={handleLinkIssueToCurrentSession}
+          onUnlinkIssueFromCurrentSession={handleUnlinkIssueFromCurrentSession}
         />
         {workspaceSaveStatus === "error" && (
           <div className="workspace-save-error" role="alert">
@@ -9012,6 +9022,7 @@ export function App() {
               onAssignToEpic={(epicId, issue) =>
                 handleAssignIssueToEpicLane(epicId, "todo", issue)
               }
+              onLinkPrToSession={handleLinkPrToSession}
               onNavigateToEpicItem={(epicId, itemId) => {
                 setActiveEpicId(epicId);
                 setSelectedQuickId(null);

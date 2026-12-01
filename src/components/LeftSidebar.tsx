@@ -1133,7 +1133,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                                 }}
                               >
                                 <IconIssue />
-                                <span>Issues</span>
+                                <span>Issues / PRs</span>
                               </button>
                             </div>
 

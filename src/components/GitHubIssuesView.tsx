@@ -3,19 +3,23 @@ import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import {
   parseGitHubIssueDetailResponse,
   parseGitHubIssuesResponse,
+  type SessionLinkTarget,
 } from "../lib/githubIssues";
 import { isImeComposingEvent } from "../lib/ime";
 import { readJsonRecord } from "../lib/workspaceGuards";
 import type {
   EpicGroup,
   GitHubIssueDetail,
+  GitHubPrDetail,
   LinkedGitHubIssue,
   QuickStandaloneSession,
 } from "../types/kanban";
 import { GitHubIssueDetailPane } from "./GitHubIssueDetailPane";
-import { IconClose, IconIssue, IconRefresh, IconSearch } from "./Icons";
+import { GitHubPullRequestsPane } from "./GitHubPullRequestsPane";
+import { IconBranch, IconClose, IconIssue, IconRefresh, IconSearch } from "./Icons";
 
 export type IssueStateFilter = "open" | "closed" | "all";
+export type GitHubHubTab = "issues" | "prs";
 
 export interface GitHubIssuesViewProps {
   repoPath: string;
@@ -23,6 +27,7 @@ export interface GitHubIssuesViewProps {
   quickSessions: QuickStandaloneSession[];
   onStartQuickSession: (issue: LinkedGitHubIssue) => void;
   onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
+  onLinkPrToSession?: ((target: SessionLinkTarget, pr: GitHubPrDetail) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
 }
@@ -111,6 +116,7 @@ const IssueListRow: React.FC<{
 };
 
 export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
+  const [activeTab, setActiveTab] = useState<GitHubHubTab>("issues");
   const [stateFilter, setStateFilter] = useState<IssueStateFilter>("open");
   const [labelFilter, setLabelFilter] = useState("");
   const [searchInput, setSearchInput] = useState("");
@@ -189,121 +195,174 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
     };
   }, [props.repoPath, selectedNumber]);
 
+  const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposingEvent(e) || issues.length === 0) return;
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const curIdx = issues.findIndex((i) => i.number === selectedNumber);
+    const nextIdx =
+      e.key === "ArrowDown"
+        ? Math.min(issues.length - 1, curIdx + 1)
+        : Math.max(0, curIdx - 1);
+    const target = issues[nextIdx];
+    if (target) setSelectedNumber(target.number);
+  };
+
   return (
-    <div className="gh-issues-view">
-      <aside className="gh-issues-list-pane">
-        <div className="gh-issues-filter-panel">
-          <div className="gh-issues-state-row">
-            <div className="filter-pill-group">
-              {(
-                [
-                  { id: "open", label: "Open" },
-                  { id: "closed", label: "Closed" },
-                  { id: "all", label: "All" },
-                ] as const
-              ).map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  className={`filter-pill-btn ${stateFilter === s.id ? "active" : ""}`}
-                  onClick={() => setStateFilter(s.id)}
-                >
-                  {s.label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              className="codex-issue-refresh-btn"
-              onClick={() => void fetchIssues()}
-              disabled={listLoading}
-              title="Issue 一覧を再取得"
-            >
-              <IconRefresh />
-            </button>
-          </div>
+    <div className="gh-hub-shell">
+      <div className="gh-hub-topbar">
+        <div className="filter-pill-group">
+          <button
+            type="button"
+            className={`filter-pill-btn ${activeTab === "issues" ? "active" : ""}`}
+            onClick={() => setActiveTab("issues")}
+          >
+            <IconIssue />
+            <span>Issues</span>
+          </button>
+          <button
+            type="button"
+            className={`filter-pill-btn ${activeTab === "prs" ? "active" : ""}`}
+            onClick={() => setActiveTab("prs")}
+          >
+            <IconBranch />
+            <span>Pull Requests</span>
+          </button>
+        </div>
 
-          <div className="board-search-input-wrap">
-            <span className="board-search-icon">
-              <IconSearch />
-            </span>
-            <input
-              type="text"
-              className="board-search-input"
-              placeholder="キーワード検索 (Enterで確定)"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (isImeComposingEvent(e)) return;
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  setSubmittedSearch(searchInput);
-                }
-              }}
-            />
-            {searchInput && (
-              <button
-                type="button"
-                className="board-search-clear"
-                onClick={() => {
-                  setSearchInput("");
-                  setSubmittedSearch("");
-                }}
-              >
-                <IconClose />
-              </button>
-            )}
-          </div>
-
+        <div className="board-search-input-wrap gh-hub-cross-search">
+          <span className="board-search-icon">
+            <IconSearch />
+          </span>
           <input
             type="text"
-            className="gh-issues-label-input"
-            placeholder="ラベルで絞り込み (例: bug)"
-            value={labelFilter}
-            onChange={(e) => setLabelFilter(e.target.value)}
+            className="board-search-input"
+            placeholder="Issue・PR 横断検索 (Enterで確定)"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeComposingEvent(e)) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                setSubmittedSearch(searchInput);
+              }
+            }}
           />
-        </div>
-
-        <div className="gh-issues-list-scroll">
-          {listLoading && issues.length === 0 ? (
-            <div className="gh-issues-list-empty">読み込み中...</div>
-          ) : listError ? (
-            <div className="gh-issues-list-empty">{listError}</div>
-          ) : !ghAvailable ? (
-            <div className="gh-issues-list-empty">
-              <IconIssue />
-              <p>gh CLI が利用できないか、GitHub に未認証です</p>
-            </div>
-          ) : issues.length === 0 ? (
-            <div className="gh-issues-list-empty">該当する Issue はありません</div>
-          ) : (
-            issues.map((iss) => (
-              <IssueListRow
-                key={iss.number}
-                issue={iss}
-                selected={selectedNumber === iss.number}
-                onSelect={setSelectedNumber}
-              />
-            ))
+          {searchInput && (
+            <button
+              type="button"
+              className="board-search-clear"
+              onClick={() => {
+                setSearchInput("");
+                setSubmittedSearch("");
+              }}
+            >
+              <IconClose />
+            </button>
           )}
         </div>
-      </aside>
+      </div>
 
-      <main className="gh-issues-detail-container">
-        <GitHubIssueDetailPane
-          selectedNumber={selectedNumber}
-          detail={detail}
-          loading={detailLoading}
-          error={detailError}
-          ghAvailable={detailGhAvailable}
+      {activeTab === "prs" ? (
+        <GitHubPullRequestsPane
+          repoPath={props.repoPath}
+          submittedSearch={submittedSearch}
           epics={props.epics}
           quickSessions={props.quickSessions}
-          onStartQuickSession={props.onStartQuickSession}
-          onAssignToEpic={props.onAssignToEpic}
+          onLinkPrToSession={(target, pr) => props.onLinkPrToSession?.(target, pr)}
           onNavigateToEpicItem={props.onNavigateToEpicItem}
           onNavigateToQuickSession={props.onNavigateToQuickSession}
+          onOpenClosingIssue={(issueNum) => {
+            setActiveTab("issues");
+            setStateFilter("all");
+            setSelectedNumber(issueNum);
+          }}
         />
-      </main>
+      ) : (
+        <div className="gh-issues-split-body">
+          <aside className="gh-issues-list-pane">
+            <div className="gh-issues-filter-panel">
+              <div className="gh-issues-state-row">
+                <div className="filter-pill-group">
+                  {(
+                    [
+                      { id: "open", label: "Open" },
+                      { id: "closed", label: "Closed" },
+                      { id: "all", label: "All" },
+                    ] as const
+                  ).map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      className={`filter-pill-btn ${stateFilter === s.id ? "active" : ""}`}
+                      onClick={() => setStateFilter(s.id)}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="codex-issue-refresh-btn"
+                  onClick={() => void fetchIssues()}
+                  disabled={listLoading}
+                  title="Issue 一覧を再取得"
+                >
+                  <IconRefresh />
+                </button>
+              </div>
+
+              <input
+                type="text"
+                className="gh-issues-label-input"
+                placeholder="ラベルで絞り込み (例: bug)"
+                value={labelFilter}
+                onChange={(e) => setLabelFilter(e.target.value)}
+              />
+            </div>
+
+            <div className="gh-issues-list-scroll" tabIndex={0} onKeyDown={handleListKeyDown}>
+              {listLoading && issues.length === 0 ? (
+                <div className="gh-issues-list-empty">読み込み中...</div>
+              ) : listError ? (
+                <div className="gh-issues-list-empty">{listError}</div>
+              ) : !ghAvailable ? (
+                <div className="gh-issues-list-empty">
+                  <IconIssue />
+                  <p>gh CLI が利用できないか、GitHub に未認証です</p>
+                </div>
+              ) : issues.length === 0 ? (
+                <div className="gh-issues-list-empty">該当する Issue はありません</div>
+              ) : (
+                issues.map((iss) => (
+                  <IssueListRow
+                    key={iss.number}
+                    issue={iss}
+                    selected={selectedNumber === iss.number}
+                    onSelect={setSelectedNumber}
+                  />
+                ))
+              )}
+            </div>
+          </aside>
+
+          <main className="gh-issues-detail-container">
+            <GitHubIssueDetailPane
+              selectedNumber={selectedNumber}
+              detail={detail}
+              loading={detailLoading}
+              error={detailError}
+              ghAvailable={detailGhAvailable}
+              epics={props.epics}
+              quickSessions={props.quickSessions}
+              onStartQuickSession={props.onStartQuickSession}
+              onAssignToEpic={props.onAssignToEpic}
+              onNavigateToEpicItem={props.onNavigateToEpicItem}
+              onNavigateToQuickSession={props.onNavigateToQuickSession}
+            />
+          </main>
+        </div>
+      )}
     </div>
   );
 };

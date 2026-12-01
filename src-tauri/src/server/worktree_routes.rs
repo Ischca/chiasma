@@ -89,6 +89,80 @@ impl LocalBridgeServer {
         }
     }
 
+    fn run_gh_bounded_with_availability(
+        repo_dir: &str,
+        args: &[String],
+        not_found_msg: &str,
+    ) -> Result<String, (bool, String)> {
+        let mut gh_cmd = std::process::Command::new("gh");
+        gh_cmd.args(args).current_dir(repo_dir);
+        match agent_kanban_core::run_command_bounded(
+            gh_cmd,
+            std::time::Duration::from_secs(15),
+            512 * 1024,
+        ) {
+            Ok(out) if out.status.success() => {
+                Ok(String::from_utf8_lossy(&out.stdout).to_string())
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let lower = err.to_ascii_lowercase();
+                let gh_unavailable = lower.contains("not logged")
+                    || lower.contains("authentication")
+                    || lower.contains("not a git")
+                    || lower.contains("no git remotes")
+                    || lower.contains("could not determine base repository");
+                let msg = if err.is_empty() {
+                    not_found_msg.to_string()
+                } else {
+                    err
+                };
+                Err((!gh_unavailable, msg))
+            }
+            Err(e) => Err((false, format!("gh CLI unavailable: {e}"))),
+        }
+    }
+
+    fn fetch_prs_by_branch_map(repo_dir: &str, branches: &[String]) -> (bool, JsonValue) {
+        if branches.is_empty() {
+            return (false, JsonValue::Object(std::collections::BTreeMap::new()));
+        }
+        let target_set: std::collections::HashSet<&str> =
+            branches.iter().map(String::as_str).collect();
+        let mut map = std::collections::BTreeMap::new();
+        let mut gh_ok = false;
+
+        let args = GitHubIssuesAdapter::build_pr_list_query_args("all", None, None, None, 100);
+        if let Ok(raw) = Self::run_gh_bounded_with_availability(repo_dir, &args, "PR一覧取得失敗")
+        {
+            gh_ok = true;
+            if let Ok(pairs) = GitHubIssuesAdapter::parse_prs_by_branch_map(&raw) {
+                for (branch, val) in pairs {
+                    if target_set.contains(branch.as_str()) {
+                        map.entry(branch).or_insert(val);
+                    }
+                }
+            }
+        }
+
+        for branch in branches.iter().take(15) {
+            if map.contains_key(branch.as_str()) {
+                continue;
+            }
+            let view_args = GitHubIssuesAdapter::build_pr_branch_summary_args(branch);
+            if let Ok(raw) =
+                Self::run_gh_bounded_with_availability(repo_dir, &view_args, "PR not found")
+            {
+                gh_ok = true;
+                if let Ok((b, val)) = GitHubIssuesAdapter::parse_pr_branch_link_from_view(&raw) {
+                    map.entry(b).or_insert(val);
+                }
+            }
+        }
+
+        (gh_ok, JsonValue::Object(map))
+    }
+
     #[expect(
         clippy::cognitive_complexity,
         reason = "HTTPルーター関数：段階的分割対象"
@@ -684,12 +758,22 @@ impl LocalBridgeServer {
                     title,
                     &effective_body,
                 ) {
-                    Ok(url) => format!(
-                        r#"{{"status":"ok","mode":"gh_pr","url":"{}","branch":"{}","baseBranch":"{}"}}"#,
-                        escape_json_str(&url),
-                        escape_json_str(branch),
-                        escape_json_str(base_branch)
-                    ),
+                    Ok(raw_url) => {
+                        let (url, pr_number) =
+                            GitHubIssuesAdapter::extract_pr_url_and_number(&raw_url);
+                        let mut builder = JsonObjectBuilder::new()
+                            .str("status", "ok")
+                            .str("mode", "gh_pr")
+                            .str("url", &url)
+                            .str("branch", branch)
+                            .str("baseBranch", base_branch);
+                        if let Some(num) = pr_number {
+                            builder = builder.num_u64("number", num);
+                        } else {
+                            builder = builder.val("number", JsonValue::Null);
+                        }
+                        builder.build_string()
+                    }
                     Err(e) => format!(
                         r#"{{"status":"error","error":"{}","branch":"{}","baseBranch":"{}"}}"#,
                         escape_json_str(&e),
@@ -997,6 +1081,18 @@ impl LocalBridgeServer {
                             .collect()
                     })
                     .unwrap_or_default();
+                let requested_branches: Vec<String> = parsed_body
+                    .get("branches")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut synced_items: Vec<String> = Vec::new();
                 let mut prs_json: Vec<String> = Vec::new();
                 let mut issues_json: Vec<String> = Vec::new();
@@ -1148,13 +1244,20 @@ impl LocalBridgeServer {
                     }
                 }
 
+                let (pr_branch_ok, prs_by_branch) =
+                    Self::fetch_prs_by_branch_map(&repo_dir, &requested_branches);
+                if pr_branch_ok {
+                    gh_available = true;
+                }
+
                 format!(
-                    r#"{{"status":"ok","ghAvailable":{},"count":{},"prs":[{}],"issues":[{}],"items":[{}]}}"#,
+                    r#"{{"status":"ok","ghAvailable":{},"count":{},"prs":[{}],"issues":[{}],"items":[{}],"prsByBranch":{}}}"#,
                     gh_available,
                     synced_items.len(),
                     prs_json.join(","),
                     issues_json.join(","),
-                    synced_items.join(",")
+                    synced_items.join(","),
+                    prs_by_branch.to_json_string()
                 )
             }
             ("POST", "/api/worktree/commit-message") => {
@@ -1494,6 +1597,80 @@ impl LocalBridgeServer {
                         .str("status", if gh_avail { "not_found" } else { "ok" })
                         .bool_val("ghAvailable", gh_avail)
                         .val("issue", JsonValue::Null)
+                        .str("note", &note)
+                        .build_string(),
+                }
+            }
+            ("GET", "/api/github/prs") => {
+                let req_repo = Self::extract_query_param(raw_target, "repo_path");
+                let repo_dir = Self::resolve_allowed_repo_dir(state, req_repo.as_deref());
+                let req_state = Self::extract_query_param(raw_target, "state");
+                let state_filter = GitHubIssuesAdapter::normalize_pr_state(req_state.as_deref());
+                let search = Self::extract_query_param(raw_target, "search");
+                let label = Self::extract_query_param(raw_target, "label");
+                let author = Self::extract_query_param(raw_target, "author");
+                let limit = Self::extract_query_param(raw_target, "limit")
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(30)
+                    .clamp(1, 100);
+                let args = GitHubIssuesAdapter::build_pr_list_query_args(
+                    state_filter,
+                    search.as_deref(),
+                    label.as_deref(),
+                    author.as_deref(),
+                    limit,
+                );
+                match Self::run_gh_bounded_with_availability(&repo_dir, &args, "PR一覧取得失敗")
+                {
+                    Ok(raw) => {
+                        let prs =
+                            GitHubIssuesAdapter::parse_pr_list_items_json(&raw).unwrap_or_default();
+                        format!(
+                            r#"{{"status":"ok","ghAvailable":true,"prs":[{}]}}"#,
+                            prs.join(",")
+                        )
+                    }
+                    Err((gh_avail, note)) => JsonObjectBuilder::new()
+                        .str("status", "ok")
+                        .bool_val("ghAvailable", gh_avail)
+                        .val("prs", JsonValue::Array(Vec::new()))
+                        .str("note", &note)
+                        .build_string(),
+                }
+            }
+            ("GET", "/api/github/pr") => {
+                let Some(number) = Self::extract_query_param(raw_target, "number")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&n| n > 0)
+                else {
+                    return Some(
+                        r#"{"status":"error","ghAvailable":true,"pr":null,"error":"valid PR number is required"}"#
+                            .to_string(),
+                    );
+                };
+                let req_repo = Self::extract_query_param(raw_target, "repo_path");
+                let repo_dir = Self::resolve_allowed_repo_dir(state, req_repo.as_deref());
+                let args = GitHubIssuesAdapter::build_pr_view_by_number_args(number);
+                match Self::run_gh_bounded_with_availability(
+                    &repo_dir,
+                    &args,
+                    &format!("PR #{number} が見つかりません"),
+                ) {
+                    Ok(raw) => match GitHubIssuesAdapter::parse_pr_full_detail_json(&raw) {
+                        Ok(pr_json) => {
+                            format!(r#"{{"status":"ok","ghAvailable":true,"pr":{pr_json}}}"#)
+                        }
+                        Err(e) => JsonObjectBuilder::new()
+                            .str("status", "error")
+                            .bool_val("ghAvailable", true)
+                            .val("pr", JsonValue::Null)
+                            .str("error", &e)
+                            .build_string(),
+                    },
+                    Err((gh_avail, note)) => JsonObjectBuilder::new()
+                        .str("status", if gh_avail { "not_found" } else { "ok" })
+                        .bool_val("ghAvailable", gh_avail)
+                        .val("pr", JsonValue::Null)
                         .str("note", &note)
                         .build_string(),
                 }

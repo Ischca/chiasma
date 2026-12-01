@@ -465,7 +465,7 @@ body {
   .center-header-actions {
     gap: 6px;
   }
-  .center-header-actions > .codex-meta-tag {
+  .center-header-actions > .codex-meta-tag:not(.center-header-pr-chip) {
     display: none;
   }
   .mode-tab {

@@ -26,6 +26,7 @@ import {
 import { StandaloneIssuePickerPopover } from "./ComposerIssuePicker";
 import { describeExecutionError } from "../lib/executionError";
 import { AGENT_LABELS, UNIFIED_MODEL_CATALOG } from "../lib/modelCatalog";
+import { EpicLinkedGitHubPanel } from "./EpicLinkedGitHubPanel";
 import { EpicSharedBoardPopover } from "./EpicSharedBoardPopover";
 import type { EditingTitleTargetType } from "./CenterHeader";
 import type { DraggedOverviewPayload } from "./EpicsGroupedList";
@@ -164,6 +165,21 @@ const KanbanCardCodeBadge: React.FC<{ item: EpicSubItem }> = ({ item }) => (
         onClick={(e) => e.stopPropagation()}
       >
         <IconExternalIde />
+      </a>
+    )}
+    {item.linkedPr && (
+      <a
+        href={item.linkedPr.url || "#"}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="mc-code mc-pr-badge"
+        title={`PR #${item.linkedPr.number} (${item.linkedPr.state})`}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!item.linkedPr?.url) e.preventDefault();
+        }}
+      >
+        PR #{item.linkedPr.number}
       </a>
     )}
   </div>
@@ -532,6 +548,12 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                   </button>
                 </div>
               </div>
+
+              <EpicLinkedGitHubPanel
+                activeEpic={activeEpic}
+                setSelectedSubItemId={setSelectedSubItemId}
+                setCenterMode={setCenterMode}
+              />
 
               <div className="epic-lanes-board four-stages">
                 {(

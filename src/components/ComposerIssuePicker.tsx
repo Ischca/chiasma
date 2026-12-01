@@ -180,6 +180,7 @@ const IssuePickerPopoverContent: React.FC<{
   linkedIssueNumber?: number | undefined;
   onSelectIssue: (iss: LinkedGitHubIssue) => void;
   onClearIssue?: (() => void) | undefined;
+  popoverClassName?: string | undefined;
 }> = (props) => {
   const [issues, setIssues] = useState<LinkedGitHubIssue[]>([]);
   const [ghAvailable, setGhAvailable] = useState(true);
@@ -226,7 +227,7 @@ const IssuePickerPopoverContent: React.FC<{
     <>
       <div className="popover-click-backdrop" onClick={props.onClose} />
       <div
-        className="codex-inline-popover codex-issue-popover"
+        className={props.popoverClassName ?? "codex-inline-popover codex-issue-popover"}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="codex-issue-search-row">
@@ -289,8 +290,12 @@ export const StandaloneIssuePickerPopover: React.FC<{
   onToggle: () => void;
   onClose: () => void;
   onSelectIssue: (iss: LinkedGitHubIssue) => void;
+  linkedIssueNumber?: number | undefined;
+  onClearIssue?: (() => void) | undefined;
+  label?: string | undefined;
   title?: string | undefined;
   buttonClassName?: string | undefined;
+  popoverClassName?: string | undefined;
 }> = (props) => (
   <div className="codex-inline-popover-anchor">
     <button
@@ -304,15 +309,26 @@ export const StandaloneIssuePickerPopover: React.FC<{
       }}
     >
       <IconIssue />
+      {props.label && <span>{props.label}</span>}
     </button>
     <IssuePickerPopoverContent
       repoPath={props.repoPath}
       isOpen={props.isOpen}
       onClose={props.onClose}
+      linkedIssueNumber={props.linkedIssueNumber}
       onSelectIssue={(iss) => {
         props.onSelectIssue(iss);
         props.onClose();
       }}
+      onClearIssue={
+        props.onClearIssue
+          ? () => {
+              props.onClearIssue?.();
+              props.onClose();
+            }
+          : undefined
+      }
+      popoverClassName={props.popoverClassName}
     />
   </div>
 );
