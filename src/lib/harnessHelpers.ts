@@ -38,6 +38,7 @@ export interface SyncedIssueItem {
   body?: string | undefined;
   url?: string | undefined;
   labels?: string[] | undefined;
+  state?: string | undefined;
   branch?: string | undefined;
 }
 
@@ -99,7 +100,11 @@ function resolveSyncedIssueNumber(iss: SyncedIssueItem, fallbackId: string): num
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-function buildSyncedIssueSubItem(
+function isSyncedIssueClosed(iss: SyncedIssueItem): boolean {
+  return iss.state?.toUpperCase() === "CLOSED";
+}
+
+export function buildSyncedIssueSubItem(
   iss: SyncedIssueItem,
   iid: string,
   issueNumber: number | undefined,
@@ -113,6 +118,8 @@ function buildSyncedIssueSubItem(
 ): EpicSubItem {
   const code = iss.code || `#${opts.indexFallback}`;
   const title = iss.title || "GitHub Issue";
+  const isClosed = isSyncedIssueClosed(iss);
+  const branch = iss.branch || (issueNumber ? `feat/issue-${issueNumber}` : `feat/${iid}`);
   return {
     id: iid,
     prOrIssueCode: code,
@@ -120,13 +127,14 @@ function buildSyncedIssueSubItem(
     issueBody: iss.body,
     issueUrl: iss.url,
     issueLabels: iss.labels,
+    issueState: iss.state,
     title,
     repo: opts.repoName || "workspace",
-    stage: "todo",
-    stateSummary: "GitHub Issue 未着手",
+    stage: isClosed ? "done" : "todo",
+    stateSummary: isClosed ? "GitHub Issue クローズ済" : "GitHub Issue 未着手",
     nextActionText: "Worktreeを起動して着手",
     health: "ready_for_review",
-    worktreeBranch: iss.branch || (issueNumber ? `feat/issue-${issueNumber}` : `feat/${iid}`),
+    worktreeBranch: branch,
     additions: 0,
     deletions: 0,
     assignedAgent: opts.defaultWorkerAgent,
@@ -136,49 +144,103 @@ function buildSyncedIssueSubItem(
     createdAtRank: Date.now(),
     dateGroup: "今日",
     pulseDigest: {
-      conclusionLines: [`GitHub Issue (${iss.code || iid}): ${iss.title || ""}`],
-      blockerReason: "未着手",
+      conclusionLines: [`GitHub Issue (${code}): ${iss.title || ""}`],
+      blockerReason: isClosed ? "クローズ済" : "未着手",
       options: [],
     },
   };
 }
 
+function findMatchingSubItemIndex(
+  items: EpicSubItem[],
+  iss: SyncedIssueItem,
+  iid: string,
+  issueNumber: number | undefined
+): number {
+  return items.findIndex(
+    (it) =>
+      (issueNumber !== undefined && it.issueNumber === issueNumber) ||
+      it.id === iid ||
+      (iss.code && it.prOrIssueCode === iss.code)
+  );
+}
+
+function applySyncedIssueToSubItem(
+  cur: EpicSubItem,
+  iss: SyncedIssueItem,
+  issueNumber: number | undefined
+): EpicSubItem {
+  const isClosed = isSyncedIssueClosed(iss);
+  const closedPatch: Partial<EpicSubItem> = isClosed
+    ? {
+        stage: "done",
+        stateSummary:
+          cur.stateSummary === "GitHub Issue 未着手"
+            ? "GitHub Issue クローズ済"
+            : cur.stateSummary,
+      }
+    : {};
+  return {
+    ...cur,
+    issueNumber: cur.issueNumber ?? issueNumber,
+    title: iss.title?.trim() ? iss.title : cur.title,
+    issueBody: iss.body !== undefined ? iss.body : cur.issueBody,
+    issueUrl: iss.url || cur.issueUrl,
+    issueLabels: iss.labels ?? cur.issueLabels,
+    issueState: iss.state ?? cur.issueState,
+    ...closedPatch,
+  };
+}
+
 function mergeIssuesIntoItems(
   existing: EpicSubItem[],
-  syncedIssues: SyncedIssueItem[],
-  opts: {
-    repoName: string;
-    defaultWorkerAgent: AgentKind;
-    defaultWorkerModelId: string;
-    defaultWorkerEffort: ReasoningEffort;
-  }
+  syncedIssues: SyncedIssueItem[]
 ): EpicSubItem[] {
   const next = [...existing];
   for (const iss of syncedIssues) {
     const iid = iss.id || `iss-${iss.code || Date.now()}`;
     const issueNumber = resolveSyncedIssueNumber(iss, iid);
-    const existingIdx = next.findIndex(
-      (it) => it.id === iid || (iss.code && it.prOrIssueCode === iss.code)
-    );
-    const cur = existingIdx >= 0 ? next[existingIdx] : undefined;
+    const idx = findMatchingSubItemIndex(next, iss, iid, issueNumber);
+    const cur = idx >= 0 ? next[idx] : undefined;
     if (cur) {
-      next[existingIdx] = {
-        ...cur,
-        issueNumber: cur.issueNumber ?? issueNumber,
-        issueBody: cur.issueBody || iss.body,
-        issueUrl: cur.issueUrl || iss.url,
-        issueLabels: cur.issueLabels ?? iss.labels,
-      };
-      continue;
+      next[idx] = applySyncedIssueToSubItem(cur, iss, issueNumber);
     }
-    next.push(
-      buildSyncedIssueSubItem(iss, iid, issueNumber, {
-        ...opts,
-        indexFallback: next.length + 1,
-      })
-    );
   }
   return next;
+}
+
+export function syncLinkedIssuesInQuickSessions(
+  quickSessions: QuickStandaloneSession[],
+  syncedIssues: SyncedIssueItem[]
+): QuickStandaloneSession[] {
+  if (syncedIssues.length === 0) return quickSessions;
+  return quickSessions.map((qs) => {
+    const matched = syncedIssues.find((iss) => {
+      const iid = iss.id || "";
+      const num = resolveSyncedIssueNumber(iss, iid);
+      return (
+        (num !== undefined && qs.issueNumber === num) ||
+        (iid && qs.id === iid) ||
+        (iss.code && qs.prOrIssueCode === iss.code)
+      );
+    });
+    if (!matched) return qs;
+    const isClosed = matched.state?.toUpperCase() === "CLOSED";
+    return {
+      ...qs,
+      title: matched.title?.trim() ? matched.title : qs.title,
+      issueBody: matched.body !== undefined ? matched.body : qs.issueBody,
+      issueUrl: matched.url || qs.issueUrl,
+      issueLabels: matched.labels ?? qs.issueLabels,
+      issueState: matched.state ?? qs.issueState,
+      ...(isClosed
+        ? {
+            stage: "done" as const,
+            status: qs.status === "running" ? qs.status : ("done" as const),
+          }
+        : {}),
+    };
+  });
 }
 
 export function mergeGitHubItemsIntoEpic(
@@ -195,7 +257,7 @@ export function mergeGitHubItemsIntoEpic(
   return {
     ...ep,
     changes: mergePrsIntoChanges(ep.changes, opts.syncedPrs, opts.repoName),
-    items: mergeIssuesIntoItems(ep.items, opts.syncedIssues, opts),
+    items: mergeIssuesIntoItems(ep.items, opts.syncedIssues),
   };
 }
 

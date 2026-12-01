@@ -1,6 +1,7 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import type {
+  CenterMode,
   CompressedSessionCapsuleItem,
   EpicGroup,
   ProjectRecord,
@@ -27,6 +28,7 @@ import {
   IconEdit,
   IconFolder,
   IconFolderPlus,
+  IconIssue,
   IconLayers,
   IconMoreHorizontal,
   IconPin,
@@ -50,8 +52,8 @@ export interface LeftSidebarProps {
   isNativeDesktop: boolean;
   stateLoaded: boolean;
   bridgeConnected: boolean;
-  centerMode: "all_epics" | "table" | "focus_card" | "new_session" | "project_hub";
-  setCenterMode: React.Dispatch<React.SetStateAction<"all_epics" | "table" | "focus_card" | "new_session" | "project_hub">>;
+  centerMode: CenterMode;
+  setCenterMode: React.Dispatch<React.SetStateAction<CenterMode>>;
   selectedQuickId: string | null;
   setSelectedQuickId: React.Dispatch<React.SetStateAction<string | null>>;
   setSelectedSubItemId: React.Dispatch<React.SetStateAction<string | null>>;
@@ -1115,6 +1117,23 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                               >
                                 <IconBookOpen />
                                 <span>概要・ナレッジ</span>
+                              </button>
+                              <button
+                                type="button"
+                                className={`sidebar-project-nav-btn ${
+                                  !selectedQuickId && centerMode === "github_issues"
+                                    ? "selected"
+                                    : ""
+                                }`}
+                                style={{ outline: "none" }}
+                                onClick={() => {
+                                  setSelectedQuickId(null);
+                                  setSelectedSubItemId(null);
+                                  setCenterMode("github_issues");
+                                }}
+                              >
+                                <IconIssue />
+                                <span>Issues</span>
                               </button>
                             </div>
 

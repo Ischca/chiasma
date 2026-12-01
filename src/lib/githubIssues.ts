@@ -1,22 +1,66 @@
-import type { EpicGroup, LinkedGitHubIssue, QuickStandaloneSession } from "../types/kanban";
+import type {
+  AgentKind,
+  EpicGroup,
+  EpicSubItem,
+  GitHubIssueComment,
+  GitHubIssueDetail,
+  GitHubIssueLabelDetail,
+  LinkedGitHubIssue,
+  QuickStandaloneSession,
+  ReasoningEffort,
+  WorkStage,
+} from "../types/kanban";
 import { asNumber, asString, isJsonRecord } from "./workspaceGuards";
 
 const MAX_ISSUE_BODY_CHARS = 8000;
+
+function parseLabelDetails(raw: unknown): GitHubIssueLabelDetail[] {
+  if (!Array.isArray(raw)) return [];
+  const details: GitHubIssueLabelDetail[] = [];
+  for (const d of raw) {
+    if (isJsonRecord(d) && typeof d["name"] === "string") {
+      details.push({ name: d["name"], color: asString(d["color"], "") });
+    }
+  }
+  return details;
+}
+
+function attachOptionalIssueFields(
+  issue: LinkedGitHubIssue,
+  raw: Record<string, unknown>
+): LinkedGitHubIssue {
+  const labelDetails = parseLabelDetails(raw["labelDetails"]);
+  const assignees = Array.isArray(raw["assignees"])
+    ? raw["assignees"].filter((item): item is string => typeof item === "string")
+    : [];
+  if (labelDetails.length > 0) issue.labelDetails = labelDetails;
+  if (typeof raw["state"] === "string") issue.state = raw["state"];
+  if (typeof raw["author"] === "string") issue.author = raw["author"];
+  if (assignees.length > 0) issue.assignees = assignees;
+  if (typeof raw["updatedAt"] === "string") issue.updatedAt = raw["updatedAt"];
+  const cc = raw["commentsCount"];
+  if (typeof cc === "number" && Number.isFinite(cc)) issue.commentsCount = cc;
+  return issue;
+}
 
 export function parseLinkedGitHubIssue(raw: unknown): LinkedGitHubIssue | null {
   if (!isJsonRecord(raw)) return null;
   const num = asNumber(raw["number"], 0);
   if (!Number.isFinite(num) || num <= 0) return null;
-  const labelsRaw = Array.isArray(raw["labels"]) ? raw["labels"] : [];
-  const labels = labelsRaw.filter((item): item is string => typeof item === "string");
-  return {
-    number: num,
-    code: asString(raw["code"], `#${num}`),
-    title: asString(raw["title"], `Issue #${num}`),
-    body: asString(raw["body"], ""),
-    url: asString(raw["url"], ""),
-    labels,
-  };
+  const labels = Array.isArray(raw["labels"])
+    ? raw["labels"].filter((item): item is string => typeof item === "string")
+    : [];
+  return attachOptionalIssueFields(
+    {
+      number: num,
+      code: asString(raw["code"], `#${num}`),
+      title: asString(raw["title"], `Issue #${num}`),
+      body: asString(raw["body"], ""),
+      url: asString(raw["url"], ""),
+      labels,
+    },
+    raw
+  );
 }
 
 export function parseGitHubIssuesResponse(
@@ -196,4 +240,221 @@ export function resolveSessionFirstTurnIssue(
       alreadyHasLogs
     ),
   };
+}
+
+export interface AssignIssueToEpicOptions {
+  targetStage?: WorkStage | undefined;
+  repoName?: string | undefined;
+  defaultWorkerAgent?: AgentKind | undefined;
+  defaultWorkerModelId?: string | undefined;
+  defaultWorkerEffort?: ReasoningEffort | undefined;
+}
+
+export interface AssignIssueToEpicResult {
+  epics: EpicGroup[];
+  assignedEpicId: string;
+  item: EpicSubItem;
+  alreadyExisted: boolean;
+}
+
+function findExistingIssueInEpics(
+  epics: EpicGroup[],
+  issueNumber: number,
+  issueId: string,
+  issueCode: string
+): { epicId: string; item: EpicSubItem } | null {
+  for (const ep of epics) {
+    const existing = ep.items.find(
+      (it) =>
+        it.issueNumber === issueNumber ||
+        it.id === issueId ||
+        it.prOrIssueCode === issueCode
+    );
+    if (existing) return { epicId: ep.id, item: existing };
+  }
+  return null;
+}
+
+function buildAssignedIssueSubItem(
+  issue: LinkedGitHubIssue,
+  issueId: string,
+  issueCode: string,
+  opts?: AssignIssueToEpicOptions
+): EpicSubItem {
+  const now = Date.now();
+  const title = issue.title.trim() || `Issue #${issue.number}`;
+  return {
+    id: issueId,
+    prOrIssueCode: issueCode,
+    issueNumber: issue.number,
+    issueBody: issue.body,
+    issueUrl: issue.url,
+    issueLabels: issue.labels,
+    ...(issue.state ? { issueState: issue.state } : {}),
+    title,
+    repo: opts?.repoName || "workspace",
+    stage: opts?.targetStage ?? "todo",
+    stateSummary: "GitHub Issue 未着手",
+    nextActionText: "Worktreeを起動して着手",
+    health: "ready_for_review",
+    worktreeBranch: `feat/issue-${issue.number}`,
+    additions: 0,
+    deletions: 0,
+    assignedAgent: opts?.defaultWorkerAgent ?? "claude_code",
+    modelId: opts?.defaultWorkerModelId,
+    effort: opts?.defaultWorkerEffort,
+    updatedAtRank: now,
+    createdAtRank: now,
+    dateGroup: "今日",
+    pulseDigest: {
+      conclusionLines: [`GitHub Issue (${issueCode}): ${title}`],
+      blockerReason: "未着手",
+      options: [],
+    },
+  };
+}
+
+export function assignIssueToEpic(
+  epics: EpicGroup[],
+  epicId: string,
+  issue: LinkedGitHubIssue,
+  opts?: AssignIssueToEpicOptions
+): AssignIssueToEpicResult {
+  const issueCode = issue.code || `#${issue.number}`;
+  const issueId = `gh-issue-${issue.number}`;
+  const existing = findExistingIssueInEpics(epics, issue.number, issueId, issueCode);
+  if (existing) {
+    return {
+      epics,
+      assignedEpicId: existing.epicId,
+      item: existing.item,
+      alreadyExisted: true,
+    };
+  }
+  const newItem = buildAssignedIssueSubItem(issue, issueId, issueCode, opts);
+  const nextEpics = epics.map((ep) =>
+    ep.id === epicId ? { ...ep, items: [...ep.items, newItem] } : ep
+  );
+  return {
+    epics: nextEpics,
+    assignedEpicId: epicId,
+    item: newItem,
+    alreadyExisted: false,
+  };
+}
+
+export function collectLinkedIssueNumbers(
+  epics: EpicGroup[],
+  quickSessions: QuickStandaloneSession[]
+): number[] {
+  const numbers = new Set<number>();
+  for (const ep of epics) {
+    for (const it of ep.items) {
+      const n = it.issueNumber ?? extractIssueFromCardId(it.id);
+      if (n && n > 0) numbers.add(n);
+    }
+  }
+  for (const qs of quickSessions) {
+    const n = qs.issueNumber ?? extractIssueFromCardId(qs.id);
+    if (n && n > 0) numbers.add(n);
+  }
+  return [...numbers];
+}
+
+function parseIssueComments(raw: unknown): GitHubIssueComment[] {
+  if (!Array.isArray(raw)) return [];
+  const comments: GitHubIssueComment[] = [];
+  for (const c of raw) {
+    if (!isJsonRecord(c)) continue;
+    comments.push({
+      id: asString(c["id"], `c-${comments.length}`),
+      author: asString(c["author"], ""),
+      body: asString(c["body"], ""),
+      createdAt: asString(c["createdAt"], ""),
+    });
+  }
+  return comments;
+}
+
+export interface ParsedIssueDetailResponse {
+  ghAvailable: boolean;
+  status: string;
+  issue: GitHubIssueDetail | null;
+  note?: string | undefined;
+  error?: string | undefined;
+}
+
+export function parseGitHubIssueDetailResponse(
+  data: Record<string, unknown> | null
+): ParsedIssueDetailResponse {
+  if (!data) return { ghAvailable: false, status: "error", issue: null };
+  const ghAvailable = data["ghAvailable"] === true;
+  const status = asString(data["status"], "ok");
+  const note = typeof data["note"] === "string" ? data["note"] : undefined;
+  const error = typeof data["error"] === "string" ? data["error"] : undefined;
+  const rawIssue = data["issue"];
+  if (!isJsonRecord(rawIssue)) {
+    return { ghAvailable, status, issue: null, note, error };
+  }
+  const num = asNumber(rawIssue["number"], 0);
+  if (!Number.isFinite(num) || num <= 0) {
+    return { ghAvailable, status, issue: null, note, error };
+  }
+  const assignees = Array.isArray(rawIssue["assignees"])
+    ? rawIssue["assignees"].filter((item): item is string => typeof item === "string")
+    : [];
+  const comments = parseIssueComments(rawIssue["comments"]);
+  const issue: GitHubIssueDetail = {
+    id: asString(rawIssue["id"], `gh-issue-${num}`),
+    number: num,
+    code: asString(rawIssue["code"], `#${num}`),
+    title: asString(rawIssue["title"], `Issue #${num}`),
+    body: asString(rawIssue["body"], ""),
+    state: asString(rawIssue["state"], "OPEN"),
+    url: asString(rawIssue["url"], ""),
+    branch: asString(rawIssue["branch"], `feat/issue-${num}`),
+    author: asString(rawIssue["author"], ""),
+    assignees,
+    labels: parseLabelDetails(rawIssue["labels"]),
+    createdAt: asString(rawIssue["createdAt"], ""),
+    updatedAt: asString(rawIssue["updatedAt"], ""),
+    comments,
+    commentsCount: asNumber(rawIssue["commentsCount"], comments.length),
+  };
+  return { ghAvailable, status, issue, note, error };
+}
+
+export interface LinkedIssueLocations {
+  epicMatches: Array<{ epicId: string; epicName: string; itemId: string; itemTitle: string }>;
+  quickMatches: Array<{ quickId: string; title: string }>;
+}
+
+export function findLinkedIssueLocations(
+  epics: EpicGroup[],
+  quickSessions: QuickStandaloneSession[],
+  issueNumber: number
+): LinkedIssueLocations {
+  if (!Number.isFinite(issueNumber) || issueNumber <= 0) {
+    return { epicMatches: [], quickMatches: [] };
+  }
+  const targetId = `gh-issue-${issueNumber}`;
+  const targetCode = `#${issueNumber}`;
+  const epicMatches: LinkedIssueLocations["epicMatches"] = [];
+  for (const ep of epics) {
+    const matched = ep.items.find(
+      (it) => it.issueNumber === issueNumber || it.id === targetId || it.prOrIssueCode === targetCode
+    );
+    if (matched) {
+      epicMatches.push({
+        epicId: ep.id,
+        epicName: ep.name,
+        itemId: matched.id,
+        itemTitle: matched.title,
+      });
+    }
+  }
+  const quickMatches = quickSessions
+    .filter((qs) => qs.issueNumber === issueNumber || qs.id === targetId)
+    .map((qs) => ({ quickId: qs.id, title: qs.title }));
+  return { epicMatches, quickMatches };
 }

@@ -173,14 +173,13 @@ const IssueListContent: React.FC<{
   );
 };
 
-const NewSessionIssuePickerPopover: React.FC<{
+const IssuePickerPopoverContent: React.FC<{
   repoPath: string;
   isOpen: boolean;
-  draftSessionConfig: DraftSessionConfigState;
-  setDraftSessionConfig: React.Dispatch<React.SetStateAction<DraftSessionConfigState>>;
-  setComposerMenuOpen: React.Dispatch<React.SetStateAction<ComposerMenuKind>>;
-  promptInput: string;
-  setPromptInput: React.Dispatch<React.SetStateAction<string>>;
+  onClose: () => void;
+  linkedIssueNumber?: number | undefined;
+  onSelectIssue: (iss: LinkedGitHubIssue) => void;
+  onClearIssue?: (() => void) | undefined;
 }> = (props) => {
   const [issues, setIssues] = useState<LinkedGitHubIssue[]>([]);
   const [ghAvailable, setGhAvailable] = useState(true);
@@ -221,6 +220,112 @@ const NewSessionIssuePickerPopover: React.FC<{
     );
   }, [issues, query]);
 
+  if (!props.isOpen) return null;
+
+  return (
+    <>
+      <div className="popover-click-backdrop" onClick={props.onClose} />
+      <div
+        className="codex-inline-popover codex-issue-popover"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="codex-issue-search-row">
+          <input
+            type="text"
+            className="codex-issue-search-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="番号・タイトルで絞り込み"
+            autoFocus
+            onKeyDown={(e) => {
+              if (isImeComposingEvent(e)) return;
+              if (e.key === "Escape") {
+                e.preventDefault();
+                props.onClose();
+              } else if (e.key === "Enter" && filteredIssues[0]) {
+                e.preventDefault();
+                props.onSelectIssue(filteredIssues[0]);
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="codex-issue-refresh-btn"
+            onClick={() => void fetchIssues()}
+            disabled={loading}
+            title="Issue 一覧を再取得"
+          >
+            <IconRefresh />
+          </button>
+        </div>
+
+        {props.onClearIssue && (
+          <button
+            type="button"
+            className="codex-popover-option"
+            onClick={props.onClearIssue}
+          >
+            <span>連携を解除（指定なし）</span>
+          </button>
+        )}
+
+        <div className="codex-issue-list">
+          <IssueListContent
+            loading={loading}
+            ghAvailable={ghAvailable}
+            issues={filteredIssues}
+            linkedIssueNumber={props.linkedIssueNumber}
+            onSelect={props.onSelectIssue}
+          />
+        </div>
+      </div>
+    </>
+  );
+};
+
+export const StandaloneIssuePickerPopover: React.FC<{
+  repoPath: string;
+  isOpen: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  onSelectIssue: (iss: LinkedGitHubIssue) => void;
+  title?: string | undefined;
+  buttonClassName?: string | undefined;
+}> = (props) => (
+  <div className="codex-inline-popover-anchor">
+    <button
+      type="button"
+      className={props.buttonClassName ?? "lane-add-btn"}
+      title={props.title ?? "Issueを追加"}
+      aria-label={props.title ?? "Issueを追加"}
+      onClick={(e) => {
+        e.stopPropagation();
+        props.onToggle();
+      }}
+    >
+      <IconIssue />
+    </button>
+    <IssuePickerPopoverContent
+      repoPath={props.repoPath}
+      isOpen={props.isOpen}
+      onClose={props.onClose}
+      onSelectIssue={(iss) => {
+        props.onSelectIssue(iss);
+        props.onClose();
+      }}
+    />
+  </div>
+);
+
+const NewSessionIssuePickerPopover: React.FC<{
+  repoPath: string;
+  isOpen: boolean;
+  draftSessionConfig: DraftSessionConfigState;
+  setDraftSessionConfig: React.Dispatch<React.SetStateAction<DraftSessionConfigState>>;
+  setComposerMenuOpen: React.Dispatch<React.SetStateAction<ComposerMenuKind>>;
+  promptInput: string;
+  setPromptInput: React.Dispatch<React.SetStateAction<string>>;
+}> = (props) => {
   const selectIssue = (iss: LinkedGitHubIssue) => {
     props.setDraftSessionConfig((prev) => ({
       ...prev,
@@ -250,71 +355,21 @@ const NewSessionIssuePickerPopover: React.FC<{
         <IconChevronDown />
       </button>
 
-      {props.isOpen && (
-        <>
-          <div
-            className="popover-click-backdrop"
-            onClick={() => props.setComposerMenuOpen(null)}
-          />
-          <div
-            className="codex-inline-popover codex-issue-popover"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="codex-issue-search-row">
-              <input
-                type="text"
-                className="codex-issue-search-input"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="番号・タイトルで絞り込み"
-                autoFocus
-                onKeyDown={(e) => {
-                  if (isImeComposingEvent(e)) return;
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    props.setComposerMenuOpen(null);
-                  } else if (e.key === "Enter" && filteredIssues[0]) {
-                    e.preventDefault();
-                    selectIssue(filteredIssues[0]);
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="codex-issue-refresh-btn"
-                onClick={() => void fetchIssues()}
-                disabled={loading}
-                title="Issue 一覧を再取得"
-              >
-                <IconRefresh />
-              </button>
-            </div>
-
-            {linkedIssue && (
-              <button
-                type="button"
-                className="codex-popover-option"
-                onClick={() => {
-                  props.setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
-                  props.setComposerMenuOpen(null);
-                }}
-              >
-                <span>連携を解除（指定なし）</span>
-              </button>
-            )}
-
-            <div className="codex-issue-list">
-              <IssueListContent
-                loading={loading}
-                ghAvailable={ghAvailable}
-                issues={filteredIssues}
-                linkedIssueNumber={linkedIssue?.number}
-                onSelect={selectIssue}
-              />
-            </div>
-          </div>
-        </>
-      )}
+      <IssuePickerPopoverContent
+        repoPath={props.repoPath}
+        isOpen={props.isOpen}
+        onClose={() => props.setComposerMenuOpen(null)}
+        linkedIssueNumber={linkedIssue?.number}
+        onSelectIssue={selectIssue}
+        onClearIssue={
+          linkedIssue
+            ? () => {
+                props.setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
+                props.setComposerMenuOpen(null);
+              }
+            : undefined
+        }
+      />
     </div>
   );
 };

@@ -111,6 +111,7 @@ import {
 import { CenterHeader } from "./components/CenterHeader";
 import { EpicsOverviewBoard } from "./components/EpicsOverviewBoard";
 import { EpicDetailKanbanBoard } from "./components/EpicDetailKanbanBoard";
+import { GitHubIssuesView } from "./components/GitHubIssuesView";
 import { RightWorkspaceDock } from "./components/RightWorkspaceDock";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { SidebarEpicRow, SidebarQuickRow } from "./components/SidebarSessionRows";
@@ -7669,6 +7670,9 @@ export function App() {
     rescanningToolchains,
     handleRescanToolchains,
     handleSyncGitHubIssuesAndPrs,
+    handleAssignIssueToEpicLane,
+    handleStartQuickSessionFromIssue,
+    handleStartIssueSubSession,
     handleSyncAllWorktreesAndPrs,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,
@@ -7685,7 +7689,12 @@ export function App() {
     activeQuickSession,
     focusedSubItem,
     centerMode,
+    quickSessions,
     setQuickSessions,
+    setSelectedQuickId,
+    setSelectedSubItemId,
+    setCenterMode,
+    runAgentSessionOnBackend,
     workspaceInfo,
     setWorkspaceInfo,
     defaultWorkerAgent,
@@ -8994,6 +9003,27 @@ export function App() {
               setCenterMode={setCenterMode}
               handleMoveSubItemOnKanban={handleMoveSubItemOnKanban}
             />
+          ) : centerMode === "github_issues" ? (
+            <GitHubIssuesView
+              repoPath={workspaceInfo.repoPath}
+              epics={epics}
+              quickSessions={quickSessions}
+              onStartQuickSession={handleStartQuickSessionFromIssue}
+              onAssignToEpic={(epicId, issue) =>
+                handleAssignIssueToEpicLane(epicId, "todo", issue)
+              }
+              onNavigateToEpicItem={(epicId, itemId) => {
+                setActiveEpicId(epicId);
+                setSelectedQuickId(null);
+                setSelectedSubItemId(itemId);
+                setCenterMode("focus_card");
+              }}
+              onNavigateToQuickSession={(quickId) => {
+                setSelectedSubItemId(null);
+                setSelectedQuickId(quickId);
+                setCenterMode("focus_card");
+              }}
+            />
           ) : centerMode === "project_hub" && activeProject ? (
             <ProjectHubView
               project={activeProject}
@@ -9108,6 +9138,9 @@ export function App() {
               handleCompressSubItem={handleCompressSubItem}
               handleMoveSubItemOnKanban={handleMoveSubItemOnKanban}
               handleBundleQuickSessionIntoEpic={handleBundleQuickSessionIntoEpic}
+              repoPath={workspaceInfo.repoPath}
+              handleAssignIssueToEpicLane={handleAssignIssueToEpicLane}
+              handleStartIssueSubSession={handleStartIssueSubSession}
             />
           ) : (
             focusedSubItem && (
@@ -9145,7 +9178,7 @@ export function App() {
         </div>
 
         {/* Floating Bottom Codex-Style 2-Tier Prompt Composer (Hidden on bird's-eye All-Epics Overview Board) */}
-        {stateLoaded && (activeQuickSession || (centerMode !== "all_epics" && centerMode !== "project_hub")) && (
+        {stateLoaded && (activeQuickSession || (centerMode !== "all_epics" && centerMode !== "project_hub" && centerMode !== "github_issues")) && (
           <div className="codex-composer-shell" ref={setComposerElement}>
             <PromptComposer
               draft={promptInput}
