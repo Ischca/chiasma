@@ -40,6 +40,7 @@ export interface LayoutGlobalState {
 
 export interface GlobalSettingsPayload {
   schemaVersion?: number | undefined;
+  displayName?: string | undefined;
   defaultWorkerAgent?: AgentKind | undefined;
   defaultWorkerModelId?: string | undefined;
   defaultWorkerEffort?: ReasoningEffort | undefined;
@@ -76,6 +77,7 @@ export interface GlobalSettingsPayload {
 
 const TOP_LEVEL_SCALAR_GLOBAL_KEYS = [
   "schemaVersion",
+  "displayName",
   "defaultWorkerAgent",
   "defaultWorkerModelId",
   "defaultWorkerEffort",
@@ -271,6 +273,7 @@ function assignIfDefined<T extends object, K extends keyof T>(
 function pickTopLevelGlobalSettings(source: Record<string, unknown>): GlobalSettingsPayload {
   const out: GlobalSettingsPayload = {};
   assignIfDefined(out, "schemaVersion", asNumber(source["schemaVersion"]));
+  assignIfDefined(out, "displayName", asString(source["displayName"]));
   assignIfDefined(out, "defaultWorkerAgent", asAgentKind(source["defaultWorkerAgent"]));
   assignIfDefined(out, "defaultWorkerModelId", asString(source["defaultWorkerModelId"]));
   assignIfDefined(out, "defaultWorkerEffort", asReasoningEffort(source["defaultWorkerEffort"]));

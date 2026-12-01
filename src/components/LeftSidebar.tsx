@@ -9,7 +9,6 @@ import type {
   QuickStandaloneSession,
   SettingsTabId,
   ToolchainStatus,
-  WorkspaceInfo,
 } from "../types/kanban";
 import {
   IconArchive,
@@ -136,7 +135,7 @@ export interface LeftSidebarProps {
   compressedCapsules: CompressedSessionCapsuleItem[];
   archiveDrawerOpen: boolean;
   handleRunSmartArchiveSweep: () => void;
-  workspaceInfo: WorkspaceInfo;
+  displayName: string;
   toolchains: ToolchainStatus[];
   providerStatuses: ProviderAuthQuotaStatus[];
   setIsSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -227,7 +226,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
     compressedCapsules,
     archiveDrawerOpen,
     handleRunSmartArchiveSweep,
-    workspaceInfo,
+    displayName,
     toolchains,
     providerStatuses,
     setIsSettingsOpen,
@@ -1528,10 +1527,10 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
             title="設定を開く (⌘,)"
           >
             <div className="user-avatar">
-              {(workspaceInfo.userName || "U").slice(0, 1).toUpperCase()}
+              {(displayName || "U").slice(0, 1).toUpperCase()}
             </div>
             <div className="user-info">
-              <span className="user-name">{workspaceInfo.userName}</span>
+              <span className="user-name">{displayName}</span>
               <span className="bridge-state">
                 <IconSettings /> 設定
                 {stateLoaded && (bridgeConnected
