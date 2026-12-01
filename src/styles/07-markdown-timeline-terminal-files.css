@@ -1,13 +1,13 @@
 /* ================= MARKDOWN MESSAGE RENDERER ================= */
 .md-message {
   font-size: 13px;
-  line-height: 1.62;
+  line-height: 1.75;
   color: #e6e6eb;
   word-break: break-word;
 }
 
 .md-p {
-  margin: 0 0 8px;
+  margin: 0 0 12px;
 }
 
 .md-p:last-child {
@@ -18,30 +18,80 @@
   font-size: 16px;
   font-weight: 600;
   color: #f4f4f6;
-  margin: 12px 0 6px;
+  margin: 18px 0 8px;
 }
 
 .md-h2 {
   font-size: 14.5px;
   font-weight: 600;
   color: #f4f4f6;
-  margin: 10px 0 5px;
+  margin: 16px 0 6px;
 }
 
 .md-h3 {
   font-size: 13.5px;
   font-weight: 600;
   color: #ececef;
-  margin: 8px 0 4px;
+  margin: 14px 0 5px;
+}
+
+.md-h1:first-child,
+.md-h2:first-child,
+.md-h3:first-child {
+  margin-top: 0;
 }
 
 .md-list {
-  margin: 4px 0 8px;
+  margin: 6px 0 12px;
   padding-left: 20px;
 }
 
+.md-list .md-list {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+
 .md-list li {
-  margin: 2px 0;
+  margin: 4px 0;
+}
+
+.md-list li.md-task-item {
+  list-style: none;
+  margin-left: -16px;
+}
+
+.md-task-row {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.md-task-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 4px;
+  color: #787882;
+}
+
+.md-task-check.is-checked {
+  color: #93c5fd;
+}
+
+.md-task-done {
+  color: #a1a1aa;
+}
+
+.md-del {
+  color: #8e8e96;
+  text-decoration: line-through;
+}
+
+.md-hr {
+  border: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  margin: 14px 0;
 }
 
 .md-inline-code {
@@ -54,10 +104,12 @@
 }
 
 .md-blockquote {
-  margin: 6px 0;
-  padding: 4px 10px;
-  border-left: 2px solid rgba(255, 255, 255, 0.22);
-  color: #a1a1aa;
+  margin: 8px 0 12px;
+  padding: 6px 12px;
+  border-left: 2px solid rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.025);
+  border-radius: 0 6px 6px 0;
+  color: #b4b4be;
 }
 
 .md-link {
