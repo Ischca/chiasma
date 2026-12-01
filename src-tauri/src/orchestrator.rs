@@ -2866,6 +2866,7 @@ fn review_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
     let mut prompt = "全要件を読み取り専用で検証し、最終判定をJSONのみで返してください。afterは参照する先行タスク番号（独立なら[]）。形式: {\"verdict\":\"complete|continue|needs_input\",\"summary\":\"根拠\",\"follow_up_subtasks\":[{\"title\":\"...\",\"role\":\"implementer|verifier\",\"prompt\":\"指示\",\"after\":[1]}],\"question\":\"判断が必要な場合の質問\"}".to_string();
     prompt.push_str("\n通常の質問や補足を受けても作業を続けてください。ユーザーの判断がなければ進めない場合だけ verdict を needs_input とし、question に理由と質問を記載してください。");
     prompt.push_str("\n補足と既存の結果を照合し、continue には未達要件を進める作業だけを挙げてください。質問には summary で答えてください。");
+    prompt.push_str("\nsummary/questionはMarkdownで記述(改行\\n、段落\\n\\n、箇条書き- 、要点**太字**、ファイルpath:line)。");
     if previous.is_some() {
         prompt.push_str("\n既出の結果も踏まえて判定してください。");
     } else if !run.review_summary.is_empty() {
@@ -2896,7 +2897,7 @@ fn review_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
 
 fn plan_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
     let mut prompt = format!(
-        "読み取り専用で確認しJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら1件(軽微)または2〜6件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[]}}]}}\nWorktree: {}",
+        "読み取り専用で確認しJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら1件(軽微)または2〜6件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[]}}]}}\nsummary/questionはMarkdownで記述(改行\\n、段落\\n\\n、箇条書き- 、要点**太字**、ファイルpath:line)。\nWorktree: {}",
         run.cwd
     );
     append_user_context(&mut prompt, run, previous);
@@ -4235,7 +4236,11 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         let total_bytes: usize = prompt_sizes.iter().sum();
         let output_sizes = sizes("reply");
         eprintln!("{planner}, selective={selective}, lose_resident={lose_resident}: {} calls, input {prompt_sizes:?} / {total_bytes}, output {output_sizes:?} / {}", calls.len(), output_sizes.iter().sum::<usize>());
-        assert!(report_overlap || total_bytes < 5_714);
+        // Plan(codex時) + Worker 3回分に NativeFirst のシステム追記 (~2,146B × 最大4回) が含まれるため上限を更新
+        assert!(report_overlap || total_bytes < 14_500);
+        let worker_prompt = text(&calls[1], "prompt");
+        assert!(worker_prompt.contains("[Chiasma Response Format]"));
+        assert!(worker_prompt.contains("[Chiasma A2UI Protocol]"));
         for (i, call) in calls.iter().enumerate() {
             let prompt = text(call, "prompt");
             let reused = matches!(planner, "antigravity" | "codex" | "claude_code")
