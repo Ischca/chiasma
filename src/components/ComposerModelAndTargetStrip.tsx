@@ -199,6 +199,7 @@ export interface ComposerModelSelectorSlotProps {
     effort?: ReasoningEffort
   ) => void;
   updateStandardSelection: (modelId: string, effort?: ReasoningEffort) => void;
+  selectStandardModelFromComposer: (modelId: string, effort?: ReasoningEffort) => void;
   renderCodexModelEffortPopover: (opts: {
     currentModelId: string;
     currentEffort: ReasoningEffort;
@@ -207,7 +208,7 @@ export interface ComposerModelSelectorSlotProps {
     onChangeExecutionMode?: ((mode: ExecutionConfig["mode"]) => void) | undefined;
     onSelectExecutionRoleModel?: ((role: ExecutionRoleTarget, modelId: string) => void) | undefined;
     onSelectExecutionRoleEffort?: ((role: ExecutionRoleTarget, effort: ReasoningEffort) => void) | undefined;
-    onSelectModel: (modelId: string) => void;
+    onSelectModel: (modelId: string, effort?: ReasoningEffort) => void;
     onSelectEffort: (effort: ReasoningEffort) => void;
     onClose: () => void;
   }) => React.ReactNode;
@@ -295,7 +296,8 @@ export const ComposerModelSelectorSlot = React.memo<ComposerModelSelectorSlotPro
             props.updateExecutionRoleSelection(role, modelId),
           onSelectExecutionRoleEffort: (role, effort) =>
             props.updateExecutionRoleSelection(role, undefined, effort),
-          onSelectModel: (modelId) => props.updateStandardSelection(modelId),
+          onSelectModel: (modelId, effort) =>
+            props.selectStandardModelFromComposer(modelId, effort),
           onSelectEffort: (eff) =>
             props.updateStandardSelection(props.executionConfig.standard.modelId, eff),
           onClose: () => props.setComposerMenuOpen(null),
