@@ -10,6 +10,7 @@ import type {
   SessionLogEntry,
 } from "../types/kanban";
 import { BRIDGE_BASE_URL, withAuthUrl } from "../lib/api";
+import { useStickToBottom } from "../hooks/useStickToBottom";
 import { ImagePreview } from "./ImagePreview";
 import {
   IconAlertTriangle,
@@ -675,7 +676,6 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
     updateRun: updateOrchRun,
   } = useSessionOrchestratorRuns(orchestratorSession);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const [autoFollow, setAutoFollow] = useState(true);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
   const [subagentExecutions, setSubagentExecutions] = useState<Record<string, SubagentExecution>>({});
@@ -854,36 +854,11 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       ...(run.submissions ?? []).map((entry) => entry.reply.length)].join(":")
   ).join("|");
 
-  const autoScrollRafRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    const container = scrollRef.current?.closest(".center-scroll-content");
-    if (!autoFollow || !container) return;
-    if (autoScrollRafRef.current !== null) return;
-    autoScrollRafRef.current = window.requestAnimationFrame(() => {
-      autoScrollRafRef.current = null;
-      container.scrollTop = container.scrollHeight;
-    });
-  }, [orderedLogs, orchestratorProgress, goalProgress, isRunning, autoFollow]);
-
-  useEffect(() => {
-    return () => {
-      if (autoScrollRafRef.current !== null) {
-        window.cancelAnimationFrame(autoScrollRafRef.current);
-        autoScrollRafRef.current = null;
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    const container = scrollRef.current?.closest(".center-scroll-content");
-    if (!container) return;
-    const handleScroll = () => {
-      setAutoFollow(container.scrollHeight - container.scrollTop - container.clientHeight < 64);
-    };
-    container.addEventListener("scroll", handleScroll, { passive: true });
-    return () => container.removeEventListener("scroll", handleScroll);
-  }, []);
+  const { autoFollow, jumpToBottom, preserveScrollOnPrepend } = useStickToBottom({
+    contentRef: scrollRef,
+    containerSelector: ".center-scroll-content",
+    followDependencies: [orderedLogs, orchestratorProgress, goalProgress, isRunning],
+  });
 
   const callbacksRef = useRef({
     onCopyText,
@@ -1411,19 +1386,9 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
   const hiddenTurnCount = firstVisibleTurnIdx;
   const visibleTurns = firstVisibleTurnIdx > 0 ? turns.slice(firstVisibleTurnIdx) : turns;
   const expandVisibleTurns = (nextCount: number) => {
-    const container = scrollRef.current?.closest(".center-scroll-content");
-    const prevHeight = container?.scrollHeight ?? 0;
-    const prevTop = container?.scrollTop ?? 0;
-    setAutoFollow(false);
-    setVisibleTurnCount(nextCount);
-    if (container) {
-      window.requestAnimationFrame(() => {
-        const delta = container.scrollHeight - prevHeight;
-        if (delta > 0) {
-          container.scrollTop = prevTop + delta;
-        }
-      });
-    }
+    preserveScrollOnPrepend(() => {
+      setVisibleTurnCount(nextCount);
+    });
   };
 
   return (
@@ -1592,13 +1557,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
           <button
             type="button"
             className="chat-scroll-bottom-btn"
-            onClick={() => {
-              setAutoFollow(true);
-              const container = scrollRef.current?.closest(".center-scroll-content");
-              if (container) {
-                container.scrollTop = container.scrollHeight;
-              }
-            }}
+            onClick={jumpToBottom}
           >
             最新へ移動
           </button>,
