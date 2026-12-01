@@ -388,6 +388,83 @@ impl GitHubIssuesAdapter {
             comments_json.join(",")
         ))
     }
+
+    /// Extracts a GitHub issue number from branch segments such as `feat/issue-12` or `fix/issue-12-login`.
+    pub fn extract_issue_number_from_branch(branch: &str) -> Option<u64> {
+        for segment in branch.trim().split('/') {
+            let lower = segment.to_ascii_lowercase();
+            let Some(rest) = lower.strip_prefix("issue-") else {
+                continue;
+            };
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                continue;
+            }
+            let after = &rest[digits.len()..];
+            if !after.is_empty() && !after.starts_with('-') && !after.starts_with('_') {
+                continue;
+            }
+            if let Ok(num) = digits.parse::<u64>() {
+                if num > 0 {
+                    return Some(num);
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns true if `body` already contains a GitHub closing keyword for `#<issue_number>`.
+    pub fn has_closing_issue_ref(body: &str, issue_number: u64) -> bool {
+        if issue_number == 0 {
+            return false;
+        }
+        let target_tag = format!("#{}", issue_number);
+        let lower = body.to_ascii_lowercase();
+        let keywords = [
+            "fixes", "fixed", "fix", "closes", "closed", "close", "resolves", "resolved", "resolve",
+        ];
+        for (idx, _) in lower.match_indices(&target_tag) {
+            let after_idx = idx + target_tag.len();
+            if lower[after_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            let prefix = lower[..idx].trim_end();
+            let prev_word = prefix
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next_back()
+                .unwrap_or("");
+            if keywords.contains(&prev_word) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Appends `Fixes #<N>` to a PR body when a linked issue is known and not already referenced.
+    pub fn append_closing_issue_ref(
+        body: &str,
+        explicit_issue_number: Option<u64>,
+        branch: &str,
+    ) -> String {
+        let resolved = explicit_issue_number
+            .filter(|&n| n > 0)
+            .or_else(|| Self::extract_issue_number_from_branch(branch));
+        let Some(num) = resolved else {
+            return body.to_string();
+        };
+        if Self::has_closing_issue_ref(body, num) {
+            return body.to_string();
+        }
+        if body.trim().is_empty() {
+            format!("Fixes #{}", num)
+        } else {
+            format!("{}\n\nFixes #{}", body.trim_end(), num)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -465,5 +542,43 @@ mod tests {
         let comments = v.get("comments").and_then(|x| x.as_array()).unwrap();
         assert_eq!(comments.len(), 2);
         assert_eq!(comments[1].get("state").and_then(|x| x.as_str()), Some("CHANGES_REQUESTED"));
+    }
+
+    #[test]
+    fn test_extract_issue_number_from_branch() {
+        assert_eq!(GitHubIssuesAdapter::extract_issue_number_from_branch("feat/issue-12"), Some(12));
+        assert_eq!(
+            GitHubIssuesAdapter::extract_issue_number_from_branch("fix/issue-42-login"),
+            Some(42)
+        );
+        assert_eq!(GitHubIssuesAdapter::extract_issue_number_from_branch("issue-7"), Some(7));
+        assert_eq!(GitHubIssuesAdapter::extract_issue_number_from_branch("feat/w24"), None);
+        assert_eq!(GitHubIssuesAdapter::extract_issue_number_from_branch("feat/v2"), None);
+        assert_eq!(GitHubIssuesAdapter::extract_issue_number_from_branch("feat/issue-0"), None);
+    }
+
+    #[test]
+    fn test_has_and_append_closing_issue_ref() {
+        assert!(GitHubIssuesAdapter::has_closing_issue_ref("Fixes #12", 12));
+        assert!(GitHubIssuesAdapter::has_closing_issue_ref("closes #12\nmore", 12));
+        assert!(!GitHubIssuesAdapter::has_closing_issue_ref("Fixes #120", 12));
+        assert!(!GitHubIssuesAdapter::has_closing_issue_ref("Related to #12", 12));
+
+        assert_eq!(
+            GitHubIssuesAdapter::append_closing_issue_ref("Summary", Some(12), "feat/custom"),
+            "Summary\n\nFixes #12"
+        );
+        assert_eq!(
+            GitHubIssuesAdapter::append_closing_issue_ref("", None, "feat/issue-12"),
+            "Fixes #12"
+        );
+        assert_eq!(
+            GitHubIssuesAdapter::append_closing_issue_ref("Done\n\ncloses #12", Some(12), "feat/issue-12"),
+            "Done\n\ncloses #12"
+        );
+        assert_eq!(
+            GitHubIssuesAdapter::append_closing_issue_ref("Summary", None, "feat/w24"),
+            "Summary"
+        );
     }
 }

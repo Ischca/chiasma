@@ -244,9 +244,13 @@ impl LocalBridgeServer {
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let issue_number = parsed
+                    .get("issue_number")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0);
 
                 state.set_direct_turn_id(session_id, request);
-                let spawn_res = state.spawn_direct_worktree_session_with_subagent_and_repo(
+                let spawn_res = state.spawn_direct_worktree_session_full(
                     session_id,
                     title,
                     base_branch,
@@ -263,6 +267,7 @@ impl LocalBridgeServer {
                     parsed.get("resume_handoff").and_then(JsonValue::as_str).unwrap_or(""),
                     Some(&subagent),
                     target_repo_path,
+                    issue_number,
                 );
                 match spawn_res {
                     Ok((sid, pid, wt, cmd_preview, harness_gen)) => {

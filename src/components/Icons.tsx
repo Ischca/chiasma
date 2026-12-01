@@ -77,4 +77,5 @@ export {
   IconBookOpen,
   IconFolderPlus,
   IconCrosshair,
+  IconIssue,
 } from "./icons/WorkspaceIcons";

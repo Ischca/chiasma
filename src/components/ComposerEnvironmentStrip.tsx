@@ -5,6 +5,7 @@ import type {
   ComposerMenuKind,
   EpicGroup,
   EpicSubItem,
+  LinkedGitHubIssue,
   ProjectRecord,
   QuickStandaloneSession,
   WorkStage,
@@ -25,6 +26,7 @@ export interface DraftSessionConfigState {
   targetEpicId: string | null;
   targetStage: WorkStage;
   worktreeMode: "current_branch" | "isolated_worktree";
+  linkedIssue?: LinkedGitHubIssue | null | undefined;
 }
 
 function formatBranchLabel(rawBranch?: string, fallback?: string): string {

@@ -180,6 +180,40 @@ impl WorktreeManager {
         }
     }
 
+    /// Generates a deterministic worktree spec, preferring `feat/issue-<N>` when linked to a GitHub issue.
+    pub fn compute_worktree_spec_with_issue(
+        &self,
+        card_id: &str,
+        title: &str,
+        base_branch: &str,
+        issue_number: Option<u64>,
+    ) -> WorktreeInfo {
+        let mut spec = self.compute_worktree_spec(card_id, title, base_branch);
+        let resolved_issue = issue_number.filter(|&n| n > 0).or_else(|| {
+            card_id
+                .strip_prefix("gh-issue-")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+        });
+        if let Some(num) = resolved_issue {
+            let preferred = format!("feat/issue-{}", num);
+            let spec_canon = fs::canonicalize(&spec.path).ok();
+            let occupied_by_other = self
+                .inspect_worktree_by_branch_or_path(&preferred)
+                .is_some_and(|existing| {
+                    let existing_canon = fs::canonicalize(&existing.path).ok();
+                    existing.path != spec.path
+                        && !(spec_canon.is_some() && existing_canon == spec_canon)
+                });
+            spec.branch = if occupied_by_other {
+                format!("feat/issue-{}-{}", num, fnv1a_6hex(card_id))
+            } else {
+                preferred
+            };
+        }
+        spec
+    }
+
     /// Builds the exact `git worktree add` arguments used to isolate a card's workspace.
     pub fn build_create_command_args(spec: &WorktreeInfo) -> Vec<String> {
         vec![
@@ -2618,5 +2652,20 @@ mod tests {
             .is_err());
 
         let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn test_compute_worktree_spec_with_issue() {
+        let mgr = WorktreeManager::new("/tmp/repo", "/tmp/repo/.worktrees");
+        let explicit = mgr.compute_worktree_spec_with_issue("sess-123456", "Fix login", "main", Some(12));
+        assert_eq!(explicit.branch, "feat/issue-12");
+        assert!(explicit.path.contains("sess-123456"));
+
+        let from_id = mgr.compute_worktree_spec_with_issue("gh-issue-42", "Add picker", "main", None);
+        assert_eq!(from_id.branch, "feat/issue-42");
+        assert!(from_id.path.contains("gh-issue-42"));
+
+        let plain = mgr.compute_worktree_spec_with_issue("sess-999", "Regular task", "main", None);
+        assert!(plain.branch.starts_with("feat/sess-999"));
     }
 }

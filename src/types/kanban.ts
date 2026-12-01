@@ -192,9 +192,22 @@ export interface EpicSharedBoard {
   entries: EpicBoardEntry[];
 }
 
+export interface LinkedGitHubIssue {
+  number: number;
+  code: string;
+  title: string;
+  body: string;
+  url: string;
+  labels: string[];
+}
+
 export interface EpicSubItem {
   id: string;
   prOrIssueCode: string;
+  issueNumber?: number | undefined;
+  issueBody?: string | undefined;
+  issueUrl?: string | undefined;
+  issueLabels?: string[] | undefined;
   title: string;
   repo: string;
   stage?: WorkStage | undefined; // 左→右へ一方向に進む工程（未着手 / 実装中 / PR・検証中 / 完了）
@@ -277,6 +290,11 @@ export interface EpicGroup {
 
 export interface QuickStandaloneSession {
   id: string;
+  prOrIssueCode?: string | undefined;
+  issueNumber?: number | undefined;
+  issueBody?: string | undefined;
+  issueUrl?: string | undefined;
+  issueLabels?: string[] | undefined;
   title: string;
   agent: AgentKind;
   modelId?: string | undefined;
@@ -693,6 +711,7 @@ export type ComposerMenuKind =
   | "worktree"
   | "model"
   | "target"
+  | "issue"
   | "context"
   | "approval"
   | "hero_repo"

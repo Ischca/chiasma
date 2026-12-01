@@ -827,8 +827,13 @@ impl GoalStore {
                 is_clean: true,
             }
         } else {
-            let spec =
-                manager.compute_worktree_spec(sid, text(body, "title"), text(body, "base_branch"));
+            let issue_number = body.get("issue_number").and_then(J::as_u64).filter(|&n| n > 0);
+            let spec = manager.compute_worktree_spec_with_issue(
+                sid,
+                text(body, "title"),
+                text(body, "base_branch"),
+                issue_number,
+            );
             let created = manager
                 .ensure_worktree(&spec)
                 .map_err(|e| format!("Worktreeを準備できません: {:?}", e))?;

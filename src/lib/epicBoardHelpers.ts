@@ -305,6 +305,10 @@ export function buildBundledSubItem(
   return {
     id: quick.id,
     prOrIssueCode: opts.newCode,
+    issueNumber: quick.issueNumber,
+    issueBody: quick.issueBody,
+    issueUrl: quick.issueUrl,
+    issueLabels: quick.issueLabels,
     title: quick.title,
     repo: opts.repoName || "workspace",
     stage: opts.resolvedStage,

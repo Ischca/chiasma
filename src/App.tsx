@@ -9,6 +9,7 @@ import type {
   CenterMode,
   ChangePrItem,
   ChatImageAttachment,
+  ComposerMenuKind,
   CompressedSessionCapsuleItem,
   ComposerExecutionSettings,
   ConnectivityReport,
@@ -116,7 +117,15 @@ import { SidebarEpicRow, SidebarQuickRow } from "./components/SidebarSessionRows
 import { QuickSessionStage } from "./components/QuickSessionStage";
 import { NewSessionLandingView } from "./components/NewSessionLandingView";
 import { FocusedSubSessionStage } from "./components/FocusedSubSessionStage";
-import { ComposerEnvironmentStrip } from "./components/ComposerEnvironmentStrip";
+import {
+  ComposerEnvironmentStrip,
+  type DraftSessionConfigState,
+} from "./components/ComposerEnvironmentStrip";
+import { ComposerIssuePicker } from "./components/ComposerIssuePicker";
+import {
+  buildNewSessionIssueFields,
+  enrichFirstTurnPromptWithIssue,
+} from "./lib/githubIssues";
 import {
   ComposerModelSelectorSlot,
   ComposerRightActionBar,
@@ -381,14 +390,11 @@ export function App() {
   const [centerMode, setCenterMode] = useState<CenterMode>("all_epics");
 
   // Draft configuration for New Session Landing Screen (only materialized when user submits prompt)
-  const [draftSessionConfig, setDraftSessionConfig] = useState<{
-    targetEpicId: string | null;
-    targetStage: WorkStage;
-    worktreeMode: "isolated_worktree" | "current_branch";
-  }>({
+  const [draftSessionConfig, setDraftSessionConfig] = useState<DraftSessionConfigState>({
     targetEpicId: null,
     targetStage: "in_progress",
     worktreeMode: "isolated_worktree",
+    linkedIssue: null,
   });
 
   // Composer Popovers & Confirm Dialog State
@@ -400,16 +406,7 @@ export function App() {
     destructive?: boolean | undefined;
     onConfirm: () => void;
   } | null>(null);
-  const [composerMenuOpen, setComposerMenuOpen] = useState<
-    | "hero_repo"
-    | "repo"
-    | "worktree"
-    | "target"
-    | "model"
-    | "context"
-    | "approval"
-    | null
-  >(null);
+  const [composerMenuOpen, setComposerMenuOpen] = useState<ComposerMenuKind>(null);
   const [goalRefresh, setGoalRefresh] = useState(0);
   const [orchestratorRefresh, setOrchestratorRefresh] = useState(0);
   const goalSessionIdsRef = useRef(new Set<string>());
@@ -1187,6 +1184,10 @@ export function App() {
     repositories: [],
     worktrees: [],
   });
+
+  useEffect(() => {
+    setDraftSessionConfig((prev) => (prev.linkedIssue ? { ...prev, linkedIssue: null } : prev));
+  }, [selectedSessionRepoPath, workspaceInfo.repoPath]);
 
   const refreshProviderStatuses = async (forceRefresh = false) => {
     setProviderRefreshing(true);
@@ -2089,6 +2090,10 @@ export function App() {
                 typeof item.prOrIssueCode === "string"
                   ? item.prOrIssueCode
                   : "",
+              issueNumber: typeof item.issueNumber === "number" ? item.issueNumber : undefined,
+              issueBody: typeof item.issueBody === "string" ? item.issueBody : undefined,
+              issueUrl: typeof item.issueUrl === "string" ? item.issueUrl : undefined,
+              issueLabels: Array.isArray(item.issueLabels) ? item.issueLabels : undefined,
               pulseDigest: {
                 conclusionLines: Array.isArray(item.pulseDigest.conclusionLines)
                   ? item.pulseDigest.conclusionLines
@@ -2116,6 +2121,11 @@ export function App() {
       setQuickSessions(
         filterArray(data["quickSessions"], isQuickStandaloneSession).map((q) => ({
           ...q,
+          prOrIssueCode: typeof q.prOrIssueCode === "string" ? q.prOrIssueCode : undefined,
+          issueNumber: typeof q.issueNumber === "number" ? q.issueNumber : undefined,
+          issueBody: typeof q.issueBody === "string" ? q.issueBody : undefined,
+          issueUrl: typeof q.issueUrl === "string" ? q.issueUrl : undefined,
+          issueLabels: Array.isArray(q.issueLabels) ? q.issueLabels : undefined,
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
           pulseDigest: {
@@ -5000,6 +5010,7 @@ export function App() {
       includeHandoff?: boolean | undefined;
       freshSession?: boolean | undefined;
       queuedTurn?: SessionLogEntry["queuedTurn"] | undefined;
+      issueNumber?: number | undefined;
     }  
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   ) => {
@@ -5124,6 +5135,21 @@ export function App() {
         ? standardEffort
         : resolvedSpec.defaultEffort;
       const modelVariant = `${effectiveModelId}@${effectiveEffort}`;
+      const effectiveIssueNumber = runOptions?.issueNumber ?? existingSession?.issueNumber;
+      const userTurnCount =
+        existingSession?.sessionLogs?.filter((entry) => entry.role === "user").length ?? 0;
+      const backendPrompt = existingSession?.issueNumber
+        ? enrichFirstTurnPromptWithIssue(
+            prompt,
+            {
+              number: existingSession.issueNumber,
+              title: existingSession.title,
+              body: existingSession.issueBody,
+              url: existingSession.issueUrl,
+            },
+            userTurnCount > 1
+          )
+        : prompt;
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/session/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -5135,7 +5161,8 @@ export function App() {
           turn_request_id: turnId && (freshSession ? `${turnId}-fresh` : turnId),
           base_branch: workspaceInfo.currentBranch || "main",
           agent,
-          prompt,
+          prompt: backendPrompt,
+          issue_number: effectiveIssueNumber,
           recovery_context: recoveryContext || undefined,
           resume_handoff: resumeHandoff || undefined,
           model_id: effectiveModelId,
@@ -6695,7 +6722,28 @@ export function App() {
         };
       }
       const sessionId = existing?.id || goalDraftRef.current.id;
-      const title = existing?.title || rawText.slice(0, 32);
+      const linkedDraftIssue = !existing ? draftSessionConfig.linkedIssue : null;
+      const managedIssueFields = buildNewSessionIssueFields(
+        linkedDraftIssue,
+        targetEpic ? `#${targetEpic.items.length + 1}` : "",
+        rawText,
+        draftSessionConfig.worktreeMode,
+        workspaceInfo.currentBranch || "main"
+      );
+      const title = existing?.title || managedIssueFields.title;
+      const managedIssueNumber = existing?.issueNumber ?? managedIssueFields.issueNumber;
+      const managedBackendPrompt = existing?.issueNumber
+        ? enrichFirstTurnPromptWithIssue(
+            text,
+            {
+              number: existing.issueNumber,
+              title: existing.title,
+              body: existing.issueBody,
+              url: existing.issueUrl,
+            },
+            Boolean(existing.sessionLogs?.length)
+          )
+        : managedIssueFields.backendPrompt;
       const { modelId, effort, agent: effectiveManagedAgent } = activeExecutionSelection;
       const rank = Date.now();
       let triggerLogId = `${sessionId}-${goalDraftRef.current.requestId}`;
@@ -6727,8 +6775,9 @@ export function App() {
               epic_id: targetEpic?.id || undefined,
               trigger_log_id: triggerLogId,
               title,
-              prompt: text,
+              prompt: managedBackendPrompt,
               message: `${contextPrefix}${rawText}`,
+              issue_number: managedIssueNumber,
               conversation_history: conversationHistory,
               orchestrator_agent: planner.agent,
               orchestrator_model: `${planner.modelId}@${planner.effort}`,
@@ -6756,7 +6805,8 @@ export function App() {
               session_id: sessionId,
               epic_id: targetEpic?.id || undefined,
               title,
-              prompt: text,
+              prompt: managedBackendPrompt,
+              issue_number: managedIssueNumber,
               agent: effectiveManagedAgent,
               base_branch: workspaceInfo.currentBranch || "main",
               model_spec: `${modelId}@${effort}`,
@@ -6829,7 +6879,11 @@ export function App() {
                           {
                             id: sessionId,
                             title,
-                            prOrIssueCode: `#${epic.items.length + 1}`,
+                            prOrIssueCode: managedIssueFields.prOrIssueCode || `#${epic.items.length + 1}`,
+                            issueNumber: managedIssueFields.issueNumber,
+                            issueBody: managedIssueFields.issueBody,
+                            issueUrl: managedIssueFields.issueUrl,
+                            issueLabels: managedIssueFields.issueLabels,
                             repo: workspaceInfo.repoName || "workspace",
                             stage: "in_progress",
                             health: "ready_for_review",
@@ -6879,6 +6933,11 @@ export function App() {
               : [
                   {
                     id: sessionId,
+                    prOrIssueCode: managedIssueFields.prOrIssueCode || undefined,
+                    issueNumber: managedIssueFields.issueNumber,
+                    issueBody: managedIssueFields.issueBody,
+                    issueUrl: managedIssueFields.issueUrl,
+                    issueLabels: managedIssueFields.issueLabels,
                     title,
                     agent: effectiveManagedAgent,
                     modelId,
@@ -6906,6 +6965,9 @@ export function App() {
           setSelectedSubItemId(null);
         }
         setCenterMode("focus_card");
+        if (!existing && linkedDraftIssue) {
+          setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
+        }
         if (isOrch) {
           setOrchestratorRefresh((v) => v + 1);
           setToastMessage(
@@ -6938,16 +7000,27 @@ export function App() {
     // 0. New Session Landing Screen ("new_session"): create the session & worktree ONLY NOW on submit (zero garbage if cancelled!)
     if (!activeQuickSession && centerMode === "new_session") {
       const nowRank = Date.now();
-      const autoTitle = rawText.slice(0, 32);
       const targetEpic = draftSessionConfig.targetEpicId
         ? epics.find((ep) => ep.id === draftSessionConfig.targetEpicId)
         : null;
+      const issueFields = buildNewSessionIssueFields(
+        draftSessionConfig.linkedIssue,
+        targetEpic ? `#${targetEpic.items.length + 1}` : "",
+        rawText,
+        draftSessionConfig.worktreeMode,
+        workspaceInfo.currentBranch || "main"
+      );
+      const autoTitle = draftSessionConfig.linkedIssue
+        ? issueFields.title
+        : rawText.slice(0, 32);
 
       if (targetEpic) {
         const newSubId = `session-${nowRank}`;
         const branchSlug =
           draftSessionConfig.worktreeMode === "isolated_worktree"
-            ? `feat/task-${nowRank.toString().slice(-4)}`
+            ? issueFields.issueNumber
+              ? issueFields.worktreeBranch
+              : `feat/task-${nowRank.toString().slice(-4)}`
             : workspaceInfo.currentBranch || "main";
         const effectiveStage: WorkStage =
           draftSessionConfig.targetStage === "todo"
@@ -6956,7 +7029,11 @@ export function App() {
 
         const newSubItem: EpicSubItem = {
           id: newSubId,
-          prOrIssueCode: `#${targetEpic.items.length + 1}`,
+          prOrIssueCode: issueFields.prOrIssueCode,
+          issueNumber: issueFields.issueNumber,
+          issueBody: issueFields.issueBody,
+          issueUrl: issueFields.issueUrl,
+          issueLabels: issueFields.issueLabels,
           title: autoTitle,
           repo: workspaceInfo.repoName || "workspace",
           stage: effectiveStage,
@@ -7027,6 +7104,9 @@ export function App() {
         setSelectedQuickId(null);
         setSelectedSubItemId(newSubId);
         setCenterMode("focus_card");
+        if (draftSessionConfig.linkedIssue) {
+          setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
+        }
 
         void summarizeSessionWithLightweightModel({
           sessionId: newSubId,
@@ -7041,7 +7121,7 @@ export function App() {
           newSubId,
           autoTitle,
           turnAgent,
-          text,
+          issueFields.backendPrompt,
           targetEpic.id,
           mentionSpec
             ? { modelId: turnModelId, effort: turnEffort }
@@ -7050,6 +7130,7 @@ export function App() {
             worktreeMode: draftSessionConfig.worktreeMode,
             imagePaths: uploadedImagePaths,
             turnId: `${newSubId}-u-init`,
+            issueNumber: issueFields.issueNumber,
           }
         );
         setToastMessage(
@@ -7061,10 +7142,17 @@ export function App() {
         const newId = `quick-${nowRank}`;
         const branchSlug =
           draftSessionConfig.worktreeMode === "isolated_worktree"
-            ? `feat/session-${nowRank.toString().slice(-4)}`
+            ? issueFields.issueNumber
+              ? issueFields.worktreeBranch
+              : `feat/session-${nowRank.toString().slice(-4)}`
             : workspaceInfo.currentBranch || "main";
         const newQuick: QuickStandaloneSession = {
           id: newId,
+          prOrIssueCode: issueFields.prOrIssueCode || undefined,
+          issueNumber: issueFields.issueNumber,
+          issueBody: issueFields.issueBody,
+          issueUrl: issueFields.issueUrl,
+          issueLabels: issueFields.issueLabels,
           title: autoTitle,
           agent: selectedAgent,
           modelId: selectedModelId,
@@ -7114,6 +7202,9 @@ export function App() {
         setSelectedQuickId(newId);
         setSelectedSubItemId(null);
         setCenterMode("focus_card");
+        if (draftSessionConfig.linkedIssue) {
+          setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
+        }
 
         void summarizeSessionWithLightweightModel({
           sessionId: newId,
@@ -7126,7 +7217,7 @@ export function App() {
           newId,
           autoTitle,
           turnAgent,
-          text,
+          issueFields.backendPrompt,
           undefined,
           mentionSpec
             ? { modelId: turnModelId, effort: turnEffort }
@@ -7135,6 +7226,7 @@ export function App() {
             worktreeMode: draftSessionConfig.worktreeMode,
             imagePaths: uploadedImagePaths,
             turnId: `${newId}-u-init`,
+            issueNumber: issueFields.issueNumber,
           }
         );
         setToastMessage(
@@ -9230,6 +9322,18 @@ export function App() {
                       setDraftSessionConfig={setDraftSessionConfig}
                       composerMenuOpen={composerMenuOpen}
                       setComposerMenuOpen={setComposerMenuOpen}
+                    />
+                    <ComposerIssuePicker
+                      centerMode={centerMode}
+                      activeQuickSession={activeQuickSession}
+                      focusedSubItem={focusedSubItem}
+                      repoPath={selectedSessionRepoPath || workspaceInfo.repoPath}
+                      draftSessionConfig={draftSessionConfig}
+                      setDraftSessionConfig={setDraftSessionConfig}
+                      composerMenuOpen={composerMenuOpen}
+                      setComposerMenuOpen={setComposerMenuOpen}
+                      promptInput={promptInput}
+                      setPromptInput={setPromptInput}
                     />
                   </div>
                   <ComposerRightActionBar
