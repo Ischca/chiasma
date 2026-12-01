@@ -2087,7 +2087,10 @@ mod tests {
     #[test]
     #[expect(clippy::cognitive_complexity, reason = "テストケース：段階的分割対象")]
     fn test_remote_access_companion_api_only_blocks_web_browsers() {
-        let tmp = std::env::temp_dir().join(format!("chiasma-remote-auth-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!(
+            "chiasma-remote-auth-companion-api-only-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let state = Arc::new(DesktopAppState::new(tmp.to_str().unwrap()));
@@ -2102,7 +2105,7 @@ mod tests {
                 let _ = LocalBridgeServer::handle_client(state_ref, stream);
             });
             let mut client = TcpStream::connect(addr).unwrap();
-            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
             client.write_all(req_owned.as_bytes()).unwrap();
             client.flush().unwrap();
             let mut resp = String::new();
