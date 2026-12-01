@@ -9,6 +9,7 @@ import type {
   DiffModalState,
   EpicGroup,
   EpicSubItem,
+  LinkedPrInfo,
   QuickStandaloneSession,
   WorkspaceInfo,
 } from "../types/kanban";
@@ -79,18 +80,34 @@ function resolveBaseBranch(epics: EpicGroup[], workspaceInfo: WorkspaceInfo, epi
   return targetEpic?.epicBranch || workspaceInfo.baseBranch || workspaceInfo.currentBranch || "main";
 }
 
+function parseLinkedPrFromCreateResponse(
+  data: Record<string, unknown>
+): LinkedPrInfo | undefined {
+  const num = asNumber(data["number"], 0);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return {
+    number: num,
+    url: asString(data["url"], ""),
+    state: "OPEN",
+    isDraft: false,
+  };
+}
+
 function buildCreatedPrChange(
   repoName: string,
   opts: CreatePrInput,
-  mode: unknown
+  mode: unknown,
+  linkedPr?: LinkedPrInfo
 ): ChangePrItem {
   const chgId = opts.sessionId ? `chg-${opts.sessionId}` : `chg-${Date.now()}`;
   return {
     id: chgId,
     title: opts.title,
     repoAndPr: `${repoName} (${opts.branch})`,
+    ...(linkedPr ? { prNumber: linkedPr.number, prUrl: linkedPr.url } : {}),
+    ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
     ciStatus: "passed",
-    ciStatusLabel: mode === "created" ? "PR作成済" : "Ready for Review",
+    ciStatusLabel: mode === "created" || mode === "gh_pr" ? "PR作成済" : "Ready for Review",
     readyMarked: true,
   };
 }
@@ -115,7 +132,8 @@ function applyCreatedPrToEpicsList(
   prev: EpicGroup[],
   targetEpicId: string,
   opts: CreatePrInput,
-  newChange: ChangePrItem
+  newChange: ChangePrItem,
+  linkedPr?: LinkedPrInfo
 ): EpicGroup[] {
   return prev.map((ep) =>
     ep.id === targetEpicId
@@ -123,7 +141,13 @@ function applyCreatedPrToEpicsList(
           ...ep,
           items: ep.items.map((it) =>
             it.id === opts.sessionId || it.worktreeBranch === opts.branch
-              ? { ...it, stage: "in_review", health: "ready_for_review", stateSummary: "PR作成・レビュー準備完了" }
+              ? {
+                  ...it,
+                  stage: "in_review",
+                  health: "ready_for_review",
+                  stateSummary: "PR作成・レビュー準備完了",
+                  ...(linkedPr ? { linkedPr } : {}),
+                }
               : it
           ),
           changes: [newChange, ...ep.changes.filter((c) => c.id !== newChange.id)],
@@ -329,10 +353,21 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
         );
         return;
       }
+      const linkedPr = parseLinkedPrFromCreateResponse(data);
       const targetEpicId = opts.epicId ?? activeEpicId;
       if (targetEpicId) {
-        const newChange = buildCreatedPrChange(workspaceInfo.repoName, opts, data["mode"]);
-        setEpics((prev) => applyCreatedPrToEpicsList(prev, targetEpicId, opts, newChange));
+        const newChange = buildCreatedPrChange(workspaceInfo.repoName, opts, data["mode"], linkedPr);
+        setEpics((prev) =>
+          applyCreatedPrToEpicsList(prev, targetEpicId, opts, newChange, linkedPr)
+        );
+      } else if (linkedPr) {
+        setQuickSessions((prev) =>
+          prev.map((qs) =>
+            qs.id === opts.sessionId || qs.worktreeBranch === opts.branch
+              ? { ...qs, linkedPr, stage: "in_review" }
+              : qs
+          )
+        );
       }
       notifyPrCreated(opts, data);
     } catch {

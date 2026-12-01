@@ -1,5 +1,6 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import { summarizeEpicGitHubLinks } from "../lib/githubPullRequests";
 import type { AgentKind, CenterMode, EpicGroup, QuickStandaloneSession, WorkStage } from "../types/kanban";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import {
@@ -627,6 +628,21 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                                     ? `全${totalCount}セッション`
                                     : `${doneCount}/${totalCount} 完了`}
                                 </span>
+                                {(() => {
+                                  const ghSummary = summarizeEpicGitHubLinks(ep);
+                                  if (ghSummary.issueCount === 0 && ghSummary.prCount === 0) {
+                                    return null;
+                                  }
+                                  return (
+                                    <span className="epic-tile-gh-summary">
+                                      {ghSummary.issueCount > 0 &&
+                                        `Issue ${ghSummary.issueOpenCount}/${ghSummary.issueCount}`}
+                                      {ghSummary.issueCount > 0 && ghSummary.prCount > 0 && " · "}
+                                      {ghSummary.prCount > 0 &&
+                                        `PR ${ghSummary.prOpenCount} open / ${ghSummary.prMergedCount} merged`}
+                                    </span>
+                                  );
+                                })()}
                               </div>
 
                               <div className="epic-lane-header-right">

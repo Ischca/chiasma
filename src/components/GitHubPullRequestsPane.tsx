@@ -1,0 +1,278 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
+import type { SessionLinkTarget } from "../lib/githubIssues";
+import {
+  parseGitHubPrDetailResponse,
+  parseGitHubPrListResponse,
+} from "../lib/githubPullRequests";
+import { isImeComposingEvent } from "../lib/ime";
+import { readJsonRecord } from "../lib/workspaceGuards";
+import type {
+  EpicGroup,
+  GitHubPrDetail,
+  GitHubPrSummaryItem,
+  QuickStandaloneSession,
+} from "../types/kanban";
+import { GitHubPullRequestDetailPane } from "./GitHubPullRequestDetailPane";
+import { IconBranch, IconRefresh } from "./Icons";
+
+export type PrStateFilter = "open" | "merged" | "closed" | "all";
+
+export interface GitHubPullRequestsPaneProps {
+  repoPath: string;
+  submittedSearch: string;
+  epics: EpicGroup[];
+  quickSessions: QuickStandaloneSession[];
+  onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
+  onNavigateToEpicItem: (epicId: string, itemId: string) => void;
+  onNavigateToQuickSession: (quickId: string) => void;
+  onOpenClosingIssue: (issueNumber: number) => void;
+}
+
+function buildPrListUrl(params: {
+  repoPath: string;
+  stateFilter: PrStateFilter;
+  labelFilter: string;
+  authorFilter: string;
+  searchQuery: string;
+}): string {
+  const qs = new URLSearchParams();
+  if (params.repoPath) qs.set("repo_path", params.repoPath);
+  qs.set("state", params.stateFilter);
+  if (params.labelFilter.trim()) qs.set("label", params.labelFilter.trim());
+  if (params.authorFilter.trim()) qs.set("author", params.authorFilter.trim());
+  if (params.searchQuery.trim()) qs.set("search", params.searchQuery.trim());
+  qs.set("limit", "50");
+  return `${BRIDGE_BASE_URL}/api/github/prs?${qs.toString()}`;
+}
+
+function buildPrDetailUrl(repoPath: string, number: number): string {
+  const qs = new URLSearchParams();
+  if (repoPath) qs.set("repo_path", repoPath);
+  qs.set("number", String(number));
+  return `${BRIDGE_BASE_URL}/api/github/pr?${qs.toString()}`;
+}
+
+function resolvePrDotClass(pr: GitHubPrSummaryItem): string {
+  if (pr.isDraft) return "draft";
+  const up = pr.state.toUpperCase();
+  if (up === "MERGED") return "merged";
+  if (up === "CLOSED") return "closed";
+  return "open";
+}
+
+const PrListRow: React.FC<{
+  pr: GitHubPrSummaryItem;
+  selected: boolean;
+  onSelect: (num: number) => void;
+}> = ({ pr, selected, onSelect }) => (
+  <button
+    type="button"
+    className={`gh-issue-list-row ${selected ? "selected" : ""}`}
+    onClick={() => onSelect(pr.number)}
+  >
+    <div className="gh-issue-row-top">
+      <span className={`gh-issue-state-dot ${resolvePrDotClass(pr)}`} />
+      <span className="gh-issue-row-code">{pr.code}</span>
+      <span className="gh-issue-row-title">{pr.title}</span>
+    </div>
+    <div className="gh-issue-row-meta">
+      {pr.updatedAt && <span>{pr.updatedAt.slice(0, 10)}</span>}
+      {pr.author && <span>@{pr.author}</span>}
+      {pr.reviewDecision && <span>{pr.reviewDecision}</span>}
+      {(pr.additions > 0 || pr.deletions > 0) && (
+        <span className="header-diff-stat">
+          <span className="diff-plus">+{pr.additions}</span>{" "}
+          <span className="diff-minus">-{pr.deletions}</span>
+        </span>
+      )}
+    </div>
+  </button>
+);
+
+export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (props) => {
+  const [stateFilter, setStateFilter] = useState<PrStateFilter>("open");
+  const [labelFilter, setLabelFilter] = useState("");
+  const [authorFilter, setAuthorFilter] = useState("");
+  const [prs, setPrs] = useState<GitHubPrSummaryItem[]>([]);
+  const [ghAvailable, setGhAvailable] = useState(true);
+  const [listLoading, setListLoading] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+
+  const [selectedNumber, setSelectedNumber] = useState<number | null>(null);
+  const [detail, setDetail] = useState<GitHubPrDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailGhAvailable, setDetailGhAvailable] = useState(true);
+
+  const fetchPrs = useCallback(async () => {
+    setListLoading(true);
+    setListError(null);
+    try {
+      const url = buildPrListUrl({
+        repoPath: props.repoPath,
+        stateFilter,
+        labelFilter,
+        authorFilter,
+        searchQuery: props.submittedSearch,
+      });
+      const res = await apiFetch(url);
+      const data = await readJsonRecord(res);
+      const parsed = parseGitHubPrListResponse(data);
+      setGhAvailable(parsed.ghAvailable);
+      setPrs(parsed.prs);
+      setSelectedNumber((prev) => {
+        if (prev && parsed.prs.some((p) => p.number === prev)) return prev;
+        return parsed.prs[0]?.number ?? null;
+      });
+    } catch {
+      setListError("GitHub PR 一覧の取得に失敗しました");
+    } finally {
+      setListLoading(false);
+    }
+  }, [props.repoPath, stateFilter, labelFilter, authorFilter, props.submittedSearch]);
+
+  useEffect(() => {
+    void fetchPrs();
+  }, [fetchPrs]);
+
+  useEffect(() => {
+    if (!selectedNumber) {
+      setDetail(null);
+      setDetailError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setDetailLoading(true);
+    setDetailError(null);
+    void (async () => {
+      try {
+        const res = await apiFetch(buildPrDetailUrl(props.repoPath, selectedNumber));
+        const data = await readJsonRecord(res);
+        if (controller.signal.aborted) return;
+        const parsed = parseGitHubPrDetailResponse(data);
+        setDetailGhAvailable(parsed.ghAvailable);
+        setDetail(parsed.pr);
+        if (!parsed.ghAvailable) {
+          setDetailError(parsed.note || "gh CLI が利用できないか未認証です");
+        } else if (!parsed.pr) {
+          setDetailError(parsed.error || parsed.note || "PR を取得できませんでした");
+        }
+      } catch {
+        if (!controller.signal.aborted) setDetailError("PR 詳細の取得に失敗しました");
+      } finally {
+        if (!controller.signal.aborted) setDetailLoading(false);
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [props.repoPath, selectedNumber]);
+
+  const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposingEvent(e) || prs.length === 0) return;
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const curIdx = prs.findIndex((p) => p.number === selectedNumber);
+    const nextIdx =
+      e.key === "ArrowDown"
+        ? Math.min(prs.length - 1, curIdx + 1)
+        : Math.max(0, curIdx - 1);
+    const target = prs[nextIdx];
+    if (target) setSelectedNumber(target.number);
+  };
+
+  return (
+    <div className="gh-issues-split-body">
+      <aside className="gh-issues-list-pane">
+        <div className="gh-issues-filter-panel">
+          <div className="gh-issues-state-row">
+            <div className="filter-pill-group">
+              {(
+                [
+                  { id: "open", label: "Open" },
+                  { id: "merged", label: "Merged" },
+                  { id: "closed", label: "Closed" },
+                  { id: "all", label: "All" },
+                ] as const
+              ).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className={`filter-pill-btn ${stateFilter === s.id ? "active" : ""}`}
+                  onClick={() => setStateFilter(s.id)}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="codex-issue-refresh-btn"
+              onClick={() => void fetchPrs()}
+              disabled={listLoading}
+              title="PR 一覧を再取得"
+            >
+              <IconRefresh />
+            </button>
+          </div>
+
+          <input
+            type="text"
+            className="gh-issues-label-input"
+            placeholder="ラベルで絞り込み"
+            value={labelFilter}
+            onChange={(e) => setLabelFilter(e.target.value)}
+          />
+          <input
+            type="text"
+            className="gh-issues-label-input"
+            placeholder="作成者で絞り込み (例: Ischca)"
+            value={authorFilter}
+            onChange={(e) => setAuthorFilter(e.target.value)}
+          />
+        </div>
+
+        <div className="gh-issues-list-scroll" tabIndex={0} onKeyDown={handleListKeyDown}>
+          {listLoading && prs.length === 0 ? (
+            <div className="gh-issues-list-empty">読み込み中...</div>
+          ) : listError ? (
+            <div className="gh-issues-list-empty">{listError}</div>
+          ) : !ghAvailable ? (
+            <div className="gh-issues-list-empty">
+              <IconBranch />
+              <p>gh CLI が利用できないか、GitHub に未認証です</p>
+            </div>
+          ) : prs.length === 0 ? (
+            <div className="gh-issues-list-empty">該当する PR はありません</div>
+          ) : (
+            prs.map((pr) => (
+              <PrListRow
+                key={pr.number}
+                pr={pr}
+                selected={selectedNumber === pr.number}
+                onSelect={setSelectedNumber}
+              />
+            ))
+          )}
+        </div>
+      </aside>
+
+      <main className="gh-issues-detail-container">
+        <GitHubPullRequestDetailPane
+          selectedNumber={selectedNumber}
+          detail={detail}
+          loading={detailLoading}
+          error={detailError}
+          ghAvailable={detailGhAvailable}
+          epics={props.epics}
+          quickSessions={props.quickSessions}
+          onLinkPrToSession={props.onLinkPrToSession}
+          onNavigateToEpicItem={props.onNavigateToEpicItem}
+          onNavigateToQuickSession={props.onNavigateToQuickSession}
+          onOpenClosingIssue={props.onOpenClosingIssue}
+        />
+      </main>
+    </div>
+  );
+};

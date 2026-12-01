@@ -458,3 +458,108 @@ export function findLinkedIssueLocations(
     .map((qs) => ({ quickId: qs.id, title: qs.title }));
   return { epicMatches, quickMatches };
 }
+
+export type SessionLinkTarget =
+  | { kind: "epic_sub_item"; epicId: string; itemId: string }
+  | { kind: "quick"; quickId: string };
+
+export interface LinkIssueToSessionResult {
+  epics: EpicGroup[];
+  quickSessions: QuickStandaloneSession[];
+  duplicateWarning?: string | undefined;
+}
+
+function hasOtherSessionUsingIssue(
+  epics: EpicGroup[],
+  quickSessions: QuickStandaloneSession[],
+  target: SessionLinkTarget,
+  issueNumber: number
+): boolean {
+  const locs = findLinkedIssueLocations(epics, quickSessions, issueNumber);
+  const otherEpic = locs.epicMatches.some(
+    (m) => target.kind !== "epic_sub_item" || m.itemId !== target.itemId
+  );
+  const otherQuick = locs.quickMatches.some(
+    (q) => target.kind !== "quick" || q.quickId !== target.quickId
+  );
+  return otherEpic || otherQuick;
+}
+
+function buildIssueFieldsPatch(issue: LinkedGitHubIssue) {
+  return {
+    issueNumber: issue.number,
+    issueBody: issue.body,
+    issueUrl: issue.url,
+    issueLabels: issue.labels,
+    ...(issue.state ? { issueState: issue.state } : {}),
+    prOrIssueCode: issue.code || `#${issue.number}`,
+  };
+}
+
+export function linkIssueToSession(
+  epics: EpicGroup[],
+  quickSessions: QuickStandaloneSession[],
+  target: SessionLinkTarget,
+  issue: LinkedGitHubIssue
+): LinkIssueToSessionResult {
+  const duplicate = hasOtherSessionUsingIssue(epics, quickSessions, target, issue.number);
+  const patch = buildIssueFieldsPatch(issue);
+  const nextEpics =
+    target.kind === "epic_sub_item"
+      ? epics.map((ep) =>
+          ep.id !== target.epicId
+            ? ep
+            : {
+                ...ep,
+                items: ep.items.map((it) =>
+                  it.id === target.itemId ? { ...it, ...patch } : it
+                ),
+              }
+        )
+      : epics;
+  const nextQuicks =
+    target.kind === "quick"
+      ? quickSessions.map((qs) => (qs.id === target.quickId ? { ...qs, ...patch } : qs))
+      : quickSessions;
+  return {
+    epics: nextEpics,
+    quickSessions: nextQuicks,
+    ...(duplicate
+      ? { duplicateWarning: `Issue #${issue.number} はすでに他のセッションに紐づいています` }
+      : {}),
+  };
+}
+
+export function unlinkIssueFromSession(
+  epics: EpicGroup[],
+  quickSessions: QuickStandaloneSession[],
+  target: SessionLinkTarget
+): { epics: EpicGroup[]; quickSessions: QuickStandaloneSession[] } {
+  const clearPatch = {
+    issueNumber: undefined,
+    issueBody: undefined,
+    issueUrl: undefined,
+    issueLabels: undefined,
+    issueState: undefined,
+  };
+  const nextEpics =
+    target.kind === "epic_sub_item"
+      ? epics.map((ep) =>
+          ep.id !== target.epicId
+            ? ep
+            : {
+                ...ep,
+                items: ep.items.map((it) =>
+                  it.id === target.itemId ? { ...it, ...clearPatch } : it
+                ),
+              }
+        )
+      : epics;
+  const nextQuicks =
+    target.kind === "quick"
+      ? quickSessions.map((qs) =>
+          qs.id === target.quickId ? { ...qs, ...clearPatch } : qs
+        )
+      : quickSessions;
+  return { epics: nextEpics, quickSessions: nextQuicks };
+}

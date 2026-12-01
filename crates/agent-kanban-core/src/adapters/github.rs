@@ -354,6 +354,333 @@ impl GitHubIssuesAdapter {
             .build_string())
     }
 
+    /// Normalizes a requested GitHub PR state filter to `"open"`, `"closed"`, `"merged"`, or `"all"`.
+    pub fn normalize_pr_state(raw: Option<&str>) -> &'static str {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("closed") => "closed",
+            Some(s) if s.eq_ignore_ascii_case("merged") => "merged",
+            Some(s) if s.eq_ignore_ascii_case("all") => "all",
+            _ => "open",
+        }
+    }
+
+    /// Builds `gh pr list` arguments with state, search, label, author, and clamped limit (1..=100).
+    pub fn build_pr_list_query_args(
+        state: &str,
+        search: Option<&str>,
+        label: Option<&str>,
+        author: Option<&str>,
+        limit: u32,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "pr".into(),
+            "list".into(),
+            "--limit".into(),
+            limit.clamp(1, 100).to_string(),
+            "--state".into(),
+            Self::normalize_pr_state(Some(state)).into(),
+        ];
+        if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--search".into());
+            args.push(q.to_string());
+        }
+        if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--label".into());
+            args.push(lbl.to_string());
+        }
+        if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--author".into());
+            args.push(a.to_string());
+        }
+        args.push("--json".into());
+        args.push("number,title,state,headRefName,baseRefName,author,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences".into());
+        args
+    }
+
+    /// Builds `gh pr view <number>` arguments for fetching full PR details, checks, reviews, and files.
+    pub fn build_pr_view_by_number_args(number: u64) -> Vec<String> {
+        vec![
+            "pr".into(),
+            "view".into(),
+            number.to_string(),
+            "--json".into(),
+            "number,title,body,state,url,headRefName,baseRefName,author,labels,isDraft,reviewDecision,mergeable,statusCheckRollup,comments,reviews,files,closingIssuesReferences,createdAt,updatedAt,mergedAt".into(),
+        ]
+    }
+
+    /// Builds `gh pr view <branch>` arguments for resolving a branch's PR summary in sync.
+    pub fn build_pr_branch_summary_args(branch: &str) -> Vec<String> {
+        vec![
+            "pr".into(),
+            "view".into(),
+            branch.into(),
+            "--json".into(),
+            "number,title,state,headRefName,isDraft,reviewDecision,url,closingIssuesReferences".into(),
+        ]
+    }
+
+    fn extract_closing_issue_numbers(item: &JsonValue) -> Vec<JsonValue> {
+        item.get("closingIssuesReferences")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| r.get("number").and_then(JsonValue::as_u64))
+                    .filter(|&n| n > 0)
+                    .map(JsonValue::Uint)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn extract_pr_files(item: &JsonValue) -> Vec<JsonValue> {
+        item.get("files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| {
+                        let path = f.get("path").and_then(JsonValue::as_str)?;
+                        let additions = f.get("additions").and_then(JsonValue::as_u64).unwrap_or(0);
+                        let deletions = f.get("deletions").and_then(JsonValue::as_u64).unwrap_or(0);
+                        Some(
+                            crate::json::JsonObjectBuilder::new()
+                                .str("path", path)
+                                .num_u64("additions", additions)
+                                .num_u64("deletions", deletions)
+                                .build(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn extract_pr_checks(item: &JsonValue) -> Vec<JsonValue> {
+        let Some(arr) = item.get("statusCheckRollup").and_then(JsonValue::as_array) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .map(|chk| {
+                let name = chk
+                    .get("name")
+                    .or_else(|| chk.get("context"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("check");
+                let status = chk
+                    .get("status")
+                    .or_else(|| chk.get("state"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let conclusion = chk
+                    .get("conclusion")
+                    .or_else(|| chk.get("state"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let details_url = chk
+                    .get("detailsUrl")
+                    .or_else(|| chk.get("targetUrl"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                crate::json::JsonObjectBuilder::new()
+                    .str("name", name)
+                    .str("status", status)
+                    .str("conclusion", conclusion)
+                    .str("detailsUrl", details_url)
+                    .build()
+            })
+            .collect()
+    }
+
+    fn extract_pr_reviews(item: &JsonValue) -> Vec<JsonValue> {
+        let Some(arr) = item.get("reviews").and_then(JsonValue::as_array) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|r| {
+                let author = r.pointer("/author/login").and_then(JsonValue::as_str).unwrap_or("reviewer");
+                let body = r.get("body").and_then(JsonValue::as_str).unwrap_or("").trim();
+                let rev_state = r.get("state").and_then(JsonValue::as_str).unwrap_or("");
+                let submitted_at = r
+                    .get("submittedAt")
+                    .or_else(|| r.get("createdAt"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                if body.is_empty() && !matches!(rev_state, "CHANGES_REQUESTED" | "APPROVED" | "COMMENTED") {
+                    return None;
+                }
+                Some(
+                    crate::json::JsonObjectBuilder::new()
+                        .str("author", author)
+                        .str("body", body)
+                        .str("state", rev_state)
+                        .str("submittedAt", submitted_at)
+                        .build(),
+                )
+            })
+            .collect()
+    }
+
+    fn build_pr_branch_link_value(item: &JsonValue) -> Option<(String, JsonValue)> {
+        let num = item.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
+        if num == 0 {
+            return None;
+        }
+        let branch = item.get("headRefName").and_then(JsonValue::as_str).unwrap_or("").trim();
+        if branch.is_empty() {
+            return None;
+        }
+        let title = item.get("title").and_then(JsonValue::as_str).unwrap_or("");
+        let url = item.get("url").and_then(JsonValue::as_str).unwrap_or("");
+        let state = item.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        let is_draft = item.get("isDraft").and_then(JsonValue::as_bool).unwrap_or(false);
+        let review_decision = item.get("reviewDecision").and_then(JsonValue::as_str).unwrap_or("");
+        let closing_issues = Self::extract_closing_issue_numbers(item);
+        let val = crate::json::JsonObjectBuilder::new()
+            .num_u64("number", num)
+            .str("title", title)
+            .str("url", url)
+            .str("state", state)
+            .bool_val("isDraft", is_draft)
+            .str("reviewDecision", review_decision)
+            .val("closingIssues", JsonValue::Array(closing_issues))
+            .build();
+        Some((branch.to_string(), val))
+    }
+
+    fn build_pr_list_entry_json(item: &JsonValue) -> Option<String> {
+        let num = item.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
+        if num == 0 {
+            return None;
+        }
+        let title = item.get("title").and_then(JsonValue::as_str).unwrap_or("PR");
+        let state = item.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        let head = item.get("headRefName").and_then(JsonValue::as_str).unwrap_or("");
+        let base = item.get("baseRefName").and_then(JsonValue::as_str).unwrap_or("main");
+        let author = item.pointer("/author/login").and_then(JsonValue::as_str).unwrap_or("");
+        let is_draft = item.get("isDraft").and_then(JsonValue::as_bool).unwrap_or(false);
+        let review_decision = item.get("reviewDecision").and_then(JsonValue::as_str).unwrap_or("");
+        let updated_at = item.get("updatedAt").and_then(JsonValue::as_str).unwrap_or("");
+        let url = item.get("url").and_then(JsonValue::as_str).unwrap_or("");
+        let additions = item.get("additions").and_then(JsonValue::as_u64).unwrap_or(0);
+        let deletions = item.get("deletions").and_then(JsonValue::as_u64).unwrap_or(0);
+        let (_, label_details) = Self::extract_issue_labels(item);
+        let closing_issues = Self::extract_closing_issue_numbers(item);
+
+        Some(
+            crate::json::JsonObjectBuilder::new()
+                .str("id", &format!("gh-pr-{num}"))
+                .num_u64("number", num)
+                .str("code", &format!("#{num}"))
+                .str("title", title)
+                .str("state", state)
+                .str("branch", head)
+                .str("headRefName", head)
+                .str("baseRefName", base)
+                .str("author", author)
+                .val("labels", JsonValue::Array(label_details))
+                .bool_val("isDraft", is_draft)
+                .str("reviewDecision", review_decision)
+                .str("updatedAt", updated_at)
+                .str("url", url)
+                .num_u64("additions", additions)
+                .num_u64("deletions", deletions)
+                .val("closingIssues", JsonValue::Array(closing_issues))
+                .str("kind", "pr")
+                .build_string(),
+        )
+    }
+
+    /// Parses `gh pr list --json` output into normalized JSON strings for `GET /api/github/prs`.
+    pub fn parse_pr_list_items_json(raw_json: &str) -> Result<Vec<String>, String> {
+        let root = JsonValue::parse(raw_json)?;
+        let items = root.as_array().ok_or("expected JSON array of pull requests")?;
+        Ok(items.iter().filter_map(Self::build_pr_list_entry_json).collect())
+    }
+
+    /// Parses `gh pr list --json` output into `(headRefName, JsonValue)` pairs for `prsByBranch`.
+    pub fn parse_prs_by_branch_map(raw_json: &str) -> Result<Vec<(String, JsonValue)>, String> {
+        let root = JsonValue::parse(raw_json)?;
+        let items = root.as_array().ok_or("expected JSON array of pull requests")?;
+        Ok(items.iter().filter_map(Self::build_pr_branch_link_value).collect())
+    }
+
+    /// Parses a single `gh pr view --json` output into `(headRefName, JsonValue)` for `prsByBranch`.
+    pub fn parse_pr_branch_link_from_view(raw_json: &str) -> Result<(String, JsonValue), String> {
+        let root = JsonValue::parse(raw_json)?;
+        Self::build_pr_branch_link_value(&root)
+            .ok_or_else(|| "PR number or headRefName missing in gh pr view response".to_string())
+    }
+
+    /// Parses `gh pr view <number> --json` output into full PR detail JSON for `GET /api/github/pr`.
+    pub fn parse_pr_full_detail_json(raw_json: &str) -> Result<String, String> {
+        let root = JsonValue::parse(raw_json)?;
+        let num = root.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
+        if num == 0 {
+            return Err("PR number missing in gh pr view response".to_string());
+        }
+        let title = root.get("title").and_then(JsonValue::as_str).unwrap_or("PR");
+        let raw_body = root.get("body").and_then(JsonValue::as_str).unwrap_or("");
+        let body_str = crate::truncate_utf8_bytes(raw_body, 64_000);
+        let state = root.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        let url = root.get("url").and_then(JsonValue::as_str).unwrap_or("");
+        let head = root.get("headRefName").and_then(JsonValue::as_str).unwrap_or("");
+        let base = root.get("baseRefName").and_then(JsonValue::as_str).unwrap_or("main");
+        let author = root.pointer("/author/login").and_then(JsonValue::as_str).unwrap_or("");
+        let is_draft = root.get("isDraft").and_then(JsonValue::as_bool).unwrap_or(false);
+        let review_decision = root.get("reviewDecision").and_then(JsonValue::as_str).unwrap_or("");
+        let mergeable = root.get("mergeable").and_then(JsonValue::as_str).unwrap_or("UNKNOWN");
+        let created_at = root.get("createdAt").and_then(JsonValue::as_str).unwrap_or("");
+        let updated_at = root.get("updatedAt").and_then(JsonValue::as_str).unwrap_or("");
+        let merged_at = root.get("mergedAt").and_then(JsonValue::as_str).unwrap_or("");
+        let (_, label_details) = Self::extract_issue_labels(&root);
+        let checks = Self::extract_pr_checks(&root);
+        let comments = Self::extract_issue_comments(&root);
+        let reviews = Self::extract_pr_reviews(&root);
+        let files = Self::extract_pr_files(&root);
+        let closing_issues = Self::extract_closing_issue_numbers(&root);
+
+        Ok(crate::json::JsonObjectBuilder::new()
+            .str("id", &format!("gh-pr-{num}"))
+            .num_u64("number", num)
+            .str("code", &format!("#{num}"))
+            .str("title", title)
+            .str("body", body_str)
+            .str("state", state)
+            .str("url", url)
+            .str("branch", head)
+            .str("headRefName", head)
+            .str("baseRefName", base)
+            .str("author", author)
+            .val("labels", JsonValue::Array(label_details))
+            .bool_val("isDraft", is_draft)
+            .str("reviewDecision", review_decision)
+            .str("mergeable", mergeable)
+            .str("createdAt", created_at)
+            .str("updatedAt", updated_at)
+            .str("mergedAt", merged_at)
+            .val("closingIssues", JsonValue::Array(closing_issues))
+            .val("checks", JsonValue::Array(checks))
+            .val("comments", JsonValue::Array(comments))
+            .val("reviews", JsonValue::Array(reviews))
+            .val("files", JsonValue::Array(files))
+            .build_string())
+    }
+
+    /// Extracts PR URL and PR number from `gh pr create` stdout output.
+    pub fn extract_pr_url_and_number(raw_output: &str) -> (String, Option<u64>) {
+        let url = raw_output
+            .split_whitespace()
+            .rev()
+            .find(|tok| tok.starts_with("https://") || tok.starts_with("http://"))
+            .map(|tok| tok.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| raw_output.trim().to_string());
+        let number = url
+            .rsplit('/')
+            .next()
+            .and_then(|seg| seg.parse::<u64>().ok())
+            .filter(|&n| n > 0);
+        (url, number)
+    }
+
     /// Builds `gh pr list` arguments to fetch open PRs with conflict, draft, CI, and diff stats.
     pub fn build_pr_list_args(repo: &str) -> Vec<String> {
         vec![
@@ -904,6 +1231,134 @@ mod tests {
             .expect("assignees");
         assert_eq!(assignees.len(), 2);
         assert_eq!(assignees[1].as_str(), Some("carol"));
+    }
+
+    #[test]
+    fn test_build_pr_list_and_view_by_number_args() {
+        let list_args = GitHubIssuesAdapter::build_pr_list_query_args(
+            "MERGED",
+            Some(" issue "),
+            Some(" feat "),
+            Some(" alice "),
+            250,
+        );
+        assert_eq!(
+            list_args,
+            vec![
+                "pr",
+                "list",
+                "--limit",
+                "100",
+                "--state",
+                "merged",
+                "--search",
+                "issue",
+                "--label",
+                "feat",
+                "--author",
+                "alice",
+                "--json",
+                "number,title,state,headRefName,baseRefName,author,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences",
+            ]
+        );
+        assert_eq!(
+            GitHubIssuesAdapter::build_pr_view_by_number_args(15),
+            vec![
+                "pr",
+                "view",
+                "15",
+                "--json",
+                "number,title,body,state,url,headRefName,baseRefName,author,labels,isDraft,reviewDecision,mergeable,statusCheckRollup,comments,reviews,files,closingIssuesReferences,createdAt,updatedAt,mergedAt",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_pr_list_items_and_prs_by_branch() {
+        let sample = r#"[
+            {
+                "number": 15,
+                "title": "feat(github): Issue viewer",
+                "state": "MERGED",
+                "headRefName": "feat/issue-15",
+                "baseRefName": "main",
+                "author": {"login": "Ischca"},
+                "labels": [{"name": "enhancement", "color": "a2eeef"}],
+                "isDraft": false,
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-12-01T12:00:00Z",
+                "url": "https://github.com/Ischca/chiasma/pull/15",
+                "additions": 200,
+                "deletions": 20,
+                "closingIssuesReferences": [{"number": 12}]
+            }
+        ]"#;
+        let items = GitHubIssuesAdapter::parse_pr_list_items_json(sample).expect("parse pr list");
+        assert_eq!(items.len(), 1);
+        let parsed = JsonValue::parse(&items[0]).expect("valid json");
+        assert_eq!(parsed.get("number").and_then(JsonValue::as_u64), Some(15));
+        assert_eq!(parsed.get("state").and_then(JsonValue::as_str), Some("MERGED"));
+        assert_eq!(parsed.get("author").and_then(JsonValue::as_str), Some("Ischca"));
+        let closing = parsed
+            .get("closingIssues")
+            .and_then(JsonValue::as_array)
+            .expect("closingIssues");
+        assert_eq!(closing[0].as_u64(), Some(12));
+
+        let by_branch = GitHubIssuesAdapter::parse_prs_by_branch_map(sample).expect("by branch");
+        assert_eq!(by_branch.len(), 1);
+        assert_eq!(by_branch[0].0, "feat/issue-15");
+        assert_eq!(by_branch[0].1.get("number").and_then(JsonValue::as_u64), Some(15));
+    }
+
+    #[test]
+    fn test_parse_pr_full_detail_and_extract_url_number() {
+        let detail_sample = r#"{
+            "number": 15,
+            "title": "feat(github): Issue viewer",
+            "body": "PR description",
+            "state": "MERGED",
+            "url": "https://github.com/Ischca/chiasma/pull/15",
+            "headRefName": "feat/issue-15",
+            "baseRefName": "main",
+            "author": {"login": "Ischca"},
+            "labels": [{"name": "ui", "color": "0e8a16"}],
+            "isDraft": false,
+            "reviewDecision": "APPROVED",
+            "mergeable": "MERGEABLE",
+            "createdAt": "2026-12-01T10:00:00Z",
+            "updatedAt": "2026-12-01T12:00:00Z",
+            "mergedAt": "2026-12-01T12:06:33Z",
+            "closingIssuesReferences": [{"number": 12}],
+            "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci/1"}],
+            "comments": [{"id": "c1", "author": {"login": "alice"}, "body": "Nice", "createdAt": "2026-12-01T11:00:00Z"}],
+            "reviews": [{"author": {"login": "bob"}, "body": "LGTM", "state": "APPROVED", "submittedAt": "2026-12-01T11:30:00Z"}],
+            "files": [{"path": "src/App.tsx", "additions": 10, "deletions": 2}]
+        }"#;
+        let out = GitHubIssuesAdapter::parse_pr_full_detail_json(detail_sample).expect("parse detail");
+        let v = JsonValue::parse(&out).expect("valid detail json");
+        assert_eq!(v.get("mergedAt").and_then(JsonValue::as_str), Some("2026-12-01T12:06:33Z"));
+        let files = v.get("files").and_then(JsonValue::as_array).expect("files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].get("path").and_then(JsonValue::as_str), Some("src/App.tsx"));
+        let reviews = v.get("reviews").and_then(JsonValue::as_array).expect("reviews");
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].get("state").and_then(JsonValue::as_str), Some("APPROVED"));
+
+        assert_eq!(
+            GitHubIssuesAdapter::extract_pr_url_and_number(
+                "Creating pull request...\nhttps://github.com/Ischca/chiasma/pull/15\n"
+            ),
+            ("https://github.com/Ischca/chiasma/pull/15".to_string(), Some(15))
+        );
+        assert_eq!(
+            GitHubIssuesAdapter::extract_pr_url_and_number("https://github.com/Ischca/chiasma/pull/99/"),
+            ("https://github.com/Ischca/chiasma/pull/99".to_string(), Some(99))
+        );
+        assert_eq!(
+            GitHubIssuesAdapter::extract_pr_url_and_number("invalid"),
+            ("invalid".to_string(), None)
+        );
     }
 
     #[test]

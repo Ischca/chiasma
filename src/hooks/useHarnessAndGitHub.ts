@@ -4,7 +4,17 @@ import {
   assignIssueToEpic,
   buildNewSessionIssueFields,
   collectLinkedIssueNumbers,
+  linkIssueToSession,
+  unlinkIssueFromSession,
+  type SessionLinkTarget,
 } from "../lib/githubIssues";
+import {
+  applyPrSyncToEpic,
+  applyPrSyncToQuickSession,
+  collectSessionBranches,
+  linkPrToSession,
+  parsePrsByBranchResponse,
+} from "../lib/githubPullRequests";
 import {
   appendPpcLessonToHarness,
   applySelfHealToEpics,
@@ -279,10 +289,11 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
   ): Promise<{ prCount: number; issueCount: number; ghAvailable: boolean }> => {
     try {
       const issueNumbers = collectLinkedIssueNumbers(epics, quickSessions);
+      const branches = collectSessionBranches(epics, quickSessions);
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/github/sync`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ issueNumbers }),
+        body: JSON.stringify({ issueNumbers, branches }),
       });
       const data = await readJsonRecord(res);
       if (!data || data["status"] !== "ok") {
@@ -290,28 +301,43 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
       }
       const syncedPrs = filterArray(data["prs"], isSyncedPrItem);
       const syncedIssues = filterArray(data["issues"], isSyncedIssueItem);
-      if (syncedPrs.length > 0 || syncedIssues.length > 0) {
+      const prsByBranch = parsePrsByBranchResponse(data["prsByBranch"]);
+      const syncedIssuesByNumber = new Map(
+        syncedIssues
+          .filter((iss): iss is typeof iss & { number: number } => typeof iss.number === "number")
+          .map((iss) => [iss.number, iss])
+      );
+      if (
+        syncedPrs.length > 0 ||
+        syncedIssues.length > 0 ||
+        Object.keys(prsByBranch).length > 0
+      ) {
         setEpics((prev) => {
           const targetId = activeEpic?.id || prev[0]?.id;
-          return prev.map((ep) =>
-            mergeGitHubItemsIntoEpic(ep, {
+          return prev.map((ep) => {
+            const withItems = mergeGitHubItemsIntoEpic(ep, {
               syncedPrs: ep.id === targetId ? syncedPrs : [],
               syncedIssues,
               repoName: workspaceInfo.repoName,
               defaultWorkerAgent,
               defaultWorkerModelId,
               defaultWorkerEffort,
-            })
-          );
+            });
+            return applyPrSyncToEpic(withItems, prsByBranch, syncedIssuesByNumber);
+          });
         });
       }
-      if (syncedIssues.length > 0) {
-        setQuickSessions((prev) => syncLinkedIssuesInQuickSessions(prev, syncedIssues));
+      if (syncedIssues.length > 0 || Object.keys(prsByBranch).length > 0) {
+        setQuickSessions((prev) =>
+          syncLinkedIssuesInQuickSessions(prev, syncedIssues).map((qs) =>
+            applyPrSyncToQuickSession(qs, prsByBranch, syncedIssuesByNumber)
+          )
+        );
       }
       if (!silentToast) {
         const modeLabel = data["ghAvailable"] ? "gh CLI Connected" : "Local Git Bridge";
         setToastMessage(
-          `✓ 紐づけ済み Issue (${issueNumbers.length}件対象) / PR・Worktree (${syncedPrs.length}件) を同期しました (${modeLabel})`
+          `✓ 紐づけ済み Issue (${issueNumbers.length}件対象) / PR・Worktree (${Object.keys(prsByBranch).length}件ブランチ一致) を同期しました (${modeLabel})`
         );
       }
       return {
@@ -323,6 +349,52 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
       if (!silentToast) setToastMessage("⚠ GitHub同期の呼び出しに失敗しました");
       return { prCount: 0, issueCount: 0, ghAvailable: false };
     }
+  };
+
+  const resolveCurrentSessionLinkTarget = (): SessionLinkTarget | null => {
+    if (activeQuickSession) return { kind: "quick", quickId: activeQuickSession.id };
+    if (activeEpic && focusedSubItem) {
+      return { kind: "epic_sub_item", epicId: activeEpic.id, itemId: focusedSubItem.id };
+    }
+    return null;
+  };
+
+  const handleLinkIssueToCurrentSession = (issue: LinkedGitHubIssue) => {
+    const target = resolveCurrentSessionLinkTarget();
+    if (!target) return;
+    const res = linkIssueToSession(epics, quickSessions, target, issue);
+    setEpics(res.epics);
+    setQuickSessions(res.quickSessions);
+    setToastMessage(
+      res.duplicateWarning
+        ? `⚠ ${res.duplicateWarning}`
+        : `Issue #${issue.number} をセッションに紐づけました`
+    );
+  };
+
+  const handleUnlinkIssueFromCurrentSession = () => {
+    const target = resolveCurrentSessionLinkTarget();
+    if (!target) return;
+    const res = unlinkIssueFromSession(epics, quickSessions, target);
+    setEpics(res.epics);
+    setQuickSessions(res.quickSessions);
+    setToastMessage("Issue の紐づけを解除しました");
+  };
+
+  const handleLinkPrToSession = (
+    target: SessionLinkTarget,
+    pr: {
+      number: number;
+      url: string;
+      state: string;
+      isDraft: boolean;
+      reviewDecision: string;
+    }
+  ) => {
+    const res = linkPrToSession(epics, quickSessions, target, pr);
+    setEpics(res.epics);
+    setQuickSessions(res.quickSessions);
+    setToastMessage(`PR #${pr.number} をセッションに紐づけました`);
   };
 
   const handleAssignIssueToEpicLane = (
@@ -708,6 +780,9 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     handleAssignIssueToEpicLane,
     handleStartQuickSessionFromIssue,
     handleStartIssueSubSession,
+    handleLinkIssueToCurrentSession,
+    handleUnlinkIssueFromCurrentSession,
+    handleLinkPrToSession,
     handleSyncAllWorktreesAndPrs,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,
