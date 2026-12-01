@@ -133,12 +133,16 @@ const ExistingIssueChipPopover: React.FC<{
 const IssueListContent: React.FC<{
   loading: boolean;
   ghAvailable: boolean;
+  error: string | null;
   issues: LinkedGitHubIssue[];
   linkedIssueNumber: number | undefined;
   onSelect: (iss: LinkedGitHubIssue) => void;
-}> = ({ loading, ghAvailable, issues, linkedIssueNumber, onSelect }) => {
+}> = ({ loading, ghAvailable, error, issues, linkedIssueNumber, onSelect }) => {
   if (loading && issues.length === 0) {
     return <div className="codex-issue-empty">読み込み中...</div>;
+  }
+  if (error) {
+    return <div className="codex-issue-empty">{error}</div>;
   }
   if (!ghAvailable) {
     return <div className="codex-issue-empty">gh CLI が利用できないか未認証です</div>;
@@ -184,11 +188,13 @@ const IssuePickerPopoverContent: React.FC<{
 }> = (props) => {
   const [issues, setIssues] = useState<LinkedGitHubIssue[]>([]);
   const [ghAvailable, setGhAvailable] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState("");
 
   const fetchIssues = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const endpoint = `${BRIDGE_BASE_URL}/api/github/issues`;
       const url = props.repoPath
@@ -198,6 +204,11 @@ const IssuePickerPopoverContent: React.FC<{
       const data = await readJsonRecord(res);
       const parsed = parseGitHubIssuesResponse(data);
       setGhAvailable(parsed.ghAvailable);
+      if (parsed.error) {
+        setError(parsed.error);
+        setIssues([]);
+        return;
+      }
       setIssues(parsed.issues);
     } catch {
       setGhAvailable(false);
@@ -274,6 +285,7 @@ const IssuePickerPopoverContent: React.FC<{
           <IssueListContent
             loading={loading}
             ghAvailable={ghAvailable}
+            error={error}
             issues={filteredIssues}
             linkedIssueNumber={props.linkedIssueNumber}
             onSelect={props.onSelectIssue}

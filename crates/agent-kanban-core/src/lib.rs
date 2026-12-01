@@ -50,21 +50,27 @@ pub(crate) fn force_kill_pid_tree(pid: u32) {
     let _ = pid;
 }
 
-pub(crate) fn read_pipe_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+pub(crate) fn read_pipe_capped_with_flag<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut truncated = false;
     loop {
         match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if cap == 0 {
+                    truncated = true;
                     continue;
                 }
                 if n >= cap {
+                    if n > cap || !out.is_empty() {
+                        truncated = true;
+                    }
                     out.clear();
                     out.extend_from_slice(&buf[n - cap..n]);
                 } else {
                     if out.len() + n > cap {
+                        truncated = true;
                         let excess = out.len() + n - cap;
                         out.drain(..excess);
                     }
@@ -73,19 +79,30 @@ pub(crate) fn read_pipe_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
             }
         }
     }
-    out
+    (out, truncated)
 }
 
-/// Runs a `std::process::Command` with bounded execution time and capped stdout/stderr buffers.
-///
-/// Detaches stdin (`Stdio::null()`), places the child in its own Unix process group so the
-/// entire process tree can be terminated on timeout, drains stdout/stderr concurrently to avoid
-/// pipe deadlocks, and waits up to 250ms for pipe readers to finish after process exit.
-pub fn run_command_bounded(
+pub(crate) fn read_pipe_capped<R: Read>(reader: R, cap: usize) -> Vec<u8> {
+    read_pipe_capped_with_flag(reader, cap).0
+}
+
+/// Output of `run_command_bounded_checked`, including truncation flags when output exceeds the cap.
+#[derive(Debug, Clone)]
+pub struct BoundedCommandOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+/// Runs a `std::process::Command` with bounded execution time and capped stdout/stderr buffers,
+/// reporting whether stdout or stderr exceeded `max_output_bytes`.
+pub fn run_command_bounded_checked(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
     max_output_bytes: usize,
-) -> Result<std::process::Output, String> {
+) -> Result<BoundedCommandOutput, String> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -102,7 +119,7 @@ pub fn run_command_bounded(
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     if let Some(out) = child.stdout.take() {
         std::thread::spawn(move || {
-            let _ = stdout_tx.send(read_pipe_capped(out, max_output_bytes));
+            let _ = stdout_tx.send(read_pipe_capped_with_flag(out, max_output_bytes));
         });
     } else {
         drop(stdout_tx);
@@ -111,7 +128,7 @@ pub fn run_command_bounded(
     let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
     if let Some(err) = child.stderr.take() {
         std::thread::spawn(move || {
-            let _ = stderr_tx.send(read_pipe_capped(err, max_output_bytes));
+            let _ = stderr_tx.send(read_pipe_capped_with_flag(err, max_output_bytes));
         });
     } else {
         drop(stderr_tx);
@@ -145,13 +162,33 @@ pub fn run_command_bounded(
     };
 
     let drain_wait = std::time::Duration::from_millis(250);
-    let stdout = stdout_rx.recv_timeout(drain_wait).unwrap_or_default();
-    let stderr = stderr_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let (stdout, stdout_truncated) = stdout_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let (stderr, stderr_truncated) = stderr_rx.recv_timeout(drain_wait).unwrap_or_default();
     let status = status?;
-    Ok(std::process::Output {
+    Ok(BoundedCommandOutput {
         status,
         stdout,
         stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+/// Runs a `std::process::Command` with bounded execution time and capped stdout/stderr buffers.
+///
+/// Detaches stdin (`Stdio::null()`), places the child in its own Unix process group so the
+/// entire process tree can be terminated on timeout, drains stdout/stderr concurrently to avoid
+/// pipe deadlocks, and waits up to 250ms for pipe readers to finish after process exit.
+pub fn run_command_bounded(
+    cmd: std::process::Command,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> Result<std::process::Output, String> {
+    let out = run_command_bounded_checked(cmd, timeout, max_output_bytes)?;
+    Ok(std::process::Output {
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
     })
 }
 
@@ -471,5 +508,18 @@ mod tests {
             format_unix_secs_iso8601_utc(1_795_092_602),
             "2026-11-19T12:50:02Z"
         );
+    }
+
+    #[test]
+    fn test_read_pipe_capped_with_flag_reports_truncation() {
+        let exact = std::io::Cursor::new(b"12345");
+        let (buf_exact, trunc_exact) = read_pipe_capped_with_flag(exact, 5);
+        assert_eq!(buf_exact, b"12345");
+        assert!(!trunc_exact);
+
+        let over = std::io::Cursor::new(b"1234567890");
+        let (buf_over, trunc_over) = read_pipe_capped_with_flag(over, 5);
+        assert_eq!(buf_over, b"67890");
+        assert!(trunc_over);
     }
 }
