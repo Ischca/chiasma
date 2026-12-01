@@ -4697,6 +4697,24 @@ export function App() {
     });
   };
 
+  const selectStandardModelFromComposer = (modelId: string, effort?: ReasoningEffort) => {
+    const prev = executionSettingsRef.current.executionConfig;
+    updateExecutionSettings(
+      {
+        ...prev,
+        mode: "standard",
+        standard: normalizeModelSelection(
+          {
+            modelId,
+            effort: effort ?? prev.standard.effort,
+          },
+          prev.standard
+        ),
+      },
+      executionSettingsRef.current.goalMode
+    );
+  };
+
   const prepareModelRetry = (prompt?: SessionLogEntry  ) => {
     if (prompt && !promptInput.trim() && pastedImages.length === 0) {
       const context = prompt.content.match(/\[添付コンテキスト: ([^\]]+)\]\s*/);
@@ -4740,7 +4758,7 @@ export function App() {
     currentModelId: string;
     currentEffort: ReasoningEffort;
     fallbackAgent?: AgentKind | undefined;
-    onSelectModel: (modelId: string) => void;
+    onSelectModel: (modelId: string, effort?: ReasoningEffort) => void;
     onSelectEffort: (effort: ReasoningEffort) => void;
     onClose: () => void;
     onOpenUsageSettings?: (() => void) | undefined;
@@ -9410,6 +9428,7 @@ export function App() {
                   handleExecutionModeChange={handleExecutionModeChange}
                   updateExecutionRoleSelection={updateExecutionRoleSelection}
                   updateStandardSelection={updateStandardSelection}
+                  selectStandardModelFromComposer={selectStandardModelFromComposer}
                   renderCodexModelEffortPopover={renderCodexModelEffortPopover}
                 />
               }
