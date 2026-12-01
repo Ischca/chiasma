@@ -1470,10 +1470,7 @@ pub(crate) fn launch_agent_turn_with_harness(
             Some(&project_ctx),
         )
     };
-    let append_system_prompt = (harness_mode != HarnessMode::NativeFirst
-        || system_prompt.contains("Instruction bridge:")
-        || system_prompt.contains("[Chiasma Project Context]"))
-    .then_some(system_prompt.as_str());
+    let append_system_prompt = Some(system_prompt.as_str());
     let opts = SessionLaunchOptions {
         resume_session_id: resume_id.as_deref(),
         model_variant: normalized_model.as_deref(),
@@ -3117,6 +3114,61 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"s
             goal.criteria[1].evidence
         );
         assert_eq!(goal.status, "ready_work");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn native_first_goal_launch_injects_response_format_and_a2ui_guidance() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, state) = fixture();
+        let cwd = state.current_repo_path();
+        fs::write(Path::new(&cwd).join("AGENTS.md"), "# Native rules\n").unwrap();
+        let captured = root.join("captured_prompt.txt");
+        let mock_codex = root.join("mock_codex.py");
+        let script = format!(
+            "#!/usr/bin/env python3\nimport json, sys\nopen({captured:?}, 'w').write(sys.argv[-1])\nprint(json.dumps({{'type': 'thread.started', 'thread_id': 't-1'}}))\nprint(json.dumps({{'type': 'turn.completed'}}))\n"
+        );
+        fs::write(&mock_codex, script).unwrap();
+        fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+        {
+            let mut toolchains = lock_or_recover(&state.toolchains);
+            let codex_tool = toolchains.iter_mut().find(|t| t.id == "codex").unwrap();
+            codex_tool.available = true;
+            codex_tool.binary_path = Some(mock_codex.to_string_lossy().into_owned());
+        }
+
+        let pid = launch_agent_turn_with_harness(
+            &state,
+            "codex",
+            "gpt-6.2-sol@low",
+            &cwd,
+            "goal-native-first-test",
+            "実装を進めてください",
+            "full_auto",
+            None,
+            &[],
+            None,
+            SessionOrigin::Managed,
+            None,
+            HarnessMode::NativeFirst,
+            false,
+        )
+        .unwrap();
+        assert!(pid > 0);
+
+        for _ in 0..50 {
+            if captured.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let prompt_sent = fs::read_to_string(&captured).unwrap();
+        assert!(prompt_sent.contains("[Chiasma Response Format]"), "{prompt_sent}");
+        assert!(prompt_sent.contains("[Chiasma A2UI Protocol]"), "{prompt_sent}");
+        assert!(!prompt_sent.contains("Instruction bridge:"), "{prompt_sent}");
 
         let _ = fs::remove_dir_all(root);
     }
