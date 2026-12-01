@@ -31,6 +31,8 @@ export interface SettingsModalProps {
   compressedCapsules: CompressedSessionCapsuleItem[];
   harnessLessons: HarnessLessonItem[];
   workspaceInfo: WorkspaceInfo;
+  displayName: string;
+  setDisplayName: React.Dispatch<React.SetStateAction<string>>;
   detectedPackageManager: string;
   harnessMode: HarnessMode;
   setHarnessMode: React.Dispatch<React.SetStateAction<HarnessMode>>;
@@ -229,6 +231,8 @@ function renderSystemTabs(props: SettingsModalProps) {
     <SettingsSystemTabs
       settingsTab={props.settingsTab}
       workspaceInfo={props.workspaceInfo}
+      displayName={props.displayName}
+      setDisplayName={props.setDisplayName}
       detectedPackageManager={props.detectedPackageManager}
       harnessMode={props.harnessMode}
       setHarnessMode={props.setHarnessMode}

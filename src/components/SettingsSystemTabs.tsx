@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
+import { isImeComposingEvent } from "../lib/ime";
 import {
   IconAlertTriangle,
   IconCheck,
@@ -28,6 +29,8 @@ import type {
 export interface SettingsSystemTabsProps {
   settingsTab: SettingsTabId;
   workspaceInfo: WorkspaceInfo;
+  displayName: string;
+  setDisplayName: React.Dispatch<React.SetStateAction<string>>;
   detectedPackageManager: string;
   harnessMode: HarnessMode;
   setHarnessMode: React.Dispatch<React.SetStateAction<HarnessMode>>;
@@ -146,6 +149,8 @@ function formatCuaActionToast(
 export const SettingsSystemTabs: React.FC<SettingsSystemTabsProps> = ({
   settingsTab,
   workspaceInfo,
+  displayName,
+  setDisplayName,
   detectedPackageManager,
   harnessMode,
   setHarnessMode,
@@ -348,6 +353,37 @@ export const SettingsSystemTabs: React.FC<SettingsSystemTabsProps> = ({
     <>
                 {settingsTab === "general" && (
                   <>
+                    <div className="settings-section-card">
+                      <div className="settings-section-heading">
+                        <span>プロフィール</span>
+                        <span className="settings-scope-tag">アプリ全体</span>
+                      </div>
+                      <div className="settings-row">
+                        <div style={{ flex: 1, minWidth: 0, paddingRight: 16 }}>
+                          <div className="settings-row-label">表示名</div>
+                          <div className="settings-row-desc">
+                            サイドバー左下に表示する名前です。空欄にすると Git のユーザー名に戻ります
+                          </div>
+                        </div>
+                        <input
+                          type="text"
+                          className="settings-text-input"
+                          style={{ width: 220 }}
+                          maxLength={64}
+                          aria-label="表示名"
+                          placeholder={workspaceInfo.userName || "ユーザー名"}
+                          value={displayName}
+                          onChange={(e) => setDisplayName(e.target.value.slice(0, 64))}
+                          onKeyDown={(e) => {
+                            if (isImeComposingEvent(e)) return;
+                            if (e.key === "Enter") {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                        />
+                      </div>
+                    </div>
+
                     <div className="settings-section-card">
                       <div className="settings-section-heading">
                         <span>通知・フォーカス制御</span>

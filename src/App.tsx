@@ -259,6 +259,7 @@ export function App() {
   );
   const [notifyNeedsDecisionOnly, setNotifyNeedsDecisionOnly] =
     useState<boolean>(true);
+  const [displayName, setDisplayName] = useState<string>("");
   const [autoCleanMergedWorktree, setAutoCleanMergedWorktree] =
     useState<boolean>(true);
   const [autoPushAfterHeal, setAutoPushAfterHeal] = useState<boolean>(false);
@@ -1971,6 +1972,9 @@ export function App() {
     if (typeof data.autoLightweightSummarize === "boolean") {
       setAutoLightweightSummarize(data.autoLightweightSummarize);
     }
+    if (typeof data.displayName === "string") {
+      setDisplayName(data.displayName.slice(0, 64));
+    }
     if (typeof data.notifyNeedsDecisionOnly === "boolean") {
       setNotifyNeedsDecisionOnly(data.notifyNeedsDecisionOnly);
     }
@@ -2889,6 +2893,7 @@ export function App() {
         : executionSettings.executionConfig.standard;
     const globalSettingsObj: GlobalSettingsPayload = {
       schemaVersion: GLOBAL_SETTINGS_SCHEMA_VERSION,
+      displayName,
       defaultWorkerAgent,
       defaultWorkerModelId,
       defaultWorkerEffort,
@@ -2963,6 +2968,7 @@ export function App() {
     };
   }, [
     stateLoaded,
+    displayName,
     defaultWorkerAgent,
     defaultWorkerModelId,
     defaultWorkerEffort,
@@ -8882,7 +8888,7 @@ export function App() {
         compressedCapsules={compressedCapsules}
         archiveDrawerOpen={archiveDrawerOpen}
         handleRunSmartArchiveSweep={handleRunSmartArchiveSweep}
-        workspaceInfo={workspaceInfo}
+        displayName={displayName.trim() || workspaceInfo.userName}
         toolchains={toolchains}
         providerStatuses={providerStatuses}
         setIsSettingsOpen={setIsSettingsOpen}
@@ -9563,6 +9569,8 @@ export function App() {
         compressedCapsules={compressedCapsules}
         harnessLessons={harnessLessons}
         workspaceInfo={workspaceInfo}
+        displayName={displayName}
+        setDisplayName={setDisplayName}
         detectedPackageManager={detectedPackageManager}
         harnessMode={harnessMode}
         setHarnessMode={setHarnessMode}
