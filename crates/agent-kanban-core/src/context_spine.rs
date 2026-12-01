@@ -745,7 +745,15 @@ pub struct ProjectPromptContext {
 /// Cross-compiles a 100% cache-safe system prompt appendix for the target CLI agent.
 pub struct HarnessCrossCompiler;
 
-pub const A2UI_PROTOCOL_GUIDANCE: &str = "[Chiasma A2UI Protocol] When presenting structured choices, forms, comparisons, or interactive status, emit an ```a2ui fenced block (JSONL surfaceUpdate/dataModelUpdate/beginRendering OR single JSON {\"surfaceId\",\"root\",\"dataModel\",\"components\"}) or call `chiasma_emit_a2ui`. Components: Column, Row, Card, Text, Badge, KeyValue, ProgressBar, Divider, Tabs, List, TextField, CheckBox, ChoicePicker, Slider, Button(action:{name,context}). User clicks send back `userAction` JSON.";
+pub const A2UI_PROTOCOL_GUIDANCE: &str = "[Chiasma A2UI Protocol] Use A2UI only when interactive controls or structured UI are needed (choices, forms, status cards); write regular explanations in Markdown. Emit an ```a2ui fenced block (JSONL surfaceUpdate/dataModelUpdate/beginRendering OR single JSON {\"surfaceId\",\"root\",\"dataModel\",\"components\"}) or call `chiasma_emit_a2ui`. Components: Column, Row, Card, Text, Badge, KeyValue, ProgressBar, Divider, Tabs, List, TextField, CheckBox, ChoicePicker, Slider, Button(action:{name,context}). User clicks send back `userAction` JSON.";
+
+pub const RESPONSE_FORMAT_GUIDANCE: &str = "[Chiasma Response Format] \
+Format responses in GitHub-flavored Markdown. \
+In Japanese, keep each paragraph to 2-3 sentences and insert a blank line when the topic shifts. \
+Use bullet or numbered lists for 3+ items or steps, and Markdown tables for comparisons. \
+Use **bold** sparingly for key conclusions or warnings only. \
+Write file references as `path:line`, commands and identifiers in inline code, and URLs as `[label](https://...)` links. \
+Use `##` or `###` headings to organize long replies, but omit headings and tables for brief 1-2 sentence answers.";
 
 pub const CHIASMA_AGENT_PLAYBOOK: &str = "[Chiasma Agent Playbook] \
 1) Orientation & Live Diagnostics: Call `chiasma_context_brief` (IDs auto-resolve from env) for session/epic/verification context, `chiasma_worktree_status` for branch/file-diff state, `chiasma_read_terminal_output` for PTY build/server logs, and `chiasma_read_browser_console` for in-app browser errors. \
@@ -850,6 +858,7 @@ impl HarnessCrossCompiler {
             ),
             CHIASMA_AGENT_PLAYBOOK.to_string(),
             A2UI_PROTOCOL_GUIDANCE.to_string(),
+            RESPONSE_FORMAT_GUIDANCE.to_string(),
         ];
 
         let check_root = {
@@ -1300,6 +1309,8 @@ mod tests {
         );
         assert!(codex_append.contains("CLAUDE.md"));
         assert!(!codex_append.contains("Secret Claude Rule Content"));
+        assert!(codex_append.contains(A2UI_PROTOCOL_GUIDANCE));
+        assert!(codex_append.contains(RESPONSE_FORMAT_GUIDANCE));
 
         let claude_append = HarnessCrossCompiler::build_provider_system_append(
             &tmp,
@@ -1311,6 +1322,8 @@ mod tests {
             "/tmp/wt",
         );
         assert!(!claude_append.contains("Instruction bridge"));
+        assert!(claude_append.contains(A2UI_PROTOCOL_GUIDANCE));
+        assert!(claude_append.contains(RESPONSE_FORMAT_GUIDANCE));
 
         // Deterministic / cache-safe across calls
         let codex_append_2 = HarnessCrossCompiler::build_provider_system_append(
@@ -1323,6 +1336,17 @@ mod tests {
             "/tmp/wt",
         );
         assert_eq!(codex_append, codex_append_2);
+
+        let claude_append_2 = HarnessCrossCompiler::build_provider_system_append(
+            &tmp,
+            &AgentKind::ClaudeCode,
+            HarnessMode::NativeFirst,
+            &profile,
+            "sess-1",
+            "feat/spine",
+            "/tmp/wt",
+        );
+        assert_eq!(claude_append, claude_append_2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
