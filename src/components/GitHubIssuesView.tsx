@@ -1,0 +1,309 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
+import {
+  parseGitHubIssueDetailResponse,
+  parseGitHubIssuesResponse,
+} from "../lib/githubIssues";
+import { isImeComposingEvent } from "../lib/ime";
+import { readJsonRecord } from "../lib/workspaceGuards";
+import type {
+  EpicGroup,
+  GitHubIssueDetail,
+  LinkedGitHubIssue,
+  QuickStandaloneSession,
+} from "../types/kanban";
+import { GitHubIssueDetailPane } from "./GitHubIssueDetailPane";
+import { IconClose, IconIssue, IconRefresh, IconSearch } from "./Icons";
+
+export type IssueStateFilter = "open" | "closed" | "all";
+
+export interface GitHubIssuesViewProps {
+  repoPath: string;
+  epics: EpicGroup[];
+  quickSessions: QuickStandaloneSession[];
+  onStartQuickSession: (issue: LinkedGitHubIssue) => void;
+  onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
+  onNavigateToEpicItem: (epicId: string, itemId: string) => void;
+  onNavigateToQuickSession: (quickId: string) => void;
+}
+
+function buildIssuesListUrl(params: {
+  repoPath: string;
+  stateFilter: IssueStateFilter;
+  labelFilter: string;
+  searchQuery: string;
+}): string {
+  const qs = new URLSearchParams();
+  if (params.repoPath) qs.set("repo_path", params.repoPath);
+  qs.set("state", params.stateFilter);
+  if (params.labelFilter.trim()) qs.set("label", params.labelFilter.trim());
+  if (params.searchQuery.trim()) qs.set("search", params.searchQuery.trim());
+  qs.set("limit", "50");
+  return `${BRIDGE_BASE_URL}/api/github/issues?${qs.toString()}`;
+}
+
+function buildIssueDetailUrl(repoPath: string, number: number): string {
+  const qs = new URLSearchParams();
+  if (repoPath) qs.set("repo_path", repoPath);
+  qs.set("number", String(number));
+  return `${BRIDGE_BASE_URL}/api/github/issue?${qs.toString()}`;
+}
+
+function formatIssueDate(iso: string | undefined): string {
+  return iso ? iso.slice(0, 10) : "";
+}
+
+function normalizeHex(color: string): string | undefined {
+  const clean = color.replace(/^#/, "").trim();
+  return /^[0-9a-fA-F]{6}$/.test(clean) ? `#${clean}` : undefined;
+}
+
+const IssueListRow: React.FC<{
+  issue: LinkedGitHubIssue;
+  selected: boolean;
+  onSelect: (num: number) => void;
+}> = ({ issue, selected, onSelect }) => {
+  const isClosed = issue.state?.toUpperCase() === "CLOSED";
+  const labelItems =
+    issue.labelDetails && issue.labelDetails.length > 0
+      ? issue.labelDetails
+      : issue.labels.map((name) => ({ name, color: "" }));
+
+  return (
+    <button
+      type="button"
+      className={`gh-issue-list-row ${selected ? "selected" : ""}`}
+      onClick={() => onSelect(issue.number)}
+    >
+      <div className="gh-issue-row-top">
+        <span className={`gh-issue-state-dot ${isClosed ? "closed" : "open"}`} />
+        <span className="gh-issue-row-code">{issue.code}</span>
+        <span className="gh-issue-row-title">{issue.title}</span>
+      </div>
+      <div className="gh-issue-row-meta">
+        {issue.updatedAt && <span>{formatIssueDate(issue.updatedAt)}</span>}
+        {issue.assignees && issue.assignees.length > 0 && (
+          <span>@{issue.assignees.join(", @")}</span>
+        )}
+        {typeof issue.commentsCount === "number" && issue.commentsCount > 0 && (
+          <span>{issue.commentsCount}件のコメント</span>
+        )}
+      </div>
+      {labelItems.length > 0 && (
+        <div className="gh-issue-row-labels">
+          {labelItems.slice(0, 4).map((lbl) => {
+            const hex = normalizeHex(lbl.color);
+            return (
+              <span
+                key={lbl.name}
+                className="gh-issue-label-pill compact"
+                style={hex ? { borderColor: hex } : undefined}
+              >
+                {hex && <span className="gh-issue-label-dot" style={{ backgroundColor: hex }} />}
+                {lbl.name}
+              </span>
+            );
+          })}
+        </div>
+      )}
+    </button>
+  );
+};
+
+export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
+  const [stateFilter, setStateFilter] = useState<IssueStateFilter>("open");
+  const [labelFilter, setLabelFilter] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [submittedSearch, setSubmittedSearch] = useState("");
+  const [issues, setIssues] = useState<LinkedGitHubIssue[]>([]);
+  const [ghAvailable, setGhAvailable] = useState(true);
+  const [listLoading, setListLoading] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+
+  const [selectedNumber, setSelectedNumber] = useState<number | null>(null);
+  const [detail, setDetail] = useState<GitHubIssueDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailGhAvailable, setDetailGhAvailable] = useState(true);
+
+  const fetchIssues = useCallback(async () => {
+    setListLoading(true);
+    setListError(null);
+    try {
+      const url = buildIssuesListUrl({
+        repoPath: props.repoPath,
+        stateFilter,
+        labelFilter,
+        searchQuery: submittedSearch,
+      });
+      const res = await apiFetch(url);
+      const data = await readJsonRecord(res);
+      const parsed = parseGitHubIssuesResponse(data);
+      setGhAvailable(parsed.ghAvailable);
+      setIssues(parsed.issues);
+      setSelectedNumber((prev) => {
+        if (prev && parsed.issues.some((i) => i.number === prev)) return prev;
+        return parsed.issues[0]?.number ?? null;
+      });
+    } catch {
+      setListError("GitHub Issue 一覧の取得に失敗しました");
+    } finally {
+      setListLoading(false);
+    }
+  }, [props.repoPath, stateFilter, labelFilter, submittedSearch]);
+
+  useEffect(() => {
+    void fetchIssues();
+  }, [fetchIssues]);
+
+  useEffect(() => {
+    if (!selectedNumber) {
+      setDetail(null);
+      setDetailError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setDetailLoading(true);
+    setDetailError(null);
+    void (async () => {
+      try {
+        const res = await apiFetch(buildIssueDetailUrl(props.repoPath, selectedNumber));
+        const data = await readJsonRecord(res);
+        if (controller.signal.aborted) return;
+        const parsed = parseGitHubIssueDetailResponse(data);
+        setDetailGhAvailable(parsed.ghAvailable);
+        setDetail(parsed.issue);
+        if (!parsed.ghAvailable) {
+          setDetailError(parsed.note || "gh CLI が利用できないか未認証です");
+        } else if (!parsed.issue) {
+          setDetailError(parsed.error || parsed.note || "Issue を取得できませんでした");
+        }
+      } catch {
+        if (!controller.signal.aborted) setDetailError("Issue 詳細の取得に失敗しました");
+      } finally {
+        if (!controller.signal.aborted) setDetailLoading(false);
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [props.repoPath, selectedNumber]);
+
+  return (
+    <div className="gh-issues-view">
+      <aside className="gh-issues-list-pane">
+        <div className="gh-issues-filter-panel">
+          <div className="gh-issues-state-row">
+            <div className="filter-pill-group">
+              {(
+                [
+                  { id: "open", label: "Open" },
+                  { id: "closed", label: "Closed" },
+                  { id: "all", label: "All" },
+                ] as const
+              ).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className={`filter-pill-btn ${stateFilter === s.id ? "active" : ""}`}
+                  onClick={() => setStateFilter(s.id)}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="codex-issue-refresh-btn"
+              onClick={() => void fetchIssues()}
+              disabled={listLoading}
+              title="Issue 一覧を再取得"
+            >
+              <IconRefresh />
+            </button>
+          </div>
+
+          <div className="board-search-input-wrap">
+            <span className="board-search-icon">
+              <IconSearch />
+            </span>
+            <input
+              type="text"
+              className="board-search-input"
+              placeholder="キーワード検索 (Enterで確定)"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  setSubmittedSearch(searchInput);
+                }
+              }}
+            />
+            {searchInput && (
+              <button
+                type="button"
+                className="board-search-clear"
+                onClick={() => {
+                  setSearchInput("");
+                  setSubmittedSearch("");
+                }}
+              >
+                <IconClose />
+              </button>
+            )}
+          </div>
+
+          <input
+            type="text"
+            className="gh-issues-label-input"
+            placeholder="ラベルで絞り込み (例: bug)"
+            value={labelFilter}
+            onChange={(e) => setLabelFilter(e.target.value)}
+          />
+        </div>
+
+        <div className="gh-issues-list-scroll">
+          {listLoading && issues.length === 0 ? (
+            <div className="gh-issues-list-empty">読み込み中...</div>
+          ) : listError ? (
+            <div className="gh-issues-list-empty">{listError}</div>
+          ) : !ghAvailable ? (
+            <div className="gh-issues-list-empty">
+              <IconIssue />
+              <p>gh CLI が利用できないか、GitHub に未認証です</p>
+            </div>
+          ) : issues.length === 0 ? (
+            <div className="gh-issues-list-empty">該当する Issue はありません</div>
+          ) : (
+            issues.map((iss) => (
+              <IssueListRow
+                key={iss.number}
+                issue={iss}
+                selected={selectedNumber === iss.number}
+                onSelect={setSelectedNumber}
+              />
+            ))
+          )}
+        </div>
+      </aside>
+
+      <main className="gh-issues-detail-container">
+        <GitHubIssueDetailPane
+          selectedNumber={selectedNumber}
+          detail={detail}
+          loading={detailLoading}
+          error={detailError}
+          ghAvailable={detailGhAvailable}
+          epics={props.epics}
+          quickSessions={props.quickSessions}
+          onStartQuickSession={props.onStartQuickSession}
+          onAssignToEpic={props.onAssignToEpic}
+          onNavigateToEpicItem={props.onNavigateToEpicItem}
+          onNavigateToQuickSession={props.onNavigateToQuickSession}
+        />
+      </main>
+    </div>
+  );
+};

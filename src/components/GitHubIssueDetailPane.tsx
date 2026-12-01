@@ -1,0 +1,291 @@
+import React, { useMemo, useState } from "react";
+import { findLinkedIssueLocations } from "../lib/githubIssues";
+import type {
+  EpicGroup,
+  GitHubIssueDetail,
+  LinkedGitHubIssue,
+  QuickStandaloneSession,
+} from "../types/kanban";
+import { IconCheck, IconChevronDown, IconEpic, IconExternalIde, IconIssue } from "./Icons";
+import { MarkdownMessage } from "./MarkdownMessage";
+
+export interface GitHubIssueDetailPaneProps {
+  selectedNumber: number | null;
+  detail: GitHubIssueDetail | null;
+  loading: boolean;
+  error: string | null;
+  ghAvailable: boolean;
+  epics: EpicGroup[];
+  quickSessions: QuickStandaloneSession[];
+  onStartQuickSession: (issue: LinkedGitHubIssue) => void;
+  onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
+  onNavigateToEpicItem: (epicId: string, itemId: string) => void;
+  onNavigateToQuickSession: (quickId: string) => void;
+}
+
+function toLinkedIssue(detail: GitHubIssueDetail): LinkedGitHubIssue {
+  return {
+    number: detail.number,
+    code: detail.code,
+    title: detail.title,
+    body: detail.body,
+    url: detail.url,
+    labels: detail.labels.map((l) => l.name),
+    labelDetails: detail.labels,
+    state: detail.state,
+    author: detail.author,
+    assignees: detail.assignees,
+    updatedAt: detail.updatedAt,
+    commentsCount: detail.commentsCount,
+  };
+}
+
+function formatIsoShort(iso: string): string {
+  if (!iso) return "";
+  return iso.slice(0, 10);
+}
+
+function normalizeLabelColor(color: string): string | undefined {
+  const clean = color.replace(/^#/, "").trim();
+  return /^[0-9a-fA-F]{6}$/.test(clean) ? `#${clean}` : undefined;
+}
+
+const EpicAssignPopoverButton: React.FC<{
+  epics: EpicGroup[];
+  linkedEpicIds: Set<string>;
+  onSelectEpic: (epicId: string) => void;
+}> = ({ epics, linkedEpicIds, onSelectEpic }) => {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className="codex-inline-popover-anchor">
+      <button
+        type="button"
+        className="gh-issue-action-btn"
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <IconEpic />
+        <span>Epicへ追加</span>
+        <IconChevronDown />
+      </button>
+      {open && (
+        <>
+          <div className="popover-click-backdrop" onClick={() => setOpen(false)} />
+          <div className="codex-inline-popover gh-issue-epic-popover" onClick={(e) => e.stopPropagation()}>
+            <div className="codex-popover-section-label">追加先の Epic を選択</div>
+            {epics.length === 0 ? (
+              <div className="codex-issue-empty">Epic がありません</div>
+            ) : (
+              epics.map((ep) => {
+                const already = linkedEpicIds.has(ep.id);
+                return (
+                  <button
+                    key={ep.id}
+                    type="button"
+                    className={`codex-popover-option ${already ? "active" : ""}`}
+                    onClick={() => {
+                      onSelectEpic(ep.id);
+                      setOpen(false);
+                    }}
+                  >
+                    <span>{ep.name}</span>
+                    {already && (
+                      <span className="codex-check">
+                        <IconCheck />
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
+
+const IssueDetailTags: React.FC<{ detail: GitHubIssueDetail }> = ({ detail }) => {
+  if (detail.labels.length === 0 && detail.assignees.length === 0) return null;
+  return (
+    <div className="gh-issue-detail-tags">
+      {detail.labels.map((lbl) => {
+        const hex = normalizeLabelColor(lbl.color);
+        return (
+          <span
+            key={lbl.name}
+            className="gh-issue-label-pill"
+            style={hex ? { borderColor: hex } : undefined}
+          >
+            {hex && <span className="gh-issue-label-dot" style={{ backgroundColor: hex }} />}
+            {lbl.name}
+          </span>
+        );
+      })}
+      {detail.assignees.map((login) => (
+        <span key={login} className="gh-issue-assignee-pill">
+          @{login}
+        </span>
+      ))}
+    </div>
+  );
+};
+
+const IssueDetailComments: React.FC<{ comments: GitHubIssueDetail["comments"] }> = ({ comments }) => (
+  <section className="gh-issue-comments-section">
+    <h3 className="gh-issue-comments-heading">コメント ({comments.length})</h3>
+    {comments.length === 0 ? (
+      <div className="gh-issue-comments-empty">コメントはありません</div>
+    ) : (
+      <div className="gh-issue-comments-list">
+        {comments.map((c) => (
+          <div key={c.id} className="gh-issue-comment-card">
+            <div className="gh-issue-comment-meta">
+              <span className="gh-issue-comment-author">{c.author || "unknown"}</span>
+              {c.createdAt && (
+                <span className="gh-issue-meta-muted">{formatIsoShort(c.createdAt)}</span>
+              )}
+            </div>
+            <MarkdownMessage text={c.body} />
+          </div>
+        ))}
+      </div>
+    )}
+  </section>
+);
+
+const IssueDetailLinkedBar: React.FC<{
+  locations: ReturnType<typeof findLinkedIssueLocations>;
+  onNavigateToEpicItem: (epicId: string, itemId: string) => void;
+  onNavigateToQuickSession: (quickId: string) => void;
+}> = ({ locations, onNavigateToEpicItem, onNavigateToQuickSession }) => {
+  if (locations.epicMatches.length === 0 && locations.quickMatches.length === 0) return null;
+  return (
+    <div className="gh-issue-linked-bar">
+      {locations.epicMatches.map((m) => (
+        <button
+          key={`${m.epicId}:${m.itemId}`}
+          type="button"
+          className="gh-issue-linked-chip"
+          onClick={() => onNavigateToEpicItem(m.epicId, m.itemId)}
+        >
+          <span>紐づき中: {m.epicName} へ移動</span>
+        </button>
+      ))}
+      {locations.quickMatches.map((q) => (
+        <button
+          key={q.quickId}
+          type="button"
+          className="gh-issue-linked-chip"
+          onClick={() => onNavigateToQuickSession(q.quickId)}
+        >
+          <span>Quickセッション「{q.title}」へ移動</span>
+        </button>
+      ))}
+    </div>
+  );
+};
+
+const IssueDetailMetaRow: React.FC<{ detail: GitHubIssueDetail }> = ({ detail }) => {
+  const isClosed = detail.state.toUpperCase() === "CLOSED";
+  return (
+    <div className="gh-issue-detail-meta-top">
+      <span className={`gh-issue-state-pill ${isClosed ? "closed" : "open"}`}>
+        {isClosed ? "Closed" : "Open"}
+      </span>
+      <span className="gh-issue-number-label">{detail.code}</span>
+      {detail.author && <span className="gh-issue-meta-muted">by {detail.author}</span>}
+      {detail.updatedAt && (
+        <span className="gh-issue-meta-muted">更新: {formatIsoShort(detail.updatedAt)}</span>
+      )}
+      {detail.url && (
+        <a
+          href={detail.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="gh-issue-github-btn"
+        >
+          <IconExternalIde />
+          <span>GitHubで開く</span>
+        </a>
+      )}
+    </div>
+  );
+};
+
+export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (props) => {
+  const { detail, epics, quickSessions } = props;
+
+  const locations = useMemo(
+    () =>
+      detail
+        ? findLinkedIssueLocations(epics, quickSessions, detail.number)
+        : { epicMatches: [], quickMatches: [] },
+    [detail, epics, quickSessions]
+  );
+
+  const linkedEpicIds = useMemo(
+    () => new Set(locations.epicMatches.map((m) => m.epicId)),
+    [locations.epicMatches]
+  );
+
+  if (!props.selectedNumber) {
+    return (
+      <div className="gh-issues-detail-empty">
+        <IconIssue />
+        <p>左の一覧から Issue を選択してください</p>
+      </div>
+    );
+  }
+
+  if (props.loading) {
+    return <div className="gh-issues-detail-empty">Issue #{props.selectedNumber} を読み込み中...</div>;
+  }
+
+  if (!props.ghAvailable || props.error || !detail) {
+    return (
+      <div className="gh-issues-detail-empty">
+        <p>{props.error || "Issue の詳細を取得できませんでした"}</p>
+      </div>
+    );
+  }
+
+  const linkedIssue = toLinkedIssue(detail);
+
+  return (
+    <div className="gh-issue-detail-pane">
+      <header className="gh-issue-detail-header">
+        <IssueDetailMetaRow detail={detail} />
+        <h2 className="gh-issue-detail-title">{detail.title}</h2>
+        <IssueDetailTags detail={detail} />
+
+        <div className="gh-issue-detail-actions">
+          <button
+            type="button"
+            className="gh-issue-action-btn primary"
+            onClick={() => props.onStartQuickSession(linkedIssue)}
+          >
+            Quickセッションで開始
+          </button>
+          <EpicAssignPopoverButton
+            epics={epics}
+            linkedEpicIds={linkedEpicIds}
+            onSelectEpic={(epicId) => props.onAssignToEpic(epicId, linkedIssue)}
+          />
+        </div>
+
+        <IssueDetailLinkedBar
+          locations={locations}
+          onNavigateToEpicItem={props.onNavigateToEpicItem}
+          onNavigateToQuickSession={props.onNavigateToQuickSession}
+        />
+      </header>
+
+      <section className="gh-issue-detail-body-section">
+        <MarkdownMessage text={detail.body.trim() || "（本文なし）"} />
+      </section>
+
+      <IssueDetailComments comments={detail.comments} />
+    </div>
+  );
+};

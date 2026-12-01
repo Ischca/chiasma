@@ -366,6 +366,8 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
                     ? activeQuickSession.title
                     : centerMode === "project_hub"
                     ? activeProject?.name || "プロジェクト概要"
+                    : centerMode === "github_issues"
+                    ? "GitHub Issues"
                     : centerMode === "new_session"
                     ? "新規セッション"
                     : centerMode === "all_epics" || !activeEpic
@@ -380,6 +382,7 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
                   (centerMode !== "all_epics" &&
                     centerMode !== "new_session" &&
                     centerMode !== "project_hub" &&
+                    centerMode !== "github_issues" &&
                     activeEpic)) && (
                   <button
                     type="button"

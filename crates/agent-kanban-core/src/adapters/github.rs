@@ -146,6 +146,214 @@ impl IssueTrackerAdapter for GitHubIssuesAdapter {
 }
 
 impl GitHubIssuesAdapter {
+    /// Normalizes a requested GitHub issue state filter to `"open"`, `"closed"`, or `"all"`.
+    pub fn normalize_issue_state(raw: Option<&str>) -> &'static str {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("closed") => "closed",
+            Some(s) if s.eq_ignore_ascii_case("all") => "all",
+            _ => "open",
+        }
+    }
+
+    /// Builds `gh issue list` arguments with optional state, label, search, and clamped limit (1..=100).
+    pub fn build_issue_list_args(
+        state: &str,
+        label: Option<&str>,
+        search: Option<&str>,
+        limit: u32,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "issue".into(),
+            "list".into(),
+            "--limit".into(),
+            limit.clamp(1, 100).to_string(),
+            "--state".into(),
+            Self::normalize_issue_state(Some(state)).into(),
+        ];
+        if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--label".into());
+            args.push(lbl.to_string());
+        }
+        if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--search".into());
+            args.push(q.to_string());
+        }
+        args.push("--json".into());
+        args.push("number,title,state,body,labels,url,author,assignees,updatedAt,comments".into());
+        args
+    }
+
+    /// Builds `gh issue view` arguments for fetching full issue details and comments.
+    pub fn build_issue_view_args(number: u64) -> Vec<String> {
+        vec![
+            "issue".into(),
+            "view".into(),
+            number.to_string(),
+            "--json".into(),
+            "number,title,body,state,url,author,labels,assignees,comments,createdAt,updatedAt"
+                .into(),
+        ]
+    }
+
+    fn extract_issue_labels(item: &JsonValue) -> (Vec<JsonValue>, Vec<JsonValue>) {
+        let mut names = Vec::new();
+        let mut details = Vec::new();
+        if let Some(arr) = item.get("labels").and_then(|v| v.as_array()) {
+            for lbl in arr {
+                let Some(name) = lbl.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let color = lbl.get("color").and_then(|v| v.as_str()).unwrap_or("");
+                names.push(JsonValue::Str(name.to_string()));
+                details.push(
+                    crate::json::JsonObjectBuilder::new()
+                        .str("name", name)
+                        .str("color", color)
+                        .build(),
+                );
+            }
+        }
+        (names, details)
+    }
+
+    fn extract_issue_assignees(item: &JsonValue) -> Vec<JsonValue> {
+        item.get("assignees")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("login").and_then(|v| v.as_str()))
+                    .map(|login| JsonValue::Str(login.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn extract_issue_comments(item: &JsonValue) -> Vec<JsonValue> {
+        item.get("comments")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|c| {
+                        let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let author = c
+                            .pointer("/author/login")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let body = c.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                        let created_at = c.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
+                        crate::json::JsonObjectBuilder::new()
+                            .str("id", id)
+                            .str("author", author)
+                            .str("body", body)
+                            .str("createdAt", created_at)
+                            .build()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn build_issue_summary_entry(item: &JsonValue) -> Option<(u64, String, String)> {
+        let num = item.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+        if num == 0 {
+            return None;
+        }
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("Issue");
+        let iss_state = item.get("state").and_then(|v| v.as_str()).unwrap_or("OPEN");
+        let raw_body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        let body_str = crate::truncate_utf8_bytes(raw_body, 12_000);
+        let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let author = item
+            .pointer("/author/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let updated_at = item.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+        let comments_count = item
+            .get("comments")
+            .and_then(|v| v.as_array())
+            .map_or(0, |a| a.len() as u64);
+        let (label_names, label_details) = Self::extract_issue_labels(item);
+        let assignees = Self::extract_issue_assignees(item);
+
+        let entry = crate::json::JsonObjectBuilder::new()
+            .str("id", &format!("gh-issue-{num}"))
+            .num_u64("number", num)
+            .str("code", &format!("#{num}"))
+            .str("title", title)
+            .str("body", body_str)
+            .str("url", url)
+            .val("labels", JsonValue::Array(label_names))
+            .val("labelDetails", JsonValue::Array(label_details))
+            .str("branch", &format!("feat/issue-{num}"))
+            .str("state", iss_state)
+            .str("author", author)
+            .val("assignees", JsonValue::Array(assignees))
+            .str("updatedAt", updated_at)
+            .num_u64("commentsCount", comments_count)
+            .str("kind", "issue")
+            .build_string();
+        Some((num, iss_state.to_string(), entry))
+    }
+
+    /// Parses `gh issue list --json` array output into `(number, state, json_string)` entries.
+    pub fn parse_issue_list_entries(raw_json: &str) -> Result<Vec<(u64, String, String)>, String> {
+        let root = JsonValue::parse(raw_json)?;
+        let items = root.as_array().ok_or("expected JSON array of issues")?;
+        Ok(items
+            .iter()
+            .filter_map(Self::build_issue_summary_entry)
+            .collect())
+    }
+
+    /// Parses `gh issue view --json` output into a summary `(number, state, json_string)` entry.
+    pub fn parse_issue_summary_from_view(raw_json: &str) -> Result<(u64, String, String), String> {
+        let root = JsonValue::parse(raw_json)?;
+        Self::build_issue_summary_entry(&root)
+            .ok_or_else(|| "Issue number missing in gh issue view response".to_string())
+    }
+
+    /// Parses raw `gh issue view --json` output into normalized JSON with body and comments.
+    pub fn parse_issue_detail_json(raw_json: &str) -> Result<String, String> {
+        let root = JsonValue::parse(raw_json)?;
+        let num = root.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+        if num == 0 {
+            return Err("Issue number missing in gh issue view response".to_string());
+        }
+        let title = root.get("title").and_then(|v| v.as_str()).unwrap_or("Issue");
+        let raw_body = root.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        let body_str = crate::truncate_utf8_bytes(raw_body, 64_000);
+        let iss_state = root.get("state").and_then(|v| v.as_str()).unwrap_or("OPEN");
+        let url = root.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let author = root
+            .pointer("/author/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let created_at = root.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
+        let updated_at = root.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+        let (_, label_details) = Self::extract_issue_labels(&root);
+        let assignees = Self::extract_issue_assignees(&root);
+        let comments = Self::extract_issue_comments(&root);
+        let comments_count = comments.len() as u64;
+
+        Ok(crate::json::JsonObjectBuilder::new()
+            .str("id", &format!("gh-issue-{num}"))
+            .num_u64("number", num)
+            .str("code", &format!("#{num}"))
+            .str("title", title)
+            .str("body", body_str)
+            .str("state", iss_state)
+            .str("url", url)
+            .str("branch", &format!("feat/issue-{num}"))
+            .str("author", author)
+            .val("assignees", JsonValue::Array(assignees))
+            .val("labels", JsonValue::Array(label_details))
+            .str("createdAt", created_at)
+            .str("updatedAt", updated_at)
+            .val("comments", JsonValue::Array(comments))
+            .num_u64("commentsCount", comments_count)
+            .build_string())
+    }
+
     /// Builds `gh pr list` arguments to fetch open PRs with conflict, draft, CI, and diff stats.
     pub fn build_pr_list_args(repo: &str) -> Vec<String> {
         vec![
@@ -580,5 +788,169 @@ mod tests {
             GitHubIssuesAdapter::append_closing_issue_ref("Summary", None, "feat/w24"),
             "Summary"
         );
+    }
+
+    #[test]
+    fn test_build_issue_list_and_view_args() {
+        let args = GitHubIssuesAdapter::build_issue_list_args(
+            "ALL",
+            Some(" bug "),
+            Some(" crash "),
+            250,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "issue",
+                "list",
+                "--limit",
+                "100",
+                "--state",
+                "all",
+                "--label",
+                "bug",
+                "--search",
+                "crash",
+                "--json",
+                "number,title,state,body,labels,url,author,assignees,updatedAt,comments",
+            ]
+        );
+
+        let min_args = GitHubIssuesAdapter::build_issue_list_args("invalid", Some("  "), None, 0);
+        assert_eq!(
+            min_args,
+            vec![
+                "issue",
+                "list",
+                "--limit",
+                "1",
+                "--state",
+                "open",
+                "--json",
+                "number,title,state,body,labels,url,author,assignees,updatedAt,comments",
+            ]
+        );
+
+        assert_eq!(
+            GitHubIssuesAdapter::build_issue_view_args(77),
+            vec![
+                "issue",
+                "view",
+                "77",
+                "--json",
+                "number,title,body,state,url,author,labels,assignees,comments,createdAt,updatedAt",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_issue_list_entries() {
+        let list_sample = r#"[
+            {
+                "number": 15,
+                "title": "Sync closed issues",
+                "state": "CLOSED",
+                "body": "Body text",
+                "url": "https://github.com/ischca/chiasma/issues/15",
+                "author": {"login": "alice"},
+                "assignees": [{"login": "bob"}, {"login": "carol"}],
+                "labels": [{"name": "bug", "color": "d73a4a"}, {"name": "ui", "color": "0e8a16"}],
+                "updatedAt": "2026-11-30T10:00:00Z",
+                "comments": [{"body": "one"}, {"body": "two"}]
+            }
+        ]"#;
+        let entries =
+            GitHubIssuesAdapter::parse_issue_list_entries(list_sample).expect("should parse list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, 15);
+        assert_eq!(entries[0].1, "CLOSED");
+        let parsed = JsonValue::parse(&entries[0].2).expect("valid item json");
+        assert_eq!(parsed.get("id").and_then(|v| v.as_str()), Some("gh-issue-15"));
+        assert_eq!(parsed.get("code").and_then(|v| v.as_str()), Some("#15"));
+        assert_eq!(parsed.get("kind").and_then(|v| v.as_str()), Some("issue"));
+        assert_eq!(parsed.get("state").and_then(|v| v.as_str()), Some("CLOSED"));
+        assert_eq!(parsed.get("author").and_then(|v| v.as_str()), Some("alice"));
+        assert_eq!(parsed.get("commentsCount").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(
+            parsed.get("updatedAt").and_then(|v| v.as_str()),
+            Some("2026-11-30T10:00:00Z")
+        );
+    }
+
+    #[test]
+    fn test_parse_issue_list_labels_and_assignees() {
+        let list_sample = r#"[{
+            "number": 15,
+            "assignees": [{"login": "bob"}, {"login": "carol"}],
+            "labels": [{"name": "bug", "color": "d73a4a"}, {"name": "ui", "color": "0e8a16"}]
+        }]"#;
+        let entries =
+            GitHubIssuesAdapter::parse_issue_list_entries(list_sample).expect("should parse list");
+        let parsed = JsonValue::parse(&entries[0].2).expect("valid item json");
+        let labels = parsed.get("labels").and_then(|v| v.as_array()).expect("labels");
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0].as_str(), Some("bug"));
+        let label_details = parsed
+            .get("labelDetails")
+            .and_then(|v| v.as_array())
+            .expect("labelDetails");
+        assert_eq!(
+            label_details[0].get("color").and_then(|v| v.as_str()),
+            Some("d73a4a")
+        );
+        let assignees = parsed
+            .get("assignees")
+            .and_then(|v| v.as_array())
+            .expect("assignees");
+        assert_eq!(assignees.len(), 2);
+        assert_eq!(assignees[1].as_str(), Some("carol"));
+    }
+
+    #[test]
+    fn test_parse_issue_detail_json() {
+
+        let detail_sample = r#"{
+            "number": 15,
+            "title": "Sync closed issues",
+            "body": "Detailed description",
+            "state": "CLOSED",
+            "url": "https://github.com/ischca/chiasma/issues/15",
+            "author": {"login": "alice"},
+            "assignees": [{"login": "bob"}],
+            "labels": [{"name": "bug", "color": "d73a4a"}],
+            "createdAt": "2026-11-29T08:00:00Z",
+            "updatedAt": "2026-11-30T10:00:00Z",
+            "comments": [
+                {"id": "IC_1", "author": {"login": "bob"}, "body": "Fixed in PR", "createdAt": "2026-11-30T09:00:00Z"}
+            ]
+        }"#;
+        let detail_str =
+            GitHubIssuesAdapter::parse_issue_detail_json(detail_sample).expect("should parse detail");
+        let detail = JsonValue::parse(&detail_str).expect("valid detail json");
+        assert_eq!(detail.get("number").and_then(|v| v.as_u64()), Some(15));
+        assert_eq!(
+            detail.get("createdAt").and_then(|v| v.as_str()),
+            Some("2026-11-29T08:00:00Z")
+        );
+        let detail_comments = detail
+            .get("comments")
+            .and_then(|v| v.as_array())
+            .expect("comments");
+        assert_eq!(detail_comments.len(), 1);
+        assert_eq!(
+            detail_comments[0].get("author").and_then(|v| v.as_str()),
+            Some("bob")
+        );
+        assert_eq!(
+            detail_comments[0].get("body").and_then(|v| v.as_str()),
+            Some("Fixed in PR")
+        );
+
+        let view_summary = GitHubIssuesAdapter::parse_issue_summary_from_view(detail_sample)
+            .expect("should parse view summary");
+        assert_eq!(view_summary.0, 15);
+        assert_eq!(view_summary.1, "CLOSED");
+
+        assert!(GitHubIssuesAdapter::parse_issue_detail_json("{}").is_err());
     }
 }

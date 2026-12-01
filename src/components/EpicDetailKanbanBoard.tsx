@@ -8,11 +8,22 @@ import type {
   EpicGroup,
   EpicSharedBoard,
   EpicSubItem,
+  LinkedGitHubIssue,
   ProviderAuthQuotaStatus,
   QuickStandaloneSession,
   WorkStage,
 } from "../types/kanban";
-import { IconCheck, IconChevronDown, IconClose, IconPlus, IconSearch, IconSliders } from "./Icons";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconClose,
+  IconExternalIde,
+  IconIssue,
+  IconPlus,
+  IconSearch,
+  IconSliders,
+} from "./Icons";
+import { StandaloneIssuePickerPopover } from "./ComposerIssuePicker";
 import { describeExecutionError } from "../lib/executionError";
 import { AGENT_LABELS, UNIFIED_MODEL_CATALOG } from "../lib/modelCatalog";
 import { EpicSharedBoardPopover } from "./EpicSharedBoardPopover";
@@ -106,6 +117,13 @@ export interface EpicDetailKanbanBoardProps {
     targetEpicId: string,
     opts?: { stayOnOverview?: boolean | undefined; targetStage?: WorkStage | undefined }
   ) => void;
+  repoPath?: string | undefined;
+  handleAssignIssueToEpicLane?: (
+    epicId: string,
+    targetStage: WorkStage,
+    issue: LinkedGitHubIssue
+  ) => void;
+  handleStartIssueSubSession?: (epicId: string, item: EpicSubItem) => void;
 }
 
 function isStoppedSubItem(item: EpicSubItem): boolean {
@@ -115,6 +133,64 @@ function isStoppedSubItem(item: EpicSubItem): boolean {
     item.health === "needs_decision"
   );
 }
+
+function canStartIssueFromCard(item: EpicSubItem, laneId: WorkStage): boolean {
+  return (
+    Boolean(item.issueNumber && item.issueNumber > 0) &&
+    (!item.sessionLogs || item.sessionLogs.length === 0) &&
+    item.health !== "running_in_worktree" &&
+    laneId !== "done"
+  );
+}
+
+const KanbanCardCodeBadge: React.FC<{ item: EpicSubItem }> = ({ item }) => (
+  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+    {item.issueNumber && item.issueNumber > 0 ? (
+      <span className="mc-code mc-issue-badge" title={`GitHub Issue #${item.issueNumber}`}>
+        <IconIssue />
+        <span>#{item.issueNumber}</span>
+      </span>
+    ) : (
+      <span className="mc-code">{item.prOrIssueCode}</span>
+    )}
+    {item.issueUrl && (
+      <a
+        href={item.issueUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="mc-issue-github-link"
+        title="GitHub で開く"
+        aria-label={`Issue #${item.issueNumber ?? ""} をGitHubで開く`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <IconExternalIde />
+      </a>
+    )}
+  </div>
+);
+
+const KanbanCardIssueStartAction: React.FC<{
+  epicId: string;
+  item: EpicSubItem;
+  laneId: WorkStage;
+  onStart?: ((epicId: string, item: EpicSubItem) => void) | undefined;
+}> = ({ epicId, item, laneId, onStart }) => {
+  if (!onStart || !canStartIssueFromCard(item, laneId)) return null;
+  return (
+    <div className="mc-card-actions">
+      <button
+        type="button"
+        className="mc-issue-start-btn"
+        onClick={(e) => {
+          e.stopPropagation();
+          onStart(epicId, item);
+        }}
+      >
+        このIssueで開始
+      </button>
+    </div>
+  );
+};
 
 export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((props) => {
   const {
@@ -161,7 +237,12 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
     handleCompressSubItem,
     handleMoveSubItemOnKanban,
     handleBundleQuickSessionIntoEpic,
+    repoPath,
+    handleAssignIssueToEpicLane,
+    handleStartIssueSubSession,
   } = props;
+
+  const [issuePickerLane, setIssuePickerLane] = React.useState<WorkStage | null>(null);
 
   return (
             <div className="single-epic-board-wrapper">
@@ -565,6 +646,26 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                         </span>
                         <div className="epic-lane-header-right">
                           <span className="lane-count">{laneItems.length}</span>
+                          {handleAssignIssueToEpicLane && (
+                            <StandaloneIssuePickerPopover
+                              repoPath={repoPath ?? ""}
+                              isOpen={issuePickerLane === lane.id}
+                              title={`${lane.title}にIssueを追加`}
+                              onToggle={() =>
+                                setIssuePickerLane((prev) =>
+                                  prev === lane.id ? null : lane.id
+                                )
+                              }
+                              onClose={() => setIssuePickerLane(null)}
+                              onSelectIssue={(issue) =>
+                                handleAssignIssueToEpicLane(
+                                  activeEpic.id,
+                                  lane.id,
+                                  issue
+                                )
+                              }
+                            />
+                          )}
                           <button
                             type="button"
                             className="lane-add-btn"
@@ -664,9 +765,7 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                                 }}
                               >
                                 <div className="mc-header-row">
-                                  <span className="mc-code">
-                                    {item.prOrIssueCode}
-                                  </span>
+                                  <KanbanCardCodeBadge item={item} />
                                   <div
                                     style={{
                                       display: "inline-flex",
@@ -741,6 +840,12 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                                 )}
 
                                 <p className="mc-summary">{oneLineReason}</p>
+                                <KanbanCardIssueStartAction
+                                  epicId={activeEpic.id}
+                                  item={item}
+                                  laneId={lane.id}
+                                  onStart={handleStartIssueSubSession}
+                                />
                               </article>
                             );
                           })

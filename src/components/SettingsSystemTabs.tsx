@@ -1408,10 +1408,10 @@ export const SettingsSystemTabs: React.FC<SettingsSystemTabsProps> = ({
                       <div className="settings-row">
                         <div style={{ flex: 1, minWidth: 0, paddingRight: 12 }}>
                           <div className="settings-row-label">
-                            GitHub PR・Issue・ローカルWorktreeブランチを一括同期
+                            紐づけ済み GitHub Issue・PR・Worktree を同期
                           </div>
                           <div className="settings-row-desc">
-                            <code>gh pr list</code> / <code>gh issue list</code> およびローカル Git Worktree ブランチ状態を検出し、現在の Epic の変更PR一覧へ自動反映します
+                            各 Epic・セッションに紐づく Issue の最新状態（close・タイトル・ラベル）と PR・ローカル Git Worktree ブランチを同期します
                           </div>
                         </div>
                         <button

@@ -1,6 +1,11 @@
 import { useState, type Dispatch, type MouseEvent, type MutableRefObject, type SetStateAction } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import {
+  assignIssueToEpic,
+  buildNewSessionIssueFields,
+  collectLinkedIssueNumbers,
+} from "../lib/githubIssues";
+import {
   appendPpcLessonToHarness,
   applySelfHealToEpics,
   applyVerifyDataToQuickSession,
@@ -14,6 +19,7 @@ import {
   rescanToolchainsAndCatalog,
   resolvePpcTargetTask,
   runTwoPhasePpc,
+  syncLinkedIssuesInQuickSessions,
 } from "../lib/harnessHelpers";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import {
@@ -33,9 +39,11 @@ import type {
   HarnessComponentKind,
   HarnessLessonItem,
   HarnessPpcRunResult,
+  LinkedGitHubIssue,
   QuickStandaloneSession,
   ReasoningEffort,
   ToolchainStatus,
+  WorkStage,
   WorkspaceInfo,
 } from "../types/kanban";
 
@@ -49,7 +57,23 @@ export interface UseHarnessAndGitHubParams {
   activeQuickSession: QuickStandaloneSession | null;
   focusedSubItem: EpicSubItem | null;
   centerMode: CenterMode;
+  quickSessions: QuickStandaloneSession[];
   setQuickSessions: Dispatch<SetStateAction<QuickStandaloneSession[]>>;
+  setSelectedQuickId?: Dispatch<SetStateAction<string | null>> | undefined;
+  setSelectedSubItemId?: Dispatch<SetStateAction<string | null>> | undefined;
+  setCenterMode?: Dispatch<SetStateAction<CenterMode>> | undefined;
+  runAgentSessionOnBackend?: (
+    sessionId: string,
+    title: string,
+    agent: AgentKind,
+    prompt: string,
+    epicId?: string,
+    modelOverride?: { modelId: string; effort: ReasoningEffort },
+    runOptions?: {
+      worktreeMode?: "worktree" | "current_branch" | "isolated_worktree" | undefined;
+      issueNumber?: number | undefined;
+    }
+  ) => Promise<void>;
   workspaceInfo: WorkspaceInfo;
   setWorkspaceInfo: Dispatch<SetStateAction<WorkspaceInfo>>;
   defaultWorkerAgent: AgentKind;
@@ -86,6 +110,105 @@ export interface UseHarnessAndGitHubParams {
   }) => Promise<void>;
 }
 
+function buildQuickSessionRecordFromIssue(
+  issue: LinkedGitHubIssue,
+  opts: {
+    repoName: string;
+    repoPath: string;
+    currentBranch: string;
+    agent: AgentKind;
+    modelId: string;
+    effort: ReasoningEffort;
+  }
+): { session: QuickStandaloneSession; backendPrompt: string } {
+  const now = Date.now();
+  const newQuickId = `quick-${now}`;
+  const rawPrompt = `#${issue.number} の要件を実装して検証してください`;
+  const issueFields = buildNewSessionIssueFields(
+    issue,
+    `#${issue.number}`,
+    rawPrompt,
+    "isolated_worktree",
+    opts.currentBranch || "main"
+  );
+  const session: QuickStandaloneSession = {
+    id: newQuickId,
+    prOrIssueCode: issueFields.prOrIssueCode,
+    issueNumber: issueFields.issueNumber,
+    issueBody: issueFields.issueBody,
+    issueUrl: issueFields.issueUrl,
+    issueLabels: issueFields.issueLabels,
+    issueState: issue.state,
+    title: issueFields.title,
+    agent: opts.agent,
+    modelId: opts.modelId,
+    effort: opts.effort,
+    status: "running",
+    stage: "in_progress",
+    worktreeBranch: issueFields.worktreeBranch,
+    repo: opts.repoName || "workspace",
+    repoPath: opts.repoPath || undefined,
+    worktreeMode: "worktree",
+    updatedAtRank: now,
+    createdAtRank: now,
+    dateGroup: "今日",
+    pulseDigest: {
+      conclusionLines: [`GitHub Issue (${issueFields.prOrIssueCode}): ${issue.title}`],
+      blockerReason: "実行中",
+      options: [],
+    },
+  };
+  return { session, backendPrompt: issueFields.backendPrompt };
+}
+
+function buildIssueStartFields(item: EpicSubItem, currentBranch: string) {
+  const issueNumber = item.issueNumber ?? 0;
+  const rawPrompt = `#${issueNumber} の要件を実装して検証してください`;
+  const linkedIssue: LinkedGitHubIssue = {
+    number: issueNumber,
+    code: item.prOrIssueCode || `#${issueNumber}`,
+    title: item.title,
+    body: item.issueBody ?? "",
+    url: item.issueUrl ?? "",
+    labels: item.issueLabels ?? [],
+  };
+  return buildNewSessionIssueFields(
+    linkedIssue,
+    item.prOrIssueCode,
+    rawPrompt,
+    "isolated_worktree",
+    currentBranch || "main"
+  );
+}
+
+function markSubItemIssueStarted(
+  epics: EpicGroup[],
+  epicId: string,
+  itemId: string,
+  worktreeBranch: string
+): EpicGroup[] {
+  const now = Date.now();
+  return epics.map((ep) =>
+    ep.id !== epicId
+      ? ep
+      : {
+          ...ep,
+          items: ep.items.map((it) =>
+            it.id !== itemId
+              ? it
+              : {
+                  ...it,
+                  stage: it.stage === "todo" ? "in_progress" : it.stage,
+                  health: "running_in_worktree",
+                  worktreeBranch,
+                  stateSummary: "Issue 対応を開始",
+                  updatedAtRank: now,
+                }
+          ),
+        }
+  );
+}
+
 export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
   const {
     stateLoaded,
@@ -97,7 +220,12 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     activeQuickSession,
     focusedSubItem,
     centerMode,
+    quickSessions,
     setQuickSessions,
+    setSelectedQuickId,
+    setSelectedSubItemId,
+    setCenterMode,
+    runAgentSessionOnBackend,
     workspaceInfo,
     setWorkspaceInfo,
     defaultWorkerAgent,
@@ -150,10 +278,11 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     silentToast?: boolean
   ): Promise<{ prCount: number; issueCount: number; ghAvailable: boolean }> => {
     try {
+      const issueNumbers = collectLinkedIssueNumbers(epics, quickSessions);
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/github/sync`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ issueNumbers }),
       });
       const data = await readJsonRecord(res);
       if (!data || data["status"] !== "ok") {
@@ -165,23 +294,24 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
         setEpics((prev) => {
           const targetId = activeEpic?.id || prev[0]?.id;
           return prev.map((ep) =>
-            ep.id === targetId
-              ? mergeGitHubItemsIntoEpic(ep, {
-                  syncedPrs,
-                  syncedIssues,
-                  repoName: workspaceInfo.repoName,
-                  defaultWorkerAgent,
-                  defaultWorkerModelId,
-                  defaultWorkerEffort,
-                })
-              : ep
+            mergeGitHubItemsIntoEpic(ep, {
+              syncedPrs: ep.id === targetId ? syncedPrs : [],
+              syncedIssues,
+              repoName: workspaceInfo.repoName,
+              defaultWorkerAgent,
+              defaultWorkerModelId,
+              defaultWorkerEffort,
+            })
           );
         });
+      }
+      if (syncedIssues.length > 0) {
+        setQuickSessions((prev) => syncLinkedIssuesInQuickSessions(prev, syncedIssues));
       }
       if (!silentToast) {
         const modeLabel = data["ghAvailable"] ? "gh CLI Connected" : "Local Git Bridge";
         setToastMessage(
-          `✓ GitHub Issues (${syncedIssues.length}件) / PR・Worktree (${syncedPrs.length}件) を同期しました (${modeLabel})`
+          `✓ 紐づけ済み Issue (${issueNumbers.length}件対象) / PR・Worktree (${syncedPrs.length}件) を同期しました (${modeLabel})`
         );
       }
       return {
@@ -192,6 +322,83 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     } catch {
       if (!silentToast) setToastMessage("⚠ GitHub同期の呼び出しに失敗しました");
       return { prCount: 0, issueCount: 0, ghAvailable: false };
+    }
+  };
+
+  const handleAssignIssueToEpicLane = (
+    epicId: string,
+    targetStage: WorkStage,
+    issue: LinkedGitHubIssue
+  ) => {
+    const result = assignIssueToEpic(epics, epicId, issue, {
+      targetStage,
+      repoName: workspaceInfo.repoName,
+      defaultWorkerAgent,
+      defaultWorkerModelId,
+      defaultWorkerEffort,
+    });
+    if (result.alreadyExisted) {
+      setToastMessage(`Issue #${issue.number} はすでにEpicに割り当て済みです`);
+      return;
+    }
+    setEpics(result.epics);
+    setToastMessage(`Issue #${issue.number} をEpicボードに追加しました`);
+  };
+
+  const handleStartQuickSessionFromIssue = (issue: LinkedGitHubIssue) => {
+    if (!issue.number || issue.number <= 0) return;
+    const existing = quickSessions.find((qs) => qs.issueNumber === issue.number);
+    if (existing) {
+      setSelectedQuickId?.(existing.id);
+      setSelectedSubItemId?.(null);
+      setCenterMode?.("focus_card");
+      return;
+    }
+    const { session, backendPrompt } = buildQuickSessionRecordFromIssue(issue, {
+      repoName: workspaceInfo.repoName,
+      repoPath: workspaceInfo.repoPath,
+      currentBranch: workspaceInfo.currentBranch,
+      agent: defaultWorkerAgent,
+      modelId: defaultWorkerModelId,
+      effort: defaultWorkerEffort,
+    });
+    setQuickSessions((prev) => [session, ...prev]);
+    setSelectedQuickId?.(session.id);
+    setSelectedSubItemId?.(null);
+    setCenterMode?.("focus_card");
+    if (runAgentSessionOnBackend) {
+      void runAgentSessionOnBackend(
+        session.id,
+        session.title,
+        defaultWorkerAgent,
+        backendPrompt,
+        undefined,
+        { modelId: defaultWorkerModelId, effort: defaultWorkerEffort },
+        { worktreeMode: "worktree", issueNumber: issue.number }
+      );
+    }
+  };
+
+  const handleStartIssueSubSession = (epicId: string, item: EpicSubItem) => {
+    if (!item.issueNumber || item.issueNumber <= 0) return;
+    const issueFields = buildIssueStartFields(item, workspaceInfo.currentBranch);
+    const effectiveModelId = item.modelId ?? defaultWorkerModelId;
+    const effectiveEffort = item.effort ?? defaultWorkerEffort;
+    setEpics((prev) =>
+      markSubItemIssueStarted(prev, epicId, item.id, issueFields.worktreeBranch)
+    );
+    setSelectedSubItemId?.(item.id);
+    setCenterMode?.("focus_card");
+    if (runAgentSessionOnBackend) {
+      void runAgentSessionOnBackend(
+        item.id,
+        item.title,
+        item.assignedAgent,
+        issueFields.backendPrompt,
+        epicId,
+        { modelId: effectiveModelId, effort: effectiveEffort },
+        { worktreeMode: "worktree", issueNumber: item.issueNumber }
+      );
     }
   };
 
@@ -498,6 +705,9 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     rescanningToolchains,
     handleRescanToolchains,
     handleSyncGitHubIssuesAndPrs,
+    handleAssignIssueToEpicLane,
+    handleStartQuickSessionFromIssue,
+    handleStartIssueSubSession,
     handleSyncAllWorktreesAndPrs,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,

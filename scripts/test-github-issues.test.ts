@@ -1,12 +1,20 @@
 import { describe, expect, it } from "bun:test";
 import {
+  assignIssueToEpic,
   buildNewSessionIssueFields,
+  collectLinkedIssueNumbers,
   enrichFirstTurnPromptWithIssue,
+  findLinkedIssueLocations,
+  parseGitHubIssueDetailResponse,
   parseGitHubIssuesResponse,
   resolveLinkedIssueNumberForPr,
   resolveSessionFirstTurnIssue,
 } from "../src/lib/githubIssues";
-import { mergeGitHubItemsIntoEpic } from "../src/lib/harnessHelpers";
+import {
+  buildSyncedIssueSubItem,
+  mergeGitHubItemsIntoEpic,
+  syncLinkedIssuesInQuickSessions,
+} from "../src/lib/harnessHelpers";
 import { buildBundledSubItem } from "../src/lib/epicBoardHelpers";
 import type { EpicGroup, QuickStandaloneSession } from "../src/types/kanban";
 
@@ -52,9 +60,38 @@ describe("GitHub Issue integration helpers", () => {
   });
 
   it("initializes synced todo Issue cards as ready_for_review without green running dot", () => {
-    const baseEpic: EpicGroup = {
-      id: "ep-1",
-      name: "Test Epic",
+    const card = buildSyncedIssueSubItem(
+      {
+        id: "gh-issue-12",
+        number: 12,
+        code: "#12",
+        title: "Issue picker",
+        body: "Full spec",
+        url: "https://github.com/Ischca/chiasma/issues/12",
+        labels: ["enhancement"],
+        branch: "feat/issue-12",
+      },
+      "gh-issue-12",
+      12,
+      {
+        indexFallback: 1,
+        repoName: "chiasma",
+        defaultWorkerAgent: "claude_code",
+        defaultWorkerModelId: "claude-opus-5-5",
+        defaultWorkerEffort: "high",
+      }
+    );
+    expect(card.health).toBe("ready_for_review");
+    expect(card.stage).toBe("todo");
+    expect(card.issueNumber).toBe(12);
+    expect(card.issueBody).toBe("Full spec");
+    expect(card.worktreeBranch).toBe("feat/issue-12");
+  });
+
+  it("assigns issues to an epic without duplicates and updates only linked issues on sync", () => {
+    const epicA: EpicGroup = {
+      id: "ep-a",
+      name: "Epic A",
       epicBranch: "main",
       executedCommandsCount: 0,
       lastCommandPreview: "",
@@ -63,18 +100,66 @@ describe("GitHub Issue integration helpers", () => {
       artifacts: [],
       changes: [],
     };
-    const merged = mergeGitHubItemsIntoEpic(baseEpic, {
+    const epicB: EpicGroup = {
+      id: "ep-b",
+      name: "Epic B",
+      epicBranch: "main",
+      executedCommandsCount: 0,
+      lastCommandPreview: "",
+      mentalContextSnapshot: { headline: "", remainingSummary: "", lastUpdated: "" },
+      items: [],
+      artifacts: [],
+      changes: [],
+    };
+    const issue12 = {
+      number: 12,
+      code: "#12",
+      title: "Initial title",
+      body: "Initial body",
+      url: "https://github.com/Ischca/chiasma/issues/12",
+      labels: ["bug"],
+    };
+
+    const firstAssign = assignIssueToEpic([epicA, epicB], "ep-a", issue12, {
+      repoName: "chiasma",
+    });
+    expect(firstAssign.alreadyExisted).toBe(false);
+    expect(firstAssign.assignedEpicId).toBe("ep-a");
+    expect(firstAssign.item.stage).toBe("todo");
+    expect(firstAssign.item.worktreeBranch).toBe("feat/issue-12");
+
+    // Duplicate assignment into another epic returns existing location without creating a duplicate
+    const dupAssign = assignIssueToEpic(firstAssign.epics, "ep-b", issue12, {
+      repoName: "chiasma",
+    });
+    expect(dupAssign.alreadyExisted).toBe(true);
+    expect(dupAssign.assignedEpicId).toBe("ep-a");
+    expect(dupAssign.epics[0]?.items).toHaveLength(1);
+    expect(dupAssign.epics[1]?.items).toHaveLength(0);
+
+    // Sync updates linked issue metadata & moves closed issue to done, ignoring unlinked issues (#99)
+    const syncedEpicA = mergeGitHubItemsIntoEpic(firstAssign.epics[0]!, {
       syncedPrs: [],
       syncedIssues: [
         {
           id: "gh-issue-12",
           number: 12,
           code: "#12",
-          title: "Issue picker",
-          body: "Full spec",
+          title: "Updated title",
+          body: "Updated body",
           url: "https://github.com/Ischca/chiasma/issues/12",
-          labels: ["enhancement"],
-          branch: "feat/issue-12",
+          labels: ["bug", "verified"],
+          state: "CLOSED",
+        },
+        {
+          id: "gh-issue-99",
+          number: 99,
+          code: "#99",
+          title: "Unlinked open issue",
+          body: "Should not be added automatically",
+          url: "https://github.com/Ischca/chiasma/issues/99",
+          labels: [],
+          state: "OPEN",
         },
       ],
       repoName: "chiasma",
@@ -82,13 +167,42 @@ describe("GitHub Issue integration helpers", () => {
       defaultWorkerModelId: "claude-opus-5-5",
       defaultWorkerEffort: "high",
     });
-    expect(merged.items).toHaveLength(1);
-    const card = merged.items[0];
-    expect(card?.health).toBe("ready_for_review");
-    expect(card?.stage).toBe("todo");
-    expect(card?.issueNumber).toBe(12);
-    expect(card?.issueBody).toBe("Full spec");
-    expect(card?.worktreeBranch).toBe("feat/issue-12");
+    expect(syncedEpicA.items).toHaveLength(1);
+    expect(syncedEpicA.items[0]?.title).toBe("Updated title");
+    expect(syncedEpicA.items[0]?.issueBody).toBe("Updated body");
+    expect(syncedEpicA.items[0]?.issueLabels).toEqual(["bug", "verified"]);
+    expect(syncedEpicA.items[0]?.stage).toBe("done");
+
+    const quickSessions: QuickStandaloneSession[] = [
+      {
+        id: "quick-1",
+        prOrIssueCode: "#55",
+        issueNumber: 55,
+        issueBody: "Old",
+        title: "Old quick",
+        agent: "codex",
+        status: "idle",
+        stage: "in_progress",
+        worktreeBranch: "feat/issue-55",
+        pulseDigest: { conclusionLines: [], blockerReason: "", options: [] },
+      },
+    ];
+    expect(collectLinkedIssueNumbers([syncedEpicA], quickSessions)).toEqual([12, 55]);
+    const syncedQuick = syncLinkedIssuesInQuickSessions(quickSessions, [
+      {
+        id: "gh-issue-55",
+        number: 55,
+        code: "#55",
+        title: "Closed quick",
+        body: "New quick body",
+        url: "https://github.com/Ischca/chiasma/issues/55",
+        labels: ["done"],
+        state: "CLOSED",
+      },
+    ]);
+    expect(syncedQuick[0]?.title).toBe("Closed quick");
+    expect(syncedQuick[0]?.stage).toBe("done");
+    expect(syncedQuick[0]?.status).toBe("done");
   });
 
   it("resolves linked issue numbers for PR without false positives on local #1 cards", () => {
@@ -206,5 +320,80 @@ describe("GitHub Issue integration helpers", () => {
     const firstTurn = resolveSessionFirstTurnIssue(quick, "着手");
     expect(firstTurn.issueNumber).toBe(12);
     expect(firstTurn.backendPrompt).toContain("[GitHub Issue #12:");
+  });
+
+  it("parses /api/github/issue detail payloads and locates linked epic/quick items", () => {
+    const unavailable = parseGitHubIssueDetailResponse({
+      status: "ok",
+      ghAvailable: false,
+      issue: null,
+      note: "gh CLI unavailable",
+    });
+    expect(unavailable.ghAvailable).toBe(false);
+    expect(unavailable.issue).toBeNull();
+    expect(unavailable.note).toBe("gh CLI unavailable");
+
+    const parsed = parseGitHubIssueDetailResponse({
+      status: "ok",
+      ghAvailable: true,
+      issue: {
+        id: "gh-issue-42",
+        number: 42,
+        code: "#42",
+        title: "Add Issue Viewer",
+        body: "## Spec\nDetails here",
+        state: "OPEN",
+        url: "https://github.com/Ischca/chiasma/issues/42",
+        branch: "feat/issue-42",
+        author: "alice",
+        assignees: ["bob"],
+        labels: [{ name: "enhancement", color: "a2eeef" }],
+        createdAt: "2026-11-29T08:00:00Z",
+        updatedAt: "2026-11-30T10:00:00Z",
+        comments: [
+          { id: "c1", author: "bob", body: "Looks good", createdAt: "2026-11-30T09:00:00Z" },
+        ],
+        commentsCount: 1,
+      },
+    });
+    expect(parsed.ghAvailable).toBe(true);
+    expect(parsed.issue?.number).toBe(42);
+    expect(parsed.issue?.labels[0]?.color).toBe("a2eeef");
+    expect(parsed.issue?.comments).toHaveLength(1);
+    expect(parsed.issue?.comments[0]?.body).toBe("Looks good");
+
+    const epics: EpicGroup[] = [
+      {
+        id: "ep-1",
+        name: "Core",
+        epicBranch: "main",
+        executedCommandsCount: 0,
+        lastCommandPreview: "",
+        mentalContextSnapshot: { headline: "", remainingSummary: "", lastUpdated: "" },
+        items: [
+          {
+            id: "gh-issue-42",
+            prOrIssueCode: "#42",
+            issueNumber: 42,
+            title: "Add Issue Viewer",
+            repo: "chiasma",
+            stateSummary: "",
+            nextActionText: "",
+            health: "ready_for_review",
+            worktreeBranch: "feat/issue-42",
+            additions: 0,
+            deletions: 0,
+            assignedAgent: "claude_code",
+            pulseDigest: { conclusionLines: [], blockerReason: "", options: [] },
+          },
+        ],
+        artifacts: [],
+        changes: [],
+      },
+    ];
+    const locs = findLinkedIssueLocations(epics, [], 42);
+    expect(locs.epicMatches).toHaveLength(1);
+    expect(locs.epicMatches[0]?.epicId).toBe("ep-1");
+    expect(locs.quickMatches).toHaveLength(0);
   });
 });

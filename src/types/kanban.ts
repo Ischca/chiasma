@@ -192,6 +192,36 @@ export interface EpicSharedBoard {
   entries: EpicBoardEntry[];
 }
 
+export interface GitHubIssueLabelDetail {
+  name: string;
+  color: string;
+}
+
+export interface GitHubIssueComment {
+  id: string;
+  author: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface GitHubIssueDetail {
+  id: string;
+  number: number;
+  code: string;
+  title: string;
+  body: string;
+  state: string;
+  url: string;
+  branch: string;
+  author: string;
+  assignees: string[];
+  labels: GitHubIssueLabelDetail[];
+  createdAt: string;
+  updatedAt: string;
+  comments: GitHubIssueComment[];
+  commentsCount: number;
+}
+
 export interface LinkedGitHubIssue {
   number: number;
   code: string;
@@ -199,6 +229,12 @@ export interface LinkedGitHubIssue {
   body: string;
   url: string;
   labels: string[];
+  labelDetails?: GitHubIssueLabelDetail[] | undefined;
+  state?: string | undefined;
+  author?: string | undefined;
+  assignees?: string[] | undefined;
+  updatedAt?: string | undefined;
+  commentsCount?: number | undefined;
 }
 
 export interface EpicSubItem {
@@ -208,6 +244,7 @@ export interface EpicSubItem {
   issueBody?: string | undefined;
   issueUrl?: string | undefined;
   issueLabels?: string[] | undefined;
+  issueState?: string | undefined;
   title: string;
   repo: string;
   stage?: WorkStage | undefined; // 左→右へ一方向に進む工程（未着手 / 実装中 / PR・検証中 / 完了）
@@ -295,6 +332,7 @@ export interface QuickStandaloneSession {
   issueBody?: string | undefined;
   issueUrl?: string | undefined;
   issueLabels?: string[] | undefined;
+  issueState?: string | undefined;
   title: string;
   agent: AgentKind;
   modelId?: string | undefined;
@@ -705,7 +743,8 @@ export type CenterMode =
   | "table"
   | "focus_card"
   | "new_session"
-  | "project_hub";
+  | "project_hub"
+  | "github_issues";
 
 export type ComposerMenuKind =
   | "worktree"
