@@ -1711,9 +1711,10 @@ impl DesktopAppState {
         let effective_user_prompt =
             format!("{}{}{}{}", spine_prefix, continuity_context, prompt, image_context);
         let is_resume_turn = prior_external_session_id.is_some();
-        let outer_context: Option<String> = if is_resume_turn {
-            None
-        } else {
+        let outer_context: Option<String> =
+            if is_resume_turn && !matches!(agent, AgentKind::ClaudeCode) {
+                None
+            } else {
             let project_ctx = self.active_project_prompt_context();
             let cross_compiled = {
                 let profile = lock_or_recover(&self.harness_profile);
@@ -3469,9 +3470,10 @@ mod tests {
             r#"{"session_id":"sess-nf-resume","title":"NF Resume","agent":"claude_code","worktree_mode":"current_branch","harness_mode":"native_first","resume_external_session_id":"ext-claude-99","prompt":"Follow up"}"#,
         );
         assert!(
-            !nf_resume_resp.contains("--append-system-prompt")
+            nf_resume_resp.contains("--append-system-prompt")
+                && nf_resume_resp.contains("[Chiasma Response Format]")
                 && !nf_resume_resp.contains("[Chiasma Workspace Context]"),
-            "Resume turn must not reinject outer context: {}",
+            "Claude resume turn must keep system prompt append: {}",
             nf_resume_resp
         );
 

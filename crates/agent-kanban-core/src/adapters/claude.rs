@@ -331,7 +331,7 @@ impl ClaudeCodeAdapter {
             Self::apply_subagent_settings(&mut args, spec);
         }
 
-        if mode == SessionMode::StructuredStream && resume_session_id.is_none() {
+        if mode == SessionMode::StructuredStream {
             if let Some(sys_ctx) = opts
                 .append_system_prompt
                 .map(|s| s.trim())
@@ -668,7 +668,7 @@ mod tests {
         assert_eq!(cmd.args[len - 2], "--");
         assert_eq!(cmd.args[len - 1], "- leading dash prompt");
 
-        // HarnessMode isolation & `--append-system-prompt` first-turn-only verification
+        // HarnessMode isolation & `--append-system-prompt` persistence across resume turns
         let tmp_wt = std::env::temp_dir().join("chiasma-claude-mode-test");
         std::fs::create_dir_all(tmp_wt.join(".chiasma")).unwrap();
         std::fs::write(tmp_wt.join(".chiasma/mcp.json"), "{}").unwrap();
@@ -706,9 +706,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(!native_resume
+        assert!(native_resume
             .args
             .contains(&"--append-system-prompt".to_string()));
+        assert!(native_resume.args.contains(&"Outer context".to_string()));
         assert!(native_resume.args.contains(&"--resume".to_string()));
 
         let coexist_cmd = adapter.build_launch_command_with_launch_options(
