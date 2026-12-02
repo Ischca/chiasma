@@ -3,6 +3,7 @@ import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import {
   parseGitHubIssueDetailResponse,
   parseGitHubIssuesResponse,
+  type GitHubIssueCounts,
   type SessionLinkTarget,
 } from "../lib/githubIssues";
 import { isImeComposingEvent } from "../lib/ime";
@@ -32,18 +33,23 @@ export interface GitHubIssuesViewProps {
   onNavigateToQuickSession: (quickId: string) => void;
 }
 
+const DEFAULT_ISSUE_LIMIT = 50;
+const ISSUE_LIMIT_STEP = 100;
+const MAX_ISSUE_LIMIT = 500;
+
 function buildIssuesListUrl(params: {
   repoPath: string;
   stateFilter: IssueStateFilter;
   labelFilter: string;
   searchQuery: string;
+  limit: number;
 }): string {
   const qs = new URLSearchParams();
   if (params.repoPath) qs.set("repo_path", params.repoPath);
   qs.set("state", params.stateFilter);
   if (params.labelFilter.trim()) qs.set("label", params.labelFilter.trim());
   if (params.searchQuery.trim()) qs.set("search", params.searchQuery.trim());
-  qs.set("limit", "50");
+  qs.set("limit", String(params.limit));
   return `${BRIDGE_BASE_URL}/api/github/issues?${qs.toString()}`;
 }
 
@@ -115,12 +121,99 @@ const IssueListRow: React.FC<{
   );
 };
 
+const IssueListScrollContent: React.FC<{
+  listLoading: boolean;
+  listError: string | null;
+  ghAvailable: boolean;
+  issues: LinkedGitHubIssue[];
+  selectedNumber: number | null;
+  limit: number;
+  onSelect: (num: number) => void;
+  onLoadMore: () => void;
+}> = ({
+  listLoading,
+  listError,
+  ghAvailable,
+  issues,
+  selectedNumber,
+  limit,
+  onSelect,
+  onLoadMore,
+}) => {
+  if (listLoading && issues.length === 0) {
+    return <div className="gh-issues-list-empty">読み込み中...</div>;
+  }
+  if (listError) {
+    return <div className="gh-issues-list-empty">{listError}</div>;
+  }
+  if (!ghAvailable) {
+    return (
+      <div className="gh-issues-list-empty">
+        <IconIssue />
+        <p>gh CLI が利用できないか、GitHub に未認証です</p>
+      </div>
+    );
+  }
+  if (issues.length === 0) {
+    return <div className="gh-issues-list-empty">該当する Issue はありません</div>;
+  }
+  return (
+    <>
+      {issues.map((iss) => (
+        <IssueListRow
+          key={iss.number}
+          issue={iss}
+          selected={selectedNumber === iss.number}
+          onSelect={onSelect}
+        />
+      ))}
+      {issues.length >= limit && limit < MAX_ISSUE_LIMIT && (
+        <button
+          type="button"
+          className="gh-issues-load-more-btn"
+          disabled={listLoading}
+          onClick={onLoadMore}
+        >
+          {listLoading ? "読み込み中..." : `さらに読み込む (現在 ${issues.length} 件)`}
+        </button>
+      )}
+    </>
+  );
+};
+
+const IssueCountsSummaryBar: React.FC<{
+  counts: GitHubIssueCounts | null;
+  stateFilter: IssueStateFilter;
+  onShowClosed: () => void;
+}> = ({ counts, stateFilter, onShowClosed }) => {
+  if (!counts) return null;
+  return (
+    <div className="gh-issues-counts-bar">
+      <span>
+        Open {counts.open} 件 / Closed {counts.closed} 件
+      </span>
+      {stateFilter === "open" && counts.closed > 0 && (
+        <button
+          type="button"
+          className="gh-issues-counts-hint-btn"
+          onClick={onShowClosed}
+          title="クローズ済み Issue を表示する"
+        >
+          Closed {counts.closed} 件は非表示
+        </button>
+      )}
+    </div>
+  );
+};
+
 export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   const [activeTab, setActiveTab] = useState<GitHubHubTab>("issues");
   const [stateFilter, setStateFilter] = useState<IssueStateFilter>("open");
   const [labelFilter, setLabelFilter] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
+  const [limit, setLimit] = useState<number>(DEFAULT_ISSUE_LIMIT);
+  const [counts, setCounts] = useState<GitHubIssueCounts | null>(null);
   const [issues, setIssues] = useState<LinkedGitHubIssue[]>([]);
   const [ghAvailable, setGhAvailable] = useState(true);
   const [listLoading, setListLoading] = useState(false);
@@ -132,6 +225,10 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailGhAvailable, setDetailGhAvailable] = useState(true);
 
+  useEffect(() => {
+    setLimit(DEFAULT_ISSUE_LIMIT);
+  }, [props.repoPath, stateFilter, labelFilter, submittedSearch]);
+
   const fetchIssues = useCallback(async () => {
     setListLoading(true);
     setListError(null);
@@ -141,11 +238,18 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
         stateFilter,
         labelFilter,
         searchQuery: submittedSearch,
+        limit,
       });
       const res = await apiFetch(url);
       const data = await readJsonRecord(res);
       const parsed = parseGitHubIssuesResponse(data);
       setGhAvailable(parsed.ghAvailable);
+      if (parsed.counts) setCounts(parsed.counts);
+      if (parsed.error) {
+        setIssues([]);
+        setListError(parsed.error);
+        return;
+      }
       setIssues(parsed.issues);
       setSelectedNumber((prev) => {
         if (prev && parsed.issues.some((i) => i.number === prev)) return prev;
@@ -156,7 +260,7 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
     } finally {
       setListLoading(false);
     }
-  }, [props.repoPath, stateFilter, labelFilter, submittedSearch]);
+  }, [props.repoPath, stateFilter, labelFilter, submittedSearch, limit]);
 
   useEffect(() => {
     void fetchIssues();
@@ -286,9 +390,12 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
                 <div className="filter-pill-group">
                   {(
                     [
-                      { id: "open", label: "Open" },
-                      { id: "closed", label: "Closed" },
-                      { id: "all", label: "All" },
+                      { id: "open", label: counts ? `Open (${counts.open})` : "Open" },
+                      { id: "closed", label: counts ? `Closed (${counts.closed})` : "Closed" },
+                      {
+                        id: "all",
+                        label: counts ? `All (${counts.open + counts.closed})` : "All",
+                      },
                     ] as const
                   ).map((s) => (
                     <button
@@ -312,6 +419,12 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
                 </button>
               </div>
 
+              <IssueCountsSummaryBar
+                counts={counts}
+                stateFilter={stateFilter}
+                onShowClosed={() => setStateFilter("closed")}
+              />
+
               <input
                 type="text"
                 className="gh-issues-label-input"
@@ -322,27 +435,18 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
             </div>
 
             <div className="gh-issues-list-scroll" tabIndex={0} onKeyDown={handleListKeyDown}>
-              {listLoading && issues.length === 0 ? (
-                <div className="gh-issues-list-empty">読み込み中...</div>
-              ) : listError ? (
-                <div className="gh-issues-list-empty">{listError}</div>
-              ) : !ghAvailable ? (
-                <div className="gh-issues-list-empty">
-                  <IconIssue />
-                  <p>gh CLI が利用できないか、GitHub に未認証です</p>
-                </div>
-              ) : issues.length === 0 ? (
-                <div className="gh-issues-list-empty">該当する Issue はありません</div>
-              ) : (
-                issues.map((iss) => (
-                  <IssueListRow
-                    key={iss.number}
-                    issue={iss}
-                    selected={selectedNumber === iss.number}
-                    onSelect={setSelectedNumber}
-                  />
-                ))
-              )}
+              <IssueListScrollContent
+                listLoading={listLoading}
+                listError={listError}
+                ghAvailable={ghAvailable}
+                issues={issues}
+                selectedNumber={selectedNumber}
+                limit={limit}
+                onSelect={setSelectedNumber}
+                onLoadMore={() =>
+                  setLimit((prev) => Math.min(MAX_ISSUE_LIMIT, prev + ISSUE_LIMIT_STEP))
+                }
+              />
             </div>
           </aside>
 

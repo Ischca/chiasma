@@ -63,18 +63,51 @@ export function parseLinkedGitHubIssue(raw: unknown): LinkedGitHubIssue | null {
   );
 }
 
+export interface GitHubIssueCounts {
+  open: number;
+  closed: number;
+}
+
+export interface ParsedGitHubIssuesResponse {
+  ghAvailable: boolean;
+  issues: LinkedGitHubIssue[];
+  error?: string | undefined;
+  counts?: GitHubIssueCounts | undefined;
+}
+
+function parseIssueCounts(raw: unknown): GitHubIssueCounts | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const open = raw["open"];
+  const closed = raw["closed"];
+  if (
+    typeof open === "number" &&
+    Number.isFinite(open) &&
+    typeof closed === "number" &&
+    Number.isFinite(closed)
+  ) {
+    return { open, closed };
+  }
+  return undefined;
+}
+
 export function parseGitHubIssuesResponse(
   data: Record<string, unknown> | null
-): { ghAvailable: boolean; issues: LinkedGitHubIssue[] } {
+): ParsedGitHubIssuesResponse {
   if (!data) return { ghAvailable: false, issues: [] };
   const ghAvailable = data["ghAvailable"] === true;
+  const rawError = typeof data["error"] === "string" ? data["error"].trim() : "";
+  const error =
+    data["status"] === "error" || rawError.length > 0
+      ? rawError || "GitHub Issue 一覧の取得に失敗しました"
+      : undefined;
+  const counts = parseIssueCounts(data["counts"]);
   const rawList = Array.isArray(data["issues"]) ? data["issues"] : [];
   const issues: LinkedGitHubIssue[] = [];
   for (const item of rawList) {
     const parsed = parseLinkedGitHubIssue(item);
     if (parsed) issues.push(parsed);
   }
-  return { ghAvailable, issues };
+  return { ghAvailable, issues, error, counts };
 }
 
 export function buildIssueContextPrefix(issue: {

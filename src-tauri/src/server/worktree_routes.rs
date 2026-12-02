@@ -28,34 +28,76 @@ impl LocalBridgeServer {
         }
     }
 
+    pub(crate) fn evaluate_gh_issue_list_output(
+        out: &agent_kanban_core::BoundedCommandOutput,
+    ) -> Result<Vec<(u64, String, String)>, (bool, String)> {
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let lower = stderr.to_ascii_lowercase();
+            let gh_available = !(lower.contains("not logged")
+                || lower.contains("authentication")
+                || lower.contains("not a git")
+                || lower.contains("no git remotes")
+                || lower.contains("could not determine base repository"));
+            let msg = if stderr.is_empty() {
+                "gh issue list が失敗しました".to_string()
+            } else {
+                format!("gh issue list が失敗しました: {stderr}")
+            };
+            return Err((gh_available, msg));
+        }
+        if out.stdout_truncated {
+            return Err((
+                true,
+                "gh issue list の出力が上限 (512KB) を超えて切り詰められました。検索や件数上限を絞ってください。".to_string(),
+            ));
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        GitHubIssuesAdapter::parse_issue_list_entries(&raw)
+            .map_err(|e| (true, format!("GitHub Issue 一覧の JSON 解析に失敗しました: {e}")))
+    }
+
     fn fetch_github_issues_entries(
         repo_dir: &str,
         state_filter: &str,
         label: Option<&str>,
         search: Option<&str>,
         limit: u32,
-    ) -> (bool, Vec<(u64, String, String)>) {
+    ) -> Result<Vec<(u64, String, String)>, (bool, String)> {
         let args = GitHubIssuesAdapter::build_issue_list_args(state_filter, label, search, limit);
         let mut gh_iss_cmd = std::process::Command::new("gh");
         gh_iss_cmd.args(&args).current_dir(repo_dir);
-        let Ok(out) = agent_kanban_core::run_command_bounded(
+        let out = agent_kanban_core::run_command_bounded_checked(
             gh_iss_cmd,
             std::time::Duration::from_secs(15),
             512 * 1024,
-        ) else {
-            return (false, Vec::new());
-        };
-        if !out.status.success() {
-            return (false, Vec::new());
+        )
+        .map_err(|e| (false, format!("gh CLI unavailable: {e}")))?;
+        Self::evaluate_gh_issue_list_output(&out)
+    }
+
+    fn fetch_github_issue_counts(repo_dir: &str) -> Option<(u64, u64)> {
+        let args = GitHubIssuesAdapter::build_issue_counts_args();
+        let mut gh_cmd = std::process::Command::new("gh");
+        gh_cmd.args(&args).current_dir(repo_dir);
+        let out = agent_kanban_core::run_command_bounded_checked(
+            gh_cmd,
+            std::time::Duration::from_secs(15),
+            512 * 1024,
+        )
+        .ok()?;
+        if !out.status.success() || out.stdout_truncated {
+            return None;
         }
         let raw = String::from_utf8_lossy(&out.stdout);
-        let entries = GitHubIssuesAdapter::parse_issue_list_entries(&raw).unwrap_or_default();
-        (true, entries)
+        GitHubIssuesAdapter::parse_issue_state_counts(&raw).ok()
     }
 
     fn fetch_open_github_issues_json(repo_dir: &str, limit: u32) -> (bool, Vec<String>) {
-        let (ok, entries) = Self::fetch_github_issues_entries(repo_dir, "open", None, None, limit);
-        (ok, entries.into_iter().map(|(_, _, json)| json).collect())
+        match Self::fetch_github_issues_entries(repo_dir, "open", None, None, limit) {
+            Ok(entries) => (true, entries.into_iter().map(|(_, _, json)| json).collect()),
+            Err((gh_available, _)) => (gh_available, Vec::new()),
+        }
     }
 
     fn fetch_github_issue_view_raw(repo_dir: &str, number: u64) -> Result<String, (bool, String)> {
@@ -1158,23 +1200,29 @@ impl LocalBridgeServer {
                     let requested_set: std::collections::HashSet<u64> =
                         requested_issue_numbers.iter().copied().collect();
                     let mut seen_numbers = std::collections::HashSet::new();
-                    let (iss_ok, entries) = Self::fetch_github_issues_entries(
+                    match Self::fetch_github_issues_entries(
                         &repo_dir, "all", None, None, 100,
-                    );
-                    if iss_ok {
-                        gh_available = true;
-                        let mut open_count = 0usize;
-                        for (num, iss_state, entry) in entries {
-                            let is_requested = requested_set.contains(&num);
-                            let is_open = iss_state.eq_ignore_ascii_case("OPEN");
-                            if is_requested || (is_open && open_count < 25) {
-                                if is_open && !is_requested {
-                                    open_count += 1;
+                    ) {
+                        Ok(entries) => {
+                            gh_available = true;
+                            let mut open_count = 0usize;
+                            for (num, iss_state, entry) in entries {
+                                let is_requested = requested_set.contains(&num);
+                                let is_open = iss_state.eq_ignore_ascii_case("OPEN");
+                                if is_requested || (is_open && open_count < 25) {
+                                    if is_open && !is_requested {
+                                        open_count += 1;
+                                    }
+                                    if seen_numbers.insert(num) {
+                                        issues_json.push(entry.clone());
+                                        synced_items.push(entry);
+                                    }
                                 }
-                                if seen_numbers.insert(num) {
-                                    issues_json.push(entry.clone());
-                                    synced_items.push(entry);
-                                }
+                            }
+                        }
+                        Err((avail, _)) => {
+                            if avail {
+                                gh_available = true;
                             }
                         }
                     }
@@ -1554,20 +1602,35 @@ impl LocalBridgeServer {
                 let limit = Self::extract_query_param(raw_target, "limit")
                     .and_then(|s| s.trim().parse::<u32>().ok())
                     .unwrap_or(30)
-                    .clamp(1, 100);
-                let (gh_available, entries) = Self::fetch_github_issues_entries(
+                    .clamp(1, 500);
+                match Self::fetch_github_issues_entries(
                     &repo_dir,
                     state_filter,
                     label.as_deref(),
                     search.as_deref(),
                     limit,
-                );
-                let issues_json: Vec<String> =
-                    entries.into_iter().map(|(_, _, json)| json).collect();
-                format!(
-                    r#"{{"status":"ok","ghAvailable":{gh_available},"issues":[{}]}}"#,
-                    issues_json.join(",")
-                )
+                ) {
+                    Ok(entries) => {
+                        let issues_json: Vec<String> =
+                            entries.into_iter().map(|(_, _, json)| json).collect();
+                        let counts_field = match Self::fetch_github_issue_counts(&repo_dir) {
+                            Some((open_cnt, closed_cnt)) => {
+                                format!(r#","counts":{{"open":{open_cnt},"closed":{closed_cnt}}}"#)
+                            }
+                            None => String::new(),
+                        };
+                        format!(
+                            r#"{{"status":"ok","ghAvailable":true,"issues":[{}]{counts_field}}}"#,
+                            issues_json.join(",")
+                        )
+                    }
+                    Err((gh_available, err_msg)) => JsonObjectBuilder::new()
+                        .str("status", "error")
+                        .bool_val("ghAvailable", gh_available)
+                        .val("issues", JsonValue::Array(Vec::new()))
+                        .str("error", &err_msg)
+                        .build_string(),
+                }
             }
             ("GET", "/api/github/issue") => {
                 let Some(number) = Self::extract_query_param(raw_target, "number")
@@ -1677,5 +1740,81 @@ impl LocalBridgeServer {
             }
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LocalBridgeServer;
+    use agent_kanban_core::BoundedCommandOutput;
+    use std::process::ExitStatus;
+
+    #[cfg(unix)]
+    fn exit_status_from_code(code: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status_from_code(code: u32) -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(code)
+    }
+
+    #[test]
+    fn test_evaluate_gh_issue_list_output_reports_truncation_error() {
+        let out = BoundedCommandOutput {
+            status: exit_status_from_code(0),
+            stdout: b"[]".to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+        };
+        let err = LocalBridgeServer::evaluate_gh_issue_list_output(&out)
+            .expect_err("truncated stdout must return an error");
+        assert!(err.0);
+        assert!(err.1.contains("512KB"));
+    }
+
+    #[test]
+    fn test_evaluate_gh_issue_list_output_reports_json_parse_error() {
+        let out = BoundedCommandOutput {
+            status: exit_status_from_code(0),
+            stdout: b"{not-valid-array".to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let err = LocalBridgeServer::evaluate_gh_issue_list_output(&out)
+            .expect_err("invalid JSON must return an error");
+        assert!(err.0);
+        assert!(err.1.contains("JSON"));
+    }
+
+    #[test]
+    fn test_evaluate_gh_issue_list_output_propagates_stderr_on_failure() {
+        let out = BoundedCommandOutput {
+            status: exit_status_from_code(1),
+            stdout: Vec::new(),
+            stderr: b"HTTP 502: Bad Gateway from GitHub API".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let err = LocalBridgeServer::evaluate_gh_issue_list_output(&out)
+            .expect_err("non-zero exit must return an error");
+        assert!(err.0);
+        assert!(err.1.contains("HTTP 502: Bad Gateway from GitHub API"));
+
+        let auth_out = BoundedCommandOutput {
+            status: exit_status_from_code(1),
+            stdout: Vec::new(),
+            stderr: b"You are not logged into any GitHub hosts.".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let auth_err = LocalBridgeServer::evaluate_gh_issue_list_output(&auth_out)
+            .expect_err("unauthenticated error must return gh_available=false");
+        assert!(!auth_err.0);
+        assert!(auth_err.1.contains("not logged"));
     }
 }

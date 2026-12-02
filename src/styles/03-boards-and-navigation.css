@@ -1146,6 +1146,52 @@
   gap: 8px;
 }
 
+.gh-issues-counts-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted, #8e8e98);
+}
+
+.gh-issues-counts-hint-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text-secondary, #b8b8c2);
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: underline;
+  outline: none;
+}
+
+.gh-issues-counts-hint-btn:hover {
+  color: var(--text-primary, #f4f4f6);
+}
+
+.gh-issues-load-more-btn {
+  margin: 6px 4px 4px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary, #b8b8c2);
+  font-size: 12px;
+  cursor: pointer;
+  outline: none;
+}
+
+.gh-issues-load-more-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary, #f4f4f6);
+}
+
+.gh-issues-load-more-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .gh-issues-label-input {
   width: 100%;
   box-sizing: border-box;

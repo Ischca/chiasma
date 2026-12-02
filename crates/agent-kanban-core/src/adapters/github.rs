@@ -155,7 +155,8 @@ impl GitHubIssuesAdapter {
         }
     }
 
-    /// Builds `gh issue list` arguments with optional state, label, search, and clamped limit (1..=100).
+    /// Builds `gh issue list` arguments with optional state, label, search, and clamped limit (1..=500).
+    /// Excludes full `comments` payloads to keep list output compact and well within output caps.
     pub fn build_issue_list_args(
         state: &str,
         label: Option<&str>,
@@ -166,7 +167,7 @@ impl GitHubIssuesAdapter {
             "issue".into(),
             "list".into(),
             "--limit".into(),
-            limit.clamp(1, 100).to_string(),
+            limit.clamp(1, 500).to_string(),
             "--state".into(),
             Self::normalize_issue_state(Some(state)).into(),
         ];
@@ -179,8 +180,39 @@ impl GitHubIssuesAdapter {
             args.push(q.to_string());
         }
         args.push("--json".into());
-        args.push("number,title,state,body,labels,url,author,assignees,updatedAt,comments".into());
+        args.push("number,title,state,body,labels,url,author,assignees,updatedAt".into());
         args
+    }
+
+    /// Builds lightweight `gh issue list` arguments for counting open and closed issues.
+    pub fn build_issue_counts_args() -> Vec<String> {
+        vec![
+            "issue".into(),
+            "list".into(),
+            "--limit".into(),
+            "500".into(),
+            "--state".into(),
+            "all".into(),
+            "--json".into(),
+            "number,state".into(),
+        ]
+    }
+
+    /// Parses lightweight `gh issue list --json number,state` output into `(open_count, closed_count)`.
+    pub fn parse_issue_state_counts(raw_json: &str) -> Result<(u64, u64), String> {
+        let root = JsonValue::parse(raw_json)?;
+        let items = root.as_array().ok_or("expected JSON array of issue counts")?;
+        let mut open_count = 0u64;
+        let mut closed_count = 0u64;
+        for item in items {
+            let state = item.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            if state.eq_ignore_ascii_case("CLOSED") {
+                closed_count += 1;
+            } else if state.eq_ignore_ascii_case("OPEN") {
+                open_count += 1;
+            }
+        }
+        Ok((open_count, closed_count))
     }
 
     /// Builds `gh issue view` arguments for fetching full issue details and comments.
@@ -271,11 +303,11 @@ impl GitHubIssuesAdapter {
         let comments_count = item
             .get("comments")
             .and_then(|v| v.as_array())
-            .map_or(0, |a| a.len() as u64);
+            .map(|a| a.len() as u64);
         let (label_names, label_details) = Self::extract_issue_labels(item);
         let assignees = Self::extract_issue_assignees(item);
 
-        let entry = crate::json::JsonObjectBuilder::new()
+        let mut builder = crate::json::JsonObjectBuilder::new()
             .str("id", &format!("gh-issue-{num}"))
             .num_u64("number", num)
             .str("code", &format!("#{num}"))
@@ -288,10 +320,11 @@ impl GitHubIssuesAdapter {
             .str("state", iss_state)
             .str("author", author)
             .val("assignees", JsonValue::Array(assignees))
-            .str("updatedAt", updated_at)
-            .num_u64("commentsCount", comments_count)
-            .str("kind", "issue")
-            .build_string();
+            .str("updatedAt", updated_at);
+        if let Some(count) = comments_count {
+            builder = builder.num_u64("commentsCount", count);
+        }
+        let entry = builder.str("kind", "issue").build_string();
         Some((num, iss_state.to_string(), entry))
     }
 
@@ -1123,7 +1156,7 @@ mod tests {
             "ALL",
             Some(" bug "),
             Some(" crash "),
-            250,
+            750,
         );
         assert_eq!(
             args,
@@ -1131,7 +1164,7 @@ mod tests {
                 "issue",
                 "list",
                 "--limit",
-                "100",
+                "500",
                 "--state",
                 "all",
                 "--label",
@@ -1139,7 +1172,7 @@ mod tests {
                 "--search",
                 "crash",
                 "--json",
-                "number,title,state,body,labels,url,author,assignees,updatedAt,comments",
+                "number,title,state,body,labels,url,author,assignees,updatedAt",
             ]
         );
 
@@ -1154,7 +1187,21 @@ mod tests {
                 "--state",
                 "open",
                 "--json",
-                "number,title,state,body,labels,url,author,assignees,updatedAt,comments",
+                "number,title,state,body,labels,url,author,assignees,updatedAt",
+            ]
+        );
+
+        assert_eq!(
+            GitHubIssuesAdapter::build_issue_counts_args(),
+            vec![
+                "issue",
+                "list",
+                "--limit",
+                "500",
+                "--state",
+                "all",
+                "--json",
+                "number,state",
             ]
         );
 
@@ -1168,6 +1215,21 @@ mod tests {
                 "number,title,body,state,url,author,labels,assignees,comments,createdAt,updatedAt",
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_issue_state_counts() {
+        let raw = r#"[
+            {"number": 14, "state": "OPEN"},
+            {"number": 12, "state": "CLOSED"},
+            {"number": 8, "state": "CLOSED"}
+        ]"#;
+        let counts = GitHubIssuesAdapter::parse_issue_state_counts(raw)
+            .expect("should parse issue state counts");
+        assert_eq!(counts, (1, 2));
+
+        let invalid = GitHubIssuesAdapter::parse_issue_state_counts("{not-an-array}");
+        assert!(invalid.is_err());
     }
 
     #[test]

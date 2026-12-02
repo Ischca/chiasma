@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   linkIssueToSession,
+  parseGitHubIssuesResponse,
   unlinkIssueFromSession,
 } from "../src/lib/githubIssues";
 import {
@@ -308,5 +309,28 @@ describe("Session PR & Issue linking helpers", () => {
       detailParsed.pr!
     );
     expect(linked.quickSessions[0]?.linkedPr?.number).toBe(15);
+  });
+
+  it("parses GitHub issue counts and error responses", () => {
+    const okParsed = parseGitHubIssuesResponse({
+      status: "ok",
+      ghAvailable: true,
+      issues: [{ number: 14, code: "#14", title: "Fix issue list", labels: [] }],
+      counts: { open: 1, closed: 6 },
+    });
+    expect(okParsed.ghAvailable).toBe(true);
+    expect(okParsed.error).toBeUndefined();
+    expect(okParsed.counts).toEqual({ open: 1, closed: 6 });
+    expect(okParsed.issues).toHaveLength(1);
+
+    const errParsed = parseGitHubIssuesResponse({
+      status: "error",
+      ghAvailable: true,
+      issues: [],
+      error: "gh issue list の出力が上限 (512KB) を超えて切り詰められました",
+    });
+    expect(errParsed.ghAvailable).toBe(true);
+    expect(errParsed.issues).toHaveLength(0);
+    expect(errParsed.error).toContain("512KB");
   });
 });
