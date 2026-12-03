@@ -228,6 +228,11 @@ impl LocalBridgeServer {
                     .get("title")
                     .and_then(|v| v.as_str())
                     .unwrap_or("task");
+                let requested_worktree_path = parsed
+                    .get("worktree_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let (_, _, default_br) = mgr.detect_git_metadata();
                 let base_branch = parsed
                     .get("base_branch")
@@ -238,8 +243,15 @@ impl LocalBridgeServer {
                     .get("dependency_strategy")
                     .and_then(|v| v.as_str())
                     .unwrap_or("auto");
-                let spec = mgr.compute_worktree_spec(card_id, title, base_branch);
-                match mgr.ensure_worktree(&spec) {
+                let (wt_result, fallback_spec) = if let Some(existing_wt) =
+                    state.resolve_reusable_worktree(&mgr, card_id, requested_worktree_path)
+                {
+                    (Ok(existing_wt), None)
+                } else {
+                    let spec = mgr.compute_worktree_spec(card_id, title, base_branch);
+                    (mgr.ensure_worktree(&spec), Some(spec))
+                };
+                match wt_result {
                     Ok(wt) => {
                         let dep_note = mgr.provision_worktree_dependencies(
                             std::path::Path::new(&wt.path),
@@ -264,13 +276,18 @@ impl LocalBridgeServer {
                             escape_json_str(&dep_note)
                         )
                     }
-                    Err(e) => format!(
-                        r#"{{"status":"fallback","branch":"{}","path":"{}","worktree_path":"{}","additions":0,"deletions":0,"modified_files":[],"is_clean":true,"has_conflicts":false,"note":"{}"}}"#,
-                        escape_json_str(&spec.branch),
-                        escape_json_str(&spec.path),
-                        escape_json_str(&spec.path),
-                        escape_json_str(&e.to_string())
-                    ),
+                    Err(e) => {
+                        let (fb_branch, fb_path) = fallback_spec
+                            .map(|s| (s.branch, s.path))
+                            .unwrap_or_default();
+                        format!(
+                            r#"{{"status":"fallback","branch":"{}","path":"{}","worktree_path":"{}","additions":0,"deletions":0,"modified_files":[],"is_clean":true,"has_conflicts":false,"note":"{}"}}"#,
+                            escape_json_str(&fb_branch),
+                            escape_json_str(&fb_path),
+                            escape_json_str(&fb_path),
+                            escape_json_str(&e.to_string())
+                        )
+                    }
                 }
             }
             ("POST", "/api/worktree/sync") => {

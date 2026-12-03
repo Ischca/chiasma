@@ -1488,7 +1488,40 @@ impl DesktopAppState {
             subagent,
             target_repo_path,
             None,
+            None,
         )
+    }
+
+    pub(crate) fn resolve_reusable_worktree(
+        &self,
+        mgr: &WorktreeManager,
+        session_id: &str,
+        requested_worktree_path: Option<&str>,
+    ) -> Option<WorktreeInfo> {
+        let snapshot = self.runner.snapshot(session_id);
+        let snapshot_cwd = snapshot.as_ref().and_then(|snap| {
+            snap.events.iter().rev().find_map(|ev| match ev {
+                StructuredSessionEvent::SystemInit { cwd, .. } if !cwd.is_empty() => {
+                    Some(cwd.as_str())
+                }
+                _ => None,
+            })
+        });
+        let repo_root_canon = fs::canonicalize(mgr.repo_root()).ok();
+        let found = [
+            requested_worktree_path.map(str::trim).filter(|s| !s.is_empty()),
+            snapshot_cwd,
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|candidate| {
+            mgr.inspect_worktree_by_branch_or_path(candidate)
+                .filter(|wt| {
+                    Path::new(&wt.path).is_dir()
+                        && fs::canonicalize(&wt.path).ok() != repo_root_canon
+                })
+        });
+        found
     }
 
     #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
@@ -1512,6 +1545,7 @@ impl DesktopAppState {
         subagent: Option<&subagents::SubagentOverrides>,
         target_repo_path: Option<&str>,
         issue_number: Option<u64>,
+        requested_worktree_path: Option<&str>,
     ) -> Result<(String, u32, WorktreeInfo, String, u32), String> {
         let storage_root = self.current_repo_path();
         let active_repo = if let Some(req_repo) = target_repo_path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1562,15 +1596,27 @@ impl DesktopAppState {
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
-            let spec = mgr.compute_worktree_spec_with_issue(
-                session_id,
-                title,
-                base_branch,
-                issue_number,
-            );
             if is_git_repo {
-                mgr.ensure_worktree(&spec).map_err(|e| e.to_string())?
+                if let Some(existing_wt) =
+                    self.resolve_reusable_worktree(&mgr, session_id, requested_worktree_path)
+                {
+                    existing_wt
+                } else {
+                    let spec = mgr.compute_worktree_spec_with_issue(
+                        session_id,
+                        title,
+                        base_branch,
+                        issue_number,
+                    );
+                    mgr.ensure_worktree(&spec).map_err(|e| e.to_string())?
+                }
             } else {
+                let spec = mgr.compute_worktree_spec_with_issue(
+                    session_id,
+                    title,
+                    base_branch,
+                    issue_number,
+                );
                 WorktreeInfo {
                     branch: spec.branch,
                     base_branch: base_branch.to_string(),
@@ -4595,6 +4641,244 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn init_temp_git_repo_for_worktree_test(prefix: &str) -> PathBuf {
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_repo = std::env::temp_dir().join(format!("{}-{}", prefix, nanos));
+        fs::create_dir_all(&tmp_repo).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "wt-test@chiasma.dev"],
+            vec!["config", "user.name", "Chiasma WT Test"],
+        ] {
+            assert!(std::process::Command::new("git")
+                .current_dir(&tmp_repo)
+                .args(&args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        fs::write(tmp_repo.join("README.md"), "# test\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "init"]] {
+            assert!(std::process::Command::new("git")
+                .current_dir(&tmp_repo)
+                .args(&args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        tmp_repo
+    }
+
+    fn enable_mock_claude_toolchain(state: &DesktopAppState) {
+        let mut toolchains = lock_or_recover(&state.toolchains);
+        for tc in toolchains.iter_mut() {
+            if tc.id == "claude_code" {
+                tc.available = true;
+                tc.binary_path = Some("/usr/bin/true".to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn test_session_run_reuses_worktree_across_title_change() {
+        let tmp_repo = init_temp_git_repo_for_worktree_test("chiasma-wt-reuse-run");
+        let state = DesktopAppState::new(&tmp_repo.to_string_lossy());
+        enable_mock_claude_toolchain(&state);
+
+        let first_resp = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/session/run",
+            r#"{"session_id":"sess-wt-reuse-1","title":"Initial Draft Title","agent":"claude_code","worktree_mode":"worktree","prompt":"hello"}"#,
+        );
+        let first_json = JsonValue::parse(&first_resp).unwrap();
+        assert_eq!(
+            first_json.get("status").and_then(JsonValue::as_str),
+            Some("ok"),
+            "{}",
+            first_resp
+        );
+        let first_path = first_json
+            .get("worktree_path")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        let first_branch = first_json
+            .get("branch")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        assert_ne!(
+            fs::canonicalize(&first_path).unwrap(),
+            fs::canonicalize(&tmp_repo).unwrap()
+        );
+
+        for _ in 0..100 {
+            if !state.runner.session_busy("sess-wt-reuse-1") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let second_body = format!(
+            r#"{{"session_id":"sess-wt-reuse-1","title":"Renamed By Lightweight Model","worktree_path":"{}","agent":"claude_code","worktree_mode":"worktree","prompt":"follow up"}}"#,
+            escape_json_str(&first_path)
+        );
+        let second_resp = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/session/run",
+            &second_body,
+        );
+        let second_json = JsonValue::parse(&second_resp).unwrap();
+        assert_eq!(
+            second_json.get("status").and_then(JsonValue::as_str),
+            Some("ok"),
+            "{}",
+            second_resp
+        );
+        assert_eq!(
+            fs::canonicalize(
+                second_json
+                    .get("worktree_path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+            )
+            .unwrap(),
+            fs::canonicalize(&first_path).unwrap()
+        );
+        assert_eq!(
+            second_json.get("branch").and_then(JsonValue::as_str),
+            Some(first_branch.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&tmp_repo);
+    }
+
+    #[test]
+    fn test_session_run_ignores_repo_root_worktree_path_in_worktree_mode() {
+        let tmp_repo = init_temp_git_repo_for_worktree_test("chiasma-wt-root-guard");
+        let state = DesktopAppState::new(&tmp_repo.to_string_lossy());
+        enable_mock_claude_toolchain(&state);
+
+        let body = format!(
+            r#"{{"session_id":"sess-wt-root-1","title":"Root Guard Test","worktree_path":"{}","agent":"claude_code","worktree_mode":"worktree","prompt":"hello"}}"#,
+            escape_json_str(&tmp_repo.to_string_lossy())
+        );
+        let resp =
+            server::LocalBridgeServer::route_request(&state, "POST", "/api/session/run", &body);
+        let json = JsonValue::parse(&resp).unwrap();
+        assert_eq!(
+            json.get("status").and_then(JsonValue::as_str),
+            Some("ok"),
+            "{}",
+            resp
+        );
+        let wt_path = json.get("worktree_path").and_then(JsonValue::as_str).unwrap();
+        assert!(Path::new(wt_path).is_dir());
+        assert_ne!(
+            fs::canonicalize(wt_path).unwrap(),
+            fs::canonicalize(&tmp_repo).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&tmp_repo);
+    }
+
+    #[test]
+    fn test_worktree_ensure_reuses_worktree_across_title_change() {
+        let tmp_repo = init_temp_git_repo_for_worktree_test("chiasma-wt-ensure-reuse");
+        let state = DesktopAppState::new(&tmp_repo.to_string_lossy());
+
+        let first_resp = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/worktree/ensure",
+            r#"{"card_id":"card-wt-1","title":"First Title"}"#,
+        );
+        let first_json = JsonValue::parse(&first_resp).unwrap();
+        assert_eq!(
+            first_json.get("status").and_then(JsonValue::as_str),
+            Some("ok"),
+            "{}",
+            first_resp
+        );
+        let first_path = first_json
+            .get("worktree_path")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        let first_branch = first_json
+            .get("branch")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+
+        let second_body = format!(
+            r#"{{"card_id":"card-wt-1","title":"Completely Different Title","worktree_path":"{}"}}"#,
+            escape_json_str(&first_path)
+        );
+        let second_resp = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/worktree/ensure",
+            &second_body,
+        );
+        let second_json = JsonValue::parse(&second_resp).unwrap();
+        assert_eq!(
+            second_json.get("status").and_then(JsonValue::as_str),
+            Some("ok"),
+            "{}",
+            second_resp
+        );
+        assert_eq!(
+            fs::canonicalize(
+                second_json
+                    .get("worktree_path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+            )
+            .unwrap(),
+            fs::canonicalize(&first_path).unwrap()
+        );
+        assert_eq!(
+            second_json.get("branch").and_then(JsonValue::as_str),
+            Some(first_branch.as_str())
+        );
+
+        let root_body = format!(
+            r#"{{"card_id":"card-wt-2","title":"Root Guard Ensure","worktree_path":"{}"}}"#,
+            escape_json_str(&tmp_repo.to_string_lossy())
+        );
+        let root_resp = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/worktree/ensure",
+            &root_body,
+        );
+        let root_json = JsonValue::parse(&root_resp).unwrap();
+        assert_eq!(
+            root_json.get("status").and_then(JsonValue::as_str),
+            Some("ok"),
+            "{}",
+            root_resp
+        );
+        let isolated_path = root_json
+            .get("worktree_path")
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert_ne!(
+            fs::canonicalize(isolated_path).unwrap(),
+            fs::canonicalize(&tmp_repo).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&tmp_repo);
+    }
+
     #[test]
     fn mcp_gh_pr_checks_dispatches_cleanly() {
         let dir = workspace_test_dir();
@@ -4605,6 +4889,34 @@ mod tests {
             !resp.contains("Unknown MCP tool"),
             "gh_pr_checks should be handled, got: {resp}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_session_summarize_init_live_llm_falls_back_to_first_line_in_tests() {
+        let dir = workspace_test_dir();
+        let state = DesktopAppState::new(dir.to_str().unwrap());
+        let resp = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/session/summarize",
+            r#"{"mode":"init","prompt":"\n1行目のタイトル候補\n2行目の詳細説明","use_live_llm":true}"#,
+        );
+        let json = JsonValue::parse(&resp).unwrap();
+        assert_eq!(json.get("status").and_then(JsonValue::as_str), Some("ok"));
+        assert_eq!(
+            json.get("title").and_then(JsonValue::as_str),
+            Some("1行目のタイトル候補")
+        );
+        assert_eq!(
+            json.get("summarized_by").and_then(JsonValue::as_str),
+            Some("ローカル")
+        );
+        let summary_line = json
+            .get("summary_line")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(summary_line.contains("1行目のタイトル候補"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
