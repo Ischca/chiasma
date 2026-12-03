@@ -677,6 +677,13 @@ impl OrchestratorRun {
             && state.runner.busy_origin(&self.session_id) == Some(SessionOrigin::Direct)
     }
 
+    fn stop_on_launch_failure(&mut self, error: &str, failover_to: Option<&str>) {
+        self.last_error = error.into();
+        self.question = launch_failure_question(error, failover_to);
+        self.requires_user_decision = false;
+        self.status = "needs_input".into();
+    }
+
     fn requires_answer(&self) -> bool {
         self.waiting_for_answer()
             && self.last_error != LEGACY_REVIEW_LIMIT_ERROR
@@ -1173,6 +1180,59 @@ fn execution_request(message: &str) -> Option<ExecutionRequest> {
     result
 }
 
+const LAUNCH_FAILURE_PREFIX: &str = "オーケストレーターが停止しました: ";
+const RESUME_REASON_MAX_CHARS: usize = 120;
+
+fn is_auth_error(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    [
+        "authentication",
+        "unauthorized",
+        "not authenticated",
+        "login required",
+        "invalid api key",
+        "invalid_api_key",
+        "token expired",
+        "expired token",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+        || error.contains("ログインが必要")
+}
+
+fn launch_failure_question(error: &str, failover_to: Option<&str>) -> String {
+    let mut question = format!("{LAUNCH_FAILURE_PREFIX}{error}");
+    if is_auth_error(error) {
+        question.push_str("\nエージェントの認証が切れている可能性があります。設定の「エージェント & CLI」で再ログインするか、ワーカーを別のエージェントに切り替えてから「続けて」と送ってください。");
+    }
+    match failover_to {
+        Some(agent) => format!("{question}\n同じ失敗が続いたため、ワーカーを {agent} に切り替えました。「続けて」と送ると {agent} で再開します。"),
+        None => question,
+    }
+}
+
+/// Reduces a stored stop reason to one short line so it can be quoted inside the resume reply.
+fn summarize_stop_reason(reason: &str) -> String {
+    let line = reason.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let line = line.strip_prefix(LAUNCH_FAILURE_PREFIX).unwrap_or(line);
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = line.trim_end_matches(['。', '.']);
+    if line.chars().count() <= RESUME_REASON_MAX_CHARS {
+        return line.into();
+    }
+    let mut short: String = line.chars().take(RESUME_REASON_MAX_CHARS).collect();
+    short.push('…');
+    short
+}
+
+fn resume_reply(last_error: &str, question: &str, queued: bool) -> String {
+    let action = if queued { "先行作業の後に元の計画を再開します。" } else { "元の計画から再開します。" };
+    match [last_error, question].into_iter().map(summarize_stop_reason).find(|reason| !reason.is_empty()) {
+        Some(reason) => format!("前回は「{reason}」で停止しました。{action}"),
+        None => action.into(),
+    }
+}
+
 fn asks_about_work(message: &str) -> bool {
     let message = message.trim_end_matches(['。', '！', '!']).to_lowercase();
     message.ends_with(['?', '？'])
@@ -1464,12 +1524,7 @@ impl OrchestratorStore {
                     }
                 }
                 if resume && matches!(previous.status.as_str(), "paused" | "needs_input") {
-                    let reason = if !previous.last_error.is_empty() { previous.last_error.as_str() }
-                        else if !previous.question.is_empty() { previous.question.as_str() }
-                        else { "停止理由は記録されていません。" };
-                    let action = if run.status == "queued" { "先行作業の後に元の計画を再開します。" }
-                        else { "元の計画から再開します。" };
-                    format!("{reason} {action}")
+                    resume_reply(&previous.last_error, &previous.question, run.status == "queued")
                 } else {
                     String::new()
                 }
@@ -2000,6 +2055,7 @@ impl OrchestratorStore {
                     Ok(plans) => r_launches.extend(plans),
                     Err(err) => {
                         run.record_failure_for_antithrash(&err);
+                        let previous_worker = run.worker_agent.clone();
                         if run.consecutive_same_failures >= 2 && run.limit_policy == "auto_failover" {
                             if let Some(fb) = state.get_toolchains().into_iter().find(|t| {
                                 t.available
@@ -2011,10 +2067,8 @@ impl OrchestratorStore {
                                 run.worker_model.clear();
                             }
                         }
-                        run.last_error = err.clone();
-                        run.question = format!("オーケストレーターが停止しました: {}", err);
-                        run.requires_user_decision = false;
-                        run.status = "needs_input".into();
+                        let failover_to = (run.worker_agent != previous_worker).then(|| run.worker_agent.clone());
+                        run.stop_on_launch_failure(&err, failover_to.as_deref());
                     }
                 }
                 changed |= before != run.status;
@@ -2200,10 +2254,7 @@ impl OrchestratorStore {
                     }
                     (_, Err(err)) => {
                         changed = true;
-                        run.last_error = err.clone();
-                        run.question = format!("オーケストレーターが停止しました: {}", err);
-                        run.requires_user_decision = false;
-                        run.status = "needs_input".into();
+                        run.stop_on_launch_failure(&err, None);
                     }
                 }
             }
@@ -4577,6 +4628,76 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
     }
 
     #[test]
+    fn resume_reply_quotes_the_stop_reason_instead_of_concatenating_it() {
+        assert_eq!(
+            resume_reply("Authentication required", "", false),
+            "前回は「Authentication required」で停止しました。元の計画から再開します。"
+        );
+        assert_eq!(
+            resume_reply("", &launch_failure_question("Authentication required", None), true),
+            "前回は「Authentication required」で停止しました。先行作業の後に元の計画を再開します。"
+        );
+        assert_eq!(resume_reply("", "", false), "元の計画から再開します。");
+        assert_eq!(resume_reply("  \n ", "", true), "先行作業の後に元の計画を再開します。");
+    }
+
+    #[test]
+    fn resume_reply_truncates_long_reasons_on_char_boundaries() {
+        let long = "認証".repeat(RESUME_REASON_MAX_CHARS);
+        let reply = resume_reply(&format!("{long}\nstack trace"), "", false);
+        let quoted = format!("{}…", "認証".repeat(RESUME_REASON_MAX_CHARS / 2));
+        assert_eq!(reply, format!("前回は「{quoted}」で停止しました。元の計画から再開します。"));
+    }
+
+    #[test]
+    fn launch_failure_question_guides_reauth_and_failover() {
+        let auth = launch_failure_question("Authentication required", None);
+        assert!(auth.starts_with("オーケストレーターが停止しました: Authentication required\n"));
+        assert!(auth.contains("再ログイン"));
+        assert!(auth.contains("ワーカーを別のエージェントに切り替え"));
+        let plain = launch_failure_question("spawn failed", None);
+        assert_eq!(plain, "オーケストレーターが停止しました: spawn failed");
+        let failover = launch_failure_question("spawn failed", Some("codex"));
+        assert!(failover.contains("ワーカーを codex に切り替えました"));
+    }
+
+    #[test]
+    fn launch_failure_moves_resumed_run_back_to_needs_input_with_latest_reason() {
+        let (root, state) = fixture();
+        let sid = "resume-auth";
+        let send = |prompt: &str, id: &str| state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s(sid)), ("prompt", s(prompt)), ("trigger_log_id", s(id)),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")), ("base_branch", s("main")),
+        ])).unwrap();
+        send("作業して結果を確認する", "start");
+        pump(&state, |r| r.status == "ready_subtask");
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            inner.records[0].stop_on_launch_failure("Authentication required", None);
+            state.orchestrator.save_inner(&inner).unwrap();
+        }
+        state.orchestrator.switch_repo(root.to_str().unwrap());
+        let resumed = send("続けて", "resume");
+        let receipt = resumed.get("submissions").unwrap().as_array().unwrap().last().unwrap().clone();
+        assert_eq!(text(&receipt, "id"), "resume");
+        assert_eq!(
+            text(&receipt, "reply"),
+            "前回は「Authentication required」で停止しました。元の計画から再開します。"
+        );
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            inner.records[0].stop_on_launch_failure("Authentication required again", None);
+            let run = &inner.records[0];
+            assert_eq!(run.status, "needs_input");
+            assert_eq!(run.last_error, "Authentication required again");
+            assert!(run.question.contains("Authentication required again"));
+            assert!(run.question.contains("再ログイン"));
+            assert!(!run.requires_answer());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn explicit_resume_uses_capped_reviews_saved_followups_once() {
         let (root, state) = fixture();
         let sid = "resume-capped";
@@ -4612,8 +4733,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         assert_eq!(text(&resumed, "answer"), instruction);
         let receipt = &resumed.get("submissions").unwrap().as_array().unwrap()[0];
         assert!(text(receipt, "question").is_empty());
-        assert!(text(receipt, "reply").contains(LEGACY_REVIEW_LIMIT_ERROR));
-        assert!(text(receipt, "reply").contains("元の計画から再開"));
+        assert_eq!(
+            text(receipt, "reply"),
+            "前回は「追加作業の上限に達しました。残作業の進め方を確認してください」で停止しました。元の計画から再開します。"
+        );
         assert_eq!(resumed, send(instruction, "request"));
         let done = pump(&state, |r| r.status == "complete");
         assert_eq!(done.subtasks.len(), planned.subtasks.len() + 1);
