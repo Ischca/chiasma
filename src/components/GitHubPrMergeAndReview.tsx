@@ -1,8 +1,10 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  formatBranchDeleteNotice,
   isPrSelfAuthored,
   postGitHubAction,
   summarizePrMergeReadiness,
+  type BranchDeleteNotice,
 } from "../lib/githubActions";
 import type { GitHubPrDetail } from "../types/kanban";
 import { GitHubMarkdownComposer } from "./GitHubMarkdownComposer";
@@ -20,18 +22,25 @@ export interface GitHubPrMergeBoxProps {
   detail: GitHubPrDetail;
   repoPath: string;
   onRefreshAll: () => void | Promise<void>;
+  onBranchDeleteNotice: (notice: BranchDeleteNotice | null) => void;
 }
 
 export const GitHubPrMergeBox: React.FC<GitHubPrMergeBoxProps> = ({
   detail,
   repoPath,
   onRefreshAll,
+  onBranchDeleteNotice,
 }) => {
+  const isFork = detail.isCrossRepository === true;
   const [method, setMethod] = useState<MergeMethod>("squash");
-  const [deleteBranch, setDeleteBranch] = useState(true);
+  const [deleteBranch, setDeleteBranch] = useState(!isFork);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDeleteBranch(!isFork);
+  }, [detail.number, isFork]);
 
   if (detail.state.toUpperCase() !== "OPEN") {
     return null;
@@ -44,12 +53,12 @@ export const GitHubPrMergeBox: React.FC<GitHubPrMergeBoxProps> = ({
   const handleMerge = async () => {
     setBusy(true);
     setError(null);
+    onBranchDeleteNotice(null);
     const res = await postGitHubAction("/api/github/pr/merge", {
       number: detail.number,
       repo_path: repoPath,
       method,
-      deleteBranch,
-      headRefName: detail.headRefName,
+      deleteBranch: isFork ? false : deleteBranch,
     });
     setBusy(false);
     setConfirmOpen(false);
@@ -57,6 +66,9 @@ export const GitHubPrMergeBox: React.FC<GitHubPrMergeBoxProps> = ({
       setError(res.error || "PR のマージに失敗しました");
       return;
     }
+    onBranchDeleteNotice(
+      formatBranchDeleteNotice(res.branchDeleteStatus, res.branchDeleteMessage)
+    );
     await onRefreshAll();
   };
 
@@ -92,12 +104,17 @@ export const GitHubPrMergeBox: React.FC<GitHubPrMergeBoxProps> = ({
         <label className="gh-pr-delete-branch-label">
           <input
             type="checkbox"
-            checked={deleteBranch}
+            checked={isFork ? false : deleteBranch}
             onChange={(e) => setDeleteBranch(e.target.checked)}
-            disabled={busy}
+            disabled={busy || isFork}
           />
           <span>マージ後にリモートブランチ ({detail.headRefName}) を削除</span>
         </label>
+        {isFork && (
+          <span className="gh-fork-branch-note">
+            フォークからの PR のため、ベースリポジトリ側のブランチ削除は無効です
+          </span>
+        )}
 
         {!confirmOpen ? (
           <button

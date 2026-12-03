@@ -274,6 +274,7 @@ export interface GitHubPrSummaryItem {
   assignees: string[];
   labels: GitHubIssueLabelDetail[];
   isDraft: boolean;
+  isCrossRepository?: boolean | undefined;
   reviewDecision: string;
   updatedAt: string;
   url: string;
@@ -324,6 +325,7 @@ export interface GitHubPrDetail {
   assignees: string[];
   labels: GitHubIssueLabelDetail[];
   isDraft: boolean;
+  isCrossRepository?: boolean | undefined;
   reviewDecision: string;
   reviewRequests?: string[] | undefined;
   milestone?: GitHubMilestoneSummary | null | undefined;

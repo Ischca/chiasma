@@ -528,6 +528,97 @@ pub fn build_project_item_args(
     }
 }
 
+/// Builds `gh pr view <number> --json headRefName,isCrossRepository` arguments.
+pub fn build_pr_head_info_args(number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        "--json".into(),
+        "headRefName,isCrossRepository".into(),
+    ]
+}
+
+/// Pure decision on whether deleting the PR head branch on the base repo is safe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchDeleteDecision {
+    Delete { branch: String },
+    SkipFork,
+    SkipLookupFailed,
+}
+
+/// Outcome of attempting (or skipping) remote branch deletion after PR merge/close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchDeleteOutcome {
+    Deleted,
+    SkippedFork,
+    AlreadyGone,
+    Failed(String),
+}
+
+impl BranchDeleteOutcome {
+    /// Wire status key for JSON responses (`deleted` | `skipped_fork` | `already_gone` | `failed`).
+    #[must_use]
+    pub fn status_key(&self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::SkippedFork => "skipped_fork",
+            Self::AlreadyGone => "already_gone",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    /// Optional error/skip detail message for JSON responses.
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Failed(msg) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Decides from `gh pr view --json headRefName,isCrossRepository` output whether to delete `refs/heads/{branch}` on the base repo.
+/// Never falls back to any client-supplied branch name.
+#[must_use]
+pub fn decide_remote_branch_delete(head_json_result: Option<&str>) -> BranchDeleteDecision {
+    let Some(raw) = head_json_result else {
+        return BranchDeleteDecision::SkipLookupFailed;
+    };
+    let Ok(root) = JsonValue::parse(raw) else {
+        return BranchDeleteDecision::SkipLookupFailed;
+    };
+    let Some(is_cross_repo) = root.get("isCrossRepository").and_then(JsonValue::as_bool) else {
+        return BranchDeleteDecision::SkipLookupFailed;
+    };
+    if is_cross_repo {
+        return BranchDeleteDecision::SkipFork;
+    }
+    let Some(branch) = root.get("headRefName").and_then(JsonValue::as_str) else {
+        return BranchDeleteDecision::SkipLookupFailed;
+    };
+    match validate_remote_branch_name(branch) {
+        Ok(valid) => BranchDeleteDecision::Delete { branch: valid },
+        Err(_) => BranchDeleteDecision::SkipLookupFailed,
+    }
+}
+
+/// Classifies the result of `DELETE repos/{owner}/{repo}/git/refs/heads/{branch}`.
+#[must_use]
+pub fn classify_branch_delete_result(delete_res: Result<(), String>) -> BranchDeleteOutcome {
+    match delete_res {
+        Ok(()) => BranchDeleteOutcome::Deleted,
+        Err(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("reference does not exist") || lower.contains("http 422") {
+                BranchDeleteOutcome::AlreadyGone
+            } else {
+                BranchDeleteOutcome::Failed(msg)
+            }
+        }
+    }
+}
+
 /// Classifies `gh` stderr into `(gh_available, user_facing_error)`, including project scope guidance.
 pub fn classify_gh_action_error(stderr: &str, fallback: &str) -> (bool, String) {
     let trimmed = stderr.trim();
@@ -712,5 +803,58 @@ mod tests {
         );
         assert!(avail);
         assert!(msg.contains("gh auth refresh -s project"));
+    }
+
+    #[test]
+    fn test_fork_safe_branch_delete_decision_and_outcome() {
+        assert_eq!(
+            build_pr_head_info_args(32),
+            vec!["pr", "view", "32", "--json", "headRefName,isCrossRepository"]
+        );
+        // Same-repo PR -> Delete with validated headRefName
+        assert_eq!(
+            decide_remote_branch_delete(Some(
+                r#"{"headRefName":"feat/github-issue-pr-actions","isCrossRepository":false}"#
+            )),
+            BranchDeleteDecision::Delete {
+                branch: "feat/github-issue-pr-actions".to_string()
+            }
+        );
+        // Fork PR -> SkipFork even if branch name matches a local/base branch
+        assert_eq!(
+            decide_remote_branch_delete(Some(
+                r#"{"headRefName":"feat/same-name","isCrossRepository":true}"#
+            )),
+            BranchDeleteDecision::SkipFork
+        );
+        // Lookup failure / malformed JSON / missing fields -> SkipLookupFailed
+        assert_eq!(
+            decide_remote_branch_delete(None),
+            BranchDeleteDecision::SkipLookupFailed
+        );
+        assert_eq!(
+            decide_remote_branch_delete(Some("{bad json")),
+            BranchDeleteDecision::SkipLookupFailed
+        );
+        assert_eq!(
+            decide_remote_branch_delete(Some(r#"{"headRefName":"main","isCrossRepository":false}"#)),
+            BranchDeleteDecision::SkipLookupFailed
+        );
+
+        // Outcome classification
+        assert_eq!(
+            classify_branch_delete_result(Ok(())),
+            BranchDeleteOutcome::Deleted
+        );
+        assert_eq!(
+            classify_branch_delete_result(Err(
+                "gh: Reference does not exist (HTTP 422)".to_string()
+            )),
+            BranchDeleteOutcome::AlreadyGone
+        );
+        assert_eq!(
+            classify_branch_delete_result(Err("HTTP 403 forbidden".to_string())),
+            BranchDeleteOutcome::Failed("HTTP 403 forbidden".to_string())
+        );
     }
 }

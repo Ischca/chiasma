@@ -1,5 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { postGitHubAction } from "../lib/githubActions";
+import {
+  formatBranchDeleteNotice,
+  postGitHubAction,
+  type BranchDeleteNotice,
+} from "../lib/githubActions";
 import type { SessionLinkTarget } from "../lib/githubIssues";
 import {
   collectPrLinkCandidates,
@@ -139,7 +143,17 @@ const PrStateActionButtons: React.FC<{
   onToggleEdit: () => void;
   onRefreshAll: () => void | Promise<void>;
   onError: (msg: string | null) => void;
-}> = ({ detail, repoPath, editing, onToggleEdit, onRefreshAll, onError }) => {
+  onBranchDeleteNotice: (notice: BranchDeleteNotice | null) => void;
+}> = ({
+  detail,
+  repoPath,
+  editing,
+  onToggleEdit,
+  onRefreshAll,
+  onError,
+  onBranchDeleteNotice,
+}) => {
+  const isFork = detail.isCrossRepository === true;
   const [busy, setBusy] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [deleteBranchOnClose, setDeleteBranchOnClose] = useState(false);
@@ -151,6 +165,7 @@ const PrStateActionButtons: React.FC<{
   const runAction = async (path: string, payload: Record<string, unknown>, fallbackMsg: string) => {
     setBusy(true);
     onError(null);
+    onBranchDeleteNotice(null);
     const res = await postGitHubAction(path, payload);
     setBusy(false);
     setConfirmClose(false);
@@ -158,6 +173,9 @@ const PrStateActionButtons: React.FC<{
       onError(res.error || fallbackMsg);
       return;
     }
+    onBranchDeleteNotice(
+      formatBranchDeleteNotice(res.branchDeleteStatus, res.branchDeleteMessage)
+    );
     await onRefreshAll();
   };
 
@@ -196,12 +214,15 @@ const PrStateActionButtons: React.FC<{
               <label className="gh-pr-delete-branch-label">
                 <input
                   type="checkbox"
-                  checked={deleteBranchOnClose}
+                  checked={isFork ? false : deleteBranchOnClose}
                   onChange={(e) => setDeleteBranchOnClose(e.target.checked)}
-                  disabled={busy}
+                  disabled={busy || isFork}
                 />
                 <span>ブランチも削除</span>
               </label>
+              {isFork && (
+                <span className="gh-fork-branch-note">フォーク PR のため削除不可</span>
+              )}
               <button
                 type="button"
                 className="gh-action-btn danger"
@@ -213,8 +234,7 @@ const PrStateActionButtons: React.FC<{
                       number: detail.number,
                       repo_path: repoPath,
                       action: "close",
-                      deleteBranch: deleteBranchOnClose,
-                      headRefName: detail.headRefName,
+                      deleteBranch: isFork ? false : deleteBranchOnClose,
                     },
                     "PR のクローズに失敗しました"
                   )
@@ -344,6 +364,24 @@ function renderPrUnavailableState(
   return null;
 }
 
+const PrFeedbackBanners: React.FC<{
+  actionError: string | null;
+  branchDeleteNotice: BranchDeleteNotice | null;
+}> = ({ actionError, branchDeleteNotice }) => (
+  <>
+    {actionError && (
+      <div className="gh-action-error" role="alert">
+        {actionError}
+      </div>
+    )}
+    {branchDeleteNotice && (
+      <div className={`gh-branch-delete-notice ${branchDeleteNotice.tone}`} role="status">
+        {branchDeleteNotice.text}
+      </div>
+    )}
+  </>
+);
+
 export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPaneProps> = (
   props
 ) => {
@@ -351,11 +389,13 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
   const [activeTab, setActiveTab] = useState<PrDetailTabId>("conversation");
   const [editing, setEditing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [branchDeleteNotice, setBranchDeleteNotice] = useState<BranchDeleteNotice | null>(null);
 
   useEffect(() => {
     setActiveTab("conversation");
     setEditing(false);
     setActionError(null);
+    setBranchDeleteNotice(null);
   }, [props.selectedNumber]);
 
   const locations = useMemo(
@@ -414,6 +454,7 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
             }}
             onRefreshAll={props.onRefreshAll}
             onError={setActionError}
+            onBranchDeleteNotice={setBranchDeleteNotice}
           />
           <LinkPrSessionPopover
             epics={epics}
@@ -430,11 +471,10 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
           />
         </div>
 
-        {actionError && (
-          <div className="gh-action-error" role="alert">
-            {actionError}
-          </div>
-        )}
+        <PrFeedbackBanners
+          actionError={actionError}
+          branchDeleteNotice={branchDeleteNotice}
+        />
       </header>
 
       <div className="gh-detail-with-sidebar">
@@ -448,6 +488,7 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
             onCancelEdit={() => setEditing(false)}
             onChangeTab={setActiveTab}
             onRefreshAll={props.onRefreshAll}
+            onBranchDeleteNotice={setBranchDeleteNotice}
           />
         </div>
 

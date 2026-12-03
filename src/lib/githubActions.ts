@@ -1,5 +1,5 @@
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
-import { parseGitHubActionResponse } from "./githubIssues";
+import { parseGitHubActionResponse, type BranchDeleteStatus } from "./githubIssues";
 import { readJsonRecord } from "./workspaceGuards";
 import type {
   EpicGroup,
@@ -9,10 +9,48 @@ import type {
   QuickStandaloneSession,
 } from "../types/kanban";
 
+export interface GitHubActionCallResult {
+  ok: boolean;
+  error?: string | undefined;
+  branchDeleteStatus?: BranchDeleteStatus | undefined;
+  branchDeleteMessage?: string | undefined;
+}
+
+export interface BranchDeleteNotice {
+  tone: "info" | "warn" | "error";
+  text: string;
+}
+
+export function formatBranchDeleteNotice(
+  status?: BranchDeleteStatus,
+  message?: string
+): BranchDeleteNotice | null {
+  switch (status) {
+    case "deleted":
+      return { tone: "info", text: "リモートブランチを削除しました。" };
+    case "skipped_fork":
+      return {
+        tone: "warn",
+        text: "フォークからの PR のため、ベースリポジトリ側のブランチ削除をスキップしました。",
+      };
+    case "already_gone":
+      return { tone: "info", text: "リモートブランチはすでに削除されています。" };
+    case "failed":
+      return {
+        tone: "error",
+        text: message
+          ? `リモートブランチの削除に失敗しました: ${message}`
+          : "リモートブランチの削除に失敗しました。",
+      };
+    case undefined:
+      return null;
+  }
+}
+
 export async function postGitHubAction(
   path: string,
   payload: Record<string, unknown>
-): Promise<{ ok: boolean; error?: string | undefined }> {
+): Promise<GitHubActionCallResult> {
   try {
     const res = await apiFetch(`${BRIDGE_BASE_URL}${path}`, {
       method: "POST",

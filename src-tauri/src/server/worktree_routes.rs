@@ -201,6 +201,64 @@ impl LocalBridgeServer {
         }
     }
 
+    fn delete_pr_remote_branch_safely(
+        repo_dir: &str,
+        number: u64,
+    ) -> agent_kanban_core::adapters::github_actions::BranchDeleteOutcome {
+        use agent_kanban_core::adapters::github_actions as ga;
+        let head_raw =
+            Self::run_gh_mutation_checked(repo_dir, &ga::build_pr_head_info_args(number), None, "")
+                .ok();
+        match ga::decide_remote_branch_delete(head_raw.as_deref()) {
+            ga::BranchDeleteDecision::SkipFork => ga::BranchDeleteOutcome::SkippedFork,
+            ga::BranchDeleteDecision::SkipLookupFailed => ga::BranchDeleteOutcome::Failed(
+                "PR の head 情報を取得できなかったためブランチ削除をスキップしました".to_string(),
+            ),
+            ga::BranchDeleteDecision::Delete { branch } => {
+                match ga::build_delete_remote_branch_api_args(&branch) {
+                    Ok(del_args) => {
+                        let del_res = Self::run_gh_mutation_checked(
+                            repo_dir,
+                            &del_args,
+                            None,
+                            "リモートブランチの削除に失敗しました",
+                        )
+                        .map(|_| ())
+                        .map_err(|(_, msg)| msg);
+                        ga::classify_branch_delete_result(del_res)
+                    }
+                    Err(msg) => ga::BranchDeleteOutcome::Failed(msg),
+                }
+            }
+        }
+    }
+
+    fn gh_pr_action_result_json(
+        res: Result<
+            Option<agent_kanban_core::adapters::github_actions::BranchDeleteOutcome>,
+            (bool, String),
+        >,
+    ) -> String {
+        match res {
+            Ok(None) => r#"{"status":"ok","ghAvailable":true}"#.to_string(),
+            Ok(Some(outcome)) => {
+                let mut builder = JsonObjectBuilder::new()
+                    .str("status", "ok")
+                    .bool_val("ghAvailable", true)
+                    .str("branchDeleteStatus", outcome.status_key());
+                if let Some(msg) = outcome.message() {
+                    builder = builder.str("branchDeleteMessage", msg);
+                }
+                builder.build_string()
+            }
+            Err((gh_avail, msg)) => JsonObjectBuilder::new()
+                .str("status", "error")
+                .bool_val("ghAvailable", gh_avail)
+                .str("error", &msg)
+                .build_string(),
+        }
+    }
+
     fn resolve_repo_owner_for_projects(repo_dir: &str) -> Option<String> {
         let mut git_cmd = std::process::Command::new("git");
         git_cmd
@@ -2045,7 +2103,7 @@ impl LocalBridgeServer {
                     state,
                     parsed.get("repo_path").and_then(JsonValue::as_str),
                 );
-                let res = (|| -> Result<String, (bool, String)> {
+                let res = (|| -> Result<Option<ga::BranchDeleteOutcome>, (bool, String)> {
                     let num = ga::validate_positive_number(
                         parsed.get("number").and_then(JsonValue::as_u64),
                         "PR",
@@ -2059,25 +2117,21 @@ impl LocalBridgeServer {
                         .get("deleteBranch")
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(false);
-                    let head_ref = parsed
-                        .get("headRefName")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("");
                     let args = ga::build_pr_state_args(num, action).map_err(|e| (true, e))?;
-                    let out = Self::run_gh_mutation_checked(
+                    Self::run_gh_mutation_checked(
                         &repo_dir,
                         &args,
                         None,
                         "PR の状態変更に失敗しました",
                     )?;
-                    if action == "close" && delete_branch && !head_ref.trim().is_empty() {
-                        let del_args = ga::build_delete_remote_branch_api_args(head_ref)
-                            .map_err(|e| (true, e))?;
-                        let _ = Self::run_gh_mutation_checked(&repo_dir, &del_args, None, "");
-                    }
-                    Ok(out)
+                    let outcome = if action.trim() == "close" && delete_branch {
+                        Some(Self::delete_pr_remote_branch_safely(&repo_dir, num))
+                    } else {
+                        None
+                    };
+                    Ok(outcome)
                 })();
-                Self::gh_action_result_json(res)
+                Self::gh_pr_action_result_json(res)
             }
             ("POST", "/api/github/pr/merge") => {
                 use agent_kanban_core::adapters::github_actions as ga;
@@ -2086,7 +2140,7 @@ impl LocalBridgeServer {
                     state,
                     parsed.get("repo_path").and_then(JsonValue::as_str),
                 );
-                let res = (|| -> Result<String, (bool, String)> {
+                let res = (|| -> Result<Option<ga::BranchDeleteOutcome>, (bool, String)> {
                     let num = ga::validate_positive_number(
                         parsed.get("number").and_then(JsonValue::as_u64),
                         "PR",
@@ -2100,25 +2154,21 @@ impl LocalBridgeServer {
                         .get("deleteBranch")
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(false);
-                    let head_ref = parsed
-                        .get("headRefName")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("");
                     let args = ga::build_pr_merge_api_args(num, method).map_err(|e| (true, e))?;
-                    let out = Self::run_gh_mutation_checked(
+                    Self::run_gh_mutation_checked(
                         &repo_dir,
                         &args,
                         None,
                         "PR のマージに失敗しました",
                     )?;
-                    if delete_branch && !head_ref.trim().is_empty() {
-                        let del_args = ga::build_delete_remote_branch_api_args(head_ref)
-                            .map_err(|e| (true, e))?;
-                        let _ = Self::run_gh_mutation_checked(&repo_dir, &del_args, None, "");
-                    }
-                    Ok(out)
+                    let outcome = if delete_branch {
+                        Some(Self::delete_pr_remote_branch_safely(&repo_dir, num))
+                    } else {
+                        None
+                    };
+                    Ok(outcome)
                 })();
-                Self::gh_action_result_json(res)
+                Self::gh_pr_action_result_json(res)
             }
             ("POST", "/api/github/pr/ready") => {
                 use agent_kanban_core::adapters::github_actions as ga;

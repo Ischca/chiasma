@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
-import { postGitHubAction } from "../lib/githubActions";
+import { postGitHubAction, type BranchDeleteNotice } from "../lib/githubActions";
 import {
   extractFileDiffFromUnifiedDiff,
   parseGitHubPrDiffResponse,
@@ -93,7 +93,16 @@ const PrConversationTab: React.FC<{
   editing: boolean;
   onCancelEdit: () => void;
   onRefreshAll: () => void | Promise<void>;
-}> = ({ detail, repoPath, viewerLogin, editing, onCancelEdit, onRefreshAll }) => (
+  onBranchDeleteNotice: (notice: BranchDeleteNotice | null) => void;
+}> = ({
+  detail,
+  repoPath,
+  viewerLogin,
+  editing,
+  onCancelEdit,
+  onRefreshAll,
+  onBranchDeleteNotice,
+}) => (
   <>
     {editing ? (
       <GitHubTitleBodyEditor
@@ -115,7 +124,12 @@ const PrConversationTab: React.FC<{
         />
       </section>
     )}
-    <GitHubPrMergeBox detail={detail} repoPath={repoPath} onRefreshAll={onRefreshAll} />
+    <GitHubPrMergeBox
+      detail={detail}
+      repoPath={repoPath}
+      onRefreshAll={onRefreshAll}
+      onBranchDeleteNotice={onBranchDeleteNotice}
+    />
     <section className="gh-issue-comments-section">
       {detail.reviews.length > 0 && (
         <>
@@ -376,6 +390,7 @@ export const GitHubPullRequestDetailTabs: React.FC<{
   onCancelEdit: () => void;
   onChangeTab: (tab: PrDetailTabId) => void;
   onRefreshAll: () => void | Promise<void>;
+  onBranchDeleteNotice: (notice: BranchDeleteNotice | null) => void;
 }> = ({
   detail,
   repoPath,
@@ -385,6 +400,7 @@ export const GitHubPullRequestDetailTabs: React.FC<{
   onCancelEdit,
   onChangeTab,
   onRefreshAll,
+  onBranchDeleteNotice,
 }) => {
   const tabs: Array<{ id: PrDetailTabId; label: string; count: number }> = [
     {
@@ -420,6 +436,7 @@ export const GitHubPullRequestDetailTabs: React.FC<{
           editing={editing}
           onCancelEdit={onCancelEdit}
           onRefreshAll={onRefreshAll}
+          onBranchDeleteNotice={onBranchDeleteNotice}
         />
       )}
       {activeTab === "commits" && <PrCommitsTab detail={detail} />}

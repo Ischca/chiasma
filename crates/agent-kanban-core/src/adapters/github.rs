@@ -512,7 +512,7 @@ impl GitHubIssuesAdapter {
             "view".into(),
             number.to_string(),
             "--json".into(),
-            "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,reviewRequests,milestone,projectItems,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt".into(),
+            "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,isCrossRepository,reviewDecision,reviewRequests,milestone,projectItems,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt".into(),
         ]
     }
 
@@ -936,6 +936,10 @@ impl GitHubIssuesAdapter {
         let base = root.get("baseRefName").and_then(JsonValue::as_str).unwrap_or("main");
         let author = root.pointer("/author/login").and_then(JsonValue::as_str).unwrap_or("");
         let is_draft = root.get("isDraft").and_then(JsonValue::as_bool).unwrap_or(false);
+        let is_cross_repository = root
+            .get("isCrossRepository")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         let review_decision = root.get("reviewDecision").and_then(JsonValue::as_str).unwrap_or("");
         let mergeable = root.get("mergeable").and_then(JsonValue::as_str).unwrap_or("UNKNOWN");
         let created_at = root.get("createdAt").and_then(JsonValue::as_str).unwrap_or("");
@@ -968,6 +972,7 @@ impl GitHubIssuesAdapter {
             .val("assignees", JsonValue::Array(assignees))
             .val("labels", JsonValue::Array(label_details))
             .bool_val("isDraft", is_draft)
+            .bool_val("isCrossRepository", is_cross_repository)
             .str("reviewDecision", review_decision)
             .val("reviewRequests", JsonValue::Array(review_requests))
             .val("milestone", milestone)
@@ -1617,7 +1622,7 @@ mod tests {
                 "view",
                 "15",
                 "--json",
-                "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,reviewRequests,milestone,projectItems,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt",
+                "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,isCrossRepository,reviewDecision,reviewRequests,milestone,projectItems,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt",
             ]
         );
         assert_eq!(

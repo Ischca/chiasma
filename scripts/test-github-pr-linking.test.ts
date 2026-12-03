@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   applyIssueDetailToSessions,
   applyPrDetailToSessions,
+  formatBranchDeleteNotice,
   isPrSelfAuthored,
   summarizePrMergeReadiness,
 } from "../src/lib/githubActions";
@@ -824,5 +825,65 @@ describe("Session PR & Issue linking helpers", () => {
     expect(afterPr.epics[0]?.items[0]?.health).toBe("merged_unreleased");
     expect(afterPr.quickSessions[0]?.linkedPr?.state).toBe("MERGED");
     expect(afterPr.quickSessions[0]?.stage).toBe("done");
+  });
+
+  it("parses isCrossRepository and branchDeleteStatus/Message and formats notices", () => {
+    const forkPr = parseGitHubPrDetailResponse({
+      status: "ok",
+      ghAvailable: true,
+      pr: {
+        number: 55,
+        title: "Fork PR",
+        body: "",
+        state: "OPEN",
+        url: "https://github.com/Ischca/chiasma/pull/55",
+        headRefName: "main",
+        baseRefName: "main",
+        author: "contributor",
+        assignees: [],
+        labels: [],
+        isDraft: false,
+        isCrossRepository: true,
+        reviewDecision: "",
+        mergeable: "MERGEABLE",
+        createdAt: "",
+        updatedAt: "",
+        mergedAt: "",
+        closingIssues: [],
+        checks: [],
+        comments: [],
+        reviews: [],
+        files: [],
+        commits: [],
+      },
+    });
+    expect(forkPr.pr?.isCrossRepository).toBe(true);
+
+    const skippedRes = parseGitHubActionResponse({
+      status: "ok",
+      ghAvailable: true,
+      branchDeleteStatus: "skipped_fork",
+    });
+    expect(skippedRes.branchDeleteStatus).toBe("skipped_fork");
+    expect(formatBranchDeleteNotice(skippedRes.branchDeleteStatus)?.tone).toBe("warn");
+
+    const failedRes = parseGitHubActionResponse({
+      status: "ok",
+      ghAvailable: true,
+      branchDeleteStatus: "failed",
+      branchDeleteMessage: "HTTP 403",
+    });
+    expect(failedRes.branchDeleteStatus).toBe("failed");
+    expect(failedRes.branchDeleteMessage).toBe("HTTP 403");
+    const failedNotice = formatBranchDeleteNotice(
+      failedRes.branchDeleteStatus,
+      failedRes.branchDeleteMessage
+    );
+    expect(failedNotice?.tone).toBe("error");
+    expect(failedNotice?.text).toContain("HTTP 403");
+
+    expect(formatBranchDeleteNotice("deleted")?.tone).toBe("info");
+    expect(formatBranchDeleteNotice("already_gone")?.tone).toBe("info");
+    expect(formatBranchDeleteNotice(undefined)).toBeNull();
   });
 });
