@@ -155,6 +155,17 @@ import type { ContinuousGoal } from "./components/GoalPanel";
 import type { OrchestratorRun } from "./components/OrchestratorPanel";
 import { goalRequest } from "./lib/goalClient";
 import {
+  MANAGED_ACTIVE_STATUSES,
+  type RunningCandidate,
+  classifyDirectProbe,
+  collectRunningCandidates,
+  dedupeEpicItems,
+  dedupeSessionsById,
+  demoteGhostEpicItems,
+  demoteGhostQuickSessions,
+  findGhostRunningSessionIds,
+} from "./lib/workspaceSessionReconcile";
+import {
   type JsonRecord,
   type ReloadComposerState,
   asNumber,
@@ -431,6 +442,9 @@ export function App() {
   const [stoppingSessionId, setStoppingSessionId] = useState<string>();
   const currentOrchestrators = useRef(new Map<string, string>());
   const [managedRunStates, setManagedRunStates] = useState<Record<string, string>>({});
+  // Stream recovery waits until restored "running" sessions are checked against the backend.
+  const [runningReconcilePending, setRunningReconcilePending] = useState(false);
+  const runningReconcileGenerationRef = useRef(0);
   const [approvalMode, setApprovalMode] = useState<
     "auto_approve" | "ask_permission" | "plan_only"
   >("auto_approve");
@@ -2077,6 +2091,55 @@ export function App() {
     }
   };
 
+  const probeDirectSession = async (sessionId: string) => {
+    const response = await apiFetch(
+      `${BRIDGE_BASE_URL}/api/session/stream/${encodeURIComponent(sessionId)}?include_git=0&since=${Number.MAX_SAFE_INTEGER}`,
+      { signal: AbortSignal.timeout(15000) }
+    );
+    const snapshot = response.ok ? await readJsonRecord(response) : null;
+    return classifyDirectProbe(response.status, snapshot?.["process_status"]);
+  };
+
+  const listAllManagedRuns = async (): Promise<unknown[]> => {
+    const [orchestrator, goals] = await Promise.all([
+      goalRequest<{ runs?: unknown }>("/api/orchestrator"),
+      goalRequest<{ goals?: unknown }>("/api/goals"),
+    ]);
+    if (!Array.isArray(orchestrator.runs) || !Array.isArray(goals.goals)) {
+      throw new Error("managed run lists unavailable");
+    }
+    return [...filterArray(orchestrator.runs, isJsonRecord), ...filterArray(goals.goals, isJsonRecord)];
+  };
+
+  // A restored snapshot can claim "running" for work that died with the previous app process.
+  // Demote only sessions the backend positively reports as gone; unreachable means unknown.
+  const reconcileRestoredRunningSessions = async (candidates: RunningCandidate[]) => {
+    const generation = ++runningReconcileGenerationRef.current;
+    const epoch = repoEpochRef.current;
+    setRunningReconcilePending(candidates.length > 0);
+    if (candidates.length === 0) return;
+    try {
+      const ghostIds = await findGhostRunningSessionIds(candidates, {
+        listManagedRuns: listAllManagedRuns,
+        probeDirect: probeDirectSession,
+      });
+      if (repoEpochRef.current !== epoch || runningReconcileGenerationRef.current !== generation) return;
+      const demotable = new Set(
+        [...ghostIds].filter(
+          (id) => !activePollingSessionsRef.current.has(id) && !directTurnsInFlight.current.has(id)
+        )
+      );
+      if (demotable.size > 0) {
+        setQuickSessions((prev) => demoteGhostQuickSessions(prev, demotable));
+        setEpics((prev) => demoteGhostEpicItems(prev, demotable));
+      }
+    } catch {
+      // Without the managed run lists nothing can be ruled out, so keep the restored state.
+    } finally {
+      if (runningReconcileGenerationRef.current === generation) setRunningReconcilePending(false);
+    }
+  };
+
   const applyWorkspaceStatePayload = (
     data: Record<string, unknown>
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
@@ -2087,6 +2150,8 @@ export function App() {
         data["workspaceSaveVersion"]
       );
     }
+    let restoredEpics: EpicGroup[] = [];
+    let restoredQuickSessions: QuickStandaloneSession[] = [];
     if (Array.isArray(data["epics"])) {
       const normalizedEpics = filterArray(data["epics"], isEpicGroup).map((ep) => ({
         ...ep,
@@ -2094,7 +2159,7 @@ export function App() {
         artifacts: Array.isArray(ep.artifacts) ? ep.artifacts : [],
         changes: Array.isArray(ep.changes) ? ep.changes : [],
         items: Array.isArray(ep.items)
-          ? ep.items.map((item) => ({
+          ? dedupeSessionsById(ep.items).map((item) => ({
               ...item,
               worktreeBranch:
                 typeof item.worktreeBranch === "string"
@@ -2122,6 +2187,7 @@ export function App() {
             }))
           : [],
       }));
+      restoredEpics = normalizedEpics;
       setEpics(normalizedEpics);
       if (normalizedEpics.length > 0 && typeof normalizedEpics[0]?.id === "string") {
         setActiveEpicId(normalizedEpics[0].id);
@@ -2134,8 +2200,9 @@ export function App() {
     }
 
     if (Array.isArray(data["quickSessions"])) {
-      setQuickSessions(
-        filterArray(data["quickSessions"], isQuickStandaloneSession).map((q) => ({
+      restoredQuickSessions = dedupeSessionsById(
+        filterArray(data["quickSessions"], isQuickStandaloneSession)
+      ).map((q) => ({
           ...q,
           prOrIssueCode: typeof q.prOrIssueCode === "string" ? q.prOrIssueCode : undefined,
           issueNumber: typeof q.issueNumber === "number" ? q.issueNumber : undefined,
@@ -2155,11 +2222,14 @@ export function App() {
               ? q.pulseDigest.options
               : [],
           },
-        }))
-      );
+        }));
+      setQuickSessions(restoredQuickSessions);
     } else {
       setQuickSessions([]);
     }
+    void reconcileRestoredRunningSessions(
+      collectRunningCandidates(restoredQuickSessions, restoredEpics)
+    );
 
     if (Array.isArray(data["compressedCapsules"])) {
       setCompressedCapsules(
@@ -2650,14 +2720,14 @@ export function App() {
     workspaceDirtyRef.current = false;
     workspaceDataDirtyRef.current = false;
 
-    const persistedEpics = epics.map((ep) => ({
+    const persistedEpics = dedupeEpicItems(epics).map((ep) => ({
       ...ep,
       items: ep.items.map((it) => ({
         ...it,
         sessionLogs: stripSavedImageDataUrls(it.sessionLogs),
       })),
     }));
-    const persistedQuickSessions = quickSessions.map((qs) => ({
+    const persistedQuickSessions = dedupeSessionsById(quickSessions).map((qs) => ({
       ...qs,
       sessionLogs: stripSavedImageDataUrls(qs.sessionLogs),
     }));
@@ -5961,7 +6031,7 @@ export function App() {
   };
 
   useEffect(() => {
-    if (!stateLoaded || isSwitchingRepoRef.current) return;
+    if (!stateLoaded || isSwitchingRepoRef.current || runningReconcilePending) return;
     // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
     const timer = window.setTimeout(() => {
       for (const session of quickSessions) {
@@ -5978,7 +6048,7 @@ export function App() {
       }
     }, 1000);
     return () => window.clearTimeout(timer);
-  }, [stateLoaded, quickSessions, epics]);
+  }, [stateLoaded, runningReconcilePending, quickSessions, epics]);
 
   // Pending messages live in their conversation so a view reload or session switch
   // preserves both order and the selected model. The bridge checks managed work too.
@@ -6000,16 +6070,11 @@ export function App() {
       const isSessionRunning = epicId
         ? "health" in session && session.health === "running_in_worktree"
         : "status" in session && session.status === "running";
-      const managedBlockingStatuses = [
-        "planning", "planning_active", "planning_review", "ready_subtask", "executing_subtask",
-        "ready_review", "reviewing", "ready_work", "working", "ready_check", "checking",
-        "finishing", "retrying", "queued", "needs_input", "approval_wait",
-      ];
       const orchStatus = managedRunStates[`orchestrator:${session.id}`];
       const goalStatus = managedRunStates[`goal:${session.id}`];
       const hasActiveManagedRun =
-        (!!orchStatus && managedBlockingStatuses.includes(orchStatus)) ||
-        (!!goalStatus && managedBlockingStatuses.includes(goalStatus));
+        (!!orchStatus && MANAGED_ACTIVE_STATUSES.includes(orchStatus)) ||
+        (!!goalStatus && MANAGED_ACTIVE_STATUSES.includes(goalStatus));
       if (!entry.queuedTurn || isSessionRunning || hasActiveManagedRun ||
           directTurnsInFlight.current.has(session.id) ||
           activePollingSessionsRef.current.has(session.id) || stopRequestedSessionsRef.current.has(session.id) ||
