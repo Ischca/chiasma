@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { postGitHubAction } from "../lib/githubActions";
 import type { SessionLinkTarget } from "../lib/githubIssues";
 import {
   collectPrLinkCandidates,
@@ -6,9 +7,11 @@ import {
 } from "../lib/githubPullRequests";
 import type {
   EpicGroup,
+  GitHubMetadataPayload,
   GitHubPrDetail,
   QuickStandaloneSession,
 } from "../types/kanban";
+import { GitHubDetailSidebar } from "./GitHubDetailSidebar";
 import {
   GitHubPullRequestDetailTabs,
   type PrDetailTabId,
@@ -22,6 +25,9 @@ export interface GitHubPullRequestDetailPaneProps {
   error: string | null;
   ghAvailable: boolean;
   repoPath: string;
+  metadata: GitHubMetadataPayload | null;
+  onRefreshDetail: () => void;
+  onRefreshAll: () => void | Promise<void>;
   epics: EpicGroup[];
   quickSessions: QuickStandaloneSession[];
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
@@ -126,24 +132,197 @@ const PrDetailMetaRow: React.FC<{ detail: GitHubPrDetail }> = ({ detail }) => {
   );
 };
 
-export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPaneProps> = (
-  props
-) => {
-  const { detail, epics, quickSessions } = props;
-  const [activeTab, setActiveTab] = useState<PrDetailTabId>("conversation");
+const PrStateActionButtons: React.FC<{
+  detail: GitHubPrDetail;
+  repoPath: string;
+  editing: boolean;
+  onToggleEdit: () => void;
+  onRefreshAll: () => void | Promise<void>;
+  onError: (msg: string | null) => void;
+}> = ({ detail, repoPath, editing, onToggleEdit, onRefreshAll, onError }) => {
+  const [busy, setBusy] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const [deleteBranchOnClose, setDeleteBranchOnClose] = useState(false);
 
-  useEffect(() => {
-    setActiveTab("conversation");
-  }, [props.selectedNumber]);
+  const upperState = detail.state.toUpperCase();
+  const isOpen = upperState === "OPEN";
+  const isClosed = upperState === "CLOSED";
 
-  const locations = useMemo(
-    () =>
-      detail
-        ? findLinkedPrLocations(epics, quickSessions, detail.number, detail.headRefName)
-        : { epicMatches: [], quickMatches: [] },
-    [detail, epics, quickSessions]
+  const runAction = async (path: string, payload: Record<string, unknown>, fallbackMsg: string) => {
+    setBusy(true);
+    onError(null);
+    const res = await postGitHubAction(path, payload);
+    setBusy(false);
+    setConfirmClose(false);
+    if (!res.ok) {
+      onError(res.error || fallbackMsg);
+      return;
+    }
+    await onRefreshAll();
+  };
+
+  return (
+    <>
+      <button type="button" className="gh-action-btn" disabled={busy} onClick={onToggleEdit}>
+        {editing ? "編集を閉じる" : "編集"}
+      </button>
+      {isOpen && (
+        <>
+          <button
+            type="button"
+            className="gh-action-btn"
+            disabled={busy}
+            onClick={() =>
+              void runAction(
+                "/api/github/pr/ready",
+                { number: detail.number, repo_path: repoPath, draft: !detail.isDraft },
+                "Draft 切り替えに失敗しました"
+              )
+            }
+          >
+            {detail.isDraft ? "Ready for review" : "Draft に戻す"}
+          </button>
+          {!confirmClose ? (
+            <button
+              type="button"
+              className="gh-action-btn danger"
+              disabled={busy}
+              onClick={() => setConfirmClose(true)}
+            >
+              Close
+            </button>
+          ) : (
+            <div className="gh-inline-confirm-bar">
+              <label className="gh-pr-delete-branch-label">
+                <input
+                  type="checkbox"
+                  checked={deleteBranchOnClose}
+                  onChange={(e) => setDeleteBranchOnClose(e.target.checked)}
+                  disabled={busy}
+                />
+                <span>ブランチも削除</span>
+              </label>
+              <button
+                type="button"
+                className="gh-action-btn danger"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(
+                    "/api/github/pr/state",
+                    {
+                      number: detail.number,
+                      repo_path: repoPath,
+                      action: "close",
+                      deleteBranch: deleteBranchOnClose,
+                      headRefName: detail.headRefName,
+                    },
+                    "PR のクローズに失敗しました"
+                  )
+                }
+              >
+                Close を実行
+              </button>
+              <button
+                type="button"
+                className="gh-action-btn"
+                disabled={busy}
+                onClick={() => setConfirmClose(false)}
+              >
+                キャンセル
+              </button>
+            </div>
+          )}
+        </>
+      )}
+      {isClosed && (
+        <button
+          type="button"
+          className="gh-action-btn"
+          disabled={busy}
+          onClick={() =>
+            void runAction(
+              "/api/github/pr/state",
+              { number: detail.number, repo_path: repoPath, action: "reopen" },
+              "PR の再オープンに失敗しました"
+            )
+          }
+        >
+          Reopen
+        </button>
+      )}
+    </>
   );
+};
 
+const PrLinkedSessionChips: React.FC<{
+  locations: ReturnType<typeof findLinkedPrLocations>;
+  onNavigateToEpicItem: (epicId: string, itemId: string) => void;
+  onNavigateToQuickSession: (quickId: string) => void;
+  onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
+}> = ({
+  locations,
+  onNavigateToEpicItem,
+  onNavigateToQuickSession,
+  onUnlinkPrFromSession,
+}) => (
+  <>
+    {locations.epicMatches.map((m) => (
+      <React.Fragment key={`${m.epicId}:${m.itemId}`}>
+        <button
+          type="button"
+          className="gh-issue-linked-chip"
+          onClick={() => onNavigateToEpicItem(m.epicId, m.itemId)}
+        >
+          <span>紐づき中: {m.epicName} へ移動</span>
+        </button>
+        {onUnlinkPrFromSession && (
+          <button
+            type="button"
+            className="gh-issue-action-btn"
+            onClick={() =>
+              onUnlinkPrFromSession({
+                kind: "epic_sub_item",
+                epicId: m.epicId,
+                itemId: m.itemId,
+              })
+            }
+          >
+            解除
+          </button>
+        )}
+      </React.Fragment>
+    ))}
+    {locations.quickMatches.map((q) => (
+      <React.Fragment key={q.quickId}>
+        <button
+          type="button"
+          className="gh-issue-linked-chip"
+          onClick={() => onNavigateToQuickSession(q.quickId)}
+        >
+          <span>Quickセッション「{q.title}」へ移動</span>
+        </button>
+        {onUnlinkPrFromSession && (
+          <button
+            type="button"
+            className="gh-issue-action-btn"
+            onClick={() =>
+              onUnlinkPrFromSession({
+                kind: "quick",
+                quickId: q.quickId,
+              })
+            }
+          >
+            解除
+          </button>
+        )}
+      </React.Fragment>
+    ))}
+  </>
+);
+
+function renderPrUnavailableState(
+  props: GitHubPullRequestDetailPaneProps
+): React.ReactElement | null {
   if (!props.selectedNumber) {
     return (
       <div className="gh-issues-detail-empty">
@@ -155,15 +334,46 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
   if (props.loading) {
     return <div className="gh-issues-detail-empty">PR #{props.selectedNumber} を読み込み中...</div>;
   }
-  if (!props.ghAvailable || props.error || !detail) {
+  if (!props.ghAvailable || props.error || !props.detail) {
     return (
       <div className="gh-issues-detail-empty">
         <p>{props.error || "PR の詳細を取得できませんでした"}</p>
       </div>
     );
   }
+  return null;
+}
+
+export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPaneProps> = (
+  props
+) => {
+  const { detail, epics, quickSessions } = props;
+  const [activeTab, setActiveTab] = useState<PrDetailTabId>("conversation");
+  const [editing, setEditing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActiveTab("conversation");
+    setEditing(false);
+    setActionError(null);
+  }, [props.selectedNumber]);
+
+  const locations = useMemo(
+    () =>
+      detail
+        ? findLinkedPrLocations(epics, quickSessions, detail.number, detail.headRefName)
+        : { epicMatches: [], quickMatches: [] },
+    [detail, epics, quickSessions]
+  );
+
+  const unavailable = renderPrUnavailableState(props);
+  if (unavailable || !detail) {
+    return unavailable;
+  }
 
   const hasLinked = locations.epicMatches.length > 0 || locations.quickMatches.length > 0;
+  const assigneeSummary =
+    detail.assignees.length > 0 ? `担当: @${detail.assignees.join(", @")}` : "担当: 未割り当て";
 
   return (
     <div className="gh-issue-detail-pane">
@@ -173,11 +383,7 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
         <h2 className="gh-issue-detail-title">{detail.title}</h2>
 
         <div className="gh-issue-detail-tags">
-          <span className="gh-issue-assignee-pill">
-            {detail.assignees.length > 0
-              ? `担当: @${detail.assignees.join(", @")}`
-              : "担当: 未割り当て"}
-          </span>
+          <span className="gh-issue-assignee-pill">{assigneeSummary}</span>
         </div>
 
         {detail.closingIssues.length > 0 && (
@@ -196,6 +402,19 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
         )}
 
         <div className="gh-issue-detail-actions">
+          <PrStateActionButtons
+            detail={detail}
+            repoPath={props.repoPath}
+            editing={editing}
+            onToggleEdit={() => {
+              setEditing((prev) => {
+                if (!prev) setActiveTab("conversation");
+                return !prev;
+              });
+            }}
+            onRefreshAll={props.onRefreshAll}
+            onError={setActionError}
+          />
           <LinkPrSessionPopover
             epics={epics}
             quickSessions={quickSessions}
@@ -203,66 +422,50 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
             label={hasLinked ? "紐付け先を変更" : "セッションに紐付け"}
             onSelect={(target) => props.onLinkPrToSession(target, detail)}
           />
-          {locations.epicMatches.map((m) => (
-            <React.Fragment key={`${m.epicId}:${m.itemId}`}>
-              <button
-                type="button"
-                className="gh-issue-linked-chip"
-                onClick={() => props.onNavigateToEpicItem(m.epicId, m.itemId)}
-              >
-                <span>紐づき中: {m.epicName} へ移動</span>
-              </button>
-              {props.onUnlinkPrFromSession && (
-                <button
-                  type="button"
-                  className="gh-issue-action-btn"
-                  onClick={() =>
-                    props.onUnlinkPrFromSession?.({
-                      kind: "epic_sub_item",
-                      epicId: m.epicId,
-                      itemId: m.itemId,
-                    })
-                  }
-                >
-                  解除
-                </button>
-              )}
-            </React.Fragment>
-          ))}
-          {locations.quickMatches.map((q) => (
-            <React.Fragment key={q.quickId}>
-              <button
-                type="button"
-                className="gh-issue-linked-chip"
-                onClick={() => props.onNavigateToQuickSession(q.quickId)}
-              >
-                <span>Quickセッション「{q.title}」へ移動</span>
-              </button>
-              {props.onUnlinkPrFromSession && (
-                <button
-                  type="button"
-                  className="gh-issue-action-btn"
-                  onClick={() =>
-                    props.onUnlinkPrFromSession?.({
-                      kind: "quick",
-                      quickId: q.quickId,
-                    })
-                  }
-                >
-                  解除
-                </button>
-              )}
-            </React.Fragment>
-          ))}
+          <PrLinkedSessionChips
+            locations={locations}
+            onNavigateToEpicItem={props.onNavigateToEpicItem}
+            onNavigateToQuickSession={props.onNavigateToQuickSession}
+            onUnlinkPrFromSession={props.onUnlinkPrFromSession}
+          />
         </div>
+
+        {actionError && (
+          <div className="gh-action-error" role="alert">
+            {actionError}
+          </div>
+        )}
       </header>
 
-      <GitHubPullRequestDetailTabs
-        detail={detail}
-        repoPath={props.repoPath}
-        activeTab={activeTab}
-        onChangeTab={setActiveTab}
-      />
+      <div className="gh-detail-with-sidebar">
+        <div className="gh-detail-main-col">
+          <GitHubPullRequestDetailTabs
+            detail={detail}
+            repoPath={props.repoPath}
+            viewerLogin={props.metadata?.viewerLogin}
+            activeTab={activeTab}
+            editing={editing}
+            onCancelEdit={() => setEditing(false)}
+            onChangeTab={setActiveTab}
+            onRefreshAll={props.onRefreshAll}
+          />
+        </div>
+
+        <GitHubDetailSidebar
+          kind="pr"
+          number={detail.number}
+          itemUrl={detail.url}
+          repoPath={props.repoPath}
+          prAuthor={detail.author}
+          assignees={detail.assignees}
+          labels={detail.labels}
+          reviewRequests={detail.reviewRequests}
+          milestone={detail.milestone}
+          projectItems={detail.projectItems}
+          metadata={props.metadata}
+          onRefreshDetail={props.onRefreshDetail}
+        />
+      </div>
     </div>
   );
 };

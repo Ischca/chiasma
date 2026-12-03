@@ -120,6 +120,7 @@ import { CenterHeader } from "./components/CenterHeader";
 import { EpicsOverviewBoard } from "./components/EpicsOverviewBoard";
 import { EpicDetailKanbanBoard } from "./components/EpicDetailKanbanBoard";
 import { GitHubIssuesView } from "./components/GitHubIssuesView";
+import { applyIssueDetailToSessions, applyPrDetailToSessions } from "./lib/githubActions";
 import { SessionGitHubMenuPane } from "./components/SessionGitHubMenuPane";
 import { RightWorkspaceDock } from "./components/RightWorkspaceDock";
 import { LeftSidebar } from "./components/LeftSidebar";
@@ -9196,6 +9197,20 @@ export function App() {
               }
               onLinkPrToSession={handleLinkPrToSession}
               onUnlinkPrFromSession={handleUnlinkPrFromSession}
+              onSyncLinkedIssue={(issueDetail) => {
+                const synced = applyIssueDetailToSessions(epics, quickSessions, issueDetail);
+                if (synced.changed) {
+                  setEpics(synced.epics);
+                  setQuickSessions(synced.quickSessions);
+                }
+              }}
+              onSyncLinkedPr={(prDetail) => {
+                const synced = applyPrDetailToSessions(epics, quickSessions, prDetail);
+                if (synced.changed) {
+                  setEpics(synced.epics);
+                  setQuickSessions(synced.quickSessions);
+                }
+              }}
               onNavigateToEpicItem={(epicId, itemId) => {
                 setActiveEpicId(epicId);
                 setSelectedQuickId(null);

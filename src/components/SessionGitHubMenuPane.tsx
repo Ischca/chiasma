@@ -499,7 +499,7 @@ export const SessionGitHubMenuPane: React.FC<SessionGitHubMenuPaneProps> = (prop
     return () => {
       cancelled = true;
     };
-  }, [props.repoPath, props.issueNumber]);
+  }, [props.repoPath, props.issueNumber, props.issueState, props.issueLabels]);
 
   useEffect(() => {
     if (!props.linkedPr?.number) {
@@ -523,7 +523,13 @@ export const SessionGitHubMenuPane: React.FC<SessionGitHubMenuPaneProps> = (prop
     return () => {
       cancelled = true;
     };
-  }, [props.repoPath, props.linkedPr?.number]);
+  }, [
+    props.repoPath,
+    props.linkedPr?.number,
+    props.linkedPr?.state,
+    props.linkedPr?.isDraft,
+    props.linkedPr?.reviewDecision,
+  ]);
 
   return (
     <aside className="session-github-menu-pane" aria-label="セッションGitHub連携メニュー">

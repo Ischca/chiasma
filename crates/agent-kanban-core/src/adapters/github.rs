@@ -222,7 +222,7 @@ impl GitHubIssuesAdapter {
             "view".into(),
             number.to_string(),
             "--json".into(),
-            "number,title,body,state,stateReason,url,author,labels,assignees,comments,createdAt,updatedAt"
+            "number,title,body,state,stateReason,url,author,labels,assignees,milestone,projectItems,comments,createdAt,updatedAt"
                 .into(),
         ]
     }
@@ -255,6 +255,73 @@ impl GitHubIssuesAdapter {
                 arr.iter()
                     .filter_map(|a| a.get("login").and_then(|v| v.as_str()))
                     .map(|login| JsonValue::Str(login.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn extract_milestone(item: &JsonValue) -> JsonValue {
+        let Some(m) = item.get("milestone") else {
+            return JsonValue::Null;
+        };
+        let Some(title) = m.get("title").and_then(JsonValue::as_str) else {
+            return JsonValue::Null;
+        };
+        let number = m.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
+        let state = m.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        crate::json::JsonObjectBuilder::new()
+            .num_u64("number", number)
+            .str("title", title)
+            .str("state", state)
+            .build()
+    }
+
+    fn extract_project_items(item: &JsonValue) -> Vec<JsonValue> {
+        item.get("projectItems")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let item_id = p.get("id").and_then(JsonValue::as_str).unwrap_or("");
+                        let proj = p.get("project");
+                        let project_number = proj
+                            .and_then(|pr| pr.get("number"))
+                            .and_then(JsonValue::as_u64)
+                            .unwrap_or(0);
+                        let project_title = proj
+                            .and_then(|pr| pr.get("title"))
+                            .or_else(|| p.get("title"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("");
+                        if item_id.is_empty() && project_title.is_empty() {
+                            return None;
+                        }
+                        Some(
+                            crate::json::JsonObjectBuilder::new()
+                                .str("itemId", item_id)
+                                .num_u64("projectNumber", project_number)
+                                .str("projectTitle", project_title)
+                                .build(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn extract_review_requests(item: &JsonValue) -> Vec<JsonValue> {
+        item.get("reviewRequests")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| {
+                        r.get("login")
+                            .or_else(|| r.get("name"))
+                            .or_else(|| r.get("slug"))
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(|s| JsonValue::Str(s.to_string()))
                     .collect()
             })
             .unwrap_or_default()
@@ -368,6 +435,8 @@ impl GitHubIssuesAdapter {
         let updated_at = root.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
         let (_, label_details) = Self::extract_issue_labels(&root);
         let assignees = Self::extract_issue_assignees(&root);
+        let milestone = Self::extract_milestone(&root);
+        let project_items = Self::extract_project_items(&root);
         let comments = Self::extract_issue_comments(&root);
         let comments_count = comments.len() as u64;
 
@@ -384,6 +453,8 @@ impl GitHubIssuesAdapter {
             .str("author", author)
             .val("assignees", JsonValue::Array(assignees))
             .val("labels", JsonValue::Array(label_details))
+            .val("milestone", milestone)
+            .val("projectItems", JsonValue::Array(project_items))
             .str("createdAt", created_at)
             .str("updatedAt", updated_at)
             .val("comments", JsonValue::Array(comments))
@@ -441,7 +512,7 @@ impl GitHubIssuesAdapter {
             "view".into(),
             number.to_string(),
             "--json".into(),
-            "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt".into(),
+            "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,reviewRequests,milestone,projectItems,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt".into(),
         ]
     }
 
@@ -872,6 +943,9 @@ impl GitHubIssuesAdapter {
         let merged_at = root.get("mergedAt").and_then(JsonValue::as_str).unwrap_or("");
         let (_, label_details) = Self::extract_issue_labels(&root);
         let assignees = Self::extract_issue_assignees(&root);
+        let review_requests = Self::extract_review_requests(&root);
+        let milestone = Self::extract_milestone(&root);
+        let project_items = Self::extract_project_items(&root);
         let checks = Self::extract_pr_checks(&root);
         let comments = Self::extract_issue_comments(&root);
         let reviews = Self::extract_pr_reviews(&root);
@@ -895,6 +969,9 @@ impl GitHubIssuesAdapter {
             .val("labels", JsonValue::Array(label_details))
             .bool_val("isDraft", is_draft)
             .str("reviewDecision", review_decision)
+            .val("reviewRequests", JsonValue::Array(review_requests))
+            .val("milestone", milestone)
+            .val("projectItems", JsonValue::Array(project_items))
             .str("mergeable", mergeable)
             .str("createdAt", created_at)
             .str("updatedAt", updated_at)
@@ -1422,7 +1499,7 @@ mod tests {
                 "view",
                 "77",
                 "--json",
-                "number,title,body,state,stateReason,url,author,labels,assignees,comments,createdAt,updatedAt",
+                "number,title,body,state,stateReason,url,author,labels,assignees,milestone,projectItems,comments,createdAt,updatedAt",
             ]
         );
     }
@@ -1540,7 +1617,7 @@ mod tests {
                 "view",
                 "15",
                 "--json",
-                "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt",
+                "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,reviewRequests,milestone,projectItems,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt",
             ]
         );
         assert_eq!(

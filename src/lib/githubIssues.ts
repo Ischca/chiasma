@@ -5,6 +5,11 @@ import type {
   GitHubIssueComment,
   GitHubIssueDetail,
   GitHubIssueLabelDetail,
+  GitHubLabelOption,
+  GitHubMetadataPayload,
+  GitHubMilestoneSummary,
+  GitHubProjectItemRef,
+  GitHubProjectOption,
   LinkedGitHubIssue,
   QuickStandaloneSession,
   ReasoningEffort,
@@ -420,6 +425,96 @@ export interface ParsedIssueDetailResponse {
   error?: string | undefined;
 }
 
+export function parseGitHubMilestone(raw: unknown): GitHubMilestoneSummary | null {
+  if (!isJsonRecord(raw)) return null;
+  const title = asString(raw["title"], "");
+  if (!title) return null;
+  return {
+    number: asNumber(raw["number"], 0),
+    title,
+    state: asString(raw["state"], "open"),
+  };
+}
+
+export function parseGitHubProjectItems(raw: unknown): GitHubProjectItemRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: GitHubProjectItemRef[] = [];
+  for (const item of raw) {
+    if (!isJsonRecord(item)) continue;
+    const itemId = asString(item["itemId"], "");
+    const projectNumber = asNumber(item["projectNumber"], 0);
+    const projectTitle = asString(item["projectTitle"], "");
+    if (!itemId && !projectTitle) continue;
+    out.push({ itemId, projectNumber, projectTitle });
+  }
+  return out;
+}
+
+export function parseGitHubMetadataResponse(
+  data: Record<string, unknown> | null
+): GitHubMetadataPayload {
+  if (!data) {
+    return {
+      ghAvailable: false,
+      viewerLogin: "",
+      owner: "",
+      labels: [],
+      milestones: [],
+      assignees: [],
+      projects: [],
+      projectsScopeMissing: false,
+    };
+  }
+  const labels: GitHubLabelOption[] = Array.isArray(data["labels"])
+    ? data["labels"]
+        .filter(isJsonRecord)
+        .filter((l) => typeof l["name"] === "string")
+        .map((l) => ({
+          name: asString(l["name"], ""),
+          color: asString(l["color"], ""),
+          description: asString(l["description"], ""),
+        }))
+    : [];
+  const milestones: GitHubMilestoneSummary[] = Array.isArray(data["milestones"])
+    ? data["milestones"].map(parseGitHubMilestone).filter((m): m is GitHubMilestoneSummary => m !== null)
+    : [];
+  const assignees = Array.isArray(data["assignees"])
+    ? data["assignees"].filter((a): a is string => typeof a === "string" && a.length > 0)
+    : [];
+  const projects: GitHubProjectOption[] = Array.isArray(data["projects"])
+    ? data["projects"]
+        .filter(isJsonRecord)
+        .filter((p) => typeof p["title"] === "string" && typeof p["number"] === "number")
+        .map((p) => ({
+          number: asNumber(p["number"], 0),
+          title: asString(p["title"], ""),
+          id: asString(p["id"], ""),
+        }))
+    : [];
+  return {
+    ghAvailable: data["ghAvailable"] === true,
+    viewerLogin: asString(data["viewerLogin"], ""),
+    owner: asString(data["owner"], ""),
+    labels,
+    milestones,
+    assignees,
+    projects,
+    projectsScopeMissing: data["projectsScopeMissing"] === true,
+  };
+}
+
+export function parseGitHubActionResponse(
+  data: Record<string, unknown> | null
+): { ok: boolean; ghAvailable: boolean; error?: string | undefined } {
+  if (!data) return { ok: false, ghAvailable: false, error: "通信に失敗しました" };
+  const ghAvailable = data["ghAvailable"] !== false;
+  if (data["status"] === "ok") return { ok: true, ghAvailable };
+  const err = typeof data["error"] === "string" && data["error"].trim()
+    ? data["error"].trim()
+    : "操作に失敗しました";
+  return { ok: false, ghAvailable, error: err };
+}
+
 export function parseImageUrlMap(raw: unknown): Record<string, string> | undefined {
   if (!isJsonRecord(raw)) return undefined;
   const out: Record<string, string> = {};
@@ -469,6 +564,8 @@ export function parseGitHubIssueDetailResponse(
     author: asString(rawIssue["author"], ""),
     assignees,
     labels: parseLabelDetails(rawIssue["labels"]),
+    milestone: parseGitHubMilestone(rawIssue["milestone"]),
+    projectItems: parseGitHubProjectItems(rawIssue["projectItems"]),
     createdAt: asString(rawIssue["createdAt"], ""),
     updatedAt: asString(rawIssue["updatedAt"], ""),
     comments,

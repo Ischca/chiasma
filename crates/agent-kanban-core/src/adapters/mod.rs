@@ -2,6 +2,7 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod github;
+pub mod github_actions;
 
 use crate::models::{
     AgentKind, ColumnId, ExternalIssueLink, HarnessMode, SessionMode, StructuredSessionEvent,

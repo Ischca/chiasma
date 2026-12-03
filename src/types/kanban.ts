@@ -204,6 +204,41 @@ export interface GitHubIssueComment {
   createdAt: string;
 }
 
+export interface GitHubMilestoneSummary {
+  number: number;
+  title: string;
+  state: string;
+}
+
+export interface GitHubProjectItemRef {
+  itemId: string;
+  projectNumber: number;
+  projectTitle: string;
+}
+
+export interface GitHubLabelOption {
+  name: string;
+  color: string;
+  description: string;
+}
+
+export interface GitHubProjectOption {
+  number: number;
+  title: string;
+  id: string;
+}
+
+export interface GitHubMetadataPayload {
+  ghAvailable: boolean;
+  viewerLogin: string;
+  owner: string;
+  labels: GitHubLabelOption[];
+  milestones: GitHubMilestoneSummary[];
+  assignees: string[];
+  projects: GitHubProjectOption[];
+  projectsScopeMissing: boolean;
+}
+
 export interface GitHubIssueDetail {
   id: string;
   number: number;
@@ -217,6 +252,8 @@ export interface GitHubIssueDetail {
   author: string;
   assignees: string[];
   labels: GitHubIssueLabelDetail[];
+  milestone?: GitHubMilestoneSummary | null | undefined;
+  projectItems?: GitHubProjectItemRef[] | undefined;
   createdAt: string;
   updatedAt: string;
   comments: GitHubIssueComment[];
@@ -288,6 +325,9 @@ export interface GitHubPrDetail {
   labels: GitHubIssueLabelDetail[];
   isDraft: boolean;
   reviewDecision: string;
+  reviewRequests?: string[] | undefined;
+  milestone?: GitHubMilestoneSummary | null | undefined;
+  projectItems?: GitHubProjectItemRef[] | undefined;
   mergeable: string;
   createdAt: string;
   updatedAt: string;

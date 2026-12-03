@@ -165,6 +165,110 @@ impl LocalBridgeServer {
         }
     }
 
+    fn run_gh_mutation_checked(
+        repo_dir: &str,
+        args: &[String],
+        stdin_body: Option<&str>,
+        fallback_err: &str,
+    ) -> Result<String, (bool, String)> {
+        let mut gh_cmd = std::process::Command::new("gh");
+        gh_cmd.args(args).current_dir(repo_dir);
+        let out = agent_kanban_core::run_command_bounded_checked_with_stdin(
+            gh_cmd,
+            stdin_body.map(str::as_bytes),
+            std::time::Duration::from_secs(20),
+            512 * 1024,
+        )
+        .map_err(|e| (false, format!("gh CLI unavailable: {e}")))?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(agent_kanban_core::adapters::github_actions::classify_gh_action_error(
+            &stderr,
+            fallback_err,
+        ))
+    }
+
+    fn gh_action_result_json(res: Result<String, (bool, String)>) -> String {
+        match res {
+            Ok(_) => r#"{"status":"ok","ghAvailable":true}"#.to_string(),
+            Err((gh_avail, msg)) => JsonObjectBuilder::new()
+                .str("status", "error")
+                .bool_val("ghAvailable", gh_avail)
+                .str("error", &msg)
+                .build_string(),
+        }
+    }
+
+    fn resolve_repo_owner_for_projects(repo_dir: &str) -> Option<String> {
+        let mut git_cmd = std::process::Command::new("git");
+        git_cmd
+            .args(["remote", "get-url", "origin"])
+            .current_dir(repo_dir);
+        let out = agent_kanban_core::run_command_bounded_checked(
+            git_cmd,
+            std::time::Duration::from_secs(5),
+            16 * 1024,
+        )
+        .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let remote = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some(or_part) = GitHubIssuesAdapter::extract_owner_repo_from_url(&remote) {
+            return or_part.split('/').next().map(str::to_string);
+        }
+        remote
+            .strip_prefix("git@github.com:")
+            .and_then(|s| s.split('/').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    fn handle_github_metadata_get(repo_dir: &str) -> String {
+        use agent_kanban_core::adapters::github_actions as ga;
+        let viewer_login =
+            Self::run_gh_mutation_checked(repo_dir, &ga::build_current_user_api_args(), None, "")
+                .ok()
+                .and_then(|raw| ga::parse_user_login_json(&raw))
+                .unwrap_or_default();
+        let labels =
+            Self::run_gh_mutation_checked(repo_dir, &ga::build_label_list_args(), None, "")
+                .map(|raw| ga::parse_labels_json(&raw))
+                .unwrap_or_default();
+        let milestones =
+            Self::run_gh_mutation_checked(repo_dir, &ga::build_milestones_api_args(), None, "")
+                .map(|raw| ga::parse_milestones_json(&raw))
+                .unwrap_or_default();
+        let assignees =
+            Self::run_gh_mutation_checked(repo_dir, &ga::build_assignees_api_args(), None, "")
+                .map(|raw| ga::parse_assignees_json(&raw))
+                .unwrap_or_default();
+        let owner = Self::resolve_repo_owner_for_projects(repo_dir).unwrap_or_default();
+        let (projects, projects_scope_missing) = if owner.is_empty() {
+            (Vec::new(), false)
+        } else if let Ok(p_args) = ga::build_project_list_args(&owner) {
+            match Self::run_gh_mutation_checked(repo_dir, &p_args, None, "") {
+                Ok(raw) => (ga::parse_projects_json(&raw), false),
+                Err((_, msg)) => (Vec::new(), msg.contains("gh auth refresh -s project")),
+            }
+        } else {
+            (Vec::new(), false)
+        };
+        JsonObjectBuilder::new()
+            .str("status", "ok")
+            .bool_val("ghAvailable", true)
+            .str("viewerLogin", &viewer_login)
+            .str("owner", &owner)
+            .val("labels", JsonValue::Array(labels))
+            .val("milestones", JsonValue::Array(milestones))
+            .val("assignees", JsonValue::Array(assignees))
+            .val("projects", JsonValue::Array(projects))
+            .bool_val("projectsScopeMissing", projects_scope_missing)
+            .build_string()
+    }
+
     fn evaluate_gh_pr_diff_output(
         out: &agent_kanban_core::BoundedCommandOutput,
         number: u64,
@@ -1854,6 +1958,333 @@ impl LocalBridgeServer {
                         .str("error", &note)
                         .build_string(),
                 }
+            }
+            ("GET", "/api/github/metadata") => {
+                let req_repo = Self::extract_query_param(raw_target, "repo_path");
+                let repo_dir = Self::resolve_allowed_repo_dir(state, req_repo.as_deref());
+                Self::handle_github_metadata_get(&repo_dir)
+            }
+            ("POST", "/api/github/issue/state") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let num = ga::validate_positive_number(
+                        parsed.get("number").and_then(JsonValue::as_u64),
+                        "Issue",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let action = parsed
+                        .get("action")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let reason = parsed.get("reason").and_then(JsonValue::as_str);
+                    let args =
+                        ga::build_issue_state_args(num, action, reason).map_err(|e| (true, e))?;
+                    Self::run_gh_mutation_checked(&repo_dir, &args, None, "Issue の状態変更に失敗しました")
+                })();
+                Self::gh_action_result_json(res)
+            }
+            ("POST", "/api/github/issue/edit") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let num = ga::validate_positive_number(
+                        parsed.get("number").and_then(JsonValue::as_u64),
+                        "Issue",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let spec = ga::parse_edit_spec_from_json(&parsed).map_err(|e| (true, e))?;
+                    let (args, stdin_body) =
+                        ga::build_issue_edit_args(num, &spec).map_err(|e| (true, e))?;
+                    Self::run_gh_mutation_checked(
+                        &repo_dir,
+                        &args,
+                        stdin_body.as_deref(),
+                        "Issue の編集に失敗しました",
+                    )
+                })();
+                Self::gh_action_result_json(res)
+            }
+            ("POST", "/api/github/issue/comment") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let num = ga::validate_positive_number(
+                        parsed.get("number").and_then(JsonValue::as_u64),
+                        "Issue",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let comment_body = parsed.get("body").and_then(JsonValue::as_str).unwrap_or("");
+                    let (args, valid_body) =
+                        ga::build_issue_comment_args(num, comment_body).map_err(|e| (true, e))?;
+                    Self::run_gh_mutation_checked(
+                        &repo_dir,
+                        &args,
+                        Some(&valid_body),
+                        "Issue へのコメント送信に失敗しました",
+                    )
+                })();
+                Self::gh_action_result_json(res)
+            }
+            ("POST", "/api/github/pr/state") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let num = ga::validate_positive_number(
+                        parsed.get("number").and_then(JsonValue::as_u64),
+                        "PR",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let action = parsed
+                        .get("action")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let delete_branch = parsed
+                        .get("deleteBranch")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let head_ref = parsed
+                        .get("headRefName")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let args = ga::build_pr_state_args(num, action).map_err(|e| (true, e))?;
+                    let out = Self::run_gh_mutation_checked(
+                        &repo_dir,
+                        &args,
+                        None,
+                        "PR の状態変更に失敗しました",
+                    )?;
+                    if action == "close" && delete_branch && !head_ref.trim().is_empty() {
+                        let del_args = ga::build_delete_remote_branch_api_args(head_ref)
+                            .map_err(|e| (true, e))?;
+                        let _ = Self::run_gh_mutation_checked(&repo_dir, &del_args, None, "");
+                    }
+                    Ok(out)
+                })();
+                Self::gh_action_result_json(res)
+            }
+            ("POST", "/api/github/pr/merge") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let num = ga::validate_positive_number(
+                        parsed.get("number").and_then(JsonValue::as_u64),
+                        "PR",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let method = parsed
+                        .get("method")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("squash");
+                    let delete_branch = parsed
+                        .get("deleteBranch")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let head_ref = parsed
+                        .get("headRefName")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let args = ga::build_pr_merge_api_args(num, method).map_err(|e| (true, e))?;
+                    let out = Self::run_gh_mutation_checked(
+                        &repo_dir,
+                        &args,
+                        None,
+                        "PR のマージに失敗しました",
+                    )?;
+                    if delete_branch && !head_ref.trim().is_empty() {
+                        let del_args = ga::build_delete_remote_branch_api_args(head_ref)
+                            .map_err(|e| (true, e))?;
+                        let _ = Self::run_gh_mutation_checked(&repo_dir, &del_args, None, "");
+                    }
+                    Ok(out)
+                })();
+                Self::gh_action_result_json(res)
+            }
+            ("POST", "/api/github/pr/ready") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let num = ga::validate_positive_number(
+                        parsed.get("number").and_then(JsonValue::as_u64),
+                        "PR",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let draft = parsed
+                        .get("draft")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let args = ga::build_pr_ready_args(num, draft);
+                    Self::run_gh_mutation_checked(
+                        &repo_dir,
+                        &args,
+                        None,
+                        "PR の Draft 切り替えに失敗しました",
+                    )
+                })();
+                Self::gh_action_result_json(res)
+            }
+            ("POST", "/api/github/pr/review") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let num = ga::validate_positive_number(
+                        parsed.get("number").and_then(JsonValue::as_u64),
+                        "PR",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let event = parsed.get("event").and_then(JsonValue::as_str).unwrap_or("");
+                    let rev_body = parsed.get("body").and_then(JsonValue::as_str);
+                    let pr_author = parsed.get("prAuthor").and_then(JsonValue::as_str);
+                    let viewer_login = if matches!(event.trim(), "approve" | "request_changes") {
+                        Self::run_gh_mutation_checked(
+                            &repo_dir,
+                            &ga::build_current_user_api_args(),
+                            None,
+                            "",
+                        )
+                        .ok()
+                        .and_then(|raw| ga::parse_user_login_json(&raw))
+                    } else {
+                        None
+                    };
+                    let (args, stdin_body) = ga::build_pr_review_args(
+                        num,
+                        event,
+                        rev_body,
+                        viewer_login.as_deref(),
+                        pr_author,
+                    )
+                    .map_err(|e| (true, e))?;
+                    Self::run_gh_mutation_checked(
+                        &repo_dir,
+                        &args,
+                        stdin_body.as_deref(),
+                        "PR レビューの送信に失敗しました",
+                    )
+                })();
+                Self::gh_action_result_json(res)
+            }
+            ("POST", "/api/github/pr/edit") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let num = ga::validate_positive_number(
+                        parsed.get("number").and_then(JsonValue::as_u64),
+                        "PR",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let pr_author = parsed.get("prAuthor").and_then(JsonValue::as_str);
+                    let spec = ga::parse_edit_spec_from_json(&parsed).map_err(|e| (true, e))?;
+                    let (args, stdin_body) =
+                        ga::build_pr_edit_args(num, &spec, pr_author).map_err(|e| (true, e))?;
+                    Self::run_gh_mutation_checked(
+                        &repo_dir,
+                        &args,
+                        stdin_body.as_deref(),
+                        "PR の編集に失敗しました",
+                    )
+                })();
+                Self::gh_action_result_json(res)
+            }
+            ("POST", "/api/github/pr/comment") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let num = ga::validate_positive_number(
+                        parsed.get("number").and_then(JsonValue::as_u64),
+                        "PR",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let comment_body = parsed.get("body").and_then(JsonValue::as_str).unwrap_or("");
+                    let (args, valid_body) =
+                        ga::build_pr_comment_args(num, comment_body).map_err(|e| (true, e))?;
+                    Self::run_gh_mutation_checked(
+                        &repo_dir,
+                        &args,
+                        Some(&valid_body),
+                        "PR へのコメント送信に失敗しました",
+                    )
+                })();
+                Self::gh_action_result_json(res)
+            }
+            ("POST", "/api/github/project-item") => {
+                use agent_kanban_core::adapters::github_actions as ga;
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let repo_dir = Self::resolve_allowed_repo_dir(
+                    state,
+                    parsed.get("repo_path").and_then(JsonValue::as_str),
+                );
+                let res = (|| -> Result<String, (bool, String)> {
+                    let action = parsed
+                        .get("action")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let project_number = ga::validate_positive_number(
+                        parsed.get("projectNumber").and_then(JsonValue::as_u64),
+                        "Project",
+                    )
+                    .map_err(|e| (true, e))?;
+                    let owner = parsed
+                        .get("owner")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .or_else(|| Self::resolve_repo_owner_for_projects(&repo_dir))
+                        .unwrap_or_default();
+                    let url = parsed.get("url").and_then(JsonValue::as_str);
+                    let item_id = parsed.get("itemId").and_then(JsonValue::as_str);
+                    let args = ga::build_project_item_args(
+                        action,
+                        project_number,
+                        &owner,
+                        url,
+                        item_id,
+                    )
+                    .map_err(|e| (true, e))?;
+                    Self::run_gh_mutation_checked(
+                        &repo_dir,
+                        &args,
+                        None,
+                        "GitHub Project の更新に失敗しました",
+                    )
+                })();
+                Self::gh_action_result_json(res)
             }
             _ => return None,
         })
