@@ -416,6 +416,9 @@ export function parseGitHubPrDetailResponse(
       assignees: parseAssigneesList(rawPr["assignees"]),
       labels: parsePrLabels(rawPr["labels"]),
       isDraft: rawPr["isDraft"] === true,
+      ...(typeof rawPr["isCrossRepository"] === "boolean"
+        ? { isCrossRepository: rawPr["isCrossRepository"] }
+        : {}),
       reviewDecision: asString(rawPr["reviewDecision"], ""),
       reviewRequests: parseAssigneesList(rawPr["reviewRequests"]),
       milestone: parseGitHubMilestone(rawPr["milestone"]),

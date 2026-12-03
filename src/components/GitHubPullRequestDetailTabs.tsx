@@ -1,15 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
-import { postGitHubAction } from "../lib/githubActions";
 import {
   extractFileDiffFromUnifiedDiff,
   parseGitHubPrDiffResponse,
 } from "../lib/githubPullRequests";
 import { readJsonRecord } from "../lib/workspaceGuards";
 import type { GitHubPrDetail } from "../types/kanban";
-import { GitHubMarkdownComposer } from "./GitHubMarkdownComposer";
-import { GitHubPrMergeBox, GitHubPrReviewBox } from "./GitHubPrMergeAndReview";
-import { GitHubTitleBodyEditor } from "./GitHubTitleBodyEditor";
 import { IconExternalIde } from "./Icons";
 import { MarkdownMessage } from "./MarkdownMessage";
 
@@ -36,87 +32,19 @@ function classifyDiffLineClass(line: string): string {
   return "diff-line";
 }
 
-const PrCommentSectionComposer: React.FC<{
-  number: number;
-  repoPath: string;
-  onRefreshAll: () => void | Promise<void>;
-}> = ({ number, repoPath, onRefreshAll }) => {
-  const [body, setBody] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const handleSubmit = async () => {
-    const trimmed = body.trim();
-    if (!trimmed) return;
-    setBusy(true);
-    setError(null);
-    const res = await postGitHubAction("/api/github/pr/comment", {
-      number,
-      repo_path: repoPath,
-      body: trimmed,
-    });
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error || "コメントの送信に失敗しました");
-      return;
-    }
-    setBody("");
-    await onRefreshAll();
-  };
-
-  return (
-    <section className="gh-comment-composer-section" aria-label="PR コメント入力">
-      {error && (
-        <div className="gh-action-error" role="alert">
-          {error}
-        </div>
-      )}
-      <GitHubMarkdownComposer
-        value={body}
-        onChange={setBody}
-        placeholder="PR にコメントを入力 (Markdown)"
-        submitLabel="コメントを送信"
-        busy={busy}
-        disabled={!body.trim()}
-        rows={3}
-        ariaLabel="PR コメント"
-        onSubmit={() => void handleSubmit()}
-      />
-    </section>
-  );
-};
-
 const PrConversationTab: React.FC<{
   detail: GitHubPrDetail;
-  repoPath: string;
-  viewerLogin?: string | undefined;
-  editing: boolean;
-  onCancelEdit: () => void;
-  onRefreshAll: () => void | Promise<void>;
-}> = ({ detail, repoPath, viewerLogin, editing, onCancelEdit, onRefreshAll }) => (
+  commentsRef: React.RefObject<HTMLElement>;
+}> = ({ detail, commentsRef }) => (
   <>
-    {editing ? (
-      <GitHubTitleBodyEditor
-        kind="pr"
-        number={detail.number}
-        repoPath={repoPath}
-        prAuthor={detail.author}
-        initialTitle={detail.title}
-        initialBody={detail.body}
-        onSaved={onRefreshAll}
-        onCancel={onCancelEdit}
+    <section className="gh-issue-detail-body-section">
+      <MarkdownMessage
+        text={detail.body.trim() || "（本文なし）"}
+        renderImages
+        imageUrlMap={detail.imageUrlMap}
       />
-    ) : (
-      <section className="gh-issue-detail-body-section">
-        <MarkdownMessage
-          text={detail.body.trim() || "（本文なし）"}
-          renderImages
-          imageUrlMap={detail.imageUrlMap}
-        />
-      </section>
-    )}
-    <GitHubPrMergeBox detail={detail} repoPath={repoPath} onRefreshAll={onRefreshAll} />
-    <section className="gh-issue-comments-section">
+    </section>
+    <section ref={commentsRef} className="gh-issue-comments-section">
       {detail.reviews.length > 0 && (
         <>
           <h3 className="gh-issue-comments-heading">レビュー ({detail.reviews.length})</h3>
@@ -165,17 +93,6 @@ const PrConversationTab: React.FC<{
           ))}
         </div>
       )}
-      <GitHubPrReviewBox
-        detail={detail}
-        repoPath={repoPath}
-        viewerLogin={viewerLogin}
-        onRefreshAll={onRefreshAll}
-      />
-      <PrCommentSectionComposer
-        number={detail.number}
-        repoPath={repoPath}
-        onRefreshAll={onRefreshAll}
-      />
     </section>
   </>
 );
@@ -286,13 +203,13 @@ const PrSelectedFileDiffView: React.FC<{
   );
 };
 
-const PrFilesTab: React.FC<{
-  detail: GitHubPrDetail;
-  repoPath: string;
-}> = ({ detail, repoPath }) => {
+const PrFilesTab: React.FC<{ detail: GitHubPrDetail; repoPath: string }> = ({
+  detail,
+  repoPath,
+}) => {
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
-  const [diffEntry, setDiffEntry] = useState<PrDiffCacheEntry | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [diffEntry, setDiffEntry] = useState<PrDiffCacheEntry | null>(null);
 
   useEffect(() => {
     setSelectedFile(null);
@@ -301,8 +218,12 @@ const PrFilesTab: React.FC<{
   }, [detail.number]);
 
   const handleSelectFile = async (path: string) => {
-    setSelectedFile((prev) => (prev === path ? null : path));
-    if (diffEntry?.prNumber === detail.number || diffLoading) return;
+    if (selectedFile === path) {
+      setSelectedFile(null);
+      return;
+    }
+    setSelectedFile(path);
+    if (diffEntry && diffEntry.prNumber === detail.number) return;
     setDiffLoading(true);
     try {
       const res = await apiFetch(buildPrDiffUrl(repoPath, detail.number));
@@ -312,14 +233,14 @@ const PrFilesTab: React.FC<{
         prNumber: detail.number,
         diff: parsed.diff,
         truncated: parsed.truncated,
-        error: parsed.error,
+        ...(parsed.error ? { error: parsed.error } : {}),
       });
     } catch {
       setDiffEntry({
         prNumber: detail.number,
         diff: "",
         truncated: false,
-        error: "PR 差分の取得に失敗しました",
+        error: "差分の取得に失敗しました",
       });
     } finally {
       setDiffLoading(false);
@@ -329,7 +250,7 @@ const PrFilesTab: React.FC<{
   if (detail.files.length === 0) {
     return (
       <section className="gh-pr-tab-panel">
-        <div className="gh-issue-comments-empty">変更ファイルはありません</div>
+        <div className="gh-issue-comments-empty">変更されたファイルはありません</div>
       </section>
     );
   }
@@ -338,18 +259,18 @@ const PrFilesTab: React.FC<{
     <section className="gh-pr-tab-panel">
       <div className="gh-pr-files-list">
         {detail.files.map((f) => {
-          const isSelected = selectedFile === f.path;
+          const active = selectedFile === f.path;
           return (
             <button
               key={f.path}
               type="button"
-              className={`gh-pr-file-row clickable ${isSelected ? "selected" : ""}`}
+              className={`gh-pr-file-row ${active ? "active" : ""}`}
               onClick={() => void handleSelectFile(f.path)}
             >
               <span className="gh-pr-file-path">{f.path}</span>
-              <span className="header-diff-stat">
-                <span className="diff-plus">+{f.additions}</span>{" "}
-                <span className="diff-minus">-{f.deletions}</span>
+              <span className="gh-pr-file-stat">
+                <span className="add">+{f.additions}</span>
+                <span className="del">-{f.deletions}</span>
               </span>
             </button>
           );
@@ -370,22 +291,10 @@ const PrFilesTab: React.FC<{
 export const GitHubPullRequestDetailTabs: React.FC<{
   detail: GitHubPrDetail;
   repoPath: string;
-  viewerLogin?: string | undefined;
   activeTab: PrDetailTabId;
-  editing: boolean;
-  onCancelEdit: () => void;
   onChangeTab: (tab: PrDetailTabId) => void;
-  onRefreshAll: () => void | Promise<void>;
-}> = ({
-  detail,
-  repoPath,
-  viewerLogin,
-  activeTab,
-  editing,
-  onCancelEdit,
-  onChangeTab,
-  onRefreshAll,
-}) => {
+  commentsRef: React.RefObject<HTMLElement>;
+}> = ({ detail, repoPath, activeTab, onChangeTab, commentsRef }) => {
   const tabs: Array<{ id: PrDetailTabId; label: string; count: number }> = [
     {
       id: "conversation",
@@ -413,14 +322,7 @@ export const GitHubPullRequestDetailTabs: React.FC<{
         ))}
       </nav>
       {activeTab === "conversation" && (
-        <PrConversationTab
-          detail={detail}
-          repoPath={repoPath}
-          viewerLogin={viewerLogin}
-          editing={editing}
-          onCancelEdit={onCancelEdit}
-          onRefreshAll={onRefreshAll}
-        />
+        <PrConversationTab detail={detail} commentsRef={commentsRef} />
       )}
       {activeTab === "commits" && <PrCommitsTab detail={detail} />}
       {activeTab === "checks" && <PrChecksTab detail={detail} />}

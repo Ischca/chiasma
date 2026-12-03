@@ -503,12 +503,37 @@ export function parseGitHubMetadataResponse(
   };
 }
 
-export function parseGitHubActionResponse(
-  data: Record<string, unknown> | null
-): { ok: boolean; ghAvailable: boolean; error?: string | undefined } {
+export type BranchDeleteStatus = "deleted" | "skipped_fork" | "already_gone" | "failed";
+
+function parseBranchDeleteStatus(raw: unknown): BranchDeleteStatus | undefined {
+  if (raw === "deleted" || raw === "skipped_fork" || raw === "already_gone" || raw === "failed") {
+    return raw;
+  }
+  return undefined;
+}
+
+export function parseGitHubActionResponse(data: Record<string, unknown> | null): {
+  ok: boolean;
+  ghAvailable: boolean;
+  error?: string | undefined;
+  branchDeleteStatus?: BranchDeleteStatus | undefined;
+  branchDeleteMessage?: string | undefined;
+} {
   if (!data) return { ok: false, ghAvailable: false, error: "通信に失敗しました" };
   const ghAvailable = data["ghAvailable"] !== false;
-  if (data["status"] === "ok") return { ok: true, ghAvailable };
+  if (data["status"] === "ok") {
+    const branchDeleteStatus = parseBranchDeleteStatus(data["branchDeleteStatus"]);
+    const branchDeleteMessage =
+      typeof data["branchDeleteMessage"] === "string" && data["branchDeleteMessage"].trim()
+        ? data["branchDeleteMessage"].trim()
+        : undefined;
+    return {
+      ok: true,
+      ghAvailable,
+      ...(branchDeleteStatus ? { branchDeleteStatus } : {}),
+      ...(branchDeleteMessage ? { branchDeleteMessage } : {}),
+    };
+  }
   const err = typeof data["error"] === "string" && data["error"].trim()
     ? data["error"].trim()
     : "操作に失敗しました";

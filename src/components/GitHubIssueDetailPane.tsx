@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { postGitHubAction } from "../lib/githubActions";
 import { findLinkedIssueLocations, formatClosedIssueStateLabel } from "../lib/githubIssues";
 import type {
@@ -8,10 +8,15 @@ import type {
   LinkedGitHubIssue,
   QuickStandaloneSession,
 } from "../types/kanban";
-import { GitHubDetailSidebar } from "./GitHubDetailSidebar";
-import { GitHubMarkdownComposer } from "./GitHubMarkdownComposer";
+import {
+  GitHubMoreActionsMenu,
+  GitHubUnifiedCommentPanel,
+  type ActiveActionPanel,
+  type MoreMenuItem,
+} from "./GitHubActionPanels";
+import { GitHubMetadataChipsBar } from "./GitHubMetadataChipsBar";
 import { GitHubTitleBodyEditor } from "./GitHubTitleBodyEditor";
-import { IconCheck, IconChevronDown, IconEpic, IconExternalIde, IconIssue } from "./Icons";
+import { IconExternalIde, IconIssue } from "./Icons";
 import { MarkdownMessage } from "./MarkdownMessage";
 
 export interface GitHubIssueDetailPaneProps {
@@ -50,98 +55,15 @@ function toLinkedIssue(detail: GitHubIssueDetail): LinkedGitHubIssue {
 }
 
 function formatIsoShort(iso: string): string {
-  if (!iso) return "";
-  return iso.slice(0, 10);
+  return iso ? iso.slice(0, 10) : "";
 }
-
-function normalizeLabelColor(color: string): string | undefined {
-  const clean = color.replace(/^#/, "").trim();
-  return /^[0-9a-fA-F]{6}$/.test(clean) ? `#${clean}` : undefined;
-}
-
-const EpicAssignPopoverButton: React.FC<{
-  epics: EpicGroup[];
-  linkedEpicIds: Set<string>;
-  onSelectEpic: (epicId: string) => void;
-}> = ({ epics, linkedEpicIds, onSelectEpic }) => {
-  const [open, setOpen] = useState(false);
-
-  return (
-    <div className="codex-inline-popover-anchor">
-      <button
-        type="button"
-        className="gh-issue-action-btn"
-        onClick={() => setOpen((prev) => !prev)}
-      >
-        <IconEpic />
-        <span>Epicへ追加</span>
-        <IconChevronDown />
-      </button>
-      {open && (
-        <>
-          <div className="popover-click-backdrop" onClick={() => setOpen(false)} />
-          <div className="codex-inline-popover gh-issue-epic-popover" onClick={(e) => e.stopPropagation()}>
-            <div className="codex-popover-section-label">追加先の Epic を選択</div>
-            {epics.length === 0 ? (
-              <div className="codex-issue-empty">Epic がありません</div>
-            ) : (
-              epics.map((ep) => {
-                const already = linkedEpicIds.has(ep.id);
-                return (
-                  <button
-                    key={ep.id}
-                    type="button"
-                    className={`codex-popover-option ${already ? "active" : ""}`}
-                    onClick={() => {
-                      onSelectEpic(ep.id);
-                      setOpen(false);
-                    }}
-                  >
-                    <span>{ep.name}</span>
-                    {already && (
-                      <span className="codex-check">
-                        <IconCheck />
-                      </span>
-                    )}
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </>
-      )}
-    </div>
-  );
-};
-
-const IssueDetailTags: React.FC<{ detail: GitHubIssueDetail }> = ({ detail }) => (
-  <div className="gh-issue-detail-tags">
-    {detail.labels.map((lbl) => {
-      const hex = normalizeLabelColor(lbl.color);
-      return (
-        <span
-          key={lbl.name}
-          className="gh-issue-label-pill"
-          style={hex ? { borderColor: hex } : undefined}
-        >
-          {hex && <span className="gh-issue-label-dot" style={{ backgroundColor: hex }} />}
-          {lbl.name}
-        </span>
-      );
-    })}
-    <span className="gh-issue-assignee-pill">
-      {detail.assignees.length > 0
-        ? `担当: @${detail.assignees.join(", @")}`
-        : "担当: 未割り当て"}
-    </span>
-  </div>
-);
 
 const IssueDetailComments: React.FC<{
   comments: GitHubIssueDetail["comments"];
   imageUrlMap?: Record<string, string> | undefined;
-}> = ({ comments, imageUrlMap }) => (
-  <section className="gh-issue-comments-section">
+  sectionRef: React.RefObject<HTMLElement>;
+}> = ({ comments, imageUrlMap, sectionRef }) => (
+  <section ref={sectionRef} className="gh-issue-comments-section">
     <h3 className="gh-issue-comments-heading">コメント ({comments.length})</h3>
     {comments.length === 0 ? (
       <div className="gh-issue-comments-empty">コメントはありません</div>
@@ -222,136 +144,214 @@ const IssueDetailMetaRow: React.FC<{ detail: GitHubIssueDetail }> = ({ detail })
   );
 };
 
-const IssueStateActionButtons: React.FC<{
-  number: number;
+const IssueUnifiedControls: React.FC<{
+  detail: GitHubIssueDetail;
   repoPath: string;
-  isClosed: boolean;
-  editing: boolean;
-  onToggleEdit: () => void;
+  metadata: GitHubMetadataPayload | null;
+  epics: EpicGroup[];
+  linkedEpicIds: Set<string>;
+  onStartQuickSession: (issue: LinkedGitHubIssue) => void;
+  onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
+  onRefreshDetail: () => void;
   onRefreshAll: () => void | Promise<void>;
-  onError: (msg: string | null) => void;
+  onScrollToComments: () => void;
 }> = (props) => {
+  const { detail } = props;
+  const [activePanel, setActivePanel] = useState<ActiveActionPanel>("none");
+  const [pendingCloseReason, setPendingCloseReason] = useState<"completed" | "not_planned">(
+    "completed"
+  );
+  const [commentDraft, setCommentDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [postNotice, setPostNotice] = useState<string | null>(null);
 
-  const runStateChange = async (action: "close" | "reopen", reason?: "completed" | "not_planned") => {
+  useEffect(() => {
+    setActivePanel("none");
+    setCommentDraft("");
+    setActionError(null);
+    setPostNotice(null);
+  }, [detail.number]);
+
+  const isClosed = detail.state.toUpperCase() === "CLOSED";
+  const linkedIssue = toLinkedIssue(detail);
+
+  const runStateChange = async (
+    action: "close" | "reopen",
+    reason?: "completed" | "not_planned"
+  ) => {
     setBusy(true);
-    props.onError(null);
+    setActionError(null);
     const res = await postGitHubAction("/api/github/issue/state", {
-      number: props.number,
+      number: detail.number,
       repo_path: props.repoPath,
       action,
       ...(reason ? { reason } : {}),
     });
     setBusy(false);
+    setActivePanel("none");
     if (!res.ok) {
-      props.onError(res.error || "Issue の状態変更に失敗しました");
+      setActionError(res.error || "Issue の状態変更に失敗しました");
       return;
     }
     await props.onRefreshAll();
   };
 
-  return (
-    <>
-      <button
-        type="button"
-        className="gh-action-btn"
-        disabled={busy}
-        onClick={props.onToggleEdit}
-      >
-        {props.editing ? "編集を閉じる" : "編集"}
-      </button>
-      {props.isClosed ? (
-        <button
-          type="button"
-          className="gh-action-btn"
-          disabled={busy}
-          onClick={() => void runStateChange("reopen")}
-        >
-          Reopen
-        </button>
-      ) : (
-        <>
-          <button
-            type="button"
-            className="gh-action-btn"
-            disabled={busy}
-            onClick={() => void runStateChange("close", "completed")}
-          >
-            Close（完了）
-          </button>
-          <button
-            type="button"
-            className="gh-action-btn"
-            disabled={busy}
-            onClick={() => void runStateChange("close", "not_planned")}
-          >
-            Close（対象外）
-          </button>
-        </>
-      )}
-    </>
-  );
-};
+  const moreItems: MoreMenuItem[] = isClosed
+    ? [{ id: "reopen", label: "再開する", onClick: () => void runStateChange("reopen") }]
+    : [
+        {
+          id: "close-completed",
+          label: "完了として閉じる",
+          danger: true,
+          onClick: () => {
+            setPendingCloseReason("completed");
+            setActivePanel("close_confirm");
+          },
+        },
+        {
+          id: "close-not-planned",
+          label: "対象外として閉じる",
+          danger: true,
+          onClick: () => {
+            setPendingCloseReason("not_planned");
+            setActivePanel("close_confirm");
+          },
+        },
+      ];
 
-const IssueCommentSectionComposer: React.FC<{
-  number: number;
-  repoPath: string;
-  onRefreshAll: () => void | Promise<void>;
-}> = ({ number, repoPath, onRefreshAll }) => {
-  const [body, setBody] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const handleSubmit = async () => {
-    const trimmed = body.trim();
-    if (!trimmed) return;
-    setBusy(true);
-    setError(null);
-    const res = await postGitHubAction("/api/github/issue/comment", {
-      number,
-      repo_path: repoPath,
-      body: trimmed,
-    });
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error || "コメントの送信に失敗しました");
-      return;
-    }
-    setBody("");
-    await onRefreshAll();
+  const togglePanel = (target: ActiveActionPanel) => {
+    setActionError(null);
+    setPostNotice(null);
+    setActivePanel((prev) => (prev === target ? "none" : target));
   };
 
   return (
-    <section className="gh-comment-composer-section" aria-label="Issue コメント入力">
-      {error && (
+    <div className="gh-unified-controls">
+      <div className="gh-unified-action-row">
+        {!isClosed && (
+          <button
+            type="button"
+            className="gh-action-btn primary"
+            onClick={() => props.onStartQuickSession(linkedIssue)}
+          >
+            Quickセッションで開始
+          </button>
+        )}
+        <button
+          type="button"
+          className={`gh-action-btn ${activePanel === "comment" ? "active" : ""}`}
+          onClick={() => togglePanel("comment")}
+        >
+          コメント
+        </button>
+        <button
+          type="button"
+          className={`gh-action-btn ${activePanel === "edit" ? "active" : ""}`}
+          onClick={() => togglePanel("edit")}
+        >
+          編集
+        </button>
+        <GitHubMoreActionsMenu
+          disabled={busy}
+          items={moreItems}
+          epics={props.epics}
+          linkedEpicIds={props.linkedEpicIds}
+          onSelectEpic={(epicId) => props.onAssignToEpic(epicId, linkedIssue)}
+        />
+      </div>
+
+      <GitHubMetadataChipsBar
+        kind="issue"
+        number={detail.number}
+        itemUrl={detail.url}
+        repoPath={props.repoPath}
+        assignees={detail.assignees}
+        labels={detail.labels}
+        milestone={detail.milestone}
+        projectItems={detail.projectItems}
+        metadata={props.metadata}
+        onRefreshDetail={props.onRefreshDetail}
+        onError={setActionError}
+      />
+
+      {actionError && (
         <div className="gh-action-error" role="alert">
-          {error}
+          {actionError}
         </div>
       )}
-      <GitHubMarkdownComposer
-        value={body}
-        onChange={setBody}
-        placeholder="コメントを入力 (Markdown)"
-        submitLabel="コメントを送信"
-        busy={busy}
-        disabled={!body.trim()}
-        rows={4}
-        ariaLabel="Issue コメント"
-        onSubmit={() => void handleSubmit()}
-      />
-    </section>
+
+      {postNotice && (
+        <div className="gh-branch-delete-notice info gh-post-notice-bar" role="status">
+          <span>{postNotice}</span>
+          <button type="button" className="gh-action-btn" onClick={props.onScrollToComments}>
+            コメントへ移動
+          </button>
+        </div>
+      )}
+
+      {activePanel === "close_confirm" && (
+        <div className="gh-inline-confirm-bar">
+          <span>
+            {pendingCloseReason === "completed" ? "完了" : "対象外"}として #{detail.number}{" "}
+            を閉じますか？
+          </span>
+          <button
+            type="button"
+            className="gh-action-btn danger"
+            disabled={busy}
+            onClick={() => void runStateChange("close", pendingCloseReason)}
+          >
+            {busy ? "処理中..." : "閉じるを実行"}
+          </button>
+          <button
+            type="button"
+            className="gh-action-btn"
+            disabled={busy}
+            onClick={() => setActivePanel("none")}
+          >
+            キャンセル
+          </button>
+        </div>
+      )}
+
+      {activePanel === "comment" && (
+        <GitHubUnifiedCommentPanel
+          kind="issue"
+          number={detail.number}
+          repoPath={props.repoPath}
+          draft={commentDraft}
+          onChangeDraft={setCommentDraft}
+          onSubmitted={async () => {
+            setActivePanel("none");
+            setPostNotice("コメントを投稿しました");
+            await props.onRefreshAll();
+          }}
+          onClose={() => setActivePanel("none")}
+        />
+      )}
+
+      {activePanel === "edit" && (
+        <GitHubTitleBodyEditor
+          kind="issue"
+          number={detail.number}
+          repoPath={props.repoPath}
+          initialTitle={detail.title}
+          initialBody={detail.body}
+          onSaved={async () => {
+            setActivePanel("none");
+            await props.onRefreshAll();
+          }}
+          onCancel={() => setActivePanel("none")}
+        />
+      )}
+    </div>
   );
 };
 
 export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (props) => {
   const { detail, epics, quickSessions } = props;
-  const [editing, setEditing] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setEditing(false);
-    setActionError(null);
-  }, [props.selectedNumber]);
+  const commentsRef = useRef<HTMLElement>(null);
 
   const locations = useMemo(
     () =>
@@ -374,11 +374,11 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
       </div>
     );
   }
-
-  if (props.loading) {
-    return <div className="gh-issues-detail-empty">Issue #{props.selectedNumber} を読み込み中...</div>;
+  if (props.loading && !detail) {
+    return (
+      <div className="gh-issues-detail-empty">Issue #{props.selectedNumber} を読み込み中...</div>
+    );
   }
-
   if (!props.ghAvailable || props.error || !detail) {
     return (
       <div className="gh-issues-detail-empty">
@@ -387,48 +387,11 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
     );
   }
 
-  const linkedIssue = toLinkedIssue(detail);
-  const isClosed = detail.state.toUpperCase() === "CLOSED";
-
   return (
     <div className="gh-issue-detail-pane">
       <header className="gh-issue-detail-header">
         <IssueDetailMetaRow detail={detail} />
         <h2 className="gh-issue-detail-title">{detail.title}</h2>
-        <IssueDetailTags detail={detail} />
-
-        <div className="gh-issue-detail-actions">
-          {!isClosed && (
-            <button
-              type="button"
-              className="gh-issue-action-btn primary"
-              onClick={() => props.onStartQuickSession(linkedIssue)}
-            >
-              Quickセッションで開始
-            </button>
-          )}
-          <EpicAssignPopoverButton
-            epics={epics}
-            linkedEpicIds={linkedEpicIds}
-            onSelectEpic={(epicId) => props.onAssignToEpic(epicId, linkedIssue)}
-          />
-          <IssueStateActionButtons
-            number={detail.number}
-            repoPath={props.repoPath}
-            isClosed={isClosed}
-            editing={editing}
-            onToggleEdit={() => setEditing((prev) => !prev)}
-            onRefreshAll={props.onRefreshAll}
-            onError={setActionError}
-          />
-        </div>
-
-        {actionError && (
-          <div className="gh-action-error" role="alert">
-            {actionError}
-          </div>
-        )}
-
         <IssueDetailLinkedBar
           locations={locations}
           onNavigateToEpicItem={props.onNavigateToEpicItem}
@@ -436,47 +399,31 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
         />
       </header>
 
-      <div className="gh-detail-with-sidebar">
-        <div className="gh-detail-main-col">
-          {editing ? (
-            <GitHubTitleBodyEditor
-              kind="issue"
-              number={detail.number}
-              repoPath={props.repoPath}
-              initialTitle={detail.title}
-              initialBody={detail.body}
-              onSaved={props.onRefreshAll}
-              onCancel={() => setEditing(false)}
-            />
-          ) : (
-            <section className="gh-issue-detail-body-section">
-              <MarkdownMessage
-                text={detail.body.trim() || "（本文なし）"}
-                renderImages
-                imageUrlMap={detail.imageUrlMap}
-              />
-            </section>
-          )}
+      <IssueUnifiedControls
+        detail={detail}
+        repoPath={props.repoPath}
+        metadata={props.metadata}
+        epics={epics}
+        linkedEpicIds={linkedEpicIds}
+        onStartQuickSession={props.onStartQuickSession}
+        onAssignToEpic={props.onAssignToEpic}
+        onRefreshDetail={props.onRefreshDetail}
+        onRefreshAll={props.onRefreshAll}
+        onScrollToComments={() => commentsRef.current?.scrollIntoView({ behavior: "smooth" })}
+      />
 
-          <IssueDetailComments comments={detail.comments} imageUrlMap={detail.imageUrlMap} />
-          <IssueCommentSectionComposer
-            number={detail.number}
-            repoPath={props.repoPath}
-            onRefreshAll={props.onRefreshAll}
+      <div className="gh-detail-content-full">
+        <section className="gh-issue-detail-body-section">
+          <MarkdownMessage
+            text={detail.body.trim() || "（本文なし）"}
+            renderImages
+            imageUrlMap={detail.imageUrlMap}
           />
-        </div>
-
-        <GitHubDetailSidebar
-          kind="issue"
-          number={detail.number}
-          itemUrl={detail.url}
-          repoPath={props.repoPath}
-          assignees={detail.assignees}
-          labels={detail.labels}
-          milestone={detail.milestone}
-          projectItems={detail.projectItems}
-          metadata={props.metadata}
-          onRefreshDetail={props.onRefreshDetail}
+        </section>
+        <IssueDetailComments
+          comments={detail.comments}
+          imageUrlMap={detail.imageUrlMap}
+          sectionRef={commentsRef}
         />
       </div>
     </div>
