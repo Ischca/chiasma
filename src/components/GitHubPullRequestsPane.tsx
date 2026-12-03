@@ -23,7 +23,9 @@ export interface GitHubPullRequestsPaneProps {
   submittedSearch: string;
   epics: EpicGroup[];
   quickSessions: QuickStandaloneSession[];
+  initialPrNumber?: { number: number; seq: number } | null | undefined;
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
+  onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
   onOpenClosingIssue: (issueNumber: number) => void;
@@ -78,7 +80,10 @@ const PrListRow: React.FC<{
     </div>
     <div className="gh-issue-row-meta">
       {pr.updatedAt && <span>{pr.updatedAt.slice(0, 10)}</span>}
-      {pr.author && <span>@{pr.author}</span>}
+      {pr.author && <span>作成: @{pr.author}</span>}
+      <span>
+        {pr.assignees.length > 0 ? `担当: @${pr.assignees.join(", @")}` : "担当: 未割り当て"}
+      </span>
       {pr.reviewDecision && <span>{pr.reviewDecision}</span>}
       {(pr.additions > 0 || pr.deletions > 0) && (
         <span className="header-diff-stat">
@@ -104,6 +109,12 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailGhAvailable, setDetailGhAvailable] = useState(true);
+
+  useEffect(() => {
+    if (!props.initialPrNumber) return;
+    setStateFilter("all");
+    setSelectedNumber(props.initialPrNumber.number);
+  }, [props.initialPrNumber]);
 
   const fetchPrs = useCallback(async () => {
     setListLoading(true);
@@ -265,9 +276,11 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
           loading={detailLoading}
           error={detailError}
           ghAvailable={detailGhAvailable}
+          repoPath={props.repoPath}
           epics={props.epics}
           quickSessions={props.quickSessions}
           onLinkPrToSession={props.onLinkPrToSession}
+          onUnlinkPrFromSession={props.onUnlinkPrFromSession}
           onNavigateToEpicItem={props.onNavigateToEpicItem}
           onNavigateToQuickSession={props.onNavigateToQuickSession}
           onOpenClosingIssue={props.onOpenClosingIssue}

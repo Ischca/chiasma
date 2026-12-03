@@ -211,6 +211,7 @@ export interface GitHubIssueDetail {
   title: string;
   body: string;
   state: string;
+  stateReason?: string | undefined;
   url: string;
   branch: string;
   author: string;
@@ -220,6 +221,7 @@ export interface GitHubIssueDetail {
   updatedAt: string;
   comments: GitHubIssueComment[];
   commentsCount: number;
+  imageUrlMap?: Record<string, string> | undefined;
 }
 
 export interface GitHubPrSummaryItem {
@@ -232,6 +234,7 @@ export interface GitHubPrSummaryItem {
   headRefName: string;
   baseRefName: string;
   author: string;
+  assignees: string[];
   labels: GitHubIssueLabelDetail[];
   isDraft: boolean;
   reviewDecision: string;
@@ -262,6 +265,13 @@ export interface GitHubPrFile {
   deletions: number;
 }
 
+export interface GitHubPrCommit {
+  oid: string;
+  messageHeadline: string;
+  author: string;
+  committedDate: string;
+}
+
 export interface GitHubPrDetail {
   id: string;
   number: number;
@@ -274,6 +284,7 @@ export interface GitHubPrDetail {
   headRefName: string;
   baseRefName: string;
   author: string;
+  assignees: string[];
   labels: GitHubIssueLabelDetail[];
   isDraft: boolean;
   reviewDecision: string;
@@ -286,6 +297,8 @@ export interface GitHubPrDetail {
   comments: GitHubIssueComment[];
   reviews: GitHubPrReview[];
   files: GitHubPrFile[];
+  commits: GitHubPrCommit[];
+  imageUrlMap?: Record<string, string> | undefined;
 }
 
 export interface LinkedGitHubIssue {
@@ -297,6 +310,7 @@ export interface LinkedGitHubIssue {
   labels: string[];
   labelDetails?: GitHubIssueLabelDetail[] | undefined;
   state?: string | undefined;
+  stateReason?: string | undefined;
   author?: string | undefined;
   assignees?: string[] | undefined;
   updatedAt?: string | undefined;
@@ -320,6 +334,7 @@ export interface EpicSubItem {
   issueLabels?: string[] | undefined;
   issueState?: string | undefined;
   linkedPr?: LinkedPrInfo | undefined;
+  suppressedAutoPrNumbers?: number[] | undefined;
   title: string;
   repo: string;
   stage?: WorkStage | undefined; // 左→右へ一方向に進む工程（未着手 / 実装中 / PR・検証中 / 完了）
@@ -412,6 +427,7 @@ export interface QuickStandaloneSession {
   issueLabels?: string[] | undefined;
   issueState?: string | undefined;
   linkedPr?: LinkedPrInfo | undefined;
+  suppressedAutoPrNumbers?: number[] | undefined;
   title: string;
   agent: AgentKind;
   modelId?: string | undefined;

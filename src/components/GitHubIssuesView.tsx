@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import {
+  formatClosedIssueStateLabel,
   parseGitHubIssueDetailResponse,
   parseGitHubIssuesResponse,
   type GitHubIssueCounts,
@@ -26,9 +27,11 @@ export interface GitHubIssuesViewProps {
   repoPath: string;
   epics: EpicGroup[];
   quickSessions: QuickStandaloneSession[];
+  initialTarget?: { tab: GitHubHubTab; number: number; seq: number } | null | undefined;
   onStartQuickSession: (issue: LinkedGitHubIssue) => void;
   onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
   onLinkPrToSession?: ((target: SessionLinkTarget, pr: GitHubPrDetail) => void) | undefined;
+  onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
 }
@@ -69,16 +72,23 @@ function normalizeHex(color: string): string | undefined {
   return /^[0-9a-fA-F]{6}$/.test(clean) ? `#${clean}` : undefined;
 }
 
+function formatAssigneeSummary(assignees?: string[]): string {
+  return assignees && assignees.length > 0 ? `担当: @${assignees.join(", @")}` : "担当: 未割り当て";
+}
+
+function resolveIssueLabelItems(issue: LinkedGitHubIssue) {
+  return issue.labelDetails && issue.labelDetails.length > 0
+    ? issue.labelDetails
+    : issue.labels.map((name) => ({ name, color: "" }));
+}
+
 const IssueListRow: React.FC<{
   issue: LinkedGitHubIssue;
   selected: boolean;
   onSelect: (num: number) => void;
 }> = ({ issue, selected, onSelect }) => {
   const isClosed = issue.state?.toUpperCase() === "CLOSED";
-  const labelItems =
-    issue.labelDetails && issue.labelDetails.length > 0
-      ? issue.labelDetails
-      : issue.labels.map((name) => ({ name, color: "" }));
+  const labelItems = resolveIssueLabelItems(issue);
 
   return (
     <button
@@ -87,15 +97,18 @@ const IssueListRow: React.FC<{
       onClick={() => onSelect(issue.number)}
     >
       <div className="gh-issue-row-top">
-        <span className={`gh-issue-state-dot ${isClosed ? "closed" : "open"}`} />
+        <span
+          className={`gh-issue-state-dot ${isClosed ? "closed" : "open"}`}
+          title={formatClosedIssueStateLabel(issue.state, issue.stateReason)}
+        />
         <span className="gh-issue-row-code">{issue.code}</span>
         <span className="gh-issue-row-title">{issue.title}</span>
       </div>
       <div className="gh-issue-row-meta">
+        {isClosed && <span>{formatClosedIssueStateLabel(issue.state, issue.stateReason)}</span>}
         {issue.updatedAt && <span>{formatIssueDate(issue.updatedAt)}</span>}
-        {issue.assignees && issue.assignees.length > 0 && (
-          <span>@{issue.assignees.join(", @")}</span>
-        )}
+        {issue.author && <span>作成: @{issue.author}</span>}
+        <span>{formatAssigneeSummary(issue.assignees)}</span>
         {typeof issue.commentsCount === "number" && issue.commentsCount > 0 && (
           <span>{issue.commentsCount}件のコメント</span>
         )}
@@ -224,6 +237,15 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailGhAvailable, setDetailGhAvailable] = useState(true);
+
+  useEffect(() => {
+    if (!props.initialTarget) return;
+    setActiveTab(props.initialTarget.tab);
+    if (props.initialTarget.tab === "issues") {
+      setStateFilter("all");
+      setSelectedNumber(props.initialTarget.number);
+    }
+  }, [props.initialTarget]);
 
   useEffect(() => {
     setLimit(DEFAULT_ISSUE_LIMIT);
@@ -373,7 +395,11 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
           submittedSearch={submittedSearch}
           epics={props.epics}
           quickSessions={props.quickSessions}
+          initialPrNumber={
+            props.initialTarget?.tab === "prs" ? props.initialTarget : null
+          }
           onLinkPrToSession={(target, pr) => props.onLinkPrToSession?.(target, pr)}
+          onUnlinkPrFromSession={(target) => props.onUnlinkPrFromSession?.(target)}
           onNavigateToEpicItem={props.onNavigateToEpicItem}
           onNavigateToQuickSession={props.onNavigateToQuickSession}
           onOpenClosingIssue={(issueNum) => {

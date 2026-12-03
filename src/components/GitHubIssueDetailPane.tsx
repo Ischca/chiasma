@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { findLinkedIssueLocations } from "../lib/githubIssues";
+import { findLinkedIssueLocations, formatClosedIssueStateLabel } from "../lib/githubIssues";
 import type {
   EpicGroup,
   GitHubIssueDetail,
@@ -105,33 +105,33 @@ const EpicAssignPopoverButton: React.FC<{
   );
 };
 
-const IssueDetailTags: React.FC<{ detail: GitHubIssueDetail }> = ({ detail }) => {
-  if (detail.labels.length === 0 && detail.assignees.length === 0) return null;
-  return (
-    <div className="gh-issue-detail-tags">
-      {detail.labels.map((lbl) => {
-        const hex = normalizeLabelColor(lbl.color);
-        return (
-          <span
-            key={lbl.name}
-            className="gh-issue-label-pill"
-            style={hex ? { borderColor: hex } : undefined}
-          >
-            {hex && <span className="gh-issue-label-dot" style={{ backgroundColor: hex }} />}
-            {lbl.name}
-          </span>
-        );
-      })}
-      {detail.assignees.map((login) => (
-        <span key={login} className="gh-issue-assignee-pill">
-          @{login}
+const IssueDetailTags: React.FC<{ detail: GitHubIssueDetail }> = ({ detail }) => (
+  <div className="gh-issue-detail-tags">
+    {detail.labels.map((lbl) => {
+      const hex = normalizeLabelColor(lbl.color);
+      return (
+        <span
+          key={lbl.name}
+          className="gh-issue-label-pill"
+          style={hex ? { borderColor: hex } : undefined}
+        >
+          {hex && <span className="gh-issue-label-dot" style={{ backgroundColor: hex }} />}
+          {lbl.name}
         </span>
-      ))}
-    </div>
-  );
-};
+      );
+    })}
+    <span className="gh-issue-assignee-pill">
+      {detail.assignees.length > 0
+        ? `担当: @${detail.assignees.join(", @")}`
+        : "担当: 未割り当て"}
+    </span>
+  </div>
+);
 
-const IssueDetailComments: React.FC<{ comments: GitHubIssueDetail["comments"] }> = ({ comments }) => (
+const IssueDetailComments: React.FC<{
+  comments: GitHubIssueDetail["comments"];
+  imageUrlMap?: Record<string, string> | undefined;
+}> = ({ comments, imageUrlMap }) => (
   <section className="gh-issue-comments-section">
     <h3 className="gh-issue-comments-heading">コメント ({comments.length})</h3>
     {comments.length === 0 ? (
@@ -146,7 +146,7 @@ const IssueDetailComments: React.FC<{ comments: GitHubIssueDetail["comments"] }>
                 <span className="gh-issue-meta-muted">{formatIsoShort(c.createdAt)}</span>
               )}
             </div>
-            <MarkdownMessage text={c.body} />
+            <MarkdownMessage text={c.body} renderImages imageUrlMap={imageUrlMap} />
           </div>
         ))}
       </div>
@@ -191,10 +191,10 @@ const IssueDetailMetaRow: React.FC<{ detail: GitHubIssueDetail }> = ({ detail })
   return (
     <div className="gh-issue-detail-meta-top">
       <span className={`gh-issue-state-pill ${isClosed ? "closed" : "open"}`}>
-        {isClosed ? "Closed" : "Open"}
+        {formatClosedIssueStateLabel(detail.state, detail.stateReason)}
       </span>
       <span className="gh-issue-number-label">{detail.code}</span>
-      {detail.author && <span className="gh-issue-meta-muted">by {detail.author}</span>}
+      {detail.author && <span className="gh-issue-meta-muted">作成: @{detail.author}</span>}
       {detail.updatedAt && (
         <span className="gh-issue-meta-muted">更新: {formatIsoShort(detail.updatedAt)}</span>
       )}
@@ -251,6 +251,7 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
   }
 
   const linkedIssue = toLinkedIssue(detail);
+  const isClosed = detail.state.toUpperCase() === "CLOSED";
 
   return (
     <div className="gh-issue-detail-pane">
@@ -260,13 +261,15 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
         <IssueDetailTags detail={detail} />
 
         <div className="gh-issue-detail-actions">
-          <button
-            type="button"
-            className="gh-issue-action-btn primary"
-            onClick={() => props.onStartQuickSession(linkedIssue)}
-          >
-            Quickセッションで開始
-          </button>
+          {!isClosed && (
+            <button
+              type="button"
+              className="gh-issue-action-btn primary"
+              onClick={() => props.onStartQuickSession(linkedIssue)}
+            >
+              Quickセッションで開始
+            </button>
+          )}
           <EpicAssignPopoverButton
             epics={epics}
             linkedEpicIds={linkedEpicIds}
@@ -282,10 +285,14 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
       </header>
 
       <section className="gh-issue-detail-body-section">
-        <MarkdownMessage text={detail.body.trim() || "（本文なし）"} />
+        <MarkdownMessage
+          text={detail.body.trim() || "（本文なし）"}
+          renderImages
+          imageUrlMap={detail.imageUrlMap}
+        />
       </section>
 
-      <IssueDetailComments comments={detail.comments} />
+      <IssueDetailComments comments={detail.comments} imageUrlMap={detail.imageUrlMap} />
     </div>
   );
 };

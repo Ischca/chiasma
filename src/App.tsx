@@ -120,6 +120,7 @@ import { CenterHeader } from "./components/CenterHeader";
 import { EpicsOverviewBoard } from "./components/EpicsOverviewBoard";
 import { EpicDetailKanbanBoard } from "./components/EpicDetailKanbanBoard";
 import { GitHubIssuesView } from "./components/GitHubIssuesView";
+import { SessionGitHubMenuPane } from "./components/SessionGitHubMenuPane";
 import { RightWorkspaceDock } from "./components/RightWorkspaceDock";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { SidebarEpicRow, SidebarQuickRow } from "./components/SidebarSessionRows";
@@ -193,6 +194,7 @@ import {
   parseJsonRecord,
   parseJsonUnknown,
   parseLinkedPrInfo,
+  parsePositiveNumberArray,
   readJsonRecord,
   stripSavedImageDataUrls,
 } from "./lib/workspaceGuards";
@@ -653,6 +655,12 @@ export function App() {
 
   // Right Collapsible Multi-Tab Workspace Dock (Codex Desktop Style + Browser Use + Computer Use)
   const [isRightSideOpen, setIsRightSideOpen] = useState<boolean>(true);
+  const [isSessionMenuOpen, setIsSessionMenuOpen] = useState<boolean>(false);
+  const [gitHubViewTarget, setGitHubViewTarget] = useState<{
+    tab: "issues" | "prs";
+    number: number;
+    seq: number;
+  } | null>(null);
   const [rightPanelExpanded, setRightPanelExpanded] = useState<boolean>(false);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(() => {
     try {
@@ -2085,6 +2093,9 @@ export function App() {
       if (typeof layout.isRightSideOpen === "boolean") {
         setIsRightSideOpen(layout.isRightSideOpen);
       }
+      if (typeof layout.isSessionMenuOpen === "boolean") {
+        setIsSessionMenuOpen(layout.isSessionMenuOpen);
+      }
       if (typeof layout.isLeftSidebarCollapsed === "boolean") {
         setIsLeftSidebarCollapsed(layout.isLeftSidebarCollapsed);
       }
@@ -2175,6 +2186,7 @@ export function App() {
               issueLabels: Array.isArray(item.issueLabels) ? item.issueLabels : undefined,
               issueState: typeof item.issueState === "string" ? item.issueState : undefined,
               linkedPr: parseLinkedPrInfo(item.linkedPr),
+              suppressedAutoPrNumbers: parsePositiveNumberArray(item.suppressedAutoPrNumbers),
               pulseDigest: {
                 conclusionLines: Array.isArray(item.pulseDigest.conclusionLines)
                   ? item.pulseDigest.conclusionLines
@@ -2211,6 +2223,7 @@ export function App() {
           issueLabels: Array.isArray(q.issueLabels) ? q.issueLabels : undefined,
           issueState: typeof q.issueState === "string" ? q.issueState : undefined,
           linkedPr: parseLinkedPrInfo(q.linkedPr),
+          suppressedAutoPrNumbers: parsePositiveNumberArray(q.suppressedAutoPrNumbers),
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
           pulseDigest: {
@@ -3022,6 +3035,7 @@ export function App() {
       },
       layoutState: {
         isRightSideOpen,
+        isSessionMenuOpen,
         isLeftSidebarCollapsed,
       },
     };
@@ -3086,6 +3100,7 @@ export function App() {
     approvalMode,
     draftSessionConfig.worktreeMode,
     isRightSideOpen,
+    isSessionMenuOpen,
     isLeftSidebarCollapsed,
   ]);
 
@@ -7832,6 +7847,9 @@ export function App() {
     handleLinkIssueToCurrentSession,
     handleUnlinkIssueFromCurrentSession,
     handleLinkPrToSession,
+    handleUnlinkPrFromSession,
+    handleLinkPrToCurrentSession,
+    handleUnlinkPrFromCurrentSession,
     handleSyncAllWorktreesAndPrs,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,
@@ -9087,6 +9105,8 @@ export function App() {
           handleOpenInExternalApp={handleOpenInExternalApp}
           isRightSideOpen={isRightSideOpen}
           setIsRightSideOpen={setIsRightSideOpen}
+          isSessionMenuOpen={isSessionMenuOpen}
+          setIsSessionMenuOpen={setIsSessionMenuOpen}
           rightTabs={rightTabs}
           activeRightTabId={activeRightTabId}
           openOrActivateRightTab={openOrActivateRightTab}
@@ -9101,8 +9121,6 @@ export function App() {
           promptInput={promptInput}
           pastedImages={pastedImages}
           attachedContextItems={attachedContextItems}
-          onLinkIssueToCurrentSession={handleLinkIssueToCurrentSession}
-          onUnlinkIssueFromCurrentSession={handleUnlinkIssueFromCurrentSession}
         />
         {workspaceSaveStatus === "error" && (
           <div className="workspace-save-error" role="alert">
@@ -9117,6 +9135,8 @@ export function App() {
         )}
 
         {/* Center Content Body */}
+        <div className="center-body-with-menu">
+        <div className="center-main-column">
         <div className="center-scroll-content">
           {!stateLoaded ? (isLeftSidebarCollapsed ? workspaceRestoreNotice : null) : activeQuickSession ? (
             <QuickSessionStage
@@ -9169,11 +9189,13 @@ export function App() {
               repoPath={workspaceInfo.repoPath}
               epics={epics}
               quickSessions={quickSessions}
+              initialTarget={gitHubViewTarget}
               onStartQuickSession={handleStartQuickSessionFromIssue}
               onAssignToEpic={(epicId, issue) =>
                 handleAssignIssueToEpicLane(epicId, "todo", issue)
               }
               onLinkPrToSession={handleLinkPrToSession}
+              onUnlinkPrFromSession={handleUnlinkPrFromSession}
               onNavigateToEpicItem={(epicId, itemId) => {
                 setActiveEpicId(epicId);
                 setSelectedQuickId(null);
@@ -9562,6 +9584,49 @@ export function App() {
             />
           </div>
         )}
+        </div>
+        {stateLoaded && isSessionMenuOpen && (activeQuickSession || (selectedSubItemId && focusedSubItem)) && (
+          <SessionGitHubMenuPane
+            repoPath={selectedSessionRepoPath || workspaceInfo.repoPath}
+            worktreeBranch={
+              activeQuickSession?.worktreeBranch ?? focusedSubItem?.worktreeBranch ?? ""
+            }
+            issueNumber={activeQuickSession?.issueNumber ?? focusedSubItem?.issueNumber}
+            issueUrl={activeQuickSession?.issueUrl ?? focusedSubItem?.issueUrl}
+            issueLabels={activeQuickSession?.issueLabels ?? focusedSubItem?.issueLabels}
+            issueState={activeQuickSession?.issueState ?? focusedSubItem?.issueState}
+            linkedPr={activeQuickSession?.linkedPr ?? focusedSubItem?.linkedPr}
+            activeEpic={
+              !activeQuickSession && activeEpic
+                ? { id: activeEpic.id, name: activeEpic.name }
+                : undefined
+            }
+            onClose={() => setIsSessionMenuOpen(false)}
+            onLinkIssue={handleLinkIssueToCurrentSession}
+            onUnlinkIssue={handleUnlinkIssueFromCurrentSession}
+            onLinkPr={handleLinkPrToCurrentSession}
+            onUnlinkPr={handleUnlinkPrFromCurrentSession}
+            onOpenIssueInView={(issueNumber) => {
+              setGitHubViewTarget({ tab: "issues", number: issueNumber, seq: Date.now() });
+              setCenterMode("github_issues");
+            }}
+            onOpenPrInView={(prNumber) => {
+              setGitHubViewTarget({ tab: "prs", number: prNumber, seq: Date.now() });
+              setCenterMode("github_issues");
+            }}
+            onNavigateToEpic={
+              !activeQuickSession && activeEpic
+                ? (epicId) => {
+                    setActiveEpicId(epicId);
+                    setSelectedSubItemId(null);
+                    setSelectedQuickId(null);
+                    setCenterMode("table");
+                  }
+                : undefined
+            }
+          />
+        )}
+        </div>
       </main>
 
       {/* ================= CODEX-STYLE MULTI-TAB RIGHT WORKSPACE DOCK (In-App Browser, Changes, Terminal, Files, Side Chat) ================= */}

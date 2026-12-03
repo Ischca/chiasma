@@ -126,4 +126,65 @@ describe("markdownBlocks parser", () => {
       { type: "text", value: "。" },
     ]);
   });
+
+  it("tokenizes markdown images, linked images, table cell images, HTML img tags, and standalone user-attachments", () => {
+    const md = "| 修正前 | 修正後 |\n| --- | --- |\n| ![修正前](https://github.com/user-attachments/assets/aaa-111) | [![修正後](https://github.com/user-attachments/assets/bbb-222)](https://example.com/full) |";
+    const blocks = parseBlocks(md);
+    expect(blocks).toEqual([
+      {
+        type: "table",
+        head: ["修正前", "修正後"],
+        body: [[
+          "![修正前](https://github.com/user-attachments/assets/aaa-111)",
+          "[![修正後](https://github.com/user-attachments/assets/bbb-222)](https://example.com/full)",
+        ]],
+      },
+    ]);
+    const cell0 = tokenizeInline(
+      "![修正前](https://github.com/user-attachments/assets/aaa-111)"
+    );
+    expect(cell0).toEqual([
+      { type: "image", alt: "修正前", src: "https://github.com/user-attachments/assets/aaa-111" },
+    ]);
+    const cell1 = tokenizeInline(
+      "[![修正後](https://github.com/user-attachments/assets/bbb-222)](https://example.com/full)"
+    );
+    expect(cell1).toEqual([
+      {
+        type: "image",
+        alt: "修正後",
+        src: "https://github.com/user-attachments/assets/bbb-222",
+        linkHref: "https://example.com/full",
+      },
+    ]);
+
+    const htmlTokens = tokenizeInline(
+      '<img width="420" height="240" alt="スクリーンショット" onclick="evil()" src="https://github.com/user-attachments/assets/ccc-333" class="x" />'
+    );
+    expect(htmlTokens).toEqual([
+      {
+        type: "image",
+        alt: "スクリーンショット",
+        src: "https://github.com/user-attachments/assets/ccc-333",
+        width: 420,
+        height: 240,
+      },
+    ]);
+
+    // Non-http(s) src must be excluded
+    expect(tokenizeInline("![bad](javascript:void)")).toEqual([]);
+    expect(tokenizeInline('<img src="data:image/png;base64,AAAA" alt="x">')).toEqual([]);
+
+    // Standalone 1-line user-attachments URL
+    expect(
+      tokenizeInline("  https://github.com/user-attachments/assets/ddd-444  ")
+    ).toEqual([
+      {
+        type: "image",
+        alt: "",
+        src: "https://github.com/user-attachments/assets/ddd-444",
+        standaloneAsset: true,
+      },
+    ]);
+  });
 });

@@ -4,8 +4,6 @@ import type {
   CenterMode,
   EpicGroup,
   EpicSubItem,
-  LinkedGitHubIssue,
-  LinkedPrInfo,
   PastedImageAttachment,
   ProjectRecord,
   QuickStandaloneSession,
@@ -34,12 +32,11 @@ import {
   IconEdit,
   IconEpic,
   IconExternalIde,
-  IconIssue,
   IconSidebarLeft,
   IconSidebarRight,
+  IconSliders,
   IconSubTree,
 } from "./Icons";
-import { StandaloneIssuePickerPopover } from "./ComposerIssuePicker";
 
 export type EditingTitleTargetType = {
   kind: "project" | "epic" | "sub_item" | "quick";
@@ -88,6 +85,8 @@ export interface CenterHeaderProps {
   handleOpenInExternalApp: (app: ExternalEditorApp, targetPath?: string, label?: string) => void;
   isRightSideOpen: boolean;
   setIsRightSideOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  isSessionMenuOpen: boolean;
+  setIsSessionMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
   rightTabs: RightDockTab[];
   activeRightTabId: string;
   openOrActivateRightTab: (
@@ -111,80 +110,7 @@ export interface CenterHeaderProps {
   promptInput: string;
   pastedImages: PastedImageAttachment[];
   attachedContextItems: unknown[];
-  onLinkIssueToCurrentSession?: ((issue: LinkedGitHubIssue) => void) | undefined;
-  onUnlinkIssueFromCurrentSession?: (() => void) | undefined;
 }
-
-function formatPrChipState(pr: LinkedPrInfo): string {
-  if (pr.isDraft) return "Draft";
-  const upper = pr.state.toUpperCase();
-  if (upper === "MERGED") return "Merged";
-  if (upper === "CLOSED") return "Closed";
-  return "Open";
-}
-
-const SessionHeaderGitHubChips: React.FC<{
-  repoPath: string;
-  issueNumber?: number | undefined;
-  issueUrl?: string | undefined;
-  linkedPr?: LinkedPrInfo | undefined;
-  onLinkIssue?: ((issue: LinkedGitHubIssue) => void) | undefined;
-  onUnlinkIssue?: (() => void) | undefined;
-}> = (props) => {
-  const [pickerOpen, setPickerOpen] = React.useState(false);
-
-  return (
-    <>
-      {props.linkedPr && (
-        <a
-          href={props.linkedPr.url || "#"}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="codex-meta-tag is-interactive center-header-pr-chip"
-          title={`PR #${props.linkedPr.number} を GitHub で開く`}
-          onClick={(e) => {
-            if (!props.linkedPr?.url) e.preventDefault();
-          }}
-        >
-          <span>
-            PR #{props.linkedPr.number} ({formatPrChipState(props.linkedPr)})
-          </span>
-        </a>
-      )}
-      {props.onLinkIssue && (
-        <StandaloneIssuePickerPopover
-          repoPath={props.repoPath}
-          isOpen={pickerOpen}
-          onToggle={() => setPickerOpen((prev) => !prev)}
-          onClose={() => setPickerOpen(false)}
-          linkedIssueNumber={props.issueNumber}
-          onSelectIssue={props.onLinkIssue}
-          onClearIssue={props.issueNumber ? props.onUnlinkIssue : undefined}
-          label={props.issueNumber ? `#${props.issueNumber}` : "Issue紐づけ"}
-          title={
-            props.issueNumber
-              ? `Issue #${props.issueNumber} を変更・解除`
-              : "GitHub Issue を紐づけ"
-          }
-          buttonClassName="codex-meta-tag is-interactive"
-          popoverClassName="codex-inline-popover codex-issue-popover drop-down align-right"
-        />
-      )}
-      {!props.onLinkIssue && props.issueNumber && (
-        <a
-          href={props.issueUrl || "#"}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="codex-meta-tag is-interactive"
-          title={`Issue #${props.issueNumber} を GitHub で開く`}
-        >
-          <IconIssue />
-          <span>#{props.issueNumber}</span>
-        </a>
-      )}
-    </>
-  );
-};
 
 function isHotReloadBridge(
   value: unknown
@@ -578,46 +504,28 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
               </span>
             )}
             {activeQuickSession && (
-              <>
-                <SessionHeaderGitHubChips
-                  repoPath={workspaceInfo.repoPath}
-                  issueNumber={activeQuickSession.issueNumber}
-                  issueUrl={activeQuickSession.issueUrl}
-                  linkedPr={activeQuickSession.linkedPr}
-                  onLinkIssue={props.onLinkIssueToCurrentSession}
-                  onUnlinkIssue={props.onUnlinkIssueFromCurrentSession}
-                />
-                <button
-                  type="button"
-                  className="codex-meta-tag is-interactive"
-                  title="変更・Diffパネルを開く"
-                  onClick={() => openOrActivateRightTab("changes", { title: "変更" })}
-                >
-                  <IconBranch /> {activeQuickSession.worktreeBranch}
-                  {(activeQuickSession.additions ||
-                    activeQuickSession.deletions) ? (
-                    <span className="header-diff-stat">
-                      <span className="diff-plus">
-                        +{activeQuickSession.additions ?? 0}
-                      </span>{" "}
-                      <span className="diff-minus">
-                        -{activeQuickSession.deletions ?? 0}
-                      </span>
+              <button
+                type="button"
+                className="codex-meta-tag is-interactive"
+                title="変更・Diffパネルを開く"
+                onClick={() => openOrActivateRightTab("changes", { title: "変更" })}
+              >
+                <IconBranch /> {activeQuickSession.worktreeBranch}
+                {(activeQuickSession.additions ||
+                  activeQuickSession.deletions) ? (
+                  <span className="header-diff-stat">
+                    <span className="diff-plus">
+                      +{activeQuickSession.additions ?? 0}
+                    </span>{" "}
+                    <span className="diff-minus">
+                      -{activeQuickSession.deletions ?? 0}
                     </span>
-                  ) : null}
-                </button>
-              </>
+                  </span>
+                ) : null}
+              </button>
             )}
             {!activeQuickSession && selectedSubItemId && focusedSubItem && (
               <>
-                <SessionHeaderGitHubChips
-                  repoPath={workspaceInfo.repoPath}
-                  issueNumber={focusedSubItem.issueNumber}
-                  issueUrl={focusedSubItem.issueUrl}
-                  linkedPr={focusedSubItem.linkedPr}
-                  onLinkIssue={props.onLinkIssueToCurrentSession}
-                  onUnlinkIssue={props.onUnlinkIssueFromCurrentSession}
-                />
                 <button
                   type="button"
                   className="codex-meta-tag is-interactive"
@@ -773,6 +681,22 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
                 </>
               )}
             </div>
+
+            {(activeQuickSession || (selectedSubItemId && focusedSubItem)) && (
+              <>
+                <span className="header-ghost-divider" />
+                <button
+                  type="button"
+                  className={`header-ghost-icon-btn ${props.isSessionMenuOpen ? "active" : ""}`}
+                  onClick={() => props.setIsSessionMenuOpen((prev) => !prev)}
+                  title={props.isSessionMenuOpen ? "GitHub連携メニューを閉じる" : "GitHub連携メニューを開く"}
+                  aria-label="GitHub連携メニュー"
+                  aria-expanded={props.isSessionMenuOpen}
+                >
+                  <IconSliders />
+                </button>
+              </>
+            )}
 
             {!isRightSideOpen && (
               <>
