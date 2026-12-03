@@ -16,6 +16,7 @@ import type {
   QuickStandaloneSession,
 } from "../types/kanban";
 import { GitHubDetailSidebar } from "./GitHubDetailSidebar";
+import { GitHubPrMergeBox } from "./GitHubPrMergeAndReview";
 import {
   GitHubPullRequestDetailTabs,
   type PrDetailTabId,
@@ -477,6 +478,13 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
         />
       </header>
 
+      <GitHubPrMergeBox
+        detail={detail}
+        repoPath={props.repoPath}
+        onRefreshAll={props.onRefreshAll}
+        onBranchDeleteNotice={setBranchDeleteNotice}
+      />
+
       <div className="gh-detail-with-sidebar">
         <div className="gh-detail-main-col">
           <GitHubPullRequestDetailTabs
@@ -488,7 +496,6 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
             onCancelEdit={() => setEditing(false)}
             onChangeTab={setActiveTab}
             onRefreshAll={props.onRefreshAll}
-            onBranchDeleteNotice={setBranchDeleteNotice}
           />
         </div>
 

@@ -3027,27 +3027,27 @@ textarea:focus {
 }
 
 .gh-pr-merge-box {
-  margin: 14px 0;
-  padding: 12px;
+  margin: 8px 0 4px;
+  padding: 8px 12px;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(255, 255, 255, 0.03);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
 }
 
 .gh-pr-merge-status-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .gh-pr-readiness-pill {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
-  padding: 3px 9px;
+  padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(255, 255, 255, 0.05);
@@ -3076,7 +3076,7 @@ textarea:focus {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 
 .gh-pr-delete-branch-label {
@@ -3086,6 +3086,8 @@ textarea:focus {
   font-size: 12px;
   color: #d4d4d8;
   cursor: pointer;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .gh-pr-review-box {
