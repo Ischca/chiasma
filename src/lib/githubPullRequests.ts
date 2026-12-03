@@ -13,7 +13,13 @@ import type {
   LinkedPrInfo,
   QuickStandaloneSession,
 } from "../types/kanban";
-import { parseImageUrlMap, type LinkedIssueLocations, type SessionLinkTarget } from "./githubIssues";
+import {
+  parseGitHubMilestone,
+  parseGitHubProjectItems,
+  parseImageUrlMap,
+  type LinkedIssueLocations,
+  type SessionLinkTarget,
+} from "./githubIssues";
 import type { SyncedIssueItem } from "./harnessHelpers";
 import { asNumber, asString, isJsonRecord } from "./workspaceGuards";
 
@@ -411,6 +417,9 @@ export function parseGitHubPrDetailResponse(
       labels: parsePrLabels(rawPr["labels"]),
       isDraft: rawPr["isDraft"] === true,
       reviewDecision: asString(rawPr["reviewDecision"], ""),
+      reviewRequests: parseAssigneesList(rawPr["reviewRequests"]),
+      milestone: parseGitHubMilestone(rawPr["milestone"]),
+      projectItems: parseGitHubProjectItems(rawPr["projectItems"]),
       mergeable: asString(rawPr["mergeable"], "UNKNOWN"),
       createdAt: asString(rawPr["createdAt"], ""),
       updatedAt: asString(rawPr["updatedAt"], ""),
@@ -472,6 +481,19 @@ export function extractFileDiffFromUnifiedDiff(unifiedDiff: string, filePath: st
     }
   }
   return "";
+}
+
+export function filterReviewerCandidates(
+  assignees: string[],
+  prAuthor?: string,
+  viewerLogin?: string
+): string[] {
+  const authorLower = (prAuthor ?? "").trim().toLowerCase();
+  const viewerLower = (viewerLogin ?? "").trim().toLowerCase();
+  return assignees.filter((login) => {
+    const low = login.toLowerCase();
+    return low !== authorLower && low !== viewerLower;
+  });
 }
 
 export function findLinkedPrLocations(

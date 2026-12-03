@@ -99,12 +99,27 @@ pub struct BoundedCommandOutput {
 /// Runs a `std::process::Command` with bounded execution time and capped stdout/stderr buffers,
 /// reporting whether stdout or stderr exceeded `max_output_bytes`.
 pub fn run_command_bounded_checked(
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     timeout: std::time::Duration,
     max_output_bytes: usize,
 ) -> Result<BoundedCommandOutput, String> {
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+    run_command_bounded_checked_with_stdin(cmd, None, timeout, max_output_bytes)
+}
+
+/// Runs a `std::process::Command` with optional stdin payload, bounded execution time,
+/// and capped stdout/stderr buffers.
+pub fn run_command_bounded_checked_with_stdin(
+    mut cmd: std::process::Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> Result<BoundedCommandOutput, String> {
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
@@ -114,6 +129,15 @@ pub fn run_command_bounded_checked(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("コマンドの起動に失敗しました: {}", e))?;
+    if let Some(payload) = stdin_bytes {
+        if let Some(mut child_stdin) = child.stdin.take() {
+            let owned = payload.to_vec();
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = child_stdin.write_all(&owned);
+            });
+        }
+    }
     let pid = child.id();
 
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();

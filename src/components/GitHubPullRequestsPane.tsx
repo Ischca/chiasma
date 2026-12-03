@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import type { SessionLinkTarget } from "../lib/githubIssues";
 import {
@@ -9,6 +9,7 @@ import { isImeComposingEvent } from "../lib/ime";
 import { readJsonRecord } from "../lib/workspaceGuards";
 import type {
   EpicGroup,
+  GitHubMetadataPayload,
   GitHubPrDetail,
   GitHubPrSummaryItem,
   QuickStandaloneSession,
@@ -23,9 +24,11 @@ export interface GitHubPullRequestsPaneProps {
   submittedSearch: string;
   epics: EpicGroup[];
   quickSessions: QuickStandaloneSession[];
+  metadata: GitHubMetadataPayload | null;
   initialPrNumber?: { number: number; seq: number } | null | undefined;
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
   onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
+  onSyncLinkedPr?: ((detail: GitHubPrDetail) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
   onOpenClosingIssue: (issueNumber: number) => void;
@@ -109,6 +112,13 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailGhAvailable, setDetailGhAvailable] = useState(true);
+  const [detailRefreshSeq, setDetailRefreshSeq] = useState(0);
+  const onSyncLinkedPrRef = useRef(props.onSyncLinkedPr);
+  onSyncLinkedPrRef.current = props.onSyncLinkedPr;
+
+  const refreshPrDetail = useCallback(() => {
+    setDetailRefreshSeq((seq) => seq + 1);
+  }, []);
 
   useEffect(() => {
     if (!props.initialPrNumber) return;
@@ -178,7 +188,18 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
     return () => {
       controller.abort();
     };
-  }, [props.repoPath, selectedNumber]);
+  }, [props.repoPath, selectedNumber, detailRefreshSeq]);
+
+  useEffect(() => {
+    if (detail && detailRefreshSeq > 0) {
+      onSyncLinkedPrRef.current?.(detail);
+    }
+  }, [detail, detailRefreshSeq]);
+
+  const refreshPrListAndDetail = useCallback(async () => {
+    refreshPrDetail();
+    await fetchPrs();
+  }, [fetchPrs, refreshPrDetail]);
 
   const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposingEvent(e) || prs.length === 0) return;
@@ -277,6 +298,9 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
           error={detailError}
           ghAvailable={detailGhAvailable}
           repoPath={props.repoPath}
+          metadata={props.metadata}
+          onRefreshDetail={refreshPrDetail}
+          onRefreshAll={refreshPrListAndDetail}
           epics={props.epics}
           quickSessions={props.quickSessions}
           onLinkPrToSession={props.onLinkPrToSession}

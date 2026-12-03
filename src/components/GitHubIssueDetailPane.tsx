@@ -1,11 +1,16 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import { postGitHubAction } from "../lib/githubActions";
 import { findLinkedIssueLocations, formatClosedIssueStateLabel } from "../lib/githubIssues";
 import type {
   EpicGroup,
   GitHubIssueDetail,
+  GitHubMetadataPayload,
   LinkedGitHubIssue,
   QuickStandaloneSession,
 } from "../types/kanban";
+import { GitHubDetailSidebar } from "./GitHubDetailSidebar";
+import { GitHubMarkdownComposer } from "./GitHubMarkdownComposer";
+import { GitHubTitleBodyEditor } from "./GitHubTitleBodyEditor";
 import { IconCheck, IconChevronDown, IconEpic, IconExternalIde, IconIssue } from "./Icons";
 import { MarkdownMessage } from "./MarkdownMessage";
 
@@ -15,6 +20,10 @@ export interface GitHubIssueDetailPaneProps {
   loading: boolean;
   error: string | null;
   ghAvailable: boolean;
+  repoPath: string;
+  metadata: GitHubMetadataPayload | null;
+  onRefreshDetail: () => void;
+  onRefreshAll: () => void | Promise<void>;
   epics: EpicGroup[];
   quickSessions: QuickStandaloneSession[];
   onStartQuickSession: (issue: LinkedGitHubIssue) => void;
@@ -213,8 +222,136 @@ const IssueDetailMetaRow: React.FC<{ detail: GitHubIssueDetail }> = ({ detail })
   );
 };
 
+const IssueStateActionButtons: React.FC<{
+  number: number;
+  repoPath: string;
+  isClosed: boolean;
+  editing: boolean;
+  onToggleEdit: () => void;
+  onRefreshAll: () => void | Promise<void>;
+  onError: (msg: string | null) => void;
+}> = (props) => {
+  const [busy, setBusy] = useState(false);
+
+  const runStateChange = async (action: "close" | "reopen", reason?: "completed" | "not_planned") => {
+    setBusy(true);
+    props.onError(null);
+    const res = await postGitHubAction("/api/github/issue/state", {
+      number: props.number,
+      repo_path: props.repoPath,
+      action,
+      ...(reason ? { reason } : {}),
+    });
+    setBusy(false);
+    if (!res.ok) {
+      props.onError(res.error || "Issue の状態変更に失敗しました");
+      return;
+    }
+    await props.onRefreshAll();
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        className="gh-action-btn"
+        disabled={busy}
+        onClick={props.onToggleEdit}
+      >
+        {props.editing ? "編集を閉じる" : "編集"}
+      </button>
+      {props.isClosed ? (
+        <button
+          type="button"
+          className="gh-action-btn"
+          disabled={busy}
+          onClick={() => void runStateChange("reopen")}
+        >
+          Reopen
+        </button>
+      ) : (
+        <>
+          <button
+            type="button"
+            className="gh-action-btn"
+            disabled={busy}
+            onClick={() => void runStateChange("close", "completed")}
+          >
+            Close（完了）
+          </button>
+          <button
+            type="button"
+            className="gh-action-btn"
+            disabled={busy}
+            onClick={() => void runStateChange("close", "not_planned")}
+          >
+            Close（対象外）
+          </button>
+        </>
+      )}
+    </>
+  );
+};
+
+const IssueCommentSectionComposer: React.FC<{
+  number: number;
+  repoPath: string;
+  onRefreshAll: () => void | Promise<void>;
+}> = ({ number, repoPath, onRefreshAll }) => {
+  const [body, setBody] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async () => {
+    const trimmed = body.trim();
+    if (!trimmed) return;
+    setBusy(true);
+    setError(null);
+    const res = await postGitHubAction("/api/github/issue/comment", {
+      number,
+      repo_path: repoPath,
+      body: trimmed,
+    });
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error || "コメントの送信に失敗しました");
+      return;
+    }
+    setBody("");
+    await onRefreshAll();
+  };
+
+  return (
+    <section className="gh-comment-composer-section" aria-label="Issue コメント入力">
+      {error && (
+        <div className="gh-action-error" role="alert">
+          {error}
+        </div>
+      )}
+      <GitHubMarkdownComposer
+        value={body}
+        onChange={setBody}
+        placeholder="コメントを入力 (Markdown)"
+        submitLabel="コメントを送信"
+        busy={busy}
+        disabled={!body.trim()}
+        rows={4}
+        ariaLabel="Issue コメント"
+        onSubmit={() => void handleSubmit()}
+      />
+    </section>
+  );
+};
+
 export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (props) => {
   const { detail, epics, quickSessions } = props;
+  const [editing, setEditing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditing(false);
+    setActionError(null);
+  }, [props.selectedNumber]);
 
   const locations = useMemo(
     () =>
@@ -275,7 +412,22 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
             linkedEpicIds={linkedEpicIds}
             onSelectEpic={(epicId) => props.onAssignToEpic(epicId, linkedIssue)}
           />
+          <IssueStateActionButtons
+            number={detail.number}
+            repoPath={props.repoPath}
+            isClosed={isClosed}
+            editing={editing}
+            onToggleEdit={() => setEditing((prev) => !prev)}
+            onRefreshAll={props.onRefreshAll}
+            onError={setActionError}
+          />
         </div>
+
+        {actionError && (
+          <div className="gh-action-error" role="alert">
+            {actionError}
+          </div>
+        )}
 
         <IssueDetailLinkedBar
           locations={locations}
@@ -284,15 +436,49 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
         />
       </header>
 
-      <section className="gh-issue-detail-body-section">
-        <MarkdownMessage
-          text={detail.body.trim() || "（本文なし）"}
-          renderImages
-          imageUrlMap={detail.imageUrlMap}
-        />
-      </section>
+      <div className="gh-detail-with-sidebar">
+        <div className="gh-detail-main-col">
+          {editing ? (
+            <GitHubTitleBodyEditor
+              kind="issue"
+              number={detail.number}
+              repoPath={props.repoPath}
+              initialTitle={detail.title}
+              initialBody={detail.body}
+              onSaved={props.onRefreshAll}
+              onCancel={() => setEditing(false)}
+            />
+          ) : (
+            <section className="gh-issue-detail-body-section">
+              <MarkdownMessage
+                text={detail.body.trim() || "（本文なし）"}
+                renderImages
+                imageUrlMap={detail.imageUrlMap}
+              />
+            </section>
+          )}
 
-      <IssueDetailComments comments={detail.comments} imageUrlMap={detail.imageUrlMap} />
+          <IssueDetailComments comments={detail.comments} imageUrlMap={detail.imageUrlMap} />
+          <IssueCommentSectionComposer
+            number={detail.number}
+            repoPath={props.repoPath}
+            onRefreshAll={props.onRefreshAll}
+          />
+        </div>
+
+        <GitHubDetailSidebar
+          kind="issue"
+          number={detail.number}
+          itemUrl={detail.url}
+          repoPath={props.repoPath}
+          assignees={detail.assignees}
+          labels={detail.labels}
+          milestone={detail.milestone}
+          projectItems={detail.projectItems}
+          metadata={props.metadata}
+          onRefreshDetail={props.onRefreshDetail}
+        />
+      </div>
     </div>
   );
 };

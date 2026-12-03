@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import {
   formatClosedIssueStateLabel,
   parseGitHubIssueDetailResponse,
   parseGitHubIssuesResponse,
+  parseGitHubMetadataResponse,
   type GitHubIssueCounts,
   type SessionLinkTarget,
 } from "../lib/githubIssues";
@@ -12,6 +13,7 @@ import { readJsonRecord } from "../lib/workspaceGuards";
 import type {
   EpicGroup,
   GitHubIssueDetail,
+  GitHubMetadataPayload,
   GitHubPrDetail,
   LinkedGitHubIssue,
   QuickStandaloneSession,
@@ -32,6 +34,8 @@ export interface GitHubIssuesViewProps {
   onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
   onLinkPrToSession?: ((target: SessionLinkTarget, pr: GitHubPrDetail) => void) | undefined;
   onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
+  onSyncLinkedIssue?: ((detail: GitHubIssueDetail) => void) | undefined;
+  onSyncLinkedPr?: ((detail: GitHubPrDetail) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
 }
@@ -237,6 +241,14 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailGhAvailable, setDetailGhAvailable] = useState(true);
+  const [detailRefreshSeq, setDetailRefreshSeq] = useState(0);
+  const [metadata, setMetadata] = useState<GitHubMetadataPayload | null>(null);
+  const onSyncLinkedIssueRef = useRef(props.onSyncLinkedIssue);
+  onSyncLinkedIssueRef.current = props.onSyncLinkedIssue;
+
+  const refreshIssueDetail = useCallback(() => {
+    setDetailRefreshSeq((seq) => seq + 1);
+  }, []);
 
   useEffect(() => {
     if (!props.initialTarget) return;
@@ -285,6 +297,25 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   }, [props.repoPath, stateFilter, labelFilter, submittedSearch, limit]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    setMetadata(null);
+    const qs = new URLSearchParams({ repo_path: props.repoPath });
+    void (async () => {
+      try {
+        const res = await apiFetch(`${BRIDGE_BASE_URL}/api/github/metadata?${qs.toString()}`);
+        const data = await readJsonRecord(res);
+        if (controller.signal.aborted) return;
+        setMetadata(parseGitHubMetadataResponse(data));
+      } catch {
+        // Metadata fetch is non-fatal; sidebar falls back to empty state
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [props.repoPath]);
+
+  useEffect(() => {
     void fetchIssues();
   }, [fetchIssues]);
 
@@ -319,7 +350,18 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
     return () => {
       controller.abort();
     };
-  }, [props.repoPath, selectedNumber]);
+  }, [props.repoPath, selectedNumber, detailRefreshSeq]);
+
+  useEffect(() => {
+    if (detail && detailRefreshSeq > 0) {
+      onSyncLinkedIssueRef.current?.(detail);
+    }
+  }, [detail, detailRefreshSeq]);
+
+  const refreshIssueListAndDetail = useCallback(async () => {
+    refreshIssueDetail();
+    await fetchIssues();
+  }, [fetchIssues, refreshIssueDetail]);
 
   const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposingEvent(e) || issues.length === 0) return;
@@ -395,11 +437,13 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
           submittedSearch={submittedSearch}
           epics={props.epics}
           quickSessions={props.quickSessions}
+          metadata={metadata}
           initialPrNumber={
             props.initialTarget?.tab === "prs" ? props.initialTarget : null
           }
           onLinkPrToSession={(target, pr) => props.onLinkPrToSession?.(target, pr)}
           onUnlinkPrFromSession={(target) => props.onUnlinkPrFromSession?.(target)}
+          onSyncLinkedPr={props.onSyncLinkedPr}
           onNavigateToEpicItem={props.onNavigateToEpicItem}
           onNavigateToQuickSession={props.onNavigateToQuickSession}
           onOpenClosingIssue={(issueNum) => {
@@ -483,6 +527,10 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
               loading={detailLoading}
               error={detailError}
               ghAvailable={detailGhAvailable}
+              repoPath={props.repoPath}
+              metadata={metadata}
+              onRefreshDetail={refreshIssueDetail}
+              onRefreshAll={refreshIssueListAndDetail}
               epics={props.epics}
               quickSessions={props.quickSessions}
               onStartQuickSession={props.onStartQuickSession}

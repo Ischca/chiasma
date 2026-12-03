@@ -1389,6 +1389,167 @@
   white-space: nowrap;
 }
 
+.gh-detail-with-sidebar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  align-items: flex-start;
+}
+
+.gh-detail-main-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex: 1 1 340px;
+  min-width: 0;
+}
+
+.gh-detail-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 0 0 236px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.gh-sidebar-error {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.gh-sidebar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.gh-sidebar-section:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.gh-sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted, #9a9aa6);
+}
+
+.gh-sidebar-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted, #9a9aa6);
+  cursor: pointer;
+  outline: none;
+}
+
+.gh-sidebar-edit-btn:hover {
+  color: var(--text-primary, #f4f4f6);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.gh-sidebar-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.gh-sidebar-empty {
+  font-size: 11px;
+  color: var(--text-muted, #787882);
+}
+
+.gh-sidebar-empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+}
+
+.gh-sidebar-ext-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #93c5fd;
+  text-decoration: none;
+}
+
+.gh-sidebar-ext-link:hover {
+  text-decoration: underline;
+}
+
+.gh-sidebar-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-primary, #e4e4ec);
+  font-size: 11px;
+}
+
+.gh-sidebar-chip-rm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted, #9a9aa6);
+  cursor: pointer;
+  outline: none;
+}
+
+.gh-sidebar-chip-rm:hover {
+  color: #fca5a5;
+}
+
+.gh-sidebar-popover {
+  width: 220px;
+  right: 0;
+  left: auto;
+}
+
+.gh-sidebar-popover-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  font-size: 11px;
+  color: var(--text-muted, #9a9aa6);
+}
+
+.gh-sidebar-opt-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .gh-issues-list-pane {
   display: flex;
   flex-direction: column;
@@ -2717,4 +2878,248 @@ textarea:focus {
 .codex-issue-external-link {
   text-decoration: none;
 }
+
+.gh-action-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-primary, #f4f4f6);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 6px;
+  cursor: pointer;
+  outline: none;
+  white-space: nowrap;
+}
+
+.gh-action-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.gh-action-btn.primary {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #dbeafe;
+}
+
+.gh-action-btn.primary:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.3);
+  border-color: rgba(96, 165, 250, 0.65);
+}
+
+.gh-action-btn.danger {
+  border-color: rgba(248, 113, 113, 0.4);
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.gh-action-btn.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.22);
+}
+
+.gh-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.gh-action-error {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fecaca;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.gh-inline-confirm-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+  color: var(--text-primary, #f4f4f6);
+}
+
+.gh-title-body-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.gh-edit-title-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-primary, #f4f4f6);
+  font-size: 14px;
+  font-weight: 600;
+  outline: none;
+}
+
+.gh-edit-title-input:focus {
+  border-color: rgba(96, 165, 250, 0.6);
+}
+
+.gh-markdown-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.gh-markdown-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 72px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.22);
+  color: var(--text-primary, #f4f4f6);
+  font-size: 13px;
+  line-height: 1.5;
+  font-family: inherit;
+  outline: none;
+}
+
+.gh-markdown-textarea:focus {
+  border-color: rgba(96, 165, 250, 0.55);
+}
+
+.gh-markdown-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gh-markdown-composer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.gh-composer-shortcut-hint {
+  font-size: 11px;
+  color: var(--text-muted, #8e8e98);
+}
+
+.gh-comment-composer-section {
+  margin-top: 14px;
+}
+
+.gh-pr-merge-box {
+  margin: 14px 0;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gh-pr-merge-status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gh-pr-readiness-pill {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #d4d4d8;
+}
+
+.gh-pr-readiness-pill.ok {
+  border-color: rgba(52, 211, 153, 0.4);
+  background: rgba(16, 185, 129, 0.14);
+  color: #a7f3d0;
+}
+
+.gh-pr-readiness-pill.warn {
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}
+
+.gh-pr-readiness-pill.bad {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fecaca;
+}
+
+.gh-pr-merge-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.gh-pr-delete-branch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #d4d4d8;
+  cursor: pointer;
+}
+
+.gh-pr-review-box {
+  margin-top: 16px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.025);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-pr-review-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gh-pr-review-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary, #f4f4f6);
+}
+
+.gh-self-review-notice {
+  font-size: 11.5px;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
 

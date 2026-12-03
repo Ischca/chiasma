@@ -1,9 +1,17 @@
 import { describe, expect, it } from "bun:test";
 import {
+  applyIssueDetailToSessions,
+  applyPrDetailToSessions,
+  isPrSelfAuthored,
+  summarizePrMergeReadiness,
+} from "../src/lib/githubActions";
+import {
   formatClosedIssueStateLabel,
   linkIssueToSession,
+  parseGitHubActionResponse,
   parseGitHubIssueDetailResponse,
   parseGitHubIssuesResponse,
+  parseGitHubMetadataResponse,
   unlinkIssueFromSession,
 } from "../src/lib/githubIssues";
 import {
@@ -12,6 +20,7 @@ import {
   collectPrLinkCandidates,
   collectSessionBranches,
   extractFileDiffFromUnifiedDiff,
+  filterReviewerCandidates,
   findLinkedPrLocations,
   linkPrToSession,
   parseGitHubPrDetailResponse,
@@ -576,5 +585,244 @@ describe("Session PR & Issue linking helpers", () => {
     });
     expect(relinked.quickSessions[0]?.linkedPr?.number).toBe(22);
     expect(relinked.quickSessions[0]?.suppressedAutoPrNumbers).toBeUndefined();
+  });
+
+  it("parses metadata, action results, sidebar fields, and filters reviewer candidates", () => {
+    const metaRes = parseGitHubMetadataResponse({
+      status: "ok",
+      ghAvailable: true,
+      owner: "Ischca",
+      viewerLogin: "alice",
+      assignees: ["alice", "bob", "carol"],
+      labels: [{ name: "bug", color: "d73a4a", description: "Bug report" }],
+      milestones: [{ number: 1, title: "v1.0", state: "open" }],
+      projects: [{ id: "PVT_1", title: "Roadmap", number: 2 }],
+      projectsScopeMissing: false,
+    });
+    expect(metaRes.viewerLogin).toBe("alice");
+    expect(metaRes.labels[0]?.name).toBe("bug");
+    expect(metaRes.milestones[0]?.title).toBe("v1.0");
+    expect(metaRes.projects[0]?.id).toBe("PVT_1");
+
+    const scopeMetaRes = parseGitHubMetadataResponse({
+      status: "ok",
+      ghAvailable: true,
+      viewerLogin: "alice",
+      assignees: ["alice"],
+      labels: [],
+      milestones: [],
+      projects: [],
+      projectsScopeMissing: true,
+    });
+    expect(scopeMetaRes.projectsScopeMissing).toBe(true);
+
+    expect(parseGitHubActionResponse({ status: "ok" })).toEqual({ ok: true, ghAvailable: true });
+    expect(parseGitHubActionResponse({ status: "error", error: "Permission denied" })).toEqual({
+      ok: false,
+      ghAvailable: true,
+      error: "Permission denied",
+    });
+
+    expect(filterReviewerCandidates(["Alice", "bob", "Carol"], "alice", "CAROL")).toEqual(["bob"]);
+    expect(filterReviewerCandidates(["alice", "bob"], undefined, "alice")).toEqual(["bob"]);
+
+    const issueDetail = parseGitHubIssueDetailResponse({
+      status: "ok",
+      ghAvailable: true,
+      issue: {
+        number: 7,
+        title: "Sidebar issue",
+        body: "",
+        state: "OPEN",
+        stateReason: "",
+        url: "https://github.com/Ischca/chiasma/issues/7",
+        author: "alice",
+        assignees: ["bob"],
+        labels: [],
+        milestone: { number: 1, title: "v1.0", state: "open" },
+        projectItems: [{ itemId: "PVTI_1", projectId: "PVT_1", projectTitle: "Roadmap", projectNumber: 2 }],
+        createdAt: "",
+        updatedAt: "",
+        comments: [],
+      },
+    });
+    expect(issueDetail.issue?.milestone?.title).toBe("v1.0");
+    expect(issueDetail.issue?.projectItems?.[0]?.itemId).toBe("PVTI_1");
+
+    const prDetail = parseGitHubPrDetailResponse({
+      status: "ok",
+      ghAvailable: true,
+      pr: {
+        number: 18,
+        title: "Sidebar PR",
+        body: "",
+        state: "OPEN",
+        url: "https://github.com/Ischca/chiasma/pull/18",
+        headRefName: "feat/x",
+        baseRefName: "main",
+        author: "alice",
+        assignees: [],
+        labels: [],
+        reviewRequests: ["bob"],
+        milestone: { number: 1, title: "v1.0", state: "open" },
+        projectItems: [{ itemId: "PVTI_2", projectId: "PVT_1", projectTitle: "Roadmap", projectNumber: 2 }],
+        isDraft: false,
+        reviewDecision: "",
+        mergeable: "MERGEABLE",
+        createdAt: "",
+        updatedAt: "",
+        mergedAt: "",
+        closingIssues: [],
+        checks: [],
+        comments: [],
+        reviews: [],
+        files: [],
+        commits: [],
+      },
+    });
+    expect(prDetail.pr?.reviewRequests).toEqual(["bob"]);
+    expect(prDetail.pr?.milestone?.number).toBe(1);
+    expect(prDetail.pr?.projectItems?.[0]?.projectTitle).toBe("Roadmap");
+  });
+
+  it("evaluates PR self-authorship, merge readiness, and syncs Issue/PR mutations to linked sessions", () => {
+    expect(isPrSelfAuthored("Alice", "alice")).toBe(true);
+    expect(isPrSelfAuthored("alice", "bob")).toBe(false);
+    expect(isPrSelfAuthored(undefined, "alice")).toBe(false);
+
+    const ready = summarizePrMergeReadiness({
+      number: 10,
+      title: "Ready PR",
+      body: "",
+      state: "OPEN",
+      url: "",
+      headRefName: "feat/a",
+      baseRefName: "main",
+      author: "alice",
+      assignees: [],
+      labels: [],
+      isDraft: false,
+      reviewDecision: "APPROVED",
+      mergeable: "MERGEABLE",
+      createdAt: "",
+      updatedAt: "",
+      mergedAt: "",
+      closingIssues: [],
+      checks: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "" }],
+      comments: [],
+      reviews: [],
+      files: [],
+      commits: [],
+    });
+    expect(ready.canMerge).toBe(true);
+    expect(ready.mergeableTone).toBe("ok");
+    expect(ready.checksTone).toBe("ok");
+
+    const conflicting = summarizePrMergeReadiness({
+      ...({
+        number: 11,
+        title: "Conflict PR",
+        body: "",
+        state: "OPEN",
+        url: "",
+        headRefName: "feat/b",
+        baseRefName: "main",
+        author: "alice",
+        assignees: [],
+        labels: [],
+        isDraft: true,
+        reviewDecision: "",
+        mergeable: "CONFLICTING",
+        createdAt: "",
+        updatedAt: "",
+        mergedAt: "",
+        closingIssues: [],
+        checks: [{ name: "ci", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "" }],
+        comments: [],
+        reviews: [],
+        files: [],
+        commits: [],
+      }),
+    });
+    expect(conflicting.canMerge).toBe(false);
+    expect(conflicting.mergeableTone).toBe("bad");
+    expect(conflicting.checksTone).toBe("bad");
+
+    const epic = makeBaseEpic();
+    epic.items[0]!.issueNumber = 42;
+    epic.items[0]!.linkedPr = {
+      number: 10,
+      url: "https://github.com/Ischca/chiasma/pull/10",
+      state: "OPEN",
+      isDraft: true,
+      reviewDecision: "",
+    };
+    const quick: QuickStandaloneSession = {
+      id: "quick-1",
+      title: "Quick",
+      worktreeBranch: "feat/a",
+      worktreePath: "/tmp/wt",
+      status: "done",
+      stage: "in_review",
+      provider: "codex",
+      issueNumber: 42,
+      linkedPr: {
+        number: 10,
+        url: "https://github.com/Ischca/chiasma/pull/10",
+        state: "OPEN",
+        isDraft: true,
+        reviewDecision: "",
+      },
+    };
+
+    const afterIssue = applyIssueDetailToSessions([epic], [quick], {
+      number: 42,
+      title: "Updated issue",
+      body: "Updated body",
+      state: "CLOSED",
+      stateReason: "COMPLETED",
+      url: "https://github.com/Ischca/chiasma/issues/42",
+      author: "alice",
+      assignees: [],
+      labels: [{ name: "done", color: "0e8a16", description: "" }],
+      createdAt: "",
+      updatedAt: "",
+      comments: [],
+    });
+    expect(afterIssue.changed).toBe(true);
+    expect(afterIssue.epics[0]?.items[0]?.issueState).toBe("CLOSED");
+    expect(afterIssue.quickSessions[0]?.issueState).toBe("CLOSED");
+    expect(afterIssue.epics[0]?.items[0]?.issueLabels).toEqual(["done"]);
+
+    const afterPr = applyPrDetailToSessions(afterIssue.epics, afterIssue.quickSessions, {
+      number: 10,
+      title: "Merged PR",
+      body: "",
+      state: "MERGED",
+      url: "https://github.com/Ischca/chiasma/pull/10",
+      headRefName: "feat/a",
+      baseRefName: "main",
+      author: "alice",
+      assignees: [],
+      labels: [],
+      isDraft: false,
+      reviewDecision: "APPROVED",
+      mergeable: "MERGEABLE",
+      createdAt: "",
+      updatedAt: "",
+      mergedAt: "2026-12-03T00:00:00Z",
+      closingIssues: [],
+      checks: [],
+      comments: [],
+      reviews: [],
+      files: [],
+      commits: [],
+    });
+    expect(afterPr.changed).toBe(true);
+    expect(afterPr.epics[0]?.items[0]?.linkedPr?.state).toBe("MERGED");
+    expect(afterPr.epics[0]?.items[0]?.stage).toBe("done");
+    expect(afterPr.epics[0]?.items[0]?.health).toBe("merged_unreleased");
+    expect(afterPr.quickSessions[0]?.linkedPr?.state).toBe("MERGED");
+    expect(afterPr.quickSessions[0]?.stage).toBe("done");
   });
 });
