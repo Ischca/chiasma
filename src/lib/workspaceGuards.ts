@@ -311,3 +311,14 @@ export function parseLinkedPrInfo(value: unknown): LinkedPrInfo | undefined {
 export function isLinkedPrInfo(value: unknown): value is LinkedPrInfo {
   return parseLinkedPrInfo(value) !== undefined;
 }
+
+export function parsePositiveNumberArray(value: unknown): number[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const unique = new Set<number>();
+  for (const item of value) {
+    if (typeof item === "number" && Number.isSafeInteger(item) && item > 0) {
+      unique.add(item);
+    }
+  }
+  return unique.size > 0 ? [...unique] : undefined;
+}

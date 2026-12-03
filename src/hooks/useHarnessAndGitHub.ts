@@ -14,6 +14,7 @@ import {
   collectSessionBranches,
   linkPrToSession,
   parsePrsByBranchResponse,
+  unlinkPrFromSession,
 } from "../lib/githubPullRequests";
 import {
   appendPpcLessonToHarness,
@@ -395,6 +396,31 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     setEpics(res.epics);
     setQuickSessions(res.quickSessions);
     setToastMessage(`PR #${pr.number} をセッションに紐づけました`);
+  };
+
+  const handleUnlinkPrFromSession = (target: SessionLinkTarget) => {
+    const res = unlinkPrFromSession(epics, quickSessions, target);
+    setEpics(res.epics);
+    setQuickSessions(res.quickSessions);
+    setToastMessage("PR の紐づけを解除しました");
+  };
+
+  const handleLinkPrToCurrentSession = (pr: {
+    number: number;
+    url: string;
+    state: string;
+    isDraft: boolean;
+    reviewDecision: string;
+  }) => {
+    const target = resolveCurrentSessionLinkTarget();
+    if (!target) return;
+    handleLinkPrToSession(target, pr);
+  };
+
+  const handleUnlinkPrFromCurrentSession = () => {
+    const target = resolveCurrentSessionLinkTarget();
+    if (!target) return;
+    handleUnlinkPrFromSession(target);
   };
 
   const handleAssignIssueToEpicLane = (
@@ -783,6 +809,9 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     handleLinkIssueToCurrentSession,
     handleUnlinkIssueFromCurrentSession,
     handleLinkPrToSession,
+    handleUnlinkPrFromSession,
+    handleLinkPrToCurrentSession,
+    handleUnlinkPrFromCurrentSession,
     handleSyncAllWorktreesAndPrs,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,

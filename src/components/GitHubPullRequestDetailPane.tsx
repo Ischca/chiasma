@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type { SessionLinkTarget } from "../lib/githubIssues";
 import {
   collectPrLinkCandidates,
@@ -9,8 +9,11 @@ import type {
   GitHubPrDetail,
   QuickStandaloneSession,
 } from "../types/kanban";
+import {
+  GitHubPullRequestDetailTabs,
+  type PrDetailTabId,
+} from "./GitHubPullRequestDetailTabs";
 import { IconBranch, IconChevronDown, IconExternalIde } from "./Icons";
-import { MarkdownMessage } from "./MarkdownMessage";
 
 export interface GitHubPullRequestDetailPaneProps {
   selectedNumber: number | null;
@@ -18,9 +21,11 @@ export interface GitHubPullRequestDetailPaneProps {
   loading: boolean;
   error: string | null;
   ghAvailable: boolean;
+  repoPath: string;
   epics: EpicGroup[];
   quickSessions: QuickStandaloneSession[];
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
+  onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
   onOpenClosingIssue: (issueNumber: number) => void;
@@ -38,8 +43,9 @@ const LinkPrSessionPopover: React.FC<{
   epics: EpicGroup[];
   quickSessions: QuickStandaloneSession[];
   headRefName: string;
+  label: string;
   onSelect: (target: SessionLinkTarget) => void;
-}> = ({ epics, quickSessions, headRefName, onSelect }) => {
+}> = ({ epics, quickSessions, headRefName, label, onSelect }) => {
   const [open, setOpen] = useState(false);
   const candidates = useMemo(
     () => collectPrLinkCandidates(epics, quickSessions, headRefName),
@@ -54,7 +60,7 @@ const LinkPrSessionPopover: React.FC<{
         onClick={() => setOpen((prev) => !prev)}
       >
         <IconBranch />
-        <span>セッションに紐付け</span>
+        <span>{label}</span>
         <IconChevronDown />
       </button>
       {open && (
@@ -92,96 +98,6 @@ const LinkPrSessionPopover: React.FC<{
   );
 };
 
-const PrChecksAndFilesSection: React.FC<{ detail: GitHubPrDetail }> = ({ detail }) => (
-  <>
-    {detail.checks.length > 0 && (
-      <section className="gh-pr-section">
-        <h3 className="gh-issue-comments-heading">チェック ({detail.checks.length})</h3>
-        <div className="gh-pr-checks-list">
-          {detail.checks.map((chk, idx) => (
-            <div key={`${chk.name}-${idx}`} className="gh-pr-check-row">
-              <span className="gh-pr-check-name">{chk.name}</span>
-              <span className="gh-pr-check-status">
-                {chk.conclusion || chk.status || "PENDING"}
-              </span>
-              {chk.detailsUrl && (
-                <a
-                  href={chk.detailsUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="epic-gh-ext-link"
-                >
-                  <IconExternalIde />
-                </a>
-              )}
-            </div>
-          ))}
-        </div>
-      </section>
-    )}
-
-    {detail.files.length > 0 && (
-      <section className="gh-pr-section">
-        <h3 className="gh-issue-comments-heading">変更ファイル ({detail.files.length})</h3>
-        <div className="gh-pr-files-list">
-          {detail.files.map((f) => (
-            <div key={f.path} className="gh-pr-file-row">
-              <span className="gh-pr-file-path">{f.path}</span>
-              <span className="header-diff-stat">
-                <span className="diff-plus">+{f.additions}</span>{" "}
-                <span className="diff-minus">-{f.deletions}</span>
-              </span>
-            </div>
-          ))}
-        </div>
-      </section>
-    )}
-  </>
-);
-
-const PrReviewsAndCommentsSection: React.FC<{ detail: GitHubPrDetail }> = ({ detail }) => (
-  <section className="gh-issue-comments-section">
-    {detail.reviews.length > 0 && (
-      <>
-        <h3 className="gh-issue-comments-heading">レビュー ({detail.reviews.length})</h3>
-        <div className="gh-issue-comments-list">
-          {detail.reviews.map((r, idx) => (
-            <div key={`${r.author}-${idx}`} className="gh-issue-comment-card">
-              <div className="gh-issue-comment-meta">
-                <span className="gh-issue-comment-author">{r.author || "reviewer"}</span>
-                <span className="gh-pr-review-pill">{r.state}</span>
-                {r.submittedAt && (
-                  <span className="gh-issue-meta-muted">{r.submittedAt.slice(0, 10)}</span>
-                )}
-              </div>
-              {r.body && <MarkdownMessage text={r.body} />}
-            </div>
-          ))}
-        </div>
-      </>
-    )}
-
-    <h3 className="gh-issue-comments-heading">コメント ({detail.comments.length})</h3>
-    {detail.comments.length === 0 ? (
-      <div className="gh-issue-comments-empty">コメントはありません</div>
-    ) : (
-      <div className="gh-issue-comments-list">
-        {detail.comments.map((c) => (
-          <div key={c.id} className="gh-issue-comment-card">
-            <div className="gh-issue-comment-meta">
-              <span className="gh-issue-comment-author">{c.author || "unknown"}</span>
-              {c.createdAt && (
-                <span className="gh-issue-meta-muted">{c.createdAt.slice(0, 10)}</span>
-              )}
-            </div>
-            <MarkdownMessage text={c.body} />
-          </div>
-        ))}
-      </div>
-    )}
-  </section>
-);
-
 const PrDetailMetaRow: React.FC<{ detail: GitHubPrDetail }> = ({ detail }) => {
   const badge = formatPrStateBadge(detail);
   return (
@@ -191,7 +107,7 @@ const PrDetailMetaRow: React.FC<{ detail: GitHubPrDetail }> = ({ detail }) => {
       <span className="gh-issue-meta-muted">
         {detail.headRefName} → {detail.baseRefName}
       </span>
-      {detail.author && <span className="gh-issue-meta-muted">by {detail.author}</span>}
+      {detail.author && <span className="gh-issue-meta-muted">作成: @{detail.author}</span>}
       {detail.reviewDecision && (
         <span className="gh-pr-review-pill">{detail.reviewDecision}</span>
       )}
@@ -214,6 +130,11 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
   props
 ) => {
   const { detail, epics, quickSessions } = props;
+  const [activeTab, setActiveTab] = useState<PrDetailTabId>("conversation");
+
+  useEffect(() => {
+    setActiveTab("conversation");
+  }, [props.selectedNumber]);
 
   const locations = useMemo(
     () =>
@@ -251,6 +172,14 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
 
         <h2 className="gh-issue-detail-title">{detail.title}</h2>
 
+        <div className="gh-issue-detail-tags">
+          <span className="gh-issue-assignee-pill">
+            {detail.assignees.length > 0
+              ? `担当: @${detail.assignees.join(", @")}`
+              : "担当: 未割り当て"}
+          </span>
+        </div>
+
         {detail.closingIssues.length > 0 && (
           <div className="gh-issue-linked-bar">
             {detail.closingIssues.map((num) => (
@@ -267,43 +196,73 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
         )}
 
         <div className="gh-issue-detail-actions">
-          {!hasLinked && (
-            <LinkPrSessionPopover
-              epics={epics}
-              quickSessions={quickSessions}
-              headRefName={detail.headRefName}
-              onSelect={(target) => props.onLinkPrToSession(target, detail)}
-            />
-          )}
+          <LinkPrSessionPopover
+            epics={epics}
+            quickSessions={quickSessions}
+            headRefName={detail.headRefName}
+            label={hasLinked ? "紐付け先を変更" : "セッションに紐付け"}
+            onSelect={(target) => props.onLinkPrToSession(target, detail)}
+          />
           {locations.epicMatches.map((m) => (
-            <button
-              key={`${m.epicId}:${m.itemId}`}
-              type="button"
-              className="gh-issue-linked-chip"
-              onClick={() => props.onNavigateToEpicItem(m.epicId, m.itemId)}
-            >
-              <span>紐づき中: {m.epicName} へ移動</span>
-            </button>
+            <React.Fragment key={`${m.epicId}:${m.itemId}`}>
+              <button
+                type="button"
+                className="gh-issue-linked-chip"
+                onClick={() => props.onNavigateToEpicItem(m.epicId, m.itemId)}
+              >
+                <span>紐づき中: {m.epicName} へ移動</span>
+              </button>
+              {props.onUnlinkPrFromSession && (
+                <button
+                  type="button"
+                  className="gh-issue-action-btn"
+                  onClick={() =>
+                    props.onUnlinkPrFromSession?.({
+                      kind: "epic_sub_item",
+                      epicId: m.epicId,
+                      itemId: m.itemId,
+                    })
+                  }
+                >
+                  解除
+                </button>
+              )}
+            </React.Fragment>
           ))}
           {locations.quickMatches.map((q) => (
-            <button
-              key={q.quickId}
-              type="button"
-              className="gh-issue-linked-chip"
-              onClick={() => props.onNavigateToQuickSession(q.quickId)}
-            >
-              <span>Quickセッション「{q.title}」へ移動</span>
-            </button>
+            <React.Fragment key={q.quickId}>
+              <button
+                type="button"
+                className="gh-issue-linked-chip"
+                onClick={() => props.onNavigateToQuickSession(q.quickId)}
+              >
+                <span>Quickセッション「{q.title}」へ移動</span>
+              </button>
+              {props.onUnlinkPrFromSession && (
+                <button
+                  type="button"
+                  className="gh-issue-action-btn"
+                  onClick={() =>
+                    props.onUnlinkPrFromSession?.({
+                      kind: "quick",
+                      quickId: q.quickId,
+                    })
+                  }
+                >
+                  解除
+                </button>
+              )}
+            </React.Fragment>
           ))}
         </div>
       </header>
 
-      <section className="gh-issue-detail-body-section">
-        <MarkdownMessage text={detail.body.trim() || "（本文なし）"} />
-      </section>
-
-      <PrChecksAndFilesSection detail={detail} />
-      <PrReviewsAndCommentsSection detail={detail} />
+      <GitHubPullRequestDetailTabs
+        detail={detail}
+        repoPath={props.repoPath}
+        activeTab={activeTab}
+        onChangeTab={setActiveTab}
+      />
     </div>
   );
 };

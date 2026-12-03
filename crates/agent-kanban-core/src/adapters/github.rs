@@ -180,7 +180,7 @@ impl GitHubIssuesAdapter {
             args.push(q.to_string());
         }
         args.push("--json".into());
-        args.push("number,title,state,body,labels,url,author,assignees,updatedAt".into());
+        args.push("number,title,state,stateReason,body,labels,url,author,assignees,updatedAt".into());
         args
     }
 
@@ -222,7 +222,7 @@ impl GitHubIssuesAdapter {
             "view".into(),
             number.to_string(),
             "--json".into(),
-            "number,title,body,state,url,author,labels,assignees,comments,createdAt,updatedAt"
+            "number,title,body,state,stateReason,url,author,labels,assignees,comments,createdAt,updatedAt"
                 .into(),
         ]
     }
@@ -292,6 +292,7 @@ impl GitHubIssuesAdapter {
         }
         let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("Issue");
         let iss_state = item.get("state").and_then(|v| v.as_str()).unwrap_or("OPEN");
+        let state_reason = item.get("stateReason").and_then(|v| v.as_str()).unwrap_or("");
         let raw_body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
         let body_str = crate::truncate_utf8_bytes(raw_body, 12_000);
         let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -318,6 +319,7 @@ impl GitHubIssuesAdapter {
             .val("labelDetails", JsonValue::Array(label_details))
             .str("branch", &format!("feat/issue-{num}"))
             .str("state", iss_state)
+            .str("stateReason", state_reason)
             .str("author", author)
             .val("assignees", JsonValue::Array(assignees))
             .str("updatedAt", updated_at);
@@ -356,6 +358,7 @@ impl GitHubIssuesAdapter {
         let raw_body = root.get("body").and_then(|v| v.as_str()).unwrap_or("");
         let body_str = crate::truncate_utf8_bytes(raw_body, 64_000);
         let iss_state = root.get("state").and_then(|v| v.as_str()).unwrap_or("OPEN");
+        let state_reason = root.get("stateReason").and_then(|v| v.as_str()).unwrap_or("");
         let url = root.get("url").and_then(|v| v.as_str()).unwrap_or("");
         let author = root
             .pointer("/author/login")
@@ -375,6 +378,7 @@ impl GitHubIssuesAdapter {
             .str("title", title)
             .str("body", body_str)
             .str("state", iss_state)
+            .str("stateReason", state_reason)
             .str("url", url)
             .str("branch", &format!("feat/issue-{num}"))
             .str("author", author)
@@ -426,7 +430,7 @@ impl GitHubIssuesAdapter {
             args.push(a.to_string());
         }
         args.push("--json".into());
-        args.push("number,title,state,headRefName,baseRefName,author,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences".into());
+        args.push("number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences".into());
         args
     }
 
@@ -437,8 +441,166 @@ impl GitHubIssuesAdapter {
             "view".into(),
             number.to_string(),
             "--json".into(),
-            "number,title,body,state,url,headRefName,baseRefName,author,labels,isDraft,reviewDecision,mergeable,statusCheckRollup,comments,reviews,files,closingIssuesReferences,createdAt,updatedAt,mergedAt".into(),
+            "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt".into(),
         ]
+    }
+
+    /// Builds `gh pr diff <number>` arguments for fetching unified diff of a PR.
+    pub fn build_pr_diff_args(number: u64) -> Vec<String> {
+        vec!["pr".into(), "diff".into(), number.to_string()]
+    }
+
+    /// Builds `gh api` arguments for fetching `body_html` with signed image URLs on an issue/PR.
+    pub fn build_issue_api_full_args(owner_repo: &str, number: u64) -> Vec<String> {
+        vec![
+            "api".into(),
+            format!("repos/{owner_repo}/issues/{number}"),
+            "-H".into(),
+            "Accept: application/vnd.github.full+json".into(),
+        ]
+    }
+
+    /// Builds `gh api` arguments for fetching comment `body_html` with signed image URLs.
+    pub fn build_issue_comments_api_full_args(owner_repo: &str, number: u64) -> Vec<String> {
+        vec![
+            "api".into(),
+            format!("repos/{owner_repo}/issues/{number}/comments"),
+            "-H".into(),
+            "Accept: application/vnd.github.full+json".into(),
+        ]
+    }
+
+    /// Extracts `"owner/repo"` from a GitHub issue or PR URL, returning `None` if unrecognized.
+    pub fn extract_owner_repo_from_url(url: &str) -> Option<String> {
+        let rest = url
+            .trim()
+            .strip_prefix("https://github.com/")
+            .or_else(|| url.trim().strip_prefix("http://github.com/"))?;
+        let mut parts = rest.split('/').filter(|s| !s.is_empty());
+        let owner = parts.next()?;
+        let repo = parts.next()?;
+        Some(format!("{owner}/{repo}"))
+    }
+
+    /// Returns `true` when raw JSON or markdown contains GitHub attachment URLs that may require signing.
+    pub fn contains_github_attachment_urls(raw: &str) -> bool {
+        raw.contains("github.com/user-attachments/")
+            || (raw.contains("github.com/") && raw.contains("/assets/"))
+    }
+
+    fn extract_attachment_urls_from_body(body: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = body;
+        while let Some(idx) = rest.find("https://github.com/") {
+            let after = &rest[idx..];
+            let end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>'))
+                .unwrap_or(after.len());
+            let url = &after[..end];
+            if url.contains("/user-attachments/assets/") || url.contains("/assets/") {
+                out.push(url.to_string());
+            }
+            rest = &after[end..];
+        }
+        out
+    }
+
+    fn extract_media_srcs_from_html(body_html: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let lower = body_html.to_ascii_lowercase();
+        let mut cursor = 0;
+        while let Some(rel) = lower[cursor..].find("src=") {
+            let attr_start = cursor + rel + 4;
+            let bytes = body_html.as_bytes();
+            let Some(&quote) = bytes.get(attr_start) else {
+                break;
+            };
+            if quote != b'"' && quote != b'\'' {
+                cursor = attr_start;
+                continue;
+            }
+            let val_start = attr_start + 1;
+            let Some(end_rel) = body_html[val_start..].find(quote as char) else {
+                break;
+            };
+            let raw_url = body_html[val_start..val_start + end_rel].replace("&amp;", "&");
+            if raw_url.starts_with("https://") || raw_url.starts_with("http://") {
+                out.push(raw_url);
+            }
+            cursor = val_start + end_rel + 1;
+        }
+        out
+    }
+
+    /// Pairs original attachment URLs in `body` with signed URLs in `body_html`.
+    pub fn extract_signed_image_url_map(
+        body: &str,
+        body_html: &str,
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        let orig_urls = Self::extract_attachment_urls_from_body(body);
+        if orig_urls.is_empty() || body_html.is_empty() {
+            return;
+        }
+        let html_urls = Self::extract_media_srcs_from_html(body_html);
+        if html_urls.is_empty() {
+            return;
+        }
+        for (idx, orig) in orig_urls.iter().enumerate() {
+            let asset_id = orig.rsplit('/').next().unwrap_or("");
+            let matched = if !asset_id.is_empty() {
+                html_urls.iter().find(|h| h.contains(asset_id))
+            } else {
+                None
+            }
+            .or_else(|| {
+                if orig_urls.len() == html_urls.len() {
+                    html_urls.get(idx)
+                } else {
+                    None
+                }
+            });
+            if let Some(signed) = matched {
+                if signed != orig {
+                    out.insert(orig.clone(), signed.clone());
+                }
+            }
+        }
+    }
+
+    /// Builds a `{ originalUrl: signedUrl }` JSON object from `gh api` full+json responses.
+    pub fn parse_signed_image_url_map_from_gh_api(
+        issue_api_json: Option<&str>,
+        comments_api_json: Option<&str>,
+    ) -> JsonValue {
+        let mut map = std::collections::BTreeMap::new();
+        if let Some(raw_issue) = issue_api_json {
+            if let Ok(root) = JsonValue::parse(raw_issue) {
+                let body = root.get("body").and_then(JsonValue::as_str).unwrap_or("");
+                let body_html = root
+                    .get("body_html")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                Self::extract_signed_image_url_map(body, body_html, &mut map);
+            }
+        }
+        if let Some(raw_comments) = comments_api_json {
+            if let Ok(JsonValue::Array(items)) = JsonValue::parse(raw_comments) {
+                for item in items {
+                    let body = item.get("body").and_then(JsonValue::as_str).unwrap_or("");
+                    let body_html = item
+                        .get("body_html")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    Self::extract_signed_image_url_map(body, body_html, &mut map);
+                }
+            }
+        }
+        JsonValue::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, JsonValue::Str(v)))
+                .collect(),
+        )
     }
 
     /// Builds `gh pr view <branch>` arguments for resolving a branch's PR summary in sync.
@@ -552,6 +714,48 @@ impl GitHubIssuesAdapter {
             .collect()
     }
 
+    fn extract_pr_commits(item: &JsonValue) -> Vec<JsonValue> {
+        let Some(arr) = item.get("commits").and_then(JsonValue::as_array) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|c| {
+                let oid = c.get("oid").and_then(JsonValue::as_str).unwrap_or("");
+                if oid.is_empty() {
+                    return None;
+                }
+                let headline = c
+                    .get("messageHeadline")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let author = c
+                    .get("authors")
+                    .and_then(JsonValue::as_array)
+                    .and_then(|authors| authors.first())
+                    .and_then(|a| {
+                        a.get("login")
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| a.get("name").and_then(JsonValue::as_str))
+                    })
+                    .unwrap_or("");
+                let committed_at = c
+                    .get("committedDate")
+                    .or_else(|| c.get("authoredDate"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                Some(
+                    crate::json::JsonObjectBuilder::new()
+                        .str("oid", oid)
+                        .str("messageHeadline", headline)
+                        .str("author", author)
+                        .str("committedDate", committed_at)
+                        .build(),
+                )
+            })
+            .collect()
+    }
+
     fn build_pr_branch_link_value(item: &JsonValue) -> Option<(String, JsonValue)> {
         let num = item.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
         if num == 0 {
@@ -596,6 +800,7 @@ impl GitHubIssuesAdapter {
         let additions = item.get("additions").and_then(JsonValue::as_u64).unwrap_or(0);
         let deletions = item.get("deletions").and_then(JsonValue::as_u64).unwrap_or(0);
         let (_, label_details) = Self::extract_issue_labels(item);
+        let assignees = Self::extract_issue_assignees(item);
         let closing_issues = Self::extract_closing_issue_numbers(item);
 
         Some(
@@ -609,6 +814,7 @@ impl GitHubIssuesAdapter {
                 .str("headRefName", head)
                 .str("baseRefName", base)
                 .str("author", author)
+                .val("assignees", JsonValue::Array(assignees))
                 .val("labels", JsonValue::Array(label_details))
                 .bool_val("isDraft", is_draft)
                 .str("reviewDecision", review_decision)
@@ -665,10 +871,12 @@ impl GitHubIssuesAdapter {
         let updated_at = root.get("updatedAt").and_then(JsonValue::as_str).unwrap_or("");
         let merged_at = root.get("mergedAt").and_then(JsonValue::as_str).unwrap_or("");
         let (_, label_details) = Self::extract_issue_labels(&root);
+        let assignees = Self::extract_issue_assignees(&root);
         let checks = Self::extract_pr_checks(&root);
         let comments = Self::extract_issue_comments(&root);
         let reviews = Self::extract_pr_reviews(&root);
         let files = Self::extract_pr_files(&root);
+        let commits = Self::extract_pr_commits(&root);
         let closing_issues = Self::extract_closing_issue_numbers(&root);
 
         Ok(crate::json::JsonObjectBuilder::new()
@@ -683,6 +891,7 @@ impl GitHubIssuesAdapter {
             .str("headRefName", head)
             .str("baseRefName", base)
             .str("author", author)
+            .val("assignees", JsonValue::Array(assignees))
             .val("labels", JsonValue::Array(label_details))
             .bool_val("isDraft", is_draft)
             .str("reviewDecision", review_decision)
@@ -695,6 +904,7 @@ impl GitHubIssuesAdapter {
             .val("comments", JsonValue::Array(comments))
             .val("reviews", JsonValue::Array(reviews))
             .val("files", JsonValue::Array(files))
+            .val("commits", JsonValue::Array(commits))
             .build_string())
     }
 
@@ -1172,7 +1382,7 @@ mod tests {
                 "--search",
                 "crash",
                 "--json",
-                "number,title,state,body,labels,url,author,assignees,updatedAt",
+                "number,title,state,stateReason,body,labels,url,author,assignees,updatedAt",
             ]
         );
 
@@ -1187,7 +1397,7 @@ mod tests {
                 "--state",
                 "open",
                 "--json",
-                "number,title,state,body,labels,url,author,assignees,updatedAt",
+                "number,title,state,stateReason,body,labels,url,author,assignees,updatedAt",
             ]
         );
 
@@ -1212,7 +1422,7 @@ mod tests {
                 "view",
                 "77",
                 "--json",
-                "number,title,body,state,url,author,labels,assignees,comments,createdAt,updatedAt",
+                "number,title,body,state,stateReason,url,author,labels,assignees,comments,createdAt,updatedAt",
             ]
         );
     }
@@ -1320,7 +1530,7 @@ mod tests {
                 "--author",
                 "alice",
                 "--json",
-                "number,title,state,headRefName,baseRefName,author,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences",
+                "number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences",
             ]
         );
         assert_eq!(
@@ -1330,8 +1540,12 @@ mod tests {
                 "view",
                 "15",
                 "--json",
-                "number,title,body,state,url,headRefName,baseRefName,author,labels,isDraft,reviewDecision,mergeable,statusCheckRollup,comments,reviews,files,closingIssuesReferences,createdAt,updatedAt,mergedAt",
+                "number,title,body,state,url,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,mergeable,statusCheckRollup,comments,reviews,files,commits,closingIssuesReferences,createdAt,updatedAt,mergedAt",
             ]
+        );
+        assert_eq!(
+            GitHubIssuesAdapter::build_pr_diff_args(15),
+            vec!["pr", "diff", "15"]
         );
     }
 
@@ -1384,6 +1598,7 @@ mod tests {
             "headRefName": "feat/issue-15",
             "baseRefName": "main",
             "author": {"login": "Ischca"},
+            "assignees": [{"login": "bob"}, {"login": "carol"}],
             "labels": [{"name": "ui", "color": "0e8a16"}],
             "isDraft": false,
             "reviewDecision": "APPROVED",
@@ -1395,18 +1610,31 @@ mod tests {
             "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci/1"}],
             "comments": [{"id": "c1", "author": {"login": "alice"}, "body": "Nice", "createdAt": "2026-12-01T11:00:00Z"}],
             "reviews": [{"author": {"login": "bob"}, "body": "LGTM", "state": "APPROVED", "submittedAt": "2026-12-01T11:30:00Z"}],
-            "files": [{"path": "src/App.tsx", "additions": 10, "deletions": 2}]
+            "files": [{"path": "src/App.tsx", "additions": 10, "deletions": 2}],
+            "commits": [{"oid": "abcdef1234567890", "messageHeadline": "feat: add tabs", "authors": [{"login": "Ischca"}], "committedDate": "2026-12-01T11:45:00Z"}]
         }"#;
         let out = GitHubIssuesAdapter::parse_pr_full_detail_json(detail_sample).expect("parse detail");
         let v = JsonValue::parse(&out).expect("valid detail json");
         assert_eq!(v.get("mergedAt").and_then(JsonValue::as_str), Some("2026-12-01T12:06:33Z"));
+        let assignees = v.get("assignees").and_then(JsonValue::as_array).expect("assignees");
+        assert_eq!(assignees.len(), 2);
+        assert_eq!(assignees[0].as_str(), Some("bob"));
+        assert_eq!(assignees[1].as_str(), Some("carol"));
+        let commits = v.get("commits").and_then(JsonValue::as_array).expect("commits");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].get("oid").and_then(JsonValue::as_str), Some("abcdef1234567890"));
+        assert_eq!(commits[0].get("messageHeadline").and_then(JsonValue::as_str), Some("feat: add tabs"));
+        assert_eq!(commits[0].get("author").and_then(JsonValue::as_str), Some("Ischca"));
         let files = v.get("files").and_then(JsonValue::as_array).expect("files");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].get("path").and_then(JsonValue::as_str), Some("src/App.tsx"));
         let reviews = v.get("reviews").and_then(JsonValue::as_array).expect("reviews");
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[0].get("state").and_then(JsonValue::as_str), Some("APPROVED"));
+    }
 
+    #[test]
+    fn test_extract_pr_url_and_number() {
         assert_eq!(
             GitHubIssuesAdapter::extract_pr_url_and_number(
                 "Creating pull request...\nhttps://github.com/Ischca/chiasma/pull/15\n"
@@ -1431,6 +1659,7 @@ mod tests {
             "title": "Sync closed issues",
             "body": "Detailed description",
             "state": "CLOSED",
+            "stateReason": "COMPLETED",
             "url": "https://github.com/ischca/chiasma/issues/15",
             "author": {"login": "alice"},
             "assignees": [{"login": "bob"}],
@@ -1445,6 +1674,10 @@ mod tests {
             GitHubIssuesAdapter::parse_issue_detail_json(detail_sample).expect("should parse detail");
         let detail = JsonValue::parse(&detail_str).expect("valid detail json");
         assert_eq!(detail.get("number").and_then(|v| v.as_u64()), Some(15));
+        assert_eq!(
+            detail.get("stateReason").and_then(|v| v.as_str()),
+            Some("COMPLETED")
+        );
         assert_eq!(
             detail.get("createdAt").and_then(|v| v.as_str()),
             Some("2026-11-29T08:00:00Z")
@@ -1469,5 +1702,31 @@ mod tests {
         assert_eq!(view_summary.1, "CLOSED");
 
         assert!(GitHubIssuesAdapter::parse_issue_detail_json("{}").is_err());
+    }
+
+    #[test]
+    fn test_extract_signed_image_url_map_from_gh_api() {
+        assert_eq!(
+            GitHubIssuesAdapter::extract_owner_repo_from_url(
+                "https://github.com/Ischca/chiasma/pull/17"
+            ),
+            Some("Ischca/chiasma".to_string())
+        );
+        let orig = "https://github.com/user-attachments/assets/11111111-2222-3333-4444-555555555555";
+        let signed = "https://private-user-images.githubusercontent.com/9/11111111-2222-3333-4444-555555555555.png?jwt=abc&x=1";
+        let issue_api = format!(
+            r#"{{"body":"![before]({orig})","body_html":"<p><img src=\"https://private-user-images.githubusercontent.com/9/11111111-2222-3333-4444-555555555555.png?jwt=abc&amp;x=1\" alt=\"before\"></p>"}}"#
+        );
+        let c_orig = "https://github.com/user-attachments/assets/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let c_signed = "https://private-user-images.githubusercontent.com/9/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.mp4?jwt=xyz";
+        let comments_api = format!(
+            r#"[{{"body":"{c_orig}","body_html":"<video src=\"{c_signed}\"></video>"}}]"#
+        );
+        let map_val = GitHubIssuesAdapter::parse_signed_image_url_map_from_gh_api(
+            Some(&issue_api),
+            Some(&comments_api),
+        );
+        assert_eq!(map_val.get(orig).and_then(JsonValue::as_str), Some(signed));
+        assert_eq!(map_val.get(c_orig).and_then(JsonValue::as_str), Some(c_signed));
     }
 }

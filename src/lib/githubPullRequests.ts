@@ -5,6 +5,7 @@ import type {
   GitHubIssueComment,
   GitHubIssueLabelDetail,
   GitHubPrCheck,
+  GitHubPrCommit,
   GitHubPrDetail,
   GitHubPrFile,
   GitHubPrReview,
@@ -12,7 +13,7 @@ import type {
   LinkedPrInfo,
   QuickStandaloneSession,
 } from "../types/kanban";
-import type { LinkedIssueLocations, SessionLinkTarget } from "./githubIssues";
+import { parseImageUrlMap, type LinkedIssueLocations, type SessionLinkTarget } from "./githubIssues";
 import type { SyncedIssueItem } from "./harnessHelpers";
 import { asNumber, asString, isJsonRecord } from "./workspaceGuards";
 
@@ -112,6 +113,8 @@ export function applyPrSyncToSubItem(
 ): EpicSubItem {
   const pr = item.worktreeBranch ? prsByBranch[item.worktreeBranch] : undefined;
   if (!pr) return item;
+  if (item.suppressedAutoPrNumbers?.includes(pr.number)) return item;
+  if (item.linkedPr && item.linkedPr.number !== pr.number) return item;
   const isMerged = pr.state.toUpperCase() === "MERGED";
   const issuePatch = resolveClosingIssuePatch(item.issueNumber, pr, syncedIssuesByNumber);
   return {
@@ -134,6 +137,8 @@ export function applyPrSyncToQuickSession(
 ): QuickStandaloneSession {
   const pr = qs.worktreeBranch ? prsByBranch[qs.worktreeBranch] : undefined;
   if (!pr) return qs;
+  if (qs.suppressedAutoPrNumbers?.includes(pr.number)) return qs;
+  if (qs.linkedPr && qs.linkedPr.number !== pr.number) return qs;
   const isMerged = pr.state.toUpperCase() === "MERGED";
   const issuePatch = resolveClosingIssuePatch(qs.issueNumber, pr, syncedIssuesByNumber);
   return {
@@ -270,6 +275,7 @@ export function parseGitHubPrListResponse(
       headRefName: head,
       baseRefName: asString(item["baseRefName"], "main"),
       author: asString(item["author"], ""),
+      assignees: parseAssigneesList(item["assignees"]),
       labels: parsePrLabels(item["labels"]),
       isDraft: item["isDraft"] === true,
       reviewDecision: asString(item["reviewDecision"], ""),
@@ -328,6 +334,28 @@ function parsePrReviewsList(raw: unknown): GitHubPrReview[] {
   return out;
 }
 
+function parseAssigneesList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
+function parsePrCommitsList(raw: unknown): GitHubPrCommit[] {
+  if (!Array.isArray(raw)) return [];
+  const out: GitHubPrCommit[] = [];
+  for (const c of raw) {
+    if (!isJsonRecord(c)) continue;
+    const oid = asString(c["oid"], "");
+    if (!oid) continue;
+    out.push({
+      oid,
+      messageHeadline: asString(c["messageHeadline"], ""),
+      author: asString(c["author"], ""),
+      committedDate: asString(c["committedDate"], ""),
+    });
+  }
+  return out;
+}
+
 function parsePrFilesList(raw: unknown): GitHubPrFile[] {
   if (!Array.isArray(raw)) return [];
   const out: GitHubPrFile[] = [];
@@ -361,6 +389,7 @@ export function parseGitHubPrDetailResponse(
   const num = asNumber(rawPr["number"], 0);
   if (!Number.isFinite(num) || num <= 0) return { ghAvailable, status, pr: null, note, error };
   const head = asString(rawPr["headRefName"], asString(rawPr["branch"], ""));
+  const imageUrlMap = parseImageUrlMap(data["imageUrlMap"] ?? rawPr["imageUrlMap"]);
   return {
     ghAvailable,
     status,
@@ -378,6 +407,7 @@ export function parseGitHubPrDetailResponse(
       headRefName: head,
       baseRefName: asString(rawPr["baseRefName"], "main"),
       author: asString(rawPr["author"], ""),
+      assignees: parseAssigneesList(rawPr["assignees"]),
       labels: parsePrLabels(rawPr["labels"]),
       isDraft: rawPr["isDraft"] === true,
       reviewDecision: asString(rawPr["reviewDecision"], ""),
@@ -390,8 +420,58 @@ export function parseGitHubPrDetailResponse(
       comments: parsePrCommentsList(rawPr["comments"]),
       reviews: parsePrReviewsList(rawPr["reviews"]),
       files: parsePrFilesList(rawPr["files"]),
+      commits: parsePrCommitsList(rawPr["commits"]),
+      ...(imageUrlMap ? { imageUrlMap } : {}),
     },
   };
+}
+
+export interface ParsedGitHubPrDiffResponse {
+  ghAvailable: boolean;
+  diff: string;
+  truncated: boolean;
+  error?: string | undefined;
+}
+
+export function parseGitHubPrDiffResponse(
+  data: Record<string, unknown> | null
+): ParsedGitHubPrDiffResponse {
+  if (!data) {
+    return { ghAvailable: false, diff: "", truncated: false, error: "PR 差分の取得に失敗しました" };
+  }
+  const ghAvailable = data["ghAvailable"] === true;
+  const diff = typeof data["diff"] === "string" ? data["diff"] : "";
+  const truncated = data["truncated"] === true;
+  const rawError = typeof data["error"] === "string" ? data["error"].trim() : "";
+  const error =
+    data["status"] === "error" || rawError.length > 0
+      ? rawError || "PR 差分の取得に失敗しました"
+      : undefined;
+  return { ghAvailable, diff, truncated, error };
+}
+
+function matchesDiffSectionPath(section: string, filePath: string): boolean {
+  const firstNewline = section.indexOf("\n");
+  const header = firstNewline >= 0 ? section.slice(0, firstNewline) : section;
+  if (header.endsWith(` b/${filePath}`) || header.endsWith(` b/"${filePath}"`)) {
+    return true;
+  }
+  return (
+    section.includes(`\n+++ b/${filePath}\n`) ||
+    section.includes(`\n+++ b/"${filePath}"\n`)
+  );
+}
+
+export function extractFileDiffFromUnifiedDiff(unifiedDiff: string, filePath: string): string {
+  if (!unifiedDiff || !filePath) return "";
+  const sections = unifiedDiff.split(/(?=^diff --git )/m);
+  for (const section of sections) {
+    if (!section.startsWith("diff --git ")) continue;
+    if (matchesDiffSectionPath(section, filePath)) {
+      return section;
+    }
+  }
+  return "";
 }
 
 export function findLinkedPrLocations(
@@ -460,6 +540,25 @@ export function collectPrLinkCandidates(
   return list.sort((a, b) => Number(b.branchMatches) - Number(a.branchMatches));
 }
 
+function addSuppressedPrNumber(
+  existing: number[] | undefined,
+  prNumber: number | undefined
+): number[] | undefined {
+  if (!prNumber || prNumber <= 0) return existing;
+  const set = new Set(existing ?? []);
+  set.add(prNumber);
+  return [...set];
+}
+
+function removeSuppressedPrNumber(
+  existing: number[] | undefined,
+  prNumber: number
+): number[] | undefined {
+  if (!existing || existing.length === 0) return undefined;
+  const next = existing.filter((n) => n !== prNumber);
+  return next.length > 0 ? next : undefined;
+}
+
 export function linkPrToSession(
   epics: EpicGroup[],
   quickSessions: QuickStandaloneSession[],
@@ -486,6 +585,10 @@ export function linkPrToSession(
                     ? {
                         ...it,
                         linkedPr,
+                        suppressedAutoPrNumbers: removeSuppressedPrNumber(
+                          it.suppressedAutoPrNumbers,
+                          pr.number
+                        ),
                         ...(isMerged ? { stage: "done" as const, health: "merged_unreleased" as const } : {}),
                       }
                     : it
@@ -500,7 +603,56 @@ export function linkPrToSession(
             ? {
                 ...qs,
                 linkedPr,
+                suppressedAutoPrNumbers: removeSuppressedPrNumber(
+                  qs.suppressedAutoPrNumbers,
+                  pr.number
+                ),
                 ...(isMerged ? { stage: "done" as const } : {}),
+              }
+            : qs
+        )
+      : quickSessions;
+  return { epics: nextEpics, quickSessions: nextQuicks };
+}
+
+export function unlinkPrFromSession(
+  epics: EpicGroup[],
+  quickSessions: QuickStandaloneSession[],
+  target: SessionLinkTarget
+): { epics: EpicGroup[]; quickSessions: QuickStandaloneSession[] } {
+  const nextEpics =
+    target.kind === "epic_sub_item"
+      ? epics.map((ep) =>
+          ep.id !== target.epicId
+            ? ep
+            : {
+                ...ep,
+                items: ep.items.map((it) =>
+                  it.id === target.itemId
+                    ? {
+                        ...it,
+                        linkedPr: undefined,
+                        suppressedAutoPrNumbers: addSuppressedPrNumber(
+                          it.suppressedAutoPrNumbers,
+                          it.linkedPr?.number
+                        ),
+                      }
+                    : it
+                ),
+              }
+        )
+      : epics;
+  const nextQuicks =
+    target.kind === "quick"
+      ? quickSessions.map((qs) =>
+          qs.id === target.quickId
+            ? {
+                ...qs,
+                linkedPr: undefined,
+                suppressedAutoPrNumbers: addSuppressedPrNumber(
+                  qs.suppressedAutoPrNumbers,
+                  qs.linkedPr?.number
+                ),
               }
             : qs
         )

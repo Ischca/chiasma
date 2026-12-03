@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import {
+  formatClosedIssueStateLabel,
   linkIssueToSession,
+  parseGitHubIssueDetailResponse,
   parseGitHubIssuesResponse,
   unlinkIssueFromSession,
 } from "../src/lib/githubIssues";
@@ -9,14 +11,17 @@ import {
   applyPrSyncToQuickSession,
   collectPrLinkCandidates,
   collectSessionBranches,
+  extractFileDiffFromUnifiedDiff,
   findLinkedPrLocations,
   linkPrToSession,
   parseGitHubPrDetailResponse,
+  parseGitHubPrDiffResponse,
   parseGitHubPrListResponse,
   parsePrsByBranchResponse,
   summarizeEpicGitHubLinks,
+  unlinkPrFromSession,
 } from "../src/lib/githubPullRequests";
-import { parseLinkedPrInfo } from "../src/lib/workspaceGuards";
+import { parseLinkedPrInfo, parsePositiveNumberArray } from "../src/lib/workspaceGuards";
 import type { EpicGroup, QuickStandaloneSession } from "../src/types/kanban";
 
 function makeBaseEpic(): EpicGroup {
@@ -332,5 +337,244 @@ describe("Session PR & Issue linking helpers", () => {
     expect(errParsed.ghAvailable).toBe(true);
     expect(errParsed.issues).toHaveLength(0);
     expect(errParsed.error).toContain("512KB");
+  });
+
+  it("parses issue stateReason, PR assignees/commits, and PR diff responses", () => {
+    expect(formatClosedIssueStateLabel("OPEN", "")).toBe("Open");
+    expect(formatClosedIssueStateLabel("CLOSED", "COMPLETED")).toBe("Closed（完了）");
+    expect(formatClosedIssueStateLabel("CLOSED", "NOT_PLANNED")).toBe("Closed（対象外）");
+    expect(formatClosedIssueStateLabel("CLOSED", "DUPLICATE")).toBe("Closed（重複）");
+    expect(formatClosedIssueStateLabel("CLOSED", "")).toBe("Closed");
+
+    const issueDetail = parseGitHubIssueDetailResponse({
+      status: "ok",
+      ghAvailable: true,
+      issue: {
+        number: 21,
+        title: "Closed issue",
+        body: "Done",
+        state: "CLOSED",
+        stateReason: "NOT_PLANNED",
+        author: "Ischca",
+        assignees: ["alice"],
+        labels: [],
+        comments: [],
+      },
+    });
+    expect(issueDetail.issue?.stateReason).toBe("NOT_PLANNED");
+
+    const prList = parseGitHubPrListResponse({
+      status: "ok",
+      ghAvailable: true,
+      prs: [
+        {
+          number: 25,
+          title: "PR with assignees",
+          state: "OPEN",
+          headRefName: "feat/x",
+          baseRefName: "main",
+          author: "Ischca",
+          assignees: ["alice", "bob"],
+          labels: [],
+          isDraft: false,
+          reviewDecision: "",
+          updatedAt: "",
+          url: "",
+          additions: 1,
+          deletions: 0,
+          closingIssues: [],
+        },
+      ],
+    });
+    expect(prList.prs[0]?.assignees).toEqual(["alice", "bob"]);
+
+    const prDetail = parseGitHubPrDetailResponse({
+      status: "ok",
+      ghAvailable: true,
+      pr: {
+        number: 25,
+        title: "PR with commits",
+        body: "",
+        state: "OPEN",
+        url: "https://github.com/Ischca/chiasma/pull/25",
+        headRefName: "feat/x",
+        baseRefName: "main",
+        author: "Ischca",
+        assignees: ["alice"],
+        labels: [],
+        isDraft: false,
+        reviewDecision: "",
+        mergeable: "MERGEABLE",
+        createdAt: "",
+        updatedAt: "",
+        mergedAt: "",
+        closingIssues: [],
+        checks: [],
+        comments: [],
+        reviews: [],
+        files: [{ path: "src/App.tsx", additions: 1, deletions: 0 }],
+        commits: [
+          {
+            oid: "1234567890abcdef",
+            messageHeadline: "feat: tab view",
+            author: "Ischca",
+            committedDate: "2026-12-03T01:00:00Z",
+          },
+        ],
+      },
+    });
+    expect(prDetail.pr?.assignees).toEqual(["alice"]);
+    expect(prDetail.pr?.commits).toHaveLength(1);
+    expect(prDetail.pr?.commits[0]?.oid).toBe("1234567890abcdef");
+
+    const diffResp = parseGitHubPrDiffResponse({
+      status: "ok",
+      ghAvailable: true,
+      diff: [
+        "diff --git a/src/a.ts b/src/a.ts",
+        "--- a/src/a.ts",
+        "+++ b/src/a.ts",
+        "@@ -1,1 +1,1 @@",
+        "-old",
+        "+new",
+        "diff --git a/src/b.ts b/src/b.ts",
+        "--- a/src/b.ts",
+        "+++ b/src/b.ts",
+        "+added",
+      ].join("\n"),
+      truncated: true,
+    });
+    expect(diffResp.truncated).toBe(true);
+    expect(extractFileDiffFromUnifiedDiff(diffResp.diff, "src/b.ts")).toContain("+added");
+    expect(extractFileDiffFromUnifiedDiff(diffResp.diff, "src/a.ts")).not.toContain("+added");
+    expect(extractFileDiffFromUnifiedDiff(diffResp.diff, "src/missing.ts")).toBe("");
+  });
+
+  it("parses private-repo imageUrlMap for issue and PR detail responses", () => {
+    const orig = "https://github.com/user-attachments/assets/abc-123";
+    const signed = "https://private-user-images.githubusercontent.com/1/abc-123.png?jwt=tok";
+
+    const issueParsed = parseGitHubIssueDetailResponse({
+      status: "ok",
+      ghAvailable: true,
+      issue: {
+        number: 99,
+        title: "Private repo issue",
+        body: `![img](${orig})`,
+        state: "OPEN",
+        author: "Ischca",
+        assignees: [],
+        labels: [],
+        comments: [],
+      },
+      imageUrlMap: { [orig]: signed },
+    });
+    expect(issueParsed.issue?.imageUrlMap).toEqual({ [orig]: signed });
+
+    const prParsed = parseGitHubPrDetailResponse({
+      status: "ok",
+      ghAvailable: true,
+      pr: {
+        number: 99,
+        title: "Private repo PR",
+        body: `![img](${orig})`,
+        state: "OPEN",
+        url: "https://github.com/org/private-repo/pull/99",
+        headRefName: "feat/x",
+        baseRefName: "main",
+        author: "Ischca",
+        assignees: [],
+        labels: [],
+        isDraft: false,
+        reviewDecision: "",
+        mergeable: "MERGEABLE",
+        createdAt: "",
+        updatedAt: "",
+        mergedAt: "",
+        closingIssues: [],
+        checks: [],
+        comments: [],
+        reviews: [],
+        files: [],
+        commits: [],
+      },
+      imageUrlMap: { [orig]: signed },
+    });
+    expect(prParsed.pr?.imageUrlMap).toEqual({ [orig]: signed });
+  });
+
+  it("unlinks PR from session, suppresses auto re-link on sync, and clears suppression on manual link", () => {
+    const epic = makeBaseEpic();
+    const quick = makeQuickSession();
+    const prsByBranch = parsePrsByBranchResponse({
+      "feat/session-1": {
+        number: 15,
+        title: "feat: PR",
+        url: "https://github.com/Ischca/chiasma/pull/15",
+        state: "OPEN",
+        isDraft: false,
+        reviewDecision: "",
+        closingIssues: [],
+      },
+      "fix/quick-1": {
+        number: 22,
+        title: "fix: quick PR",
+        url: "https://github.com/Ischca/chiasma/pull/22",
+        state: "OPEN",
+        isDraft: false,
+        reviewDecision: "",
+        closingIssues: [],
+      },
+    });
+
+    // Initial sync links both
+    const syncedEpic = applyPrSyncToEpic(epic, prsByBranch, new Map());
+    const syncedQuick = applyPrSyncToQuickSession(quick, prsByBranch, new Map());
+    expect(syncedEpic.items[0]?.linkedPr?.number).toBe(15);
+    expect(syncedQuick.linkedPr?.number).toBe(22);
+
+    // Unlink both -> records suppressedAutoPrNumbers
+    const unlinked = unlinkPrFromSession(
+      [syncedEpic],
+      [syncedQuick],
+      { kind: "epic_sub_item", epicId: "ep-1", itemId: "sub-1" }
+    );
+    const unlinkedBoth = unlinkPrFromSession(
+      unlinked.epics,
+      unlinked.quickSessions,
+      { kind: "quick", quickId: "quick-1" }
+    );
+    expect(unlinkedBoth.epics[0]?.items[0]?.linkedPr).toBeUndefined();
+    expect(unlinkedBoth.epics[0]?.items[0]?.suppressedAutoPrNumbers).toEqual([15]);
+    expect(unlinkedBoth.quickSessions[0]?.linkedPr).toBeUndefined();
+    expect(unlinkedBoth.quickSessions[0]?.suppressedAutoPrNumbers).toEqual([22]);
+
+    // Persistence round-trip helper preserves suppressed numbers
+    expect(parsePositiveNumberArray([15, 15, -1, "bad"])).toEqual([15]);
+    expect(parsePositiveNumberArray([])).toBeUndefined();
+
+    // Next sync must NOT re-link suppressed PRs
+    const resyncedEpic = applyPrSyncToEpic(unlinkedBoth.epics[0]!, prsByBranch, new Map());
+    const resyncedQuick = applyPrSyncToQuickSession(
+      unlinkedBoth.quickSessions[0]!,
+      prsByBranch,
+      new Map()
+    );
+    expect(resyncedEpic.items[0]?.linkedPr).toBeUndefined();
+    expect(resyncedQuick.linkedPr).toBeUndefined();
+
+    // Manual re-link clears suppression
+    const relinked = linkPrToSession([resyncedEpic], [resyncedQuick], {
+      kind: "quick",
+      quickId: "quick-1",
+    }, {
+      number: 22,
+      url: "https://github.com/Ischca/chiasma/pull/22",
+      state: "OPEN",
+      isDraft: false,
+      reviewDecision: "",
+    });
+    expect(relinked.quickSessions[0]?.linkedPr?.number).toBe(22);
+    expect(relinked.quickSessions[0]?.suppressedAutoPrNumbers).toBeUndefined();
   });
 });

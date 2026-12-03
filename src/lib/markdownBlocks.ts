@@ -9,7 +9,16 @@ export type InlineToken =
   | { type: "strike"; value: string }
   | { type: "code"; value: string }
   | { type: "link"; label: string; href: string }
-  | { type: "autolink"; href: string };
+  | { type: "autolink"; href: string }
+  | {
+      type: "image";
+      alt: string;
+      src: string;
+      width?: number | undefined;
+      height?: number | undefined;
+      linkHref?: string | undefined;
+      standaloneAsset?: boolean | undefined;
+    };
 
 export type ListItem = {
   text: string;
@@ -96,27 +105,109 @@ function classifyAutoLink(tok: string): InlineToken[] {
     : [{ type: "autolink", href: url }];
 }
 
+const USER_ATTACHMENT_URL_RE =
+  /^https:\/\/github\.com\/(?:user-attachments\/assets\/[^\s<>]+|[^/\s]+\/[^/\s]+\/assets\/\d+\/[^\s<>]+)$/;
+
+function isHttpUrl(raw: string): boolean {
+  return raw.startsWith("https://") || raw.startsWith("http://");
+}
+
+function parsePositiveIntAttr(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+const ALLOWED_IMG_ATTRS = new Set(["src", "alt", "width", "height"]);
+
+function extractHtmlImgAttrs(tag: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>/]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = attrRe.exec(tag)) !== null) {
+    const key = (m[1] ?? "").toLowerCase();
+    if (ALLOWED_IMG_ATTRS.has(key)) {
+      attrs[key] = m[2] ?? m[3] ?? m[4] ?? "";
+    }
+  }
+  return attrs;
+}
+
+function parseHtmlImgTag(tag: string): InlineToken[] {
+  const attrs = extractHtmlImgAttrs(tag);
+  const src = (attrs["src"] ?? "").trim();
+  if (!isHttpUrl(src)) {
+    return [];
+  }
+  const width = parsePositiveIntAttr(attrs["width"]);
+  const height = parsePositiveIntAttr(attrs["height"]);
+  return [
+    {
+      type: "image",
+      alt: attrs["alt"] ?? "",
+      src,
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+    },
+  ];
+}
+
+function classifyBracketToken(tok: string): InlineToken[] {
+  const linkedImg = tok.match(/^\[!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\]\(([^)\s]+)\)$/);
+  if (linkedImg) {
+    const alt = linkedImg[1] ?? "";
+    const src = (linkedImg[2] ?? "").trim();
+    const linkHref = (linkedImg[3] ?? "").trim();
+    if (!isHttpUrl(src)) {
+      return isHttpUrl(linkHref) ? [{ type: "link", label: alt || linkHref, href: linkHref }] : [];
+    }
+    return [
+      {
+        type: "image",
+        alt,
+        src,
+        ...(isHttpUrl(linkHref) ? { linkHref } : {}),
+      },
+    ];
+  }
+  const lm = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+  return lm
+    ? [{ type: "link", label: lm[1] ?? "", href: (lm[2] ?? "").trim() }]
+    : [{ type: "text", value: tok }];
+}
+
 function classifyInlineToken(tok: string): InlineToken[] {
   for (const w of INLINE_WRAPPERS) {
     if (tok.startsWith(w.marker) && tok.endsWith(w.marker)) {
       return [{ type: w.type, value: tok.slice(w.marker.length, -w.marker.length) }];
     }
   }
-  if (tok.startsWith("[")) {
-    const lm = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-    return lm
-      ? [{ type: "link", label: lm[1] ?? "", href: (lm[2] ?? "").trim() }]
-      : [{ type: "text", value: tok }];
+  if (tok.startsWith("![")) {
+    const imgMatch = tok.match(/^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)$/);
+    if (!imgMatch) return [{ type: "text", value: tok }];
+    const src = (imgMatch[2] ?? "").trim();
+    return isHttpUrl(src) ? [{ type: "image", alt: imgMatch[1] ?? "", src }] : [];
   }
-  if (tok.startsWith("http://") || tok.startsWith("https://")) {
+  if (tok.toLowerCase().startsWith("<img")) {
+    return parseHtmlImgTag(tok);
+  }
+  if (tok.startsWith("[")) {
+    return classifyBracketToken(tok);
+  }
+  if (isHttpUrl(tok)) {
     return classifyAutoLink(tok);
   }
   return [{ type: "text", value: tok }];
 }
 
 export function tokenizeInline(line: string): InlineToken[] {
+  const trimmed = line.trim();
+  if (USER_ATTACHMENT_URL_RE.test(trimmed)) {
+    return [{ type: "image", alt: "", src: trimmed, standaloneAsset: true }];
+  }
   const tokens: InlineToken[] = [];
-  const tokenRe = /(`[^`]+`|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|https?:\/\/[^\s<>()「」『』【】、。]+)/g;
+  const tokenRe =
+    /(`[^`]+`|\[!\[[^\]]*\]\([^)]+\)\]\([^)]+\)|!\[[^\]]*\]\([^)]+\)|<img\b[^>]*\/?>|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|https?:\/\/[^\s<>()「」『』【】、。]+)/gi;
   let cursor = 0;
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(line)) !== null) {

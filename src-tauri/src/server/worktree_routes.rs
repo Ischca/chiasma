@@ -165,6 +165,57 @@ impl LocalBridgeServer {
         }
     }
 
+    fn evaluate_gh_pr_diff_output(
+        out: &agent_kanban_core::BoundedCommandOutput,
+        number: u64,
+    ) -> Result<(String, bool), (bool, String)> {
+        if out.status.success() {
+            let diff = String::from_utf8_lossy(&out.stdout).to_string();
+            return Ok((diff, out.stdout_truncated));
+        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let lower = err.to_ascii_lowercase();
+        let gh_unavailable = lower.contains("not logged")
+            || lower.contains("authentication")
+            || lower.contains("not a git")
+            || lower.contains("no git remotes")
+            || lower.contains("could not determine base repository");
+        let msg = if err.is_empty() {
+            format!("PR #{number} の差分を取得できませんでした")
+        } else {
+            err
+        };
+        Err((!gh_unavailable, msg))
+    }
+
+    fn fetch_signed_image_url_map(
+        repo_dir: &str,
+        number: u64,
+        raw_detail_json: &str,
+    ) -> JsonValue {
+        if !GitHubIssuesAdapter::contains_github_attachment_urls(raw_detail_json) {
+            return JsonValue::Object(std::collections::BTreeMap::new());
+        }
+        let owner_repo = JsonValue::parse(raw_detail_json)
+            .ok()
+            .and_then(|v| {
+                v.get("url")
+                    .and_then(JsonValue::as_str)
+                    .and_then(GitHubIssuesAdapter::extract_owner_repo_from_url)
+            })
+            .unwrap_or_else(|| "{owner}/{repo}".to_string());
+        let issue_args = GitHubIssuesAdapter::build_issue_api_full_args(&owner_repo, number);
+        let issue_raw = Self::run_gh_bounded_with_availability(repo_dir, &issue_args, "").ok();
+        let comments_args =
+            GitHubIssuesAdapter::build_issue_comments_api_full_args(&owner_repo, number);
+        let comments_raw =
+            Self::run_gh_bounded_with_availability(repo_dir, &comments_args, "").ok();
+        GitHubIssuesAdapter::parse_signed_image_url_map_from_gh_api(
+            issue_raw.as_deref(),
+            comments_raw.as_deref(),
+        )
+    }
+
     fn fetch_prs_by_branch_map(repo_dir: &str, branches: &[String]) -> (bool, JsonValue) {
         if branches.is_empty() {
             return (false, JsonValue::Object(std::collections::BTreeMap::new()));
@@ -1647,7 +1698,12 @@ impl LocalBridgeServer {
                 match Self::fetch_github_issue_view_raw(&repo_dir, number) {
                     Ok(raw) => match GitHubIssuesAdapter::parse_issue_detail_json(&raw) {
                         Ok(issue_json) => {
-                            format!(r#"{{"status":"ok","ghAvailable":true,"issue":{issue_json}}}"#)
+                            let map_str =
+                                Self::fetch_signed_image_url_map(&repo_dir, number, &raw)
+                                    .to_json_string();
+                            format!(
+                                r#"{{"status":"ok","ghAvailable":true,"issue":{issue_json},"imageUrlMap":{map_str}}}"#
+                            )
                         }
                         Err(e) => JsonObjectBuilder::new()
                             .str("status", "error")
@@ -1721,7 +1777,12 @@ impl LocalBridgeServer {
                 ) {
                     Ok(raw) => match GitHubIssuesAdapter::parse_pr_full_detail_json(&raw) {
                         Ok(pr_json) => {
-                            format!(r#"{{"status":"ok","ghAvailable":true,"pr":{pr_json}}}"#)
+                            let map_str =
+                                Self::fetch_signed_image_url_map(&repo_dir, number, &raw)
+                                    .to_json_string();
+                            format!(
+                                r#"{{"status":"ok","ghAvailable":true,"pr":{pr_json},"imageUrlMap":{map_str}}}"#
+                            )
                         }
                         Err(e) => JsonObjectBuilder::new()
                             .str("status", "error")
@@ -1735,6 +1796,45 @@ impl LocalBridgeServer {
                         .bool_val("ghAvailable", gh_avail)
                         .val("pr", JsonValue::Null)
                         .str("note", &note)
+                        .build_string(),
+                }
+            }
+            ("GET", "/api/github/pr-diff") => {
+                let Some(number) = Self::extract_query_param(raw_target, "number")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&n| n > 0)
+                else {
+                    return Some(
+                        r#"{"status":"error","ghAvailable":true,"diff":"","truncated":false,"error":"valid PR number is required"}"#
+                            .to_string(),
+                    );
+                };
+                let req_repo = Self::extract_query_param(raw_target, "repo_path");
+                let repo_dir = Self::resolve_allowed_repo_dir(state, req_repo.as_deref());
+                let args = GitHubIssuesAdapter::build_pr_diff_args(number);
+                let mut gh_cmd = std::process::Command::new("gh");
+                gh_cmd.args(&args).current_dir(&repo_dir);
+                let res = match agent_kanban_core::run_command_bounded_checked(
+                    gh_cmd,
+                    std::time::Duration::from_secs(20),
+                    512 * 1024,
+                ) {
+                    Ok(out) => Self::evaluate_gh_pr_diff_output(&out, number),
+                    Err(e) => Err((false, format!("gh CLI unavailable: {e}"))),
+                };
+                match res {
+                    Ok((diff, truncated)) => JsonObjectBuilder::new()
+                        .str("status", "ok")
+                        .bool_val("ghAvailable", true)
+                        .str("diff", &diff)
+                        .bool_val("truncated", truncated)
+                        .build_string(),
+                    Err((gh_avail, note)) => JsonObjectBuilder::new()
+                        .str("status", "error")
+                        .bool_val("ghAvailable", gh_avail)
+                        .str("diff", "")
+                        .bool_val("truncated", false)
+                        .str("error", &note)
                         .build_string(),
                 }
             }
@@ -1816,5 +1916,32 @@ mod tests {
             .expect_err("unauthenticated error must return gh_available=false");
         assert!(!auth_err.0);
         assert!(auth_err.1.contains("not logged"));
+    }
+
+    #[test]
+    fn test_evaluate_gh_pr_diff_output_handles_truncated_and_errors() {
+        let ok_truncated = BoundedCommandOutput {
+            status: exit_status_from_code(0),
+            stdout: b"diff --git a/foo.rs b/foo.rs\n+hi".to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+        };
+        let (diff, truncated) =
+            LocalBridgeServer::evaluate_gh_pr_diff_output(&ok_truncated, 25)
+                .expect("truncated diff still succeeds with flag");
+        assert!(truncated);
+        assert!(diff.contains("foo.rs"));
+
+        let auth_out = BoundedCommandOutput {
+            status: exit_status_from_code(1),
+            stdout: Vec::new(),
+            stderr: b"You are not logged into any GitHub hosts.".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let err = LocalBridgeServer::evaluate_gh_pr_diff_output(&auth_out, 25)
+            .expect_err("unauthenticated error must return gh_available=false");
+        assert!(!err.0);
     }
 }

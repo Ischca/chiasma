@@ -118,6 +118,34 @@
   text-underline-offset: 2px;
 }
 
+.md-inline-image-btn {
+  display: inline-block;
+  max-width: 100%;
+  margin: 4px 0;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.02);
+  overflow: hidden;
+  cursor: zoom-in;
+  outline: none;
+}
+
+.md-inline-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.md-inline-video {
+  display: block;
+  max-width: 100%;
+  margin: 4px 0;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #0c0c10;
+}
+
 .md-code-block {
   margin: 8px 0;
   border-radius: 8px;

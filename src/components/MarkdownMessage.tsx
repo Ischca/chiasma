@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { IconCopy } from "./Icons";
+import { ImagePreview } from "./ImagePreview";
 import {
   A2UIActionReceiptView,
   A2UISurfaceRenderer,
@@ -19,7 +20,64 @@ interface MarkdownMessageProps {
   className?: string | undefined;
   onA2UIAction?: A2UIActionHandler | undefined;
   isActionDisabled?: boolean | undefined;
+  renderImages?: boolean | undefined;
+  imageUrlMap?: Record<string, string> | undefined;
 }
+
+interface MarkdownRenderContext {
+  renderImages: boolean;
+  imageUrlMap?: Record<string, string> | undefined;
+  onOpenPreview: (src: string, name: string) => void;
+}
+
+type ImageToken = Extract<InlineToken, { type: "image" }>;
+
+const MarkdownInlineMedia: React.FC<{
+  token: ImageToken;
+  src: string;
+  onOpenPreview: (src: string, name: string) => void;
+}> = ({ token, src, onOpenPreview }) => {
+  const [mode, setMode] = useState<"img" | "video" | "link">("img");
+
+  if (mode === "video") {
+    return (
+      <video
+        controls
+        preload="metadata"
+        src={src}
+        className="md-inline-video"
+        onError={() => setMode("link")}
+      />
+    );
+  }
+  if (mode === "link") {
+    return (
+      <a href={src} target="_blank" rel="noopener noreferrer" className="md-link">
+        {token.alt ? `画像を開く (${token.alt})` : "画像を開く"}
+      </a>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="md-inline-image-btn"
+      onClick={() => onOpenPreview(src, token.alt || "画像")}
+      title={token.alt || "画像を拡大表示"}
+    >
+      <img
+        src={src}
+        alt={token.alt}
+        loading="lazy"
+        className="md-inline-image"
+        style={{
+          ...(token.width ? { width: token.width } : {}),
+          ...(token.height ? { height: token.height } : {}),
+        }}
+        onError={() => setMode(token.standaloneAsset ? "video" : "link")}
+      />
+    </button>
+  );
+};
 
 function renderSafeLink(href: string, label: string, key: string): React.ReactNode {
   if (href.startsWith("https://") || href.startsWith("http://")) {
@@ -38,7 +96,30 @@ function renderSafeLink(href: string, label: string, key: string): React.ReactNo
   return <span key={key}>{label}</span>;
 }
 
-function renderInlineToken(tok: InlineToken, key: string): React.ReactNode {
+function renderInlineImageToken(
+  tok: ImageToken,
+  key: string,
+  ctx: MarkdownRenderContext
+): React.ReactNode {
+  const resolvedSrc = ctx.imageUrlMap?.[tok.src] ?? tok.src;
+  if (!ctx.renderImages) {
+    return renderSafeLink(tok.linkHref || resolvedSrc, tok.alt || resolvedSrc, key);
+  }
+  return (
+    <MarkdownInlineMedia
+      key={key}
+      token={tok}
+      src={resolvedSrc}
+      onOpenPreview={ctx.onOpenPreview}
+    />
+  );
+}
+
+function renderInlineToken(
+  tok: InlineToken,
+  key: string,
+  ctx: MarkdownRenderContext
+): React.ReactNode {
   switch (tok.type) {
     case "bold":
       return <strong key={key}>{tok.value}</strong>;
@@ -52,18 +133,28 @@ function renderInlineToken(tok: InlineToken, key: string): React.ReactNode {
       return renderSafeLink(tok.href, tok.label, key);
     case "autolink":
       return renderSafeLink(tok.href, tok.href, key);
+    case "image":
+      return renderInlineImageToken(tok, key, ctx);
     case "text":
       return tok.value;
   }
 }
 
-function renderInline(line: string, keyPrefix: string): React.ReactNode[] {
+function renderInline(
+  line: string,
+  keyPrefix: string,
+  ctx: MarkdownRenderContext
+): React.ReactNode[] {
   return tokenizeInline(line).map((tok, idx) =>
-    renderInlineToken(tok, `${keyPrefix}-${idx}`)
+    renderInlineToken(tok, `${keyPrefix}-${idx}`, ctx)
   );
 }
 
-function renderLinesWithBreaks(lines: string[], keyPrefix: string): React.ReactNode[] {
+function renderLinesWithBreaks(
+  lines: string[],
+  keyPrefix: string,
+  ctx: MarkdownRenderContext
+): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   lines.forEach((line, idx) => {
     if (idx > 0) {
@@ -71,7 +162,7 @@ function renderLinesWithBreaks(lines: string[], keyPrefix: string): React.ReactN
     }
     nodes.push(
       <React.Fragment key={`${keyPrefix}-ln-${idx}`}>
-        {renderInline(line, `${keyPrefix}-${idx}`)}
+        {renderInline(line, `${keyPrefix}-${idx}`, ctx)}
       </React.Fragment>
     );
   });
@@ -108,16 +199,15 @@ const TaskCheckboxIcon: React.FC<{ checked: boolean }> = ({ checked }) => (
 );
 
 function renderListGroup(
-  ordered: boolean,
-  start: number,
-  items: ListItem[],
-  keyPrefix: string
+  group: { ordered: boolean; start: number; items: ListItem[] },
+  keyPrefix: string,
+  ctx: MarkdownRenderContext
 ): React.ReactNode {
-  const Tag = ordered ? "ol" : "ul";
-  const startProps = ordered && start !== 1 ? { start } : {};
+  const Tag = group.ordered ? "ol" : "ul";
+  const startProps = group.ordered && group.start !== 1 ? { start: group.start } : {};
   return (
     <Tag key={keyPrefix} className="md-list" {...startProps}>
-      {items.map((item, idx) => {
+      {group.items.map((item, idx) => {
         const itemKey = `${keyPrefix}-${idx}`;
         const isTask = item.checked !== undefined;
         return (
@@ -126,19 +216,13 @@ function renderListGroup(
               <span className="md-task-row">
                 <TaskCheckboxIcon checked={Boolean(item.checked)} />
                 <span className={item.checked ? "md-task-done" : undefined}>
-                  {renderInline(item.text, itemKey)}
+                  {renderInline(item.text, itemKey, ctx)}
                 </span>
               </span>
             ) : (
-              renderInline(item.text, itemKey)
+              renderInline(item.text, itemKey, ctx)
             )}
-            {item.children &&
-              renderListGroup(
-                item.children.ordered,
-                item.children.start,
-                item.children.items,
-                `${itemKey}-sub`
-              )}
+            {item.children && renderListGroup(item.children, `${itemKey}-sub`, ctx)}
           </li>
         );
       })}
@@ -149,21 +233,23 @@ function renderListGroup(
 function renderHeadingBlock(
   level: 1 | 2 | 3,
   text: string,
-  key: string
+  key: string,
+  ctx: MarkdownRenderContext
 ): React.ReactNode {
   if (level === 1) {
-    return <h2 key={key} className="md-h1">{renderInline(text, key)}</h2>;
+    return <h2 key={key} className="md-h1">{renderInline(text, key, ctx)}</h2>;
   }
   if (level === 2) {
-    return <h3 key={key} className="md-h2">{renderInline(text, key)}</h3>;
+    return <h3 key={key} className="md-h2">{renderInline(text, key, ctx)}</h3>;
   }
-  return <h4 key={key} className="md-h3">{renderInline(text, key)}</h4>;
+  return <h4 key={key} className="md-h3">{renderInline(text, key, ctx)}</h4>;
 }
 
 function renderTableBlock(
   head: string[] | null,
   body: string[][],
-  key: string
+  key: string,
+  ctx: MarkdownRenderContext
 ): React.ReactNode {
   return (
     <div key={key} className="md-table-wrap">
@@ -172,7 +258,7 @@ function renderTableBlock(
           <thead>
             <tr>
               {head.map((cell, c) => (
-                <th key={c}>{renderInline(cell, `${key}-h${c}`)}</th>
+                <th key={c}>{renderInline(cell, `${key}-h${c}`, ctx)}</th>
               ))}
             </tr>
           </thead>
@@ -181,7 +267,7 @@ function renderTableBlock(
           {body.map((row, r) => (
             <tr key={r}>
               {row.map((cell, c) => (
-                <td key={c}>{renderInline(cell, `${key}-${r}-${c}`)}</td>
+                <td key={c}>{renderInline(cell, `${key}-${r}-${c}`, ctx)}</td>
               ))}
             </tr>
           ))}
@@ -191,28 +277,36 @@ function renderTableBlock(
   );
 }
 
-function renderBlock(block: MarkdownBlock, key: string): React.ReactNode {
+function renderBlock(
+  block: MarkdownBlock,
+  key: string,
+  ctx: MarkdownRenderContext
+): React.ReactNode {
   switch (block.type) {
     case "paragraph":
       return (
         <p key={key} className="md-p">
-          {renderLinesWithBreaks(block.lines, key)}
+          {renderLinesWithBreaks(block.lines, key, ctx)}
         </p>
       );
     case "heading":
-      return renderHeadingBlock(block.level, block.text, key);
+      return renderHeadingBlock(block.level, block.text, key, ctx);
     case "blockquote":
       return (
         <blockquote key={key} className="md-blockquote">
-          {renderLinesWithBreaks(block.lines, key)}
+          {renderLinesWithBreaks(block.lines, key, ctx)}
         </blockquote>
       );
     case "hr":
       return <hr key={key} className="md-hr" />;
     case "list":
-      return renderListGroup(block.ordered, block.start, block.items, key);
+      return renderListGroup(
+        { ordered: block.ordered, start: block.start, items: block.items },
+        key,
+        ctx
+      );
     case "table":
-      return renderTableBlock(block.head, block.body, key);
+      return renderTableBlock(block.head, block.body, key, ctx);
   }
 }
 
@@ -251,8 +345,16 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = React.memo(({
   className,
   onA2UIAction,
   isActionDisabled,
+  renderImages = false,
+  imageUrlMap,
 }) => {
+  const [previewImage, setPreviewImage] = useState<{ src: string; name: string } | null>(null);
   const segments = splitCodeFences(text || "");
+  const renderCtx: MarkdownRenderContext = {
+    renderImages,
+    imageUrlMap,
+    onOpenPreview: (src, name) => setPreviewImage({ src, name }),
+  };
 
   return (
     <div className={`md-message ${className || ""}`}>
@@ -277,10 +379,17 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = React.memo(({
         const blocks = parseBlocks(seg.content);
         return (
           <React.Fragment key={`seg-${sIdx}`}>
-            {blocks.map((block, bIdx) => renderBlock(block, `b-${sIdx}-${bIdx}`))}
+            {blocks.map((block, bIdx) => renderBlock(block, `b-${sIdx}-${bIdx}`, renderCtx))}
           </React.Fragment>
         );
       })}
+      {previewImage && (
+        <ImagePreview
+          src={previewImage.src}
+          name={previewImage.name}
+          onClose={() => setPreviewImage(null)}
+        />
+      )}
     </div>
   );
 });
