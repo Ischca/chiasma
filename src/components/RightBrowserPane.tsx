@@ -1,6 +1,7 @@
 import React from "react";
 import { apiFetch, BRIDGE_BASE_URL, withAuthUrl } from "../lib/api";
 import { isImeComposingEvent } from "../lib/ime";
+import { isHttpUrl } from "../lib/linkRouting";
 import type {
   BrowserHistoryEntry,
   PastedImageAttachment,
@@ -14,6 +15,7 @@ import {
   IconClose,
   IconCornerDownLeft,
   IconCrosshair,
+  IconExternalIde,
   IconGlobe,
   IconKey,
   IconMinus,
@@ -87,6 +89,7 @@ export interface RightBrowserNavbarProps {
     rawUrl: string,
     opts?: { tabId?: string; skipHistoryPush?: boolean; titleHint?: string }
   ) => void | Promise<void>;
+  openInDefaultBrowser: (url: string) => void;
   browserHistoryItems: BrowserHistoryEntry[];
   setBrowserHistoryItems: React.Dispatch<React.SetStateAction<BrowserHistoryEntry[]>>;
   extractSearchQueryFromUrl: (rawUrl: string) => string | null;
@@ -144,6 +147,7 @@ export const RightBrowserNavbar = React.memo<RightBrowserNavbarProps>((props) =>
     setRightUrlFocused,
     displayedOmniboxValue,
     handleBrowserNavigate,
+    openInDefaultBrowser,
     browserHistoryItems,
     setBrowserHistoryItems,
     extractSearchQueryFromUrl,
@@ -168,6 +172,8 @@ export const RightBrowserNavbar = React.memo<RightBrowserNavbarProps>((props) =>
     setToastMessage,
     setSettingsTab,
   } = props;
+
+  const canOpenExternal = isHttpUrl(currentBrowserUrl);
 
   return (
               <div className="codex-right-navbar">
@@ -504,7 +510,18 @@ export const RightBrowserNavbar = React.memo<RightBrowserNavbarProps>((props) =>
                     </div>
                   )}
 
-                  <div style={{ position: "relative" }}>
+                  <button
+                    type="button"
+                    className="codex-right-agent-btn"
+                    title="デフォルトのブラウザで開く"
+                    aria-label="デフォルトのブラウザで開く"
+                    disabled={!canOpenExternal}
+                    onClick={() => openInDefaultBrowser(currentBrowserUrl)}
+                  >
+                    <IconExternalIde />
+                  </button>
+
+                  <div className="codex-browser-more-wrap">
                     <button
                       type="button"
                       className="codex-right-agent-btn"
@@ -677,6 +694,18 @@ export const RightBrowserNavbar = React.memo<RightBrowserNavbarProps>((props) =>
                             }}
                           >
                             <span>スクリーンショットを撮る</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="codex-browser-menu-item"
+                            disabled={!canOpenExternal}
+                            onClick={() => {
+                              setRightMoreMenuOpen(false);
+                              openInDefaultBrowser(currentBrowserUrl);
+                            }}
+                          >
+                            <span>デフォルトのブラウザで開く</span>
                           </button>
 
                           <div className="codex-menu-divider" />

@@ -1254,9 +1254,15 @@
   gap: 8px;
 }
 
-.codex-browser-more-item:hover,
-.codex-browser-menu-item:hover {
+.codex-browser-more-item:hover:not(:disabled),
+.codex-browser-menu-item:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.08);
+}
+
+.codex-browser-more-item:disabled,
+.codex-browser-menu-item:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .codex-browser-more-kbd,
