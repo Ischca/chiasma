@@ -1,6 +1,13 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import { summarizeEpicGitHubLinks } from "../lib/githubPullRequests";
+import {
+  countEpicPlacements,
+  resolveEpicAggregateBadge,
+  resolveEpicStage,
+  resolveQuickSessionPlacement,
+  resolveSubItemPlacement,
+} from "../lib/sessionStatus";
 import type { AgentKind, CenterMode, EpicGroup, QuickStandaloneSession, WorkStage } from "../types/kanban";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import {
@@ -77,58 +84,6 @@ export interface EpicsOverviewBoardProps {
     opts?: { stayOnOverview?: boolean | undefined }
   ) => void;
   handleMoveSubItemBetweenEpics: (fromEpicId: string, itemId: string, toEpicId: string) => void;
-}
-
-function resolveOverviewTileStatus(params: {
-  epStage: WorkStage;
-  doneCount: number;
-  runningCount: number;
-  conflictOrCiCount: number;
-  decisionCount: number;
-}): { cardHealthClass: string; badgeClass: string; badgeText: string } {
-  const { epStage, doneCount, runningCount, conflictOrCiCount, decisionCount } = params;
-  if (
-    epStage === "todo" &&
-    doneCount === 0 &&
-    runningCount === 0 &&
-    conflictOrCiCount === 0 &&
-    decisionCount === 0
-  ) {
-    return { cardHealthClass: "health-todo", badgeClass: "", badgeText: "" };
-  }
-  if (conflictOrCiCount > 0) {
-    return {
-      cardHealthClass: "health-draft_conflict",
-      badgeClass: "badge-draft_conflict",
-      badgeText: `要対応 ${conflictOrCiCount + decisionCount}件`,
-    };
-  }
-  if (decisionCount > 0) {
-    return {
-      cardHealthClass: "health-needs_decision",
-      badgeClass: "badge-needs_decision",
-      badgeText: `判断待ち ${decisionCount}件`,
-    };
-  }
-  if (runningCount > 0) {
-    return {
-      cardHealthClass: "health-running_in_worktree",
-      badgeClass: "badge-running_in_worktree",
-      badgeText: `自走中 ${runningCount}件`,
-    };
-  }
-  if (epStage === "in_review") {
-    return {
-      cardHealthClass: "health-ready_for_review",
-      badgeClass: "badge-ready_for_review",
-      badgeText: "レビュー可",
-    };
-  }
-  return {
-    cardHealthClass: "health-merged_unreleased",
-    badgeClass: "badge-merged_unreleased",
-    badgeText: "リリース可",
-  };
 }
 
 // eslint-disable-next-line complexity -- 大規模既存Epic概要ボードコンポーネントのため段階的に分割予定
@@ -425,7 +380,7 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                     <div className="epic-tiles-grid">
                       {/* eslint-disable-next-line complexity -- Epicタイルの状態集計とドラッグ操作描画のため許容 */}
                       {overviewFilteredEpics.map((ep) => {
-                        const epStage = ep.stage ?? "in_progress";
+                        const epStage = resolveEpicStage(ep);
                         const stageLabelMap: Record<WorkStage, string> = {
                           todo: "未着手",
                           in_progress: "実装中",
@@ -433,46 +388,17 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                           done: "完了",
                         };
 
-                        const totalCount = ep.items.length;
-                        const todoCount = ep.items.filter(
-                          (i) => i.stage === "todo"
-                        ).length;
-                        const inProgressCount = ep.items.filter(
-                          (i) => (i.stage ?? "in_progress") === "in_progress"
-                        ).length;
-                        const inReviewCount = ep.items.filter(
-                          (i) => i.stage === "in_review"
-                        ).length;
-                        const doneCount = ep.items.filter(
-                          (i) =>
-                            i.stage === "done" ||
-                            i.health === "merged_unreleased"
-                        ).length;
-
-                        const conflictOrCiCount = ep.items.filter(
-                          (i) =>
-                            i.stage !== "todo" &&
-                            (i.health === "draft_conflict" ||
-                              i.health === "draft_ci_failed")
-                        ).length;
-                        const decisionCount = ep.items.filter(
-                          (i) =>
-                            i.stage !== "todo" && i.health === "needs_decision"
-                        ).length;
-                        const runningCount = ep.items.filter(
-                          (i) =>
-                            i.stage !== "todo" &&
-                            i.health === "running_in_worktree"
-                        ).length;
+                        const {
+                          total: totalCount,
+                          todo: todoCount,
+                          inProgress: inProgressCount,
+                          attention: attentionCount,
+                          inReview: inReviewCount,
+                          done: doneCount,
+                        } = countEpicPlacements(ep);
 
                         const { cardHealthClass, badgeClass, badgeText } =
-                          resolveOverviewTileStatus({
-                            epStage,
-                            doneCount,
-                            runningCount,
-                            conflictOrCiCount,
-                            decisionCount,
-                          });
+                          resolveEpicAggregateBadge(ep);
 
                         const isSubCollapsed = !!epicSubCollapsedMap[ep.id];
                         const isBundleDropTarget =
@@ -506,15 +432,12 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                             return false;
                           }
                           if (overviewFilterSubOnly) {
+                            const placement = resolveSubItemPlacement(sub);
                             if (overviewStatusFilter === "attention") {
-                              return (
-                                sub.health === "draft_conflict" ||
-                                sub.health === "draft_ci_failed" ||
-                                sub.health === "needs_decision"
-                              );
+                              return placement.lane === "attention" || placement.badge.isAttention;
                             }
                             if (overviewStatusFilter === "running") {
-                              return sub.health === "running_in_worktree";
+                              return placement.badge.isRunning;
                             }
                           }
                           return true;
@@ -723,11 +646,11 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                               )}
                             </div>
 
-                            {/* 4-Stage Mini Progress Bar */}
+                            {/* 5-Lane Mini Progress Bar */}
                             {totalCount > 0 && (
                               <div
                                 className="epic-progress-track"
-                                title={`完了 ${doneCount} / 検証中 ${inReviewCount} / 実装中 ${inProgressCount} / 未着手 ${todoCount}`}
+                                title={`完了 ${doneCount} / 検証中 ${inReviewCount} / 要対応 ${attentionCount} / 実装中 ${inProgressCount} / 未着手 ${todoCount}`}
                               >
                                 {doneCount > 0 && (
                                   <span
@@ -739,6 +662,12 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                                   <span
                                     className="epic-prog-seg seg-review"
                                     style={{ flex: inReviewCount }}
+                                  />
+                                )}
+                                {attentionCount > 0 && (
+                                  <span
+                                    className="epic-prog-seg seg-attention"
+                                    style={{ flex: attentionCount }}
                                   />
                                 )}
                                 {inProgressCount > 0 && (
@@ -914,18 +843,16 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                             <span className="quick-bullet-title">
                               {qs.title}
                             </span>
-                            {qs.status === "needs_decision" && (
-                              <span className="mc-status-badge badge-needs_decision">
-                                <span className="badge-dot" />
-                                判断待ち
-                              </span>
-                            )}
-                            {qs.status === "running" && (
-                              <span className="mc-status-badge badge-running_in_worktree">
-                                <span className="badge-dot" />
-                                自走中
-                              </span>
-                            )}
+                            {(() => {
+                              const qBadge = resolveQuickSessionPlacement(qs).badge;
+                              if (!qBadge.isAttention && !qBadge.isRunning) return null;
+                              return (
+                                <span className={`mc-status-badge ${qBadge.badgeClass}`}>
+                                  <span className="badge-dot" />
+                                  {qBadge.badgeText}
+                                </span>
+                              );
+                            })()}
                             <button
                               type="button"
                               className="tile-delete-btn"

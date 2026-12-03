@@ -53,6 +53,8 @@ export interface GlobalSettingsPayload {
   lightweightModelId?: string | undefined;
   lightweightEffort?: ReasoningEffort | undefined;
   autoLightweightSummarize?: boolean | undefined;
+  autoResumeEnabled?: boolean | undefined;
+  autoResumePaused?: boolean | undefined;
   notifyNeedsDecisionOnly?: boolean | undefined;
   autoSelfHealEnabled?: boolean | undefined;
   autoPushAfterHeal?: boolean | undefined;
@@ -90,6 +92,8 @@ const TOP_LEVEL_SCALAR_GLOBAL_KEYS = [
   "lightweightModelId",
   "lightweightEffort",
   "autoLightweightSummarize",
+  "autoResumeEnabled",
+  "autoResumePaused",
   "notifyNeedsDecisionOnly",
   "autoSelfHealEnabled",
   "autoPushAfterHeal",
@@ -286,6 +290,8 @@ function pickTopLevelGlobalSettings(source: Record<string, unknown>): GlobalSett
   assignIfDefined(out, "lightweightModelId", asString(source["lightweightModelId"]));
   assignIfDefined(out, "lightweightEffort", asReasoningEffort(source["lightweightEffort"]));
   assignIfDefined(out, "autoLightweightSummarize", asBoolean(source["autoLightweightSummarize"]));
+  assignIfDefined(out, "autoResumeEnabled", asBoolean(source["autoResumeEnabled"]));
+  assignIfDefined(out, "autoResumePaused", asBoolean(source["autoResumePaused"]));
   assignIfDefined(out, "notifyNeedsDecisionOnly", asBoolean(source["notifyNeedsDecisionOnly"]));
   assignIfDefined(out, "autoSelfHealEnabled", asBoolean(source["autoSelfHealEnabled"]));
   assignIfDefined(out, "autoPushAfterHeal", asBoolean(source["autoPushAfterHeal"]));

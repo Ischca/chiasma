@@ -1,8 +1,16 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import { summarizeEpicStatuses } from "../lib/epicSummary";
+import {
+  resolveManagedStatusForSession,
+  resolveSubItemPlacement,
+  type KanbanBoardLane,
+} from "../lib/sessionStatus";
+import { buildSessionAttentionView } from "../lib/sessionSupervisor";
 import type {
   AgentKind,
   CenterMode,
+  DecisionOption,
   EpicBoardEntry,
   EpicBoardSlot,
   EpicGroup,
@@ -125,7 +133,278 @@ export interface EpicDetailKanbanBoardProps {
     issue: LinkedGitHubIssue
   ) => void;
   handleStartIssueSubSession?: (epicId: string, item: EpicSubItem) => void;
+  managedRunStates?: Record<string, string> | undefined;
+  handleDecisionOptionClick?: ((item: EpicSubItem, opt: DecisionOption) => void) | undefined;
 }
+
+function KanbanAttentionCardActions(props: {
+  item: EpicSubItem;
+  options: DecisionOption[];
+  onOpen: () => void;
+  onSelectOption?: ((item: EpicSubItem, opt: DecisionOption) => void) | undefined;
+}) {
+  const { item, options, onOpen, onSelectOption } = props;
+  return (
+    <div className="kanban-attention-actions" onClick={(e) => e.stopPropagation()}>
+      {options.length > 0 && (
+        <div className="kanban-attention-options">
+          {options.slice(0, 3).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`attention-option-btn ${opt.recommended ? "recommended" : ""}`}
+              style={{ outline: "none" }}
+              onClick={() => onSelectOption?.(item, opt)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      )}
+      <button
+        type="button"
+        className="kanban-attention-open-btn"
+        style={{ outline: "none" }}
+        onClick={onOpen}
+      >
+        開く
+      </button>
+    </div>
+  );
+}
+
+interface KanbanLaneCardProps {
+  activeEpicId: string;
+  item: EpicSubItem;
+  laneId: KanbanBoardLane;
+  droppableStage: WorkStage | null;
+  placement: ReturnType<typeof resolveSubItemPlacement>;
+  draggedPayload: DraggedOverviewPayload;
+  setDraggedPayload: React.Dispatch<React.SetStateAction<DraggedOverviewPayload>>;
+  dragOverTarget: string | null;
+  setDragOverTarget: React.Dispatch<React.SetStateAction<string | null>>;
+  editingTitleTarget: EditingTitleTargetType;
+  editingTitleDraft: string;
+  setEditingTitleDraft: React.Dispatch<React.SetStateAction<string>>;
+  setEditingTitleTarget: React.Dispatch<React.SetStateAction<EditingTitleTargetType>>;
+  startEditingTitle: EpicDetailKanbanBoardProps["startEditingTitle"];
+  commitEditingTitle: () => void;
+  setSelectedSubItemId: React.Dispatch<React.SetStateAction<string | null>>;
+  setCenterMode: React.Dispatch<React.SetStateAction<CenterMode>>;
+  handleCompressSubItem: EpicDetailKanbanBoardProps["handleCompressSubItem"];
+  handleMoveSubItemOnKanban: EpicDetailKanbanBoardProps["handleMoveSubItemOnKanban"];
+  handleStartIssueSubSession?: EpicDetailKanbanBoardProps["handleStartIssueSubSession"];
+  handleDecisionOptionClick?: EpicDetailKanbanBoardProps["handleDecisionOptionClick"];
+}
+
+function KanbanCardTitle(props: {
+  activeEpicId: string;
+  item: EpicSubItem;
+  isEditing: boolean;
+  editingTitleDraft: string;
+  setEditingTitleDraft: React.Dispatch<React.SetStateAction<string>>;
+  setEditingTitleTarget: React.Dispatch<React.SetStateAction<EditingTitleTargetType>>;
+  startEditingTitle: EpicDetailKanbanBoardProps["startEditingTitle"];
+  commitEditingTitle: () => void;
+}) {
+  const {
+    activeEpicId,
+    item,
+    isEditing,
+    editingTitleDraft,
+    setEditingTitleDraft,
+    setEditingTitleTarget,
+    startEditingTitle,
+    commitEditingTitle,
+  } = props;
+  if (isEditing) {
+    return (
+      <input
+        type="text"
+        className="inline-title-edit-input card-edit"
+        value={editingTitleDraft}
+        autoFocus
+        onClick={(e) => e.stopPropagation()}
+        onChange={(e) => setEditingTitleDraft(e.target.value)}
+        onBlur={commitEditingTitle}
+        onKeyDown={(e) => {
+          if (isImeComposingEvent(e)) return;
+          if (e.key === "Enter") commitEditingTitle();
+          if (e.key === "Escape") setEditingTitleTarget(null);
+        }}
+      />
+    );
+  }
+  return (
+    <h4
+      className="mc-title"
+      title="ダブルクリックでタイトルを編集"
+      onDoubleClick={(e) =>
+        startEditingTitle({ kind: "sub_item", id: item.id, epicId: activeEpicId }, item.title, e)
+      }
+    >
+      {item.title}
+    </h4>
+  );
+}
+
+function resolveCardSummary(
+  item: EpicSubItem,
+  droppableStage: WorkStage | null,
+  badgeText: string
+): { summaryText: string; attentionView: ReturnType<typeof buildSessionAttentionView> | null } {
+  if (droppableStage === null) {
+    const attentionView = buildSessionAttentionView(item, badgeText);
+    return { summaryText: attentionView.questionSummary, attentionView };
+  }
+  const summaryText = isStoppedSubItem(item) ? item.pulseDigest.blockerReason : item.stateSummary;
+  return { summaryText, attentionView: null };
+}
+
+function KanbanLaneCard(props: KanbanLaneCardProps) {
+  const {
+    activeEpicId,
+    item,
+    laneId,
+    droppableStage,
+    placement,
+    draggedPayload,
+    setDraggedPayload,
+    dragOverTarget,
+    setDragOverTarget,
+    editingTitleTarget,
+    editingTitleDraft,
+    setEditingTitleDraft,
+    setEditingTitleTarget,
+    startEditingTitle,
+    commitEditingTitle,
+    setSelectedSubItemId,
+    setCenterMode,
+    handleCompressSubItem,
+    handleMoveSubItemOnKanban,
+    handleStartIssueSubSession,
+    handleDecisionOptionClick,
+  } = props;
+  const { summaryText, attentionView } = resolveCardSummary(
+    item,
+    droppableStage,
+    placement.badge.badgeText
+  );
+  const canDropOnCard =
+    droppableStage !== null &&
+    draggedPayload?.kind === "epic_sub_item" &&
+    draggedPayload.itemId !== item.id;
+  const isCardDropBefore = canDropOnCard && dragOverTarget === `kanban-card:${item.id}`;
+  const isEditing = editingTitleTarget?.kind === "sub_item" && editingTitleTarget.id === item.id;
+  const openCard = () => {
+    setSelectedSubItemId(item.id);
+    setCenterMode("focus_card");
+  };
+  const cardHealthClass = laneId === "todo" ? "health-todo" : `health-${placement.badge.health}`;
+  const handleCardKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (isImeComposingEvent(e)) return;
+    if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      openCard();
+    }
+  };
+
+  return (
+    <article
+      draggable
+      onDragStart={(e) => {
+        e.stopPropagation();
+        setDraggedPayload({ kind: "epic_sub_item", fromEpicId: activeEpicId, itemId: item.id });
+      }}
+      onDragEnd={(e) => {
+        e.stopPropagation();
+        setDraggedPayload(null);
+        setDragOverTarget(null);
+      }}
+      onDragOver={(e) => {
+        if (!canDropOnCard) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (dragOverTarget !== `kanban-card:${item.id}`) setDragOverTarget(`kanban-card:${item.id}`);
+      }}
+      onDrop={(e) => {
+        if (droppableStage === null || draggedPayload?.kind !== "epic_sub_item") return;
+        e.preventDefault();
+        e.stopPropagation();
+        setDragOverTarget(null);
+        handleMoveSubItemOnKanban(activeEpicId, draggedPayload.itemId, droppableStage, item.id);
+        setDraggedPayload(null);
+      }}
+      className={`minimal-lane-card is-draggable-card ${cardHealthClass} ${
+        isCardDropBefore ? "card-drop-before" : ""
+      }`}
+      role="button"
+      tabIndex={0}
+      onClick={openCard}
+      onKeyDown={handleCardKeyDown}
+    >
+      <div className="mc-header-row">
+        <KanbanCardCodeBadge item={item} />
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          {laneId !== "todo" && (
+            <span className={`mc-status-badge ${placement.badge.badgeClass}`}>
+              <span className="badge-dot" />
+              {placement.badge.badgeText}
+            </span>
+          )}
+          <button
+            type="button"
+            className="tile-delete-btn"
+            title="このセッションをアーカイブ"
+            aria-label={`${item.title} をアーカイブ`}
+            onClick={(e) =>
+              handleCompressSubItem(activeEpicId, item, "手動アーカイブ（いつでも復元可）", e)
+            }
+          >
+            <IconClose />
+          </button>
+        </div>
+      </div>
+
+      <KanbanCardTitle
+        activeEpicId={activeEpicId}
+        item={item}
+        isEditing={isEditing}
+        editingTitleDraft={editingTitleDraft}
+        setEditingTitleDraft={setEditingTitleDraft}
+        setEditingTitleTarget={setEditingTitleTarget}
+        startEditingTitle={startEditingTitle}
+        commitEditingTitle={commitEditingTitle}
+      />
+
+      <p className="mc-summary">{summaryText}</p>
+      {attentionView && (
+        <KanbanAttentionCardActions
+          item={item}
+          options={attentionView.options}
+          onSelectOption={handleDecisionOptionClick}
+          onOpen={openCard}
+        />
+      )}
+      {droppableStage !== null && (
+        <KanbanCardIssueStartAction
+          epicId={activeEpicId}
+          item={item}
+          laneId={droppableStage}
+          onStart={handleStartIssueSubSession}
+        />
+      )}
+    </article>
+  );
+}
+
+const KANBAN_LANES: Array<{ id: KanbanBoardLane; title: string }> = [
+  { id: "todo", title: "未着手" },
+  { id: "in_progress", title: "実装中" },
+  { id: "attention", title: "要対応" },
+  { id: "in_review", title: "PR・検証中" },
+  { id: "done", title: "完了" },
+];
 
 function isStoppedSubItem(item: EpicSubItem): boolean {
   return (
@@ -256,6 +535,8 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
     repoPath,
     handleAssignIssueToEpicLane,
     handleStartIssueSubSession,
+    managedRunStates,
+    handleDecisionOptionClick,
   } = props;
 
   const [issuePickerLane, setIssuePickerLane] = React.useState<WorkStage | null>(null);
@@ -549,63 +830,48 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                 </div>
               </div>
 
+              {(() => {
+                const epicSummary = summarizeEpicStatuses(activeEpic);
+                return (
+                  <div className="epic-status-summary-bar" aria-label="Epic 状況サマリー">
+                    {epicSummary.summaryLines.map((line, idx) => (
+                      <div
+                        key={idx}
+                        className={`epic-status-summary-line ${idx === 0 && line.startsWith("要対応:") ? "is-attention" : ""}`}
+                      >
+                        {line}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+
               <EpicLinkedGitHubPanel
                 activeEpic={activeEpic}
                 setSelectedSubItemId={setSelectedSubItemId}
                 setCenterMode={setCenterMode}
               />
 
-              <div className="epic-lanes-board four-stages">
-                {(
-                  [
-                    {
-                      id: "todo",
-                      title: "未着手",
-                    },
-                    {
-                      id: "in_progress",
-                      title: "実装中",
-                    },
-                    {
-                      id: "in_review",
-                      title: "PR・検証中",
-                    },
-                    {
-                      id: "done",
-                      title: "完了",
-                    },
-                  ] as const
-                ).map((lane) => {
-                  const rawLaneItems = activeEpic.items.filter((i) => {
-                    const stage =
-                      i.stage ??
-                      (i.health === "merged_unreleased"
-                        ? "done"
-                        : i.health === "needs_decision"
-                        ? "in_progress"
-                        : "in_review");
-                    return stage === lane.id;
-                  });
+              <div className="epic-lanes-board five-stages">
+                {KANBAN_LANES.map((lane) => {
+                  const placementById = new Map(
+                    activeEpic.items.map((it) => [
+                      it.id,
+                      resolveSubItemPlacement(
+                        it,
+                        resolveManagedStatusForSession(it.id, managedRunStates)
+                      ),
+                    ])
+                  );
+                  const rawLaneItems = activeEpic.items.filter(
+                    (i) => placementById.get(i.id)?.lane === lane.id
+                  );
                   const laneItems = filterAndSortKanbanItems(rawLaneItems);
-
-                  const badgeLabelForHealth = (h: EpicSubItem["health"]) => {
-                    switch (h) {
-                      case "draft_conflict":
-                        return "コンフリクト";
-                      case "draft_ci_failed":
-                        return "CI失敗";
-                      case "needs_decision":
-                        return "判断待ち";
-                      case "running_in_worktree":
-                        return "自走中";
-                      case "ready_for_review":
-                        return "レビュー可";
-                      case "merged_unreleased":
-                        return "マージ済";
-                    }
-                  };
+                  const droppableStage: WorkStage | null =
+                    lane.id === "attention" ? null : lane.id;
 
                   const isLaneDropActive =
+                    droppableStage !== null &&
                     dragOverTarget === `kanban-lane:${lane.id}` &&
                     draggedPayload &&
                     (draggedPayload.kind === "epic_sub_item" ||
@@ -619,6 +885,7 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                       }`}
                       onDragOver={(e) => {
                         if (
+                          droppableStage !== null &&
                           draggedPayload &&
                           (draggedPayload.kind === "epic_sub_item" ||
                             draggedPayload.kind === "quick_session")
@@ -635,6 +902,7 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                         }
                       }}
                       onDrop={(e) => {
+                        if (droppableStage === null) return;
                         e.preventDefault();
                         setDragOverTarget(null);
                         if (!draggedPayload) return;
@@ -642,7 +910,7 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                           handleMoveSubItemOnKanban(
                             activeEpic.id,
                             draggedPayload.itemId,
-                            lane.id
+                            droppableStage
                           );
                         } else if (draggedPayload.kind === "quick_session") {
                           const qs = quickSessions.find(
@@ -653,7 +921,7 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                               qs,
                               activeEpic.id,
                               {
-                                targetStage: lane.id,
+                                targetStage: droppableStage,
                               }
                             );
                           }
@@ -668,36 +936,38 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                         </span>
                         <div className="epic-lane-header-right">
                           <span className="lane-count">{laneItems.length}</span>
-                          {handleAssignIssueToEpicLane && (
+                          {droppableStage !== null && handleAssignIssueToEpicLane && (
                             <StandaloneIssuePickerPopover
                               repoPath={repoPath ?? ""}
-                              isOpen={issuePickerLane === lane.id}
+                              isOpen={issuePickerLane === droppableStage}
                               title={`${lane.title}にIssueを追加`}
                               onToggle={() =>
                                 setIssuePickerLane((prev) =>
-                                  prev === lane.id ? null : lane.id
+                                  prev === droppableStage ? null : droppableStage
                                 )
                               }
                               onClose={() => setIssuePickerLane(null)}
                               onSelectIssue={(issue) =>
                                 handleAssignIssueToEpicLane(
                                   activeEpic.id,
-                                  lane.id,
+                                  droppableStage,
                                   issue
                                 )
                               }
                             />
                           )}
-                          <button
-                            type="button"
-                            className="lane-add-btn"
-                            title={`${lane.title}にセッションを追加`}
-                            onClick={() =>
-                              handleCreateNewSubItem(activeEpic.id, lane.id)
-                            }
-                          >
-                            <IconPlus />
-                          </button>
+                          {droppableStage !== null && (
+                            <button
+                              type="button"
+                              className="lane-add-btn"
+                              title={`${lane.title}にセッションを追加`}
+                              onClick={() =>
+                                handleCreateNewSubItem(activeEpic.id, droppableStage)
+                              }
+                            >
+                              <IconPlus />
+                            </button>
+                          )}
                         </div>
                       </header>
 
@@ -705,172 +975,38 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                         {laneItems.length === 0 ? (
                           <div className="lane-empty">なし</div>
                         ) : (
-                          laneItems.map((item) => {
-                            const oneLineReason = isStoppedSubItem(item)
-                              ? item.pulseDigest.blockerReason
-                              : item.stateSummary;
-                            const isCardDropBefore =
-                              dragOverTarget === `kanban-card:${item.id}` &&
-                              draggedPayload?.kind === "epic_sub_item" &&
-                              draggedPayload.itemId !== item.id;
-
-                            return (
-                              <article
-                                key={item.id}
-                                draggable
-                                onDragStart={(e) => {
-                                  e.stopPropagation();
-                                  setDraggedPayload({
-                                    kind: "epic_sub_item",
-                                    fromEpicId: activeEpic.id,
-                                    itemId: item.id,
-                                  });
-                                }}
-                                onDragEnd={(e) => {
-                                  e.stopPropagation();
-                                  setDraggedPayload(null);
-                                  setDragOverTarget(null);
-                                }}
-                                onDragOver={(e) => {
-                                  if (
-                                    draggedPayload?.kind === "epic_sub_item" &&
-                                    draggedPayload.itemId !== item.id
-                                  ) {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    if (
-                                      dragOverTarget !==
-                                      `kanban-card:${item.id}`
-                                    ) {
-                                      setDragOverTarget(
-                                        `kanban-card:${item.id}`
-                                      );
-                                    }
-                                  }
-                                }}
-                                onDrop={(e) => {
-                                  if (
-                                    draggedPayload?.kind === "epic_sub_item"
-                                  ) {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    setDragOverTarget(null);
-                                    handleMoveSubItemOnKanban(
-                                      activeEpic.id,
-                                      draggedPayload.itemId,
-                                      lane.id,
-                                      item.id
-                                    );
-                                    setDraggedPayload(null);
-                                  }
-                                }}
-                                className={`minimal-lane-card is-draggable-card ${
-                                  lane.id === "todo"
-                                    ? "health-todo"
-                                    : `health-${item.health}`
-                                } ${
-                                  isCardDropBefore ? "card-drop-before" : ""
-                                }`}
-                                role="button"
-                                tabIndex={0}
-                                onClick={() => {
-                                  setSelectedSubItemId(item.id);
-                                  setCenterMode("focus_card");
-                                }}
-                                onKeyDown={(e) => {
-                                  if (isImeComposingEvent(e)) return;
-                                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-                                    e.preventDefault();
-                                    setSelectedSubItemId(item.id);
-                                    setCenterMode("focus_card");
-                                  }
-                                }}
-                              >
-                                <div className="mc-header-row">
-                                  <KanbanCardCodeBadge item={item} />
-                                  <div
-                                    style={{
-                                      display: "inline-flex",
-                                      alignItems: "center",
-                                      gap: 6,
-                                    }}
-                                  >
-                                    {lane.id !== "todo" && (
-                                      <span
-                                        className={`mc-status-badge badge-${item.health}`}
-                                      >
-                                        <span className="badge-dot" />
-                                        {badgeLabelForHealth(item.health)}
-                                      </span>
-                                    )}
-                                    <button
-                                      type="button"
-                                      className="tile-delete-btn"
-                                      title="このセッションをアーカイブ"
-                                      aria-label={`${item.title} をアーカイブ`}
-                                      onClick={(e) =>
-                                        handleCompressSubItem(
-                                          activeEpic.id,
-                                          item,
-                                          "手動アーカイブ（いつでも復元可）",
-                                          e
-                                        )
-                                      }
-                                    >
-                                      <IconClose />
-                                    </button>
-                                  </div>
-                                </div>
-
-                                {editingTitleTarget?.kind === "sub_item" &&
-                                editingTitleTarget.id === item.id ? (
-                                  <input
-                                    type="text"
-                                    className="inline-title-edit-input card-edit"
-                                    value={editingTitleDraft}
-                                    autoFocus
-                                    onClick={(e) => e.stopPropagation()}
-                                    onChange={(e) =>
-                                      setEditingTitleDraft(e.target.value)
-                                    }
-                                    onBlur={commitEditingTitle}
-                                    onKeyDown={(e) => {
-                                      if (isImeComposingEvent(e)) return;
-                                      if (e.key === "Enter") commitEditingTitle();
-                                      if (e.key === "Escape")
-                                        setEditingTitleTarget(null);
-                                    }}
-                                  />
-                                ) : (
-                                  <h4
-                                    className="mc-title"
-                                    title="ダブルクリックでタイトルを編集"
-                                    onDoubleClick={(e) =>
-                                      startEditingTitle(
-                                        {
-                                          kind: "sub_item",
-                                          id: item.id,
-                                          epicId: activeEpic.id,
-                                        },
-                                        item.title,
-                                        e
-                                      )
-                                    }
-                                  >
-                                    {item.title}
-                                  </h4>
-                                )}
-
-                                <p className="mc-summary">{oneLineReason}</p>
-                                <KanbanCardIssueStartAction
-                                  epicId={activeEpic.id}
-                                  item={item}
-                                  laneId={lane.id}
-                                  onStart={handleStartIssueSubSession}
-                                />
-                              </article>
-                            );
-                          })
+                          laneItems.map((item) => (
+                            <KanbanLaneCard
+                              key={item.id}
+                              activeEpicId={activeEpic.id}
+                              item={item}
+                              laneId={lane.id}
+                              droppableStage={droppableStage}
+                              placement={
+                                placementById.get(item.id) ??
+                                resolveSubItemPlacement(
+                                  item,
+                                  resolveManagedStatusForSession(item.id, managedRunStates)
+                                )
+                              }
+                              draggedPayload={draggedPayload}
+                              setDraggedPayload={setDraggedPayload}
+                              dragOverTarget={dragOverTarget}
+                              setDragOverTarget={setDragOverTarget}
+                              editingTitleTarget={editingTitleTarget}
+                              editingTitleDraft={editingTitleDraft}
+                              setEditingTitleDraft={setEditingTitleDraft}
+                              setEditingTitleTarget={setEditingTitleTarget}
+                              startEditingTitle={startEditingTitle}
+                              commitEditingTitle={commitEditingTitle}
+                              setSelectedSubItemId={setSelectedSubItemId}
+                              setCenterMode={setCenterMode}
+                              handleCompressSubItem={handleCompressSubItem}
+                              handleMoveSubItemOnKanban={handleMoveSubItemOnKanban}
+                              handleStartIssueSubSession={handleStartIssueSubSession}
+                              handleDecisionOptionClick={handleDecisionOptionClick}
+                            />
+                          ))
                         )}
                       </div>
                     </section>

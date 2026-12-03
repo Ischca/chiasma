@@ -1,5 +1,34 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isImeComposingEvent } from "./lib/ime";
+import { extractSessionSummaryInput, summarizeEpicStatuses } from "./lib/epicSummary";
+import { AttentionQueuePanel } from "./components/AttentionQueuePanel";
+import {
+  buildAttentionQueueItems,
+  buildAutoResumeQueuedEntry,
+  classifyDisconnectedProbeResult,
+  evaluateSupervisorBatch,
+  recordDisconnectedProbeFailure,
+  resetAutoResumeProgress,
+  shouldSendTurnCompletionNotification,
+  shouldUpdateLastAgentEventAt,
+  type AutoResumeTracker,
+  type DisconnectedProbeOutcome,
+} from "./lib/sessionSupervisor";
+import {
+  applyTurnSummaryToSession,
+  computeEpicStageFromItems,
+  getEpicStatusCategoryUnified,
+  resolveEpicStage,
+  resolveManagedRunIndicator,
+  resolveManagedStatusForSession,
+  resolvePostTurnTransition,
+  resolveQuickSessionPlacement,
+  resolveQuickSessionStage,
+  resolveRunStartStage,
+  resolveSubItemPlacement,
+  resolveSubItemStage,
+  type SessionStopReason,
+} from "./lib/sessionStatus";
 import type {
   AgentCapabilityItem,
   AgentKind,
@@ -225,6 +254,10 @@ export function App() {
   const [quickSessions, setQuickSessions] = useState<QuickStandaloneSession[]>(
     []
   );
+  const epicsRef = useRef<EpicGroup[]>(epics);
+  epicsRef.current = epics;
+  const quickSessionsRef = useRef<QuickStandaloneSession[]>(quickSessions);
+  quickSessionsRef.current = quickSessions;
   const [compressedCapsules, setCompressedCapsules] = useState<
     CompressedSessionCapsuleItem[]
   >([]);
@@ -371,6 +404,8 @@ export function App() {
     useState<ReasoningEffort>("low");
   const [autoLightweightSummarize, setAutoLightweightSummarize] =
     useState<boolean>(true);
+  const [autoResumeEnabled, setAutoResumeEnabled] = useState<boolean>(false);
+  const [autoResumePaused, setAutoResumePaused] = useState<boolean>(false);
 
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
 
@@ -1973,6 +2008,12 @@ export function App() {
     if (typeof data.autoLightweightSummarize === "boolean") {
       setAutoLightweightSummarize(data.autoLightweightSummarize);
     }
+    if (typeof data.autoResumeEnabled === "boolean") {
+      setAutoResumeEnabled(data.autoResumeEnabled);
+    }
+    if (typeof data.autoResumePaused === "boolean") {
+      setAutoResumePaused(data.autoResumePaused);
+    }
     if (typeof data.displayName === "string") {
       setDisplayName(data.displayName.slice(0, 64));
     }
@@ -2911,6 +2952,8 @@ export function App() {
       lightweightModelId,
       lightweightEffort,
       autoLightweightSummarize,
+      autoResumeEnabled,
+      autoResumePaused,
       notifyNeedsDecisionOnly,
       autoSelfHealEnabled,
       autoPushAfterHeal,
@@ -2986,6 +3029,8 @@ export function App() {
     lightweightModelId,
     lightweightEffort,
     autoLightweightSummarize,
+    autoResumeEnabled,
+    autoResumePaused,
     notifyNeedsDecisionOnly,
     autoSelfHealEnabled,
     autoPushAfterHeal,
@@ -4490,12 +4535,14 @@ export function App() {
     }
 
     // Persist directly on QuickSession or EpicSubItem if found
+    const resetAt = Date.now();
     setQuickSessions((prev) =>
       prev.map((qs) =>
         qs.id === sessionId
           ? {
               ...qs,
-              updatedAtRank: Date.now(),
+              updatedAtRank: resetAt,
+              autoResumeState: resetAutoResumeProgress(qs.autoResumeState, resetAt),
               sessionLogs: [...(qs.sessionLogs ?? []), ...nowEntries],
             }
           : qs
@@ -4506,12 +4553,13 @@ export function App() {
         if (!ep.items.some((it) => it.id === sessionId)) return ep;
         return {
           ...ep,
-          updatedAtRank: Date.now(),
+          updatedAtRank: resetAt,
           items: ep.items.map((it) =>
             it.id === sessionId
               ? {
                   ...it,
-                  updatedAtRank: Date.now(),
+                  updatedAtRank: resetAt,
+                  autoResumeState: resetAutoResumeProgress(it.autoResumeState, resetAt),
                   sessionLogs: [...(it.sessionLogs ?? []), ...nowEntries],
                 }
               : it
@@ -4519,6 +4567,12 @@ export function App() {
         };
       })
     );
+    setAutoResumeTrackers((prev) => {
+      const existing = prev[sessionId];
+      if (!existing) return prev;
+      const next = resetAutoResumeProgress(existing, resetAt);
+      return next ? { ...prev, [sessionId]: next } : prev;
+    });
     return nowEntries[0]?.id ?? "";
   };
 
@@ -4787,6 +4841,8 @@ export function App() {
     />
   );
 
+  const autoSummarizeTimersRef = useRef<Map<string, number>>(new Map());
+
   // Name new sessions locally and use the lightweight model for explicit summaries and compression.
   const summarizeSessionWithLightweightModel = async (params: {
     sessionId: string;
@@ -4797,6 +4853,8 @@ export function App() {
     branch?: string | undefined;
     additions?: number | undefined;
     deletions?: number | undefined;
+    finalStatus?: string | undefined;
+    useLiveLlm?: boolean | undefined;
     updateEpicTitle?: boolean | undefined;
   }): Promise<{
     title: string;
@@ -4804,21 +4862,24 @@ export function App() {
     summaryLine: string;
     summarizedBy: string;
     conclusionLines: string[];
+    needsHuman: boolean;
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   } | null> => {
     if (!autoLightweightSummarize && params.mode === "init") return null;
     try {
+      const requestedAt = Date.now();
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/session/summarize`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: params.mode,
-          use_live_llm: params.mode !== "init",
+          use_live_llm: params.useLiveLlm ?? params.mode !== "init",
           prompt: params.prompt,
           recent_logs: params.recentLogs || "",
           branch: params.branch || "",
           additions: params.additions ?? 0,
           deletions: params.deletions ?? 0,
+          final_status: params.finalStatus ?? "",
           model_id: lightweightModelId,
           effort: lightweightEffort,
         }),
@@ -4833,49 +4894,78 @@ export function App() {
       const nextLines: string[] = Array.isArray(data["conclusion_lines"])
         ? data["conclusion_lines"].filter((l): l is string => typeof l === "string")
         : [nextSummaryLine];
+      const blockerText = asString(data["blocker"], "");
+      const nextActionText = asString(data["next_action"], "");
+      const questionText = asString(data["question"], "");
+      const rawNeedsHuman =
+        typeof data["needs_human"] === "boolean" ? data["needs_human"] : undefined;
+      const needsHuman = rawNeedsHuman === true || data["state"] === "needs_decision";
+      const nextBlocker = questionText ? `返答待ち: ${questionText}` : blockerText;
 
       if (params.epicId) {
+        const applySummaryToSubItem = (it: EpicSubItem): EpicSubItem => {
+          if (it.id !== params.sessionId) return it;
+          if (params.mode === "init") {
+            return {
+              ...it,
+              title: nextTitle,
+              pulseDigest: { ...it.pulseDigest, conclusionLines: nextLines, summarizedBy },
+            };
+          }
+          return applyTurnSummaryToSession(it, {
+            summaryLine: nextSummaryLine,
+            conclusionLines: nextLines,
+            summarizedBy,
+            blockerReason: nextBlocker,
+            nextActionText,
+            needsHuman: rawNeedsHuman,
+            finalStatus: params.finalStatus,
+            requestedAt,
+            managedStatus: resolveManagedStatusForSession(it.id, managedRunStates),
+          });
+        };
         setEpics((prev) =>
-          prev.map((ep) =>
-            ep.id === params.epicId
-              ? {
-                  ...ep,
-                  name: params.updateEpicTitle ? nextTitle : ep.name,
-                  items: ep.items.map((it) =>
-                    it.id === params.sessionId
-                      ? {
-                          ...it,
-                          title:
-                            params.mode === "init" ? nextTitle : it.title,
-                          ...(params.mode !== "init" ? { stateSummary: nextSummaryLine } : {}),
-                          pulseDigest: {
-                            ...it.pulseDigest,
-                            conclusionLines: nextLines,
-                            summarizedBy,
-                          },
-                        }
-                      : it
-                  ),
-                }
-              : ep
-          )
+          prev.map((ep) => {
+            if (ep.id !== params.epicId) return ep;
+            const nextItems = ep.items.map(applySummaryToSubItem);
+            const nextEpic = {
+              ...ep,
+              name: params.updateEpicTitle ? nextTitle : ep.name,
+              stage: computeEpicStageFromItems(nextItems),
+              items: nextItems,
+            };
+            return {
+              ...nextEpic,
+              mentalContextSnapshot: {
+                ...nextEpic.mentalContextSnapshot,
+                remainingSummary: summarizeEpicStatuses(nextEpic).remainingSummary,
+                lastUpdated: "たった今",
+              },
+            };
+          })
         );
       } else {
         setQuickSessions((prev) =>
-          prev.map((qs) =>
-            qs.id === params.sessionId
-              ? {
-                  ...qs,
-                  title: params.mode === "init" ? nextTitle : qs.title,
-                  ...(params.mode !== "init" ? { summary: nextSummaryLine } : {}),
-                  pulseDigest: {
-                    ...qs.pulseDigest,
-                    conclusionLines: nextLines,
-                    summarizedBy,
-                  },
-                }
-              : qs
-          )
+          prev.map((qs) => {
+            if (qs.id !== params.sessionId) return qs;
+            if (params.mode === "init") {
+              return {
+                ...qs,
+                title: nextTitle,
+                pulseDigest: { ...qs.pulseDigest, conclusionLines: nextLines, summarizedBy },
+              };
+            }
+            return applyTurnSummaryToSession(qs, {
+              summaryLine: nextSummaryLine,
+              conclusionLines: nextLines,
+              summarizedBy,
+              blockerReason: nextBlocker,
+              needsHuman: rawNeedsHuman,
+              finalStatus: params.finalStatus,
+              requestedAt,
+              managedStatus: resolveManagedStatusForSession(qs.id, managedRunStates),
+            });
+          })
         );
       }
 
@@ -4885,6 +4975,7 @@ export function App() {
         summaryLine: nextSummaryLine,
         summarizedBy,
         conclusionLines: nextLines,
+        needsHuman,
       };
     } catch {
       return null;
@@ -5261,35 +5352,37 @@ export function App() {
 
       if (epicId) {
         setEpics((prev) =>
-          prev.map((ep) =>
-            ep.id === epicId
-              ? {
-                  ...ep,
-                  executedCommandsCount: ep.executedCommandsCount + 1,
-                  lastCommandPreview: commandPreview,
-                  items: ep.items.map((it) =>
-                    it.id === sessionId
-                      ? {
-                          ...it,
-                          worktreeBranch: branchName,
-                          worktreePath: wtPath,
-                          worktreeMode: normalizedWorktreeMode,
-                          streamCursor: 0,
-                          ...(pid !== undefined ? { streamPid: pid } : {}),
-                          fileStats: initialStats ?? it.fileStats,
-                          health: "running_in_worktree",
-                          stage: it.stage === "todo" ? "in_progress" : it.stage,
-                          assignedAgent: agent,
-                          modelId: effectiveModelId,
-                          effort: effectiveEffort,
-                          stateSummary: "実行中",
-                          sessionLogs: addRunLog(it.sessionLogs, toolEntry),
-                        }
-                      : it
-                  ),
-                }
-              : ep
-          )
+          prev.map((ep) => {
+            if (ep.id !== epicId) return ep;
+            const nextItems = ep.items.map((it): EpicSubItem =>
+              it.id === sessionId
+                ? {
+                    ...it,
+                    worktreeBranch: branchName,
+                    worktreePath: wtPath,
+                    worktreeMode: normalizedWorktreeMode,
+                    streamCursor: 0,
+                    ...(pid !== undefined ? { streamPid: pid } : {}),
+                    fileStats: initialStats ?? it.fileStats,
+                    health: "running_in_worktree",
+                    stage: resolveRunStartStage(resolveSubItemStage(it)),
+                    lastAgentEventAt: Date.now(),
+                    assignedAgent: agent,
+                    modelId: effectiveModelId,
+                    effort: effectiveEffort,
+                    stateSummary: "実行中",
+                    sessionLogs: addRunLog(it.sessionLogs, toolEntry),
+                  }
+                : it
+            );
+            return {
+              ...ep,
+              stage: computeEpicStageFromItems(nextItems),
+              executedCommandsCount: ep.executedCommandsCount + 1,
+              lastCommandPreview: commandPreview,
+              items: nextItems,
+            };
+          })
         );
       } else {
         setQuickSessions((prev) =>
@@ -5303,7 +5396,9 @@ export function App() {
                   streamCursor: 0,
                   ...(pid !== undefined ? { streamPid: pid } : {}),
                   fileStats: initialStats ?? qs.fileStats,
+                  stage: resolveRunStartStage(resolveQuickSessionStage(qs)),
                   status: "running",
+                  lastAgentEventAt: Date.now(),
                   agent,
                   modelId: effectiveModelId,
                   effort: effectiveEffort,
@@ -5450,6 +5545,9 @@ export function App() {
                       ...it,
                       streamCursor: cursor,
                       streamPid: pid,
+                      ...(shouldUpdateLastAgentEventAt(processed.newLogEntries)
+                        ? { lastAgentEventAt: Date.now() }
+                        : {}),
                       additions: meta?.liveAdd ?? it.additions,
                       deletions: meta?.liveDel ?? it.deletions,
                       modifiedFiles: meta?.liveFiles ?? it.modifiedFiles,
@@ -5495,6 +5593,9 @@ export function App() {
               ...qs,
               streamCursor: cursor,
               streamPid: pid,
+              ...(shouldUpdateLastAgentEventAt(processed.newLogEntries)
+                ? { lastAgentEventAt: Date.now() }
+                : {}),
               additions: meta?.liveAdd ?? qs.additions,
               deletions: meta?.liveDel ?? qs.deletions,
               modifiedFiles: meta?.liveFiles ?? qs.modifiedFiles,
@@ -5533,91 +5634,129 @@ export function App() {
       }
       const isManagedWorker = direct === false;
       const isDisconnected = finalStatus === "disconnected" || finalStatus === "not_found";
-      const isFailed = finalStatus === "failed";
-      const isNeedsDecision = !isManagedWorker && (finalStatus === "awaiting_approval" || isFailed || isDisconnected);
+      const currentSubItem = epicId
+        ? epicsRef.current.find((e) => e.id === epicId)?.items.find((i) => i.id === sessionId)
+        : undefined;
+      const currentQuick = !epicId
+        ? quickSessionsRef.current.find((q) => q.id === sessionId)
+        : undefined;
+      const currentTarget = currentSubItem ?? currentQuick;
+      const resolvedStopReason: SessionStopReason | undefined = currentTarget
+        ? resolvePostTurnTransition({
+            stage: currentSubItem
+              ? resolveSubItemStage(currentSubItem)
+              : currentQuick
+                ? resolveQuickSessionStage(currentQuick)
+                : "in_progress",
+            finalStatus,
+            isManagedWorker,
+            additions: liveAdd ?? currentTarget.additions,
+            deletions: liveDel ?? currentTarget.deletions,
+            modifiedFiles: currentTarget.modifiedFiles,
+            fileStats: currentTarget.fileStats,
+            pendingApproval: currentTarget.pendingApproval,
+            linkedPr: currentTarget.linkedPr,
+            issueState: currentTarget.issueState,
+            sessionLogs: currentTarget.sessionLogs,
+          }).stopReason
+        : undefined;
       if (epicId) {
         setEpics((prev) =>
-          prev.map((ep) =>
-            ep.id === epicId
-              ? {
-                  ...ep,
-                  // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
-                  items: ep.items.map((it) =>
-                    it.id === sessionId
-                      ? {
-                          ...it,
-                          streamPid: isDisconnected ? undefined : it.streamPid,
-                          health:
-                            isNeedsDecision ||
-                            (it.pendingApproval && !it.pendingApproval.resolved)
-                              ? "needs_decision"
-                              : "ready_for_review",
-                          stateSummary: isDisconnected
-                            ? "実行状態を確認できません（接続を確認）"
-                            : isFailed
-                            ? "CLI異常終了（ログを確認）"
-                            : isNeedsDecision ||
-                              (it.pendingApproval &&
-                                !it.pendingApproval.resolved)
-                            ? "コマンド承認待ち"
-                            : "CLI実行完了・差分確認可能",
-                          pulseDigest: {
-                            ...it.pulseDigest,
-                            blockerReason: isDisconnected
-                              ? "実行状態の確認待ち"
-                              : isFailed
-                              ? "CLIエラー終了"
-                              : isNeedsDecision ||
-                                (it.pendingApproval &&
-                                  !it.pendingApproval.resolved)
-                              ? "承認待ち"
-                              : "実行完了（レビュー可能）",
-                          },
-                        }
-                      : it
-                  ),
-                }
-              : ep
-          )
+          prev.map((ep) => {
+            if (ep.id !== epicId) return ep;
+            const nextItems = ep.items.map((it): EpicSubItem => {
+              if (it.id !== sessionId) return it;
+              const nowMs = Date.now();
+              const transition = resolvePostTurnTransition({
+                stage: resolveSubItemStage(it),
+                finalStatus,
+                isManagedWorker,
+                additions: liveAdd ?? it.additions,
+                deletions: liveDel ?? it.deletions,
+                modifiedFiles: it.modifiedFiles,
+                fileStats: it.fileStats,
+                pendingApproval: it.pendingApproval,
+                linkedPr: it.linkedPr,
+                issueState: it.issueState,
+                sessionLogs: it.sessionLogs,
+              });
+              return {
+                ...it,
+                streamPid: isDisconnected ? undefined : it.streamPid,
+                lastAgentEventAt: nowMs,
+                stage: transition.nextStage,
+                health: transition.nextHealth,
+                stateSummary: transition.stateSummary,
+                autoResumeState:
+                  transition.stopReason === "none"
+                    ? resetAutoResumeProgress(it.autoResumeState, nowMs)
+                    : it.autoResumeState,
+                pulseDigest: {
+                  ...it.pulseDigest,
+                  blockerReason: transition.blockerReason,
+                },
+              };
+            });
+            const nextEpic = {
+              ...ep,
+              stage: computeEpicStageFromItems(nextItems),
+              items: nextItems,
+            };
+            return {
+              ...nextEpic,
+              mentalContextSnapshot: {
+                ...nextEpic.mentalContextSnapshot,
+                remainingSummary: summarizeEpicStatuses(nextEpic).remainingSummary,
+                lastUpdated: "たった今",
+              },
+            };
+          })
         );
       } else {
         setQuickSessions((prev) =>
-          // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
-          prev.map((qs) =>
-            qs.id === sessionId
-              ? {
-                  ...qs,
-                  streamPid: isDisconnected ? undefined : qs.streamPid,
-                  status:
-                    isNeedsDecision ||
-                    (qs.pendingApproval && !qs.pendingApproval.resolved)
-                      ? "needs_decision"
-                      : "idle",
-                  summary: isDisconnected
-                    ? "実行状態を確認できません（接続を確認）"
-                    : isFailed
-                    ? "CLI異常終了（ログを確認）"
-                    : isNeedsDecision ||
-                      (qs.pendingApproval && !qs.pendingApproval.resolved)
-                    ? "コマンド承認待ち"
-                    : `CLI実行完了 (+${liveAdd ?? qs.additions ?? 0} -${
-                        liveDel ?? qs.deletions ?? 0
-                      })`,
-                  pulseDigest: {
-                    ...qs.pulseDigest,
-                    blockerReason: isDisconnected
-                      ? "実行状態の確認待ち"
-                      : isFailed
-                      ? "CLIエラー終了"
-                      : isNeedsDecision ||
-                        (qs.pendingApproval && !qs.pendingApproval.resolved)
-                      ? "承認待ち"
-                      : "実行完了",
-                  },
-                }
-              : qs
-          )
+          prev.map((qs): QuickStandaloneSession => {
+            if (qs.id !== sessionId) return qs;
+            const nowMs = Date.now();
+            const transition = resolvePostTurnTransition({
+              stage: resolveQuickSessionStage(qs),
+              finalStatus,
+              isManagedWorker,
+              additions: liveAdd ?? qs.additions,
+              deletions: liveDel ?? qs.deletions,
+              modifiedFiles: qs.modifiedFiles,
+              fileStats: qs.fileStats,
+              pendingApproval: qs.pendingApproval,
+              linkedPr: qs.linkedPr,
+              issueState: qs.issueState,
+              sessionLogs: qs.sessionLogs,
+            });
+            return {
+              ...qs,
+              streamPid: isDisconnected ? undefined : qs.streamPid,
+              lastAgentEventAt: nowMs,
+              stage: transition.nextStage,
+              status: transition.nextQuickStatus,
+              summary: transition.stateSummary,
+              autoResumeState:
+                transition.stopReason === "none"
+                  ? resetAutoResumeProgress(qs.autoResumeState, nowMs)
+                  : qs.autoResumeState,
+              pulseDigest: {
+                ...qs.pulseDigest,
+                blockerReason: transition.blockerReason,
+              },
+            };
+          })
         );
+      }
+
+      if (resolvedStopReason === "none") {
+        setAutoResumeTrackers((prev) => {
+          const existing = prev[sessionId];
+          if (!existing) return prev;
+          const next = resetAutoResumeProgress(existing);
+          return next ? { ...prev, [sessionId]: next } : prev;
+        });
       }
 
       if (epicId) {
@@ -5627,17 +5766,49 @@ export function App() {
       workspaceDirtyRef.current = true;
       enqueueWorkspaceSaveNowRef.current();
       if (isDisconnected) return;
-      if (!isManagedWorker && (isNeedsDecision || !notifyNeedsDecisionOnly)) {
+      if (!isManagedWorker && (finalStatus === "completed" || finalStatus === "failed")) {
+        const prevTimer = autoSummarizeTimersRef.current.get(sessionId);
+        if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+        const timerId = window.setTimeout(() => {
+          autoSummarizeTimersRef.current.delete(sessionId);
+          const summaryInput = extractSessionSummaryInput({
+            epics: epicsRef.current,
+            quickSessions: quickSessionsRef.current,
+            sessionId,
+            epicId,
+            fallbackTitle: title,
+            liveAdd,
+            liveDel,
+          });
+          void summarizeSessionWithLightweightModel({
+            sessionId,
+            epicId,
+            mode: "turn_complete",
+            prompt: summaryInput.title,
+            recentLogs: summaryInput.recentLogs,
+            branch: branchName,
+            additions: summaryInput.additions,
+            deletions: summaryInput.deletions,
+            finalStatus,
+            useLiveLlm: autoLightweightSummarize,
+          });
+        }, 600);
+        autoSummarizeTimersRef.current.set(sessionId, timerId);
+      }
+      if (
+        shouldSendTurnCompletionNotification({
+          isManagedWorker,
+          notifyNeedsDecisionOnly,
+          finalStatus,
+          stopReason: resolvedStopReason,
+        })
+      ) {
         apiFetch(`${BRIDGE_BASE_URL}/api/system/notify`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            title: isNeedsDecision
-              ? `Chiasma: 要判断 (${title})`
-              : `Chiasma: セッション完了 (${title})`,
-            body: isNeedsDecision
-              ? `${branchName} が人間の判断・承認を待っています`
-              : `${branchName} のCLI実行が完了しました (+${liveAdd ?? 0} -${liveDel ?? 0})`,
+            title: `Chiasma: セッション完了 (${title})`,
+            body: `${branchName} のCLI実行が完了しました (+${liveAdd ?? 0} -${liveDel ?? 0})`,
           }),
         }).catch(() => {});
       }
@@ -5940,23 +6111,37 @@ export function App() {
 
   useEffect(() => {
     if (!stateLoaded || isSwitchingRepoRef.current) return;
+    const isManagedActive = (sid: string) =>
+      Boolean(managedRunStates[`orchestrator:${sid}`] || managedRunStates[`goal:${sid}`]);
     // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
     const timer = window.setTimeout(() => {
       for (const session of quickSessions) {
-        if (!session.streamPid) continue;
+        const shouldRecoverRunning =
+          session.status === "running" &&
+          !directTurnsInFlight.current.has(session.id) &&
+          !isManagedActive(session.id);
+        const needsReconnect =
+          Boolean(session.streamPid) || shouldRecoverRunning;
+        if (!needsReconnect) continue;
         if ((session.status !== "running" && session.summary !== "実行状態を確認できません（接続を確認）") || activePollingSessionsRef.current.has(session.id)) continue;
         void pollSessionStreamUntilExit(session.id, session.title, session.worktreeBranch || "", session.worktreePath || "", undefined, session.agent, session);
       }
       for (const epic of epics) {
         for (const session of epic.items) {
-          if (!session.streamPid) continue;
+          const shouldRecoverRunning =
+            session.health === "running_in_worktree" &&
+            !directTurnsInFlight.current.has(session.id) &&
+            !isManagedActive(session.id);
+          const needsReconnect =
+            Boolean(session.streamPid) || shouldRecoverRunning;
+          if (!needsReconnect) continue;
           if ((session.health !== "running_in_worktree" && session.stateSummary !== "実行状態を確認できません（接続を確認）") || activePollingSessionsRef.current.has(session.id)) continue;
           void pollSessionStreamUntilExit(session.id, session.title, session.worktreeBranch || "", session.worktreePath || "", epic.id, session.assignedAgent, session);
         }
       }
     }, 1000);
     return () => window.clearTimeout(timer);
-  }, [stateLoaded, quickSessions, epics]);
+  }, [stateLoaded, quickSessions, epics, managedRunStates]);
 
   // Pending messages live in their conversation so a view reload or session switch
   // preserves both order and the selected model. The bridge checks managed work too.
@@ -6004,6 +6189,202 @@ export function App() {
     const timer = window.setInterval(() => drainQueuedTurns.current(), 1000);
     return () => window.clearInterval(timer);
   }, [pendingSessions.length]);
+
+  const [autoResumeTrackers, setAutoResumeTrackers] = useState<Record<string, AutoResumeTracker>>({});
+  const verifyingDisconnectedSessionIdsRef = useRef<Set<string>>(new Set());
+  const notifiedAttentionIdsRef = useRef<Set<string>>(new Set());
+  const initialAttentionSeededRef = useRef<boolean>(false);
+
+  const attentionQueueItems = useMemo(
+    () =>
+      buildAttentionQueueItems({
+        epics,
+        quickSessions,
+        managedRunStates,
+        trackers: autoResumeTrackers,
+        providerStatuses,
+        autoResumeEnabled,
+        autoResumePaused,
+      }),
+    [epics, quickSessions, managedRunStates, autoResumeTrackers, providerStatuses, autoResumeEnabled, autoResumePaused]
+  );
+
+  useEffect(() => {
+    if (!stateLoaded) return;
+    const currentIds = new Set(attentionQueueItems.map((i) => i.id));
+    if (!initialAttentionSeededRef.current) {
+      notifiedAttentionIdsRef.current = currentIds;
+      initialAttentionSeededRef.current = true;
+      return;
+    }
+    for (const prevId of Array.from(notifiedAttentionIdsRef.current)) {
+      if (!currentIds.has(prevId)) notifiedAttentionIdsRef.current.delete(prevId);
+    }
+    for (const item of attentionQueueItems) {
+      if (notifiedAttentionIdsRef.current.has(item.id)) continue;
+      notifiedAttentionIdsRef.current.add(item.id);
+      apiFetch(`${BRIDGE_BASE_URL}/api/system/notify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: `Chiasma: 要対応 (${item.title})`,
+          body: `${item.reasonLabel}: ${item.questionSummary}`,
+        }),
+      }).catch(() => {});
+    }
+  }, [stateLoaded, attentionQueueItems]);
+
+  const applySupervisorPersistence = (
+    nextTrackers: Record<string, AutoResumeTracker>,
+    subEntries: Map<string, SessionLogEntry[]>,
+    quickEntries: Map<string, SessionLogEntry[]>
+  ) => {
+    if (subEntries.size > 0 || Object.keys(nextTrackers).length > 0) {
+      setEpics((prev) =>
+        prev.map((ep) => ({
+          ...ep,
+          items: ep.items.map((it) => {
+            const add = subEntries.get(it.id);
+            const nextState = nextTrackers[it.id];
+            const hasQueued = (it.sessionLogs ?? []).some((l) => Boolean(l.queuedTurn));
+            const safeAdd =
+              add && !(hasQueued && add.some((l) => Boolean(l.queuedTurn))) ? add : undefined;
+            if (!safeAdd && !nextState) return it;
+            return {
+              ...it,
+              ...(nextState ? { autoResumeState: nextState } : {}),
+              ...(safeAdd ? { sessionLogs: [...(it.sessionLogs ?? []), ...safeAdd] } : {}),
+            };
+          }),
+        }))
+      );
+    }
+    if (quickEntries.size > 0 || Object.keys(nextTrackers).length > 0) {
+      setQuickSessions((prev) =>
+        prev.map((qs) => {
+          const add = quickEntries.get(qs.id);
+          const nextState = nextTrackers[qs.id];
+          const hasQueued = (qs.sessionLogs ?? []).some((l) => Boolean(l.queuedTurn));
+          const safeAdd =
+            add && !(hasQueued && add.some((l) => Boolean(l.queuedTurn))) ? add : undefined;
+          if (!safeAdd && !nextState) return qs;
+          return {
+            ...qs,
+            ...(nextState ? { autoResumeState: nextState } : {}),
+            ...(safeAdd ? { sessionLogs: [...(qs.sessionLogs ?? []), ...safeAdd] } : {}),
+          };
+        })
+      );
+    }
+  };
+
+  const probeDisconnectedSessionStatus = async (
+    sid: string,
+    cursor: number
+  ): Promise<DisconnectedProbeOutcome> => {
+    try {
+      const res = await apiFetch(
+        `${BRIDGE_BASE_URL}/api/session/stream/${encodeURIComponent(sid)}?since=${cursor}&include_git=0`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      const data = res.ok ? await readJsonRecord(res) : null;
+      return classifyDisconnectedProbeResult({
+        ok: res.ok,
+        httpStatus: res.status,
+        data,
+      });
+    } catch {
+      return classifyDisconnectedProbeResult({
+        ok: false,
+        httpStatus: 0,
+        data: null,
+        fetchFailed: true,
+      });
+    }
+  };
+
+  const verifyAndRecoverDisconnected = async (check: {
+    session: EpicSubItem | QuickStandaloneSession;
+    epicId?: string | undefined;
+    prompt: string;
+    auditNote: string;
+    nextTracker: AutoResumeTracker;
+  }) => {
+    const sid = check.session.id;
+    if (verifyingDisconnectedSessionIdsRef.current.has(sid)) return;
+    verifyingDisconnectedSessionIdsRef.current.add(sid);
+    try {
+      const outcome = await probeDisconnectedSessionStatus(sid, check.session.streamCursor ?? 0);
+      if (outcome.action === "resume_polling") {
+        const agent = "assignedAgent" in check.session ? check.session.assignedAgent : check.session.agent;
+        void pollSessionStreamUntilExit(
+          sid,
+          check.session.title,
+          check.session.worktreeBranch || "",
+          check.session.worktreePath || "",
+          check.epicId,
+          agent,
+          check.session
+        );
+        return;
+      }
+      if (outcome.action === "probe_failed") {
+        const prevTracker = autoResumeTrackers[sid] ?? check.session.autoResumeState;
+        const failedTracker = recordDisconnectedProbeFailure(prevTracker, Date.now());
+        const nextMap = { [sid]: failedTracker };
+        setAutoResumeTrackers((prev) => ({ ...prev, ...nextMap }));
+        applySupervisorPersistence(nextMap, new Map(), new Map());
+        return;
+      }
+      const entries = buildAutoResumeQueuedEntry({
+        session: check.session,
+        prompt: check.prompt,
+        auditNote: check.auditNote,
+        nowMs: Date.now(),
+      });
+      const nextMap = { [sid]: check.nextTracker };
+      setAutoResumeTrackers((prev) => ({ ...prev, ...nextMap }));
+      applySupervisorPersistence(
+        nextMap,
+        check.epicId ? new Map<string, SessionLogEntry[]>([[sid, entries]]) : new Map<string, SessionLogEntry[]>(),
+        check.epicId ? new Map<string, SessionLogEntry[]>() : new Map<string, SessionLogEntry[]>([[sid, entries]])
+      );
+    } finally {
+      verifyingDisconnectedSessionIdsRef.current.delete(sid);
+    }
+  };
+
+  const runSupervisorTickRef = useRef(() => {});
+  runSupervisorTickRef.current = () => {
+    if (!stateLoaded || isSwitchingRepoRef.current || !autoResumeEnabled || autoResumePaused) return;
+    const batch = evaluateSupervisorBatch({
+      epics,
+      quickSessions,
+      managedRunStates,
+      providerStatuses,
+      trackers: autoResumeTrackers,
+      autoResumeEnabled,
+      autoResumePaused,
+      isSessionBusy: (sid) =>
+        directTurnsInFlight.current.has(sid) ||
+        activePollingSessionsRef.current.has(sid) ||
+        stopRequestedSessionsRef.current.has(sid) ||
+        verifyingDisconnectedSessionIdsRef.current.has(sid),
+    });
+    if (batch.trackerChanged) setAutoResumeTrackers(batch.nextTrackers);
+    if (batch.trackerChanged || batch.subEntriesToAppend.size > 0 || batch.quickEntriesToAppend.size > 0) {
+      applySupervisorPersistence(batch.nextTrackers, batch.subEntriesToAppend, batch.quickEntriesToAppend);
+    }
+    for (const check of batch.disconnectedChecks) {
+      void verifyAndRecoverDisconnected(check);
+    }
+  };
+
+  useEffect(() => {
+    if (!stateLoaded || !autoResumeEnabled || autoResumePaused) return;
+    const timer = window.setInterval(() => runSupervisorTickRef.current(), 5000);
+    return () => window.clearInterval(timer);
+  }, [stateLoaded, autoResumeEnabled, autoResumePaused]);
 
   const observeManagedWorker = (params: {
     sessionId: string;
@@ -6115,25 +6496,76 @@ export function App() {
     const isDecision = status === "needs_input" || status === "approval_wait";
     const isInactive = ["paused", "complete", "completed", "stopped", "cancelled", "failed"].includes(status);
     if (!isDecision && !isInactive) return;
-    const nextQuickStatus = isDecision ? "needs_decision" : "idle";
-    const nextEpicHealth = isDecision ? "needs_decision" : "ready_for_review";
     const shouldUpdateQuick = (qsStatus: string) =>
       qsStatus === "running" || (isInactive && qsStatus === "needs_decision");
     const shouldUpdateEpic = (health: string) =>
       health === "running_in_worktree" || (isInactive && health === "needs_decision");
     setQuickSessions((prev) =>
       prev.some((qs) => qs.id === sid && shouldUpdateQuick(qs.status))
-        ? prev.map((qs) => (qs.id === sid && shouldUpdateQuick(qs.status) ? { ...qs, status: nextQuickStatus } : qs))
+        ? prev.map((qs) => {
+            if (qs.id !== sid || !shouldUpdateQuick(qs.status)) return qs;
+            const ind = resolveManagedRunIndicator({
+              managedStatus: status,
+              currentStage: resolveQuickSessionStage(qs),
+              additions: qs.additions,
+              deletions: qs.deletions,
+              modifiedFiles: qs.modifiedFiles,
+              fileStats: qs.fileStats,
+              pendingApproval: qs.pendingApproval,
+              linkedPr: qs.linkedPr,
+              issueState: qs.issueState,
+              sessionLogs: qs.sessionLogs,
+            });
+            return ind.shouldUpdate
+              ? {
+                  ...qs,
+                  stage: ind.nextStage ?? qs.stage,
+                  status: ind.nextQuickStatus ?? qs.status,
+                }
+              : qs;
+          })
         : prev
     );
     setEpics((prev) =>
       prev.some((ep) => ep.items.some((it) => it.id === sid && shouldUpdateEpic(it.health)))
-        ? prev.map((ep) => ({
-            ...ep,
-            items: ep.items.map((it) =>
-              it.id === sid && shouldUpdateEpic(it.health) ? { ...it, health: nextEpicHealth } : it
-            ),
-          }))
+        ? prev.map((ep) => {
+            if (!ep.items.some((it) => it.id === sid && shouldUpdateEpic(it.health))) return ep;
+            const nextItems = ep.items.map((it) => {
+              if (it.id !== sid || !shouldUpdateEpic(it.health)) return it;
+              const ind = resolveManagedRunIndicator({
+                managedStatus: status,
+                currentStage: resolveSubItemStage(it),
+                additions: it.additions,
+                deletions: it.deletions,
+                modifiedFiles: it.modifiedFiles,
+                fileStats: it.fileStats,
+                pendingApproval: it.pendingApproval,
+                linkedPr: it.linkedPr,
+                issueState: it.issueState,
+                sessionLogs: it.sessionLogs,
+              });
+              return ind.shouldUpdate
+                ? {
+                    ...it,
+                    stage: ind.nextStage ?? it.stage,
+                    health: ind.nextHealth ?? it.health,
+                  }
+                : it;
+            });
+            const nextEpic = {
+              ...ep,
+              stage: computeEpicStageFromItems(nextItems),
+              items: nextItems,
+            };
+            return {
+              ...nextEpic,
+              mentalContextSnapshot: {
+                ...nextEpic.mentalContextSnapshot,
+                remainingSummary: summarizeEpicStatuses(nextEpic).remainingSummary,
+                lastUpdated: "たった今",
+              },
+            };
+          })
         : prev
     );
   };
@@ -6403,6 +6835,7 @@ export function App() {
 
         return {
           ...ep,
+          stage: computeEpicStageFromItems(updatedItems),
           mentalContextSnapshot: {
             headline: `${targetItems
               .map((t) => t.title)
@@ -6886,61 +7319,62 @@ export function App() {
           logs.some((entry) => entry.id === triggerLogId) ? logs : [...logs, ...newLogs];
         if (targetEpic) {
           setEpics((previous) =>
-            previous.map((epic) =>
-              epic.id === targetEpic.id
-                ? {
-                    ...epic,
-                    stage: "in_progress",
-                    updatedAtRank: rank,
-                    items: existingItem
-                      ? epic.items.map((item) =>
-                          item.id === sessionId
-                            ? {
-                                ...item,
-                                worktreeBranch: managedBranch,
-                                worktreePath: managedPath,
-                                stateSummary: supplement ? item.stateSummary : stateMsg,
-                                sessionLogs: appendManagedLogs(item.sessionLogs),
-                              }
-                            : item
-                        )
-                      : [
-                          ...epic.items,
-                          {
-                            id: sessionId,
-                            title,
-                            prOrIssueCode: managedIssueFields.prOrIssueCode || `#${epic.items.length + 1}`,
-                            issueNumber: managedIssueFields.issueNumber,
-                            issueBody: managedIssueFields.issueBody,
-                            issueUrl: managedIssueFields.issueUrl,
-                            issueLabels: managedIssueFields.issueLabels,
-                            repo: workspaceInfo.repoName || "workspace",
-                            stage: "in_progress",
-                            health: "ready_for_review",
-                            worktreeBranch: managedBranch,
-                            worktreePath: managedPath,
-                            worktreeMode: normalizedDraftWorktreeMode,
-                            stateSummary: stateMsg,
-                            nextActionText: stateMsg,
-                            additions: 0,
-                            deletions: 0,
-                            assignedAgent: effectiveManagedAgent,
-                            modelId,
-                            effort,
-                            updatedAtRank: rank,
-                            createdAtRank: rank,
-                            dateGroup: "今日",
-                            sessionLogs: [initialLog],
-                            pulseDigest: {
-                              conclusionLines: [title, stateMsg],
-                              blockerReason: "",
-                              options: [],
-                            },
-                          },
-                        ],
-                  }
-                : epic
-            )
+            previous.map((epic) => {
+              if (epic.id !== targetEpic.id) return epic;
+              const nextItems: EpicSubItem[] = existingItem
+                ? epic.items.map((item) =>
+                    item.id === sessionId
+                      ? {
+                          ...item,
+                          stage: resolveRunStartStage(resolveSubItemStage(item)),
+                          worktreeBranch: managedBranch,
+                          worktreePath: managedPath,
+                          stateSummary: supplement ? item.stateSummary : stateMsg,
+                          sessionLogs: appendManagedLogs(item.sessionLogs),
+                        }
+                      : item
+                  )
+                : [
+                    ...epic.items,
+                    {
+                      id: sessionId,
+                      title,
+                      prOrIssueCode: managedIssueFields.prOrIssueCode || `#${epic.items.length + 1}`,
+                      issueNumber: managedIssueFields.issueNumber,
+                      issueBody: managedIssueFields.issueBody,
+                      issueUrl: managedIssueFields.issueUrl,
+                      issueLabels: managedIssueFields.issueLabels,
+                      repo: workspaceInfo.repoName || "workspace",
+                      stage: "in_progress",
+                      health: "ready_for_review",
+                      worktreeBranch: managedBranch,
+                      worktreePath: managedPath,
+                      worktreeMode: normalizedDraftWorktreeMode,
+                      stateSummary: stateMsg,
+                      nextActionText: stateMsg,
+                      additions: 0,
+                      deletions: 0,
+                      assignedAgent: effectiveManagedAgent,
+                      modelId,
+                      effort,
+                      updatedAtRank: rank,
+                      createdAtRank: rank,
+                      dateGroup: "今日",
+                      sessionLogs: [initialLog],
+                      pulseDigest: {
+                        conclusionLines: [title, stateMsg],
+                        blockerReason: "",
+                        options: [],
+                      },
+                    },
+                  ];
+              return {
+                ...epic,
+                stage: computeEpicStageFromItems(nextItems),
+                updatedAtRank: rank,
+                items: nextItems,
+              };
+            })
           );
           setActiveEpicId(targetEpic.id);
           setSelectedSubItemId(sessionId);
@@ -7117,17 +7551,17 @@ export function App() {
           targetEpic.name === "新規Epic" && targetEpic.items.length === 0;
 
         setEpics((prev) =>
-          prev.map((ep) =>
-            ep.id === targetEpic.id
-              ? {
-                  ...ep,
-                  name: shouldAutoRenameEpic ? autoTitle : ep.name,
-                  stage: ep.stage === "todo" ? "in_progress" : ep.stage,
-                  updatedAtRank: nowRank,
-                  items: [...ep.items, newSubItem],
-                }
-              : ep
-          )
+          prev.map((ep) => {
+            if (ep.id !== targetEpic.id) return ep;
+            const nextItems = [...ep.items, newSubItem];
+            return {
+              ...ep,
+              name: shouldAutoRenameEpic ? autoTitle : ep.name,
+              stage: computeEpicStageFromItems(nextItems),
+              updatedAtRank: nowRank,
+              items: nextItems,
+            };
+          })
         );
 
         setActiveEpicId(targetEpic.id);
@@ -7494,17 +7928,17 @@ export function App() {
         activeEpic.name === "新規Epic";
 
       setEpics((prev) =>
-        prev.map((ep) =>
-          ep.id === activeEpic.id
-            ? {
-                ...ep,
-                name: shouldAutoRenameEpic ? subTitle : ep.name,
-                stage: ep.stage === "todo" ? "in_progress" : ep.stage,
-                updatedAtRank: Date.now(),
-                items: [...ep.items, newSubItem],
-              }
-            : ep
-        )
+        prev.map((ep) => {
+          if (ep.id !== activeEpic.id) return ep;
+          const nextItems = [...ep.items, newSubItem];
+          return {
+            ...ep,
+            name: shouldAutoRenameEpic ? subTitle : ep.name,
+            stage: computeEpicStageFromItems(nextItems),
+            updatedAtRank: Date.now(),
+            items: nextItems,
+          };
+        })
       );
 
       void summarizeSessionWithLightweightModel({
@@ -8122,23 +8556,8 @@ export function App() {
   // Helper to compute Epic status category for filtering/grouping
   const getEpicStatusCategory = (
     ep: EpicGroup
-  ): "attention" | "running" | "review_or_todo" | "done" => {
-    const epStage = ep.stage ?? "in_progress";
-    if (epStage === "done") return "done";
-    const hasAttention = ep.items.some(
-      (i) =>
-        i.stage !== "todo" &&
-        (i.health === "draft_conflict" ||
-          i.health === "draft_ci_failed" ||
-          i.health === "needs_decision")
-    );
-    if (hasAttention) return "attention";
-    const hasRunning = ep.items.some(
-      (i) => i.stage !== "todo" && i.health === "running_in_worktree"
-    );
-    if (hasRunning) return "running";
-    return "review_or_todo";
-  };
+  ): "attention" | "running" | "review_or_todo" | "done" =>
+    getEpicStatusCategoryUnified(ep);
 
   // 1. Left Sidebar Filtered & Sorted Epics and Quick Sessions
   const sidebarFilteredEpics = useMemo(() => {
@@ -8207,7 +8626,7 @@ export function App() {
   const overviewFilteredEpics = useMemo(() => {
     const q = overviewSearchQuery.trim().toLowerCase();
     const filtered = epics.filter((ep) => {
-      const epStage = ep.stage ?? "in_progress";
+      const epStage = resolveEpicStage(ep);
       if (q) {
         const matchName = ep.name.toLowerCase().includes(q);
         const matchSub = ep.items.some(
@@ -8239,17 +8658,13 @@ export function App() {
       if (overviewSortBy === "attention_first") {
         const aAtt = a.items.filter(
           (i) =>
-            i.stage !== "todo" &&
-            (i.health === "draft_conflict" ||
-              i.health === "draft_ci_failed" ||
-              i.health === "needs_decision")
+            resolveSubItemPlacement(i, resolveManagedStatusForSession(i.id, managedRunStates)).badge
+              .isAttention
         ).length;
         const bAtt = b.items.filter(
           (i) =>
-            i.stage !== "todo" &&
-            (i.health === "draft_conflict" ||
-              i.health === "draft_ci_failed" ||
-              i.health === "needs_decision")
+            resolveSubItemPlacement(i, resolveManagedStatusForSession(i.id, managedRunStates)).badge
+              .isAttention
         ).length;
         cmp = aAtt - bAtt;
       } else if (overviewSortBy === "updated") {
@@ -8273,7 +8688,6 @@ export function App() {
 
   const overviewFilteredQuicks = useMemo(() => {
     const q = overviewSearchQuery.trim().toLowerCase();
-    // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
     return quickSessions.filter((qs) => {
       if (
         q &&
@@ -8285,16 +8699,15 @@ export function App() {
       if (overviewAgentFilter !== "all" && qs.agent !== overviewAgentFilter) {
         return false;
       }
-      const qStage =
-        qs.stage ??
-        (qs.status === "done"
-          ? "done"
-          : qs.status === "idle"
-          ? "todo"
-          : "in_progress");
-      if (overviewStatusFilter === "attention")
-        return qs.status === "needs_decision";
-      if (overviewStatusFilter === "running") return qs.status === "running";
+      const qStage = resolveQuickSessionStage(qs);
+      const qPlacement = resolveQuickSessionPlacement(
+        qs,
+        resolveManagedStatusForSession(qs.id, managedRunStates)
+      );
+      if (overviewStatusFilter === "attention") {
+        return qPlacement.lane === "attention" || qPlacement.badge.isAttention;
+      }
+      if (overviewStatusFilter === "running") return qPlacement.badge.isRunning;
       if (overviewStatusFilter === "in_review") return qStage === "in_review";
       if (overviewStatusFilter === "todo") return qStage === "todo";
       if (overviewStatusFilter === "hide_done") return qStage !== "done";
@@ -8844,6 +9257,7 @@ export function App() {
         bridgeConnected={bridgeConnected}
         centerMode={centerMode}
         setCenterMode={setCenterMode}
+        attentionQueueCount={attentionQueueItems.length}
         selectedQuickId={selectedQuickId}
         setSelectedQuickId={setSelectedQuickId}
         setSelectedSubItemId={setSelectedSubItemId}
@@ -9037,6 +9451,41 @@ export function App() {
               setCenterMode={setCenterMode}
               handleMoveSubItemOnKanban={handleMoveSubItemOnKanban}
             />
+          ) : centerMode === "attention_queue" ? (
+            <AttentionQueuePanel
+              items={attentionQueueItems}
+              autoResumeEnabled={autoResumeEnabled}
+              autoResumePaused={autoResumePaused}
+              onToggleAutoResume={() => setAutoResumeEnabled((v) => !v)}
+              onTogglePauseAutoResume={() => setAutoResumePaused((v) => !v)}
+              onOpenSession={(item) => {
+                if (item.epicId) {
+                  setActiveEpicId(item.epicId);
+                  setSelectedQuickId(null);
+                  setSelectedSubItemId(item.id);
+                } else {
+                  setSelectedSubItemId(null);
+                  setSelectedQuickId(item.id);
+                }
+                setCenterMode("focus_card");
+              }}
+              onSelectDecisionOption={(item, opt) => {
+                if (item.epicId) {
+                  setActiveEpicId(item.epicId);
+                  setSelectedQuickId(null);
+                  setSelectedSubItemId(item.id);
+                  setCenterMode("focus_card");
+                  const sub = epics
+                    .find((e) => e.id === item.epicId)
+                    ?.items.find((i) => i.id === item.id);
+                  if (sub) handleDecisionOptionClick(sub, opt);
+                } else {
+                  setSelectedSubItemId(null);
+                  setSelectedQuickId(item.id);
+                  setCenterMode("focus_card");
+                }
+              }}
+            />
           ) : centerMode === "github_issues" ? (
             <GitHubIssuesView
               repoPath={workspaceInfo.repoPath}
@@ -9176,6 +9625,8 @@ export function App() {
               repoPath={workspaceInfo.repoPath}
               handleAssignIssueToEpicLane={handleAssignIssueToEpicLane}
               handleStartIssueSubSession={handleStartIssueSubSession}
+              managedRunStates={managedRunStates}
+              handleDecisionOptionClick={handleDecisionOptionClick}
             />
           ) : (
             focusedSubItem && (
@@ -9213,7 +9664,7 @@ export function App() {
         </div>
 
         {/* Floating Bottom Codex-Style 2-Tier Prompt Composer (Hidden on bird's-eye All-Epics Overview Board) */}
-        {stateLoaded && (activeQuickSession || (centerMode !== "all_epics" && centerMode !== "project_hub" && centerMode !== "github_issues")) && (
+        {stateLoaded && (activeQuickSession || (centerMode !== "all_epics" && centerMode !== "project_hub" && centerMode !== "github_issues" && centerMode !== "attention_queue")) && (
           <div className="codex-composer-shell" ref={setComposerElement}>
             <PromptComposer
               draft={promptInput}

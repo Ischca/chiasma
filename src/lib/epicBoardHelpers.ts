@@ -1,3 +1,9 @@
+import {
+  computeEpicStageFromItems,
+  resolveSubItemPlacement,
+  resolveSubItemStage,
+  type KanbanBoardLane,
+} from "./sessionStatus";
 import { asString, isAgentKind, isJsonRecord } from "./workspaceGuards";
 import type {
   AgentKind,
@@ -159,47 +165,135 @@ export function applyMcpBoardMutations(
   return next;
 }
 
+function hasUnresolvedApproval(item: EpicSubItem): boolean {
+  return Boolean(item.pendingApproval && !item.pendingApproval.resolved);
+}
+
+function hasBlockingGitHealth(health: EpicSubItem["health"]): boolean {
+  return health === "draft_conflict" || health === "draft_ci_failed";
+}
+
+function nextHealthForReview(
+  currentStage: WorkStage,
+  existing: EpicSubItem
+): { health: EpicSubItem["health"]; stateSummary: string; clearNeedsHuman: boolean } {
+  if (hasUnresolvedApproval(existing) || hasBlockingGitHealth(existing.health)) {
+    return { health: existing.health, stateSummary: existing.stateSummary, clearNeedsHuman: false };
+  }
+  const enteringReview =
+    currentStage === "todo" ||
+    currentStage === "done" ||
+    existing.health === "running_in_worktree" ||
+    existing.health === "needs_decision" ||
+    Boolean(existing.needsHuman);
+  return {
+    health: enteringReview ? "ready_for_review" : existing.health,
+    stateSummary: existing.stateSummary,
+    clearNeedsHuman: true,
+  };
+}
+
 function nextHealthForStage(
   currentStage: WorkStage,
   existing: EpicSubItem,
   targetStage: WorkStage
-): { health: EpicSubItem["health"]; stateSummary: string } {
+): { health: EpicSubItem["health"]; stateSummary: string; clearNeedsHuman: boolean } {
   if (targetStage === "done") {
-    return { health: "merged_unreleased", stateSummary: existing.stateSummary };
+    return {
+      health: "merged_unreleased",
+      stateSummary: existing.stateSummary,
+      clearNeedsHuman: true,
+    };
   }
-  const enteringReview =
-    targetStage === "in_review" &&
-    (currentStage === "todo" || currentStage === "done" || existing.health === "running_in_worktree");
-  if (enteringReview) {
-    return { health: "ready_for_review", stateSummary: existing.stateSummary };
+  if (targetStage === "in_review") {
+    return nextHealthForReview(currentStage, existing);
   }
   if (targetStage === "in_progress" && currentStage !== "in_progress") {
     return {
       health: existing.streamPid ? "running_in_worktree" : "ready_for_review",
       stateSummary: existing.streamPid ? existing.stateSummary : "Worktree準備完了",
+      clearNeedsHuman: false,
     };
   }
-  return { health: existing.health, stateSummary: existing.stateSummary };
+  return { health: existing.health, stateSummary: existing.stateSummary, clearNeedsHuman: false };
 }
 
 export function computeNextEpicItemState(
   existing: EpicSubItem,
   targetStage: WorkStage
 ): EpicSubItem {
-  const currentStage: WorkStage =
-    existing.stage ??
-    (existing.health === "merged_unreleased"
-      ? "done"
-      : existing.health === "needs_decision"
-        ? "in_progress"
-        : "in_review");
-  const { health, stateSummary } = nextHealthForStage(currentStage, existing, targetStage);
+  const currentStage: WorkStage = resolveSubItemStage(existing);
+  const { health, stateSummary, clearNeedsHuman } = nextHealthForStage(
+    currentStage,
+    existing,
+    targetStage
+  );
   return {
     ...existing,
     stage: targetStage,
     health,
     stateSummary,
+    ...(clearNeedsHuman
+      ? {
+          needsHuman: undefined,
+          needsHumanAt: undefined,
+          pulseDigest: {
+            ...existing.pulseDigest,
+            blockerReason:
+              existing.health === "needs_decision" || existing.needsHuman
+                ? ""
+                : existing.pulseDigest.blockerReason,
+          },
+        }
+      : {}),
     updatedAtRank: Date.now(),
+  };
+}
+
+const LANE_LABELS: Record<KanbanBoardLane, string> = {
+  todo: "未着手",
+  in_progress: "実装中",
+  attention: "要対応",
+  in_review: "PR・検証中",
+  done: "完了",
+};
+
+export interface KanbanDropEvaluation {
+  accepted: boolean;
+  updatedItem?: EpicSubItem | undefined;
+  resultingLane: KanbanBoardLane;
+  toastMessage: string;
+}
+
+export function evaluateKanbanDrop(params: {
+  existing: EpicSubItem;
+  targetLane: KanbanBoardLane;
+  managedStatus?: string | undefined;
+}): KanbanDropEvaluation {
+  const { existing, targetLane, managedStatus } = params;
+  const currentPlacement = resolveSubItemPlacement(existing, managedStatus);
+  if (targetLane === "attention") {
+    return {
+      accepted: false,
+      resultingLane: currentPlacement.lane,
+      toastMessage: `「要対応」レーンへは直接移動できません（「${existing.title}」は「${LANE_LABELS[currentPlacement.lane]}」に表示されます）`,
+    };
+  }
+  const updatedItem = computeNextEpicItemState(existing, targetLane);
+  const nextPlacement = resolveSubItemPlacement(updatedItem, managedStatus);
+  if (nextPlacement.lane !== targetLane) {
+    return {
+      accepted: false,
+      resultingLane: nextPlacement.lane,
+      toastMessage: `「${existing.title}」は${nextPlacement.badge.badgeText}のため「${LANE_LABELS[nextPlacement.lane]}」に表示されます`,
+    };
+  }
+  const stageChanged = currentPlacement.lane !== nextPlacement.lane;
+  return {
+    accepted: true,
+    updatedItem,
+    resultingLane: nextPlacement.lane,
+    toastMessage: stageChanged ? `✓ 「${existing.title}」を「${LANE_LABELS[targetLane]}」へ移動しました` : "",
   };
 }
 
@@ -306,9 +400,12 @@ export function buildBundledSubItem(
     id: quick.id,
     prOrIssueCode: opts.newCode,
     issueNumber: quick.issueNumber,
+    issueState: quick.issueState,
     issueBody: quick.issueBody,
     issueUrl: quick.issueUrl,
     issueLabels: quick.issueLabels,
+    linkedPr: quick.linkedPr,
+    lastAgentEventAt: quick.lastAgentEventAt,
     title: quick.title,
     repo: opts.repoName || "workspace",
     stage: opts.resolvedStage,
@@ -345,8 +442,5 @@ export function buildBundledSubItem(
 }
 
 export function computeEpicOverallStage(items: EpicSubItem[]): WorkStage {
-  if (items.length > 0 && items.every((i) => i.stage === "done")) return "done";
-  if (items.some((i) => i.stage === "in_progress")) return "in_progress";
-  if (items.some((i) => i.stage === "in_review")) return "in_review";
-  return "todo";
+  return computeEpicStageFromItems(items);
 }

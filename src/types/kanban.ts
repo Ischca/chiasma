@@ -311,6 +311,16 @@ export interface LinkedPrInfo {
   reviewDecision?: string | undefined;
 }
 
+export interface AutoResumeState {
+  dateKey: string;
+  countToday: number;
+  lastAttemptAt: number;
+  consecutiveSameReason: number;
+  lastStopReason?: string | undefined;
+  escalatedToHuman?: boolean | undefined;
+  probeFailures?: number | undefined;
+}
+
 export interface EpicSubItem {
   id: string;
   prOrIssueCode: string;
@@ -348,6 +358,10 @@ export interface EpicSubItem {
   syncedBoardRev?: number | undefined; // Last revision of EpicSharedBoard absorbed by this sub-session
   streamCursor?: number | undefined;
   streamPid?: number | undefined;
+  lastAgentEventAt?: number | undefined;
+  needsHuman?: boolean | undefined;
+  needsHumanAt?: number | undefined;
+  autoResumeState?: AutoResumeState | undefined;
   updatedAtRank?: number | undefined; // Larger = more recently updated
   createdAtRank?: number | undefined; // Larger = more recently created
   dateGroup?: "今日" | "昨日" | "今週" | undefined;
@@ -440,6 +454,10 @@ export interface QuickStandaloneSession {
   pinned?: boolean | undefined;
   streamCursor?: number | undefined;
   streamPid?: number | undefined;
+  lastAgentEventAt?: number | undefined;
+  needsHuman?: boolean | undefined;
+  needsHumanAt?: number | undefined;
+  autoResumeState?: AutoResumeState | undefined;
   updatedAtRank?: number | undefined;
   createdAtRank?: number | undefined;
   dateGroup?: "今日" | "昨日" | "今週" | undefined;
@@ -823,7 +841,8 @@ export type CenterMode =
   | "focus_card"
   | "new_session"
   | "project_hub"
-  | "github_issues";
+  | "github_issues"
+  | "attention_queue";
 
 export type ComposerMenuKind =
   | "worktree"

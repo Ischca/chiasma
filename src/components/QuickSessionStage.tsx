@@ -1,5 +1,6 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import { extractRecentTurnLogs } from "../lib/epicSummary";
 import type {
   AgentKind,
   ProviderAuthQuotaStatus,
@@ -365,7 +366,7 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
                 sessionId: session.id,
                 mode: "turn_complete",
                 prompt: session.title,
-                recentLogs: (session.sessionLogs ?? []).map((l) => l.content).join("\n"),
+                recentLogs: extractRecentTurnLogs(session.sessionLogs),
                 branch: session.worktreeBranch,
                 additions: session.additions ?? 0,
                 deletions: session.deletions ?? 0,

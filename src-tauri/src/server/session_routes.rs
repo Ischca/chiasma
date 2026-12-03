@@ -1390,6 +1390,10 @@ impl LocalBridgeServer {
                     .get("use_live_llm")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let final_status = parsed
+                    .get("final_status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
 
                 // Strip bracketed prefixes like [添付コンテキスト: ...] or [要確認モード]
                 let mut clean_text = raw_prompt.trim().to_string();
@@ -1566,36 +1570,16 @@ impl LocalBridgeServer {
                     other => format!("{} · {}", other, effort),
                 };
 
-                let (mut summary_line, mut line1, mut line2, mut line3) = match mode {
-                    "turn_complete" => {
-                        let log_excerpt: String = recent_logs
-                            .lines()
-                            .rev()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("変更適用と検証が完了しました")
-                            .chars()
-                            .take(64)
-                            .collect();
-                        (
-                            format!("✓ {} (+{} -{})", semantic_title, additions, deletions),
-                            format!("結論: 「{}」の実装・検証が完了 ({})", semantic_title, log_excerpt),
-                            format!("変更影響: ブランチ `{}` にて +{} / -{} 行の差分を適用済み", branch_slug, additions, deletions),
-                            "次アクション: 右パネル「変更」タブでUnified Diffを確認しPRまたはマージへ進行可能".to_string(),
-                        )
-                    }
-                    "compress" => (
-                        format!("スマート圧縮済み: {} (+{} -{})", semantic_title, additions, deletions),
-                        format!("圧縮要旨: 「{}」の設計判断と実装パッチをカプセル化", semantic_title),
-                        format!("成果物統計: ブランチ `{}` (+{} / -{} lines) · Harness² 検証通過", branch_slug, additions, deletions),
-                        format!("復元保証: 軽量モデル ({}) で索引化済み・1クリックでWorktreeごと即復元可能", model_badge),
-                    ),
-                    _ => (
-                        format!("進行中: {} ({})", semantic_title, branch_slug),
-                        format!("目的: {}", semantic_title),
-                        format!("作業ブランチ: `{}`", branch_slug),
-                        "状態: 実行開始".to_string(),
-                    ),
-                };
+                let mut out = build_deterministic_summarize_result(
+                    mode,
+                    &semantic_title,
+                    &branch_slug,
+                    recent_logs,
+                    additions,
+                    deletions,
+                    &model_badge,
+                    final_status,
+                );
 
                 let mut summarized_by = "ローカル";
                 let repo_dir = state.current_repo_path();
@@ -1605,51 +1589,37 @@ impl LocalBridgeServer {
                         recent_start += 1;
                     }
                     let llm_instruction = format!(
-                        "以下のタスク入力と実行ログから、簡潔なJSONのみを1行で出力してください（マークダウンや説明不要）。\nスキーマ: {{\"title\":\"24文字以内の日本語タスク名\",\"branch_slug\":\"feat/またはfix/で始まる英語ブランチ名\",\"summary_line\":\"1行要約\",\"conclusion_lines\":[\"結論1\",\"結論2\",\"結論3\"]}}\nモード: {}\nプロンプト: {}\n直近ログ: {}\n差分: +{} -{}",
-                        mode, raw_prompt, &recent_logs[recent_start..], additions, deletions
+                        "以下のタスク入力と実行ログから、簡潔なJSONのみを1行で出力してください（マークダウンや説明不要）。\n注意: ログにテストやビルドの成功証跡が無い場合は「未検証」と明記し、実施していない検証を完了と書かないこと。\nスキーマ: {{\"title\":\"24文字以内の日本語タスク名\",\"branch_slug\":\"feat/またはfix/で始まる英語ブランチ名\",\"summary_line\":\"1行要約\",\"conclusion_lines\":[\"結論1\",\"結論2\",\"結論3\"],\"state\":\"ready_for_review|needs_decision\",\"blocker\":\"止まっている理由(なければ空文字)\",\"next_action\":\"次の一手\",\"needs_human\":false,\"question\":\"人間への質問の要点(なければ空文字)\"}}\nモード: {}\n終了状態: {}\nプロンプト: {}\n直近ログ: {}\n差分: +{} -{}",
+                        mode, final_status, raw_prompt, &recent_logs[recent_start..], additions, deletions
                     );
                     if let Some(raw_out) = state.invoke_cli_llm_oneshot(model_id, effort, &llm_instruction, &repo_dir) {
-                        let json_slice = if let (Some(s), Some(e)) = (raw_out.find('{'), raw_out.rfind('}')) {
-                            &raw_out[s..=e]
-                        } else {
-                            raw_out.as_str()
-                        };
-                        if let Ok(llm_json) = JsonValue::parse(json_slice) {
+                        if apply_llm_summarize_json(&raw_out, &mut out) {
                             summarized_by = &model_badge;
-                            if let Some(t) = llm_json.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                semantic_title = t.to_string();
-                            }
-                            if let Some(b) = llm_json.get("branch_slug").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                branch_slug = b.to_string();
-                            }
-                            if let Some(sl) = llm_json.get("summary_line").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                summary_line = sl.to_string();
-                            }
-                            if let Some(arr) = llm_json.get("conclusion_lines").and_then(|v| v.as_array()) {
-                                if let Some(l0) = arr.first().and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                    line1 = l0.to_string();
-                                }
-                                if let Some(l1) = arr.get(1).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                    line2 = l1.to_string();
-                                }
-                                if let Some(l2) = arr.get(2).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                    line3 = l2.to_string();
-                                }
-                            }
                         }
                     }
                 }
 
+                let needs_human_json = match out.needs_human {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "null",
+                };
+
                 format!(
-                    r#"{{"status":"ok","mode":"{}","title":"{}","branch_slug":"{}","summary_line":"{}","summarized_by":"{}","conclusion_lines":["{}","{}","{}"]}}"#,
+                    r#"{{"status":"ok","mode":"{}","title":"{}","branch_slug":"{}","summary_line":"{}","summarized_by":"{}","conclusion_lines":["{}","{}","{}"],"state":"{}","blocker":"{}","next_action":"{}","needs_human":{},"question":"{}"}}"#,
                     escape_json_str(mode),
-                    escape_json_str(&semantic_title),
-                    escape_json_str(&branch_slug),
-                    escape_json_str(&summary_line),
+                    escape_json_str(&out.title),
+                    escape_json_str(&out.branch_slug),
+                    escape_json_str(&out.summary_line),
                     escape_json_str(summarized_by),
-                    escape_json_str(&line1),
-                    escape_json_str(&line2),
-                    escape_json_str(&line3)
+                    escape_json_str(&out.conclusion_lines[0]),
+                    escape_json_str(&out.conclusion_lines[1]),
+                    escape_json_str(&out.conclusion_lines[2]),
+                    escape_json_str(&out.state),
+                    escape_json_str(&out.blocker),
+                    escape_json_str(&out.next_action),
+                    needs_human_json,
+                    escape_json_str(&out.question)
                 )
             }
             ("POST", "/api/sidechat/ask") => {
@@ -1915,5 +1885,378 @@ impl LocalBridgeServer {
             }
             _ => return None,
         })
+    }
+}
+
+struct SummarizeResult {
+    title: String,
+    branch_slug: String,
+    summary_line: String,
+    conclusion_lines: [String; 3],
+    state: String,
+    blocker: String,
+    next_action: String,
+    needs_human: Option<bool>,
+    question: String,
+}
+
+fn is_word_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx >= bytes.len() || !bytes[idx].is_ascii_alphanumeric()
+}
+
+fn has_count_before_words(lower: &str, words: &[&str], want_zero: bool) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num_val = lower[start..i].parse::<u64>().ok();
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > i {
+                if let Some(n) = num_val {
+                    let matches_num = if want_zero { n == 0 } else { n > 0 };
+                    if matches_num
+                        && words.iter().any(|w| {
+                            lower[j..].starts_with(w) && is_word_boundary(bytes, j + w.len())
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn has_uppercase_word(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(word) {
+        let abs = offset + pos;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = is_word_boundary(bytes, abs + word.len());
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = abs + word.len();
+    }
+    false
+}
+
+fn logs_show_verified_pass(recent_logs: &str) -> bool {
+    let lower = recent_logs.to_lowercase();
+    let has_test_pass = lower.contains("[harness² 検証")
+        || lower.contains("test result: ok")
+        || has_count_before_words(&lower, &["fail", "errors"], true);
+    let has_failure = lower.contains("test result: failed")
+        || has_uppercase_word(recent_logs, "FAIL")
+        || has_count_before_words(&lower, &["fail", "failed", "error", "errors"], false);
+    has_test_pass && !has_failure
+}
+
+#[expect(clippy::too_many_arguments, reason = "Deterministic summary builder takes explicit request parameters without extra wrapper struct")]
+fn build_deterministic_summarize_result(
+    mode: &str,
+    semantic_title: &str,
+    branch_slug: &str,
+    recent_logs: &str,
+    additions: u32,
+    deletions: u32,
+    model_badge: &str,
+    final_status: &str,
+) -> SummarizeResult {
+    let verified = logs_show_verified_pass(recent_logs);
+    let verify_note = if verified { "検証済み" } else { "未検証" };
+    let log_excerpt: String = recent_logs
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("ログ出力なし")
+        .chars()
+        .take(64)
+        .collect();
+    let is_failed = final_status == "failed" || final_status == "disconnected";
+
+    if is_failed {
+        let blocker = if final_status == "disconnected" {
+            "接続確認中"
+        } else {
+            "エラー停止"
+        };
+        return SummarizeResult {
+            title: semantic_title.to_string(),
+            branch_slug: branch_slug.to_string(),
+            summary_line: format!("{} ({})", semantic_title, blocker),
+            conclusion_lines: [
+                format!("状況: 「{}」が{}のため停止しています ({})", semantic_title, blocker, log_excerpt),
+                format!("変更影響: ブランチ `{}` にて +{} / -{} 行の差分", branch_slug, additions, deletions),
+                "次アクション: ログを確認して原因を解消してください".to_string(),
+            ],
+            state: "needs_decision".to_string(),
+            blocker: blocker.to_string(),
+            next_action: "ログを確認して原因を解消".to_string(),
+            needs_human: Some(true),
+            question: String::new(),
+        };
+    }
+
+    match mode {
+        "turn_complete" => {
+            let no_diff = additions == 0 && deletions == 0;
+            let state = if no_diff { "needs_decision" } else { "ready_for_review" };
+            let blocker = if no_diff { "差分なし・確認待ち" } else { "" };
+            let next_action = if no_diff {
+                "差分が無いため応答内容を確認"
+            } else {
+                "変更タブで差分を確認し、必要なら検証を実行"
+            };
+            SummarizeResult {
+                title: semantic_title.to_string(),
+                branch_slug: branch_slug.to_string(),
+                summary_line: format!("{} (+{} -{} · {})", semantic_title, additions, deletions, verify_note),
+                conclusion_lines: [
+                    format!("状況: 「{}」のターンが終了しました（{}）", semantic_title, verify_note),
+                    format!("変更影響: ブランチ `{}` にて +{} / -{} 行の差分", branch_slug, additions, deletions),
+                    format!("次アクション: {}", next_action),
+                ],
+                state: state.to_string(),
+                blocker: blocker.to_string(),
+                next_action: next_action.to_string(),
+                needs_human: None,
+                question: String::new(),
+            }
+        }
+        "compress" => SummarizeResult {
+            title: semantic_title.to_string(),
+            branch_slug: branch_slug.to_string(),
+            summary_line: format!("スマート圧縮済み: {} (+{} -{})", semantic_title, additions, deletions),
+            conclusion_lines: [
+                format!("圧縮要旨: 「{}」の設計判断と実装パッチをカプセル化", semantic_title),
+                format!("成果物統計: ブランチ `{}` (+{} / -{} lines) · {}", branch_slug, additions, deletions, verify_note),
+                format!("復元保証: 軽量モデル ({}) で索引化済み・1クリックでWorktreeごと即復元可能", model_badge),
+            ],
+            state: "ready_for_review".to_string(),
+            blocker: String::new(),
+            next_action: "必要時にワンクリックで復元".to_string(),
+            needs_human: None,
+            question: String::new(),
+        },
+        _ => SummarizeResult {
+            title: semantic_title.to_string(),
+            branch_slug: branch_slug.to_string(),
+            summary_line: format!("進行中: {} ({})", semantic_title, branch_slug),
+            conclusion_lines: [
+                format!("目的: {}", semantic_title),
+                format!("作業ブランチ: `{}`", branch_slug),
+                "状態: 実行開始".to_string(),
+            ],
+            state: "running_in_worktree".to_string(),
+            blocker: String::new(),
+            next_action: "実行完了待ち".to_string(),
+            needs_human: None,
+            question: String::new(),
+        },
+    }
+}
+
+fn apply_llm_summarize_json(raw_out: &str, out: &mut SummarizeResult) -> bool {
+    let json_slice = if let (Some(s), Some(e)) = (raw_out.find('{'), raw_out.rfind('}')) {
+        &raw_out[s..=e]
+    } else {
+        raw_out
+    };
+    let Ok(llm_json) = JsonValue::parse(json_slice) else {
+        return false;
+    };
+    if let Some(t) = llm_json.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        out.title = t.to_string();
+    }
+    if let Some(b) = llm_json.get("branch_slug").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        out.branch_slug = b.to_string();
+    }
+    if let Some(sl) = llm_json.get("summary_line").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        out.summary_line = sl.to_string();
+    }
+    if let Some(arr) = llm_json.get("conclusion_lines").and_then(|v| v.as_array()) {
+        for (idx, target) in out.conclusion_lines.iter_mut().enumerate() {
+            if let Some(line) = arr.get(idx).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                *target = line.to_string();
+            }
+        }
+    }
+    if let Some(st) = llm_json.get("state").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        out.state = st.to_string();
+    }
+    if let Some(bl) = llm_json.get("blocker").and_then(|v| v.as_str()) {
+        out.blocker = bl.to_string();
+    }
+    if let Some(na) = llm_json.get("next_action").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        out.next_action = na.to_string();
+    }
+    if let Some(nh) = llm_json.get("needs_human").and_then(|v| v.as_bool()) {
+        out.needs_human = Some(nh);
+    }
+    if let Some(q) = llm_json.get("question").and_then(|v| v.as_str()) {
+        out.question = q.to_string();
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_complete_template_marks_unverified_when_no_test_evidence() {
+        let res = build_deterministic_summarize_result(
+            "turn_complete",
+            "ステータス修正",
+            "feat/status-fix",
+            "ファイル src/App.tsx を編集しました",
+            25,
+            10,
+            "Haiku 4.5 · low",
+            "completed",
+        );
+        assert!(!res.conclusion_lines[0].contains("検証が完了"));
+        assert!(res.conclusion_lines[0].contains("未検証"));
+        assert_eq!(res.state, "ready_for_review");
+        assert_eq!(res.needs_human, None);
+
+        let no_diff = build_deterministic_summarize_result(
+            "turn_complete",
+            "質問ターン",
+            "feat/question",
+            "どちらにしますか？",
+            0,
+            0,
+            "Haiku 4.5 · low",
+            "completed",
+        );
+        assert_eq!(no_diff.needs_human, None);
+    }
+
+    #[test]
+    fn turn_complete_template_marks_verified_when_tests_passed() {
+        let res = build_deterministic_summarize_result(
+            "turn_complete",
+            "ステータス修正",
+            "feat/status-fix",
+            "bun test scripts/ -> 42 pass, 0 fail",
+            25,
+            10,
+            "Haiku 4.5 · low",
+            "completed",
+        );
+        assert!(res.conclusion_lines[0].contains("検証済み"));
+        assert_eq!(res.state, "ready_for_review");
+    }
+
+    #[test]
+    fn compress_template_does_not_claim_harness_pass_without_evidence() {
+        let res = build_deterministic_summarize_result(
+            "compress",
+            "圧縮テスト",
+            "feat/compress",
+            "編集のみ実施",
+            5,
+            2,
+            "Haiku 4.5 · low",
+            "",
+        );
+        assert!(!res.conclusion_lines[1].contains("Harness² 検証通過"));
+        assert!(res.conclusion_lines[1].contains("未検証"));
+    }
+
+    #[test]
+    fn failed_turn_sets_needs_decision_and_blocker() {
+        let res = build_deterministic_summarize_result(
+            "turn_complete",
+            "ビルド修正",
+            "feat/build",
+            "error: compilation failed",
+            0,
+            0,
+            "Haiku 4.5 · low",
+            "failed",
+        );
+        assert_eq!(res.state, "needs_decision");
+        assert_eq!(res.blocker, "エラー停止");
+        assert_eq!(res.needs_human, Some(true));
+    }
+
+    #[test]
+    fn apply_llm_summarize_json_parses_structured_fields_and_ignores_invalid() {
+        let mut res = build_deterministic_summarize_result(
+            "turn_complete",
+            "初期タイトル",
+            "feat/init",
+            "",
+            10,
+            2,
+            "Haiku 4.5 · low",
+            "completed",
+        );
+        assert!(!apply_llm_summarize_json("not json", &mut res));
+
+        let raw = r#"```json
+{"title":"認証方式の確認","branch_slug":"feat/auth","summary_line":"認証方式の選択待ち","conclusion_lines":["JWT案を提示","差分なし","回答待ち"],"state":"needs_decision","blocker":"返答待ち","next_action":"認証方式を回答","needs_human":true,"question":"JWTとセッションのどちらにしますか？"}
+```"#;
+        assert!(apply_llm_summarize_json(raw, &mut res));
+        assert_eq!(res.title, "認証方式の確認");
+        assert_eq!(res.state, "needs_decision");
+        assert_eq!(res.blocker, "返答待ち");
+        assert_eq!(res.next_action, "認証方式を回答");
+        assert_eq!(res.needs_human, Some(true));
+        assert_eq!(res.question, "JWTとセッションのどちらにしますか？");
+
+        let mut res_false = build_deterministic_summarize_result(
+            "turn_complete",
+            "初期タイトル",
+            "feat/init",
+            "",
+            10,
+            2,
+            "Haiku 4.5 · low",
+            "completed",
+        );
+        assert!(apply_llm_summarize_json(r#"{"needs_human":false}"#, &mut res_false));
+        assert_eq!(res_false.needs_human, Some(false));
+
+        let mut res_missing = build_deterministic_summarize_result(
+            "turn_complete",
+            "初期タイトル",
+            "feat/init",
+            "",
+            10,
+            2,
+            "Haiku 4.5 · low",
+            "completed",
+        );
+        assert!(apply_llm_summarize_json(r#"{"summary_line":"要約のみ"}"#, &mut res_missing));
+        assert_eq!(res_missing.needs_human, None);
+    }
+
+    #[test]
+    fn logs_show_verified_pass_handles_boundary_cases() {
+        assert!(!logs_show_verified_pass(""));
+        assert!(!logs_show_verified_pass("   \n  "));
+        assert!(logs_show_verified_pass("bun test scripts/ -> 42 pass, 0 fail"));
+        assert!(logs_show_verified_pass("eslint: 0 errors, 2 warnings"));
+        assert!(logs_show_verified_pass("test result: ok. 12 passed; 0 failed; 0 ignored"));
+        assert!(!logs_show_verified_pass("bun test scripts/ -> 2 pass, 10 fail"));
+        assert!(!logs_show_verified_pass("eslint: 0 errors\nbun test: 2 fail"));
+        assert!(!logs_show_verified_pass("0 errors\n1 error"));
+        assert!(!logs_show_verified_pass("FAIL src/foo.test.ts"));
+        assert!(!logs_show_verified_pass("test result: FAILED. 10 passed; 2 failed"));
     }
 }

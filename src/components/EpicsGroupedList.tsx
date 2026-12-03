@@ -1,5 +1,12 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import {
+  countEpicPlacements,
+  resolveEpicAggregateBadge,
+  resolveEpicOverviewGroup,
+  resolveQuickOverviewGroup,
+  resolveQuickSessionPlacement,
+} from "../lib/sessionStatus";
 import type { CenterMode, EpicGroup, QuickStandaloneSession } from "../types/kanban";
 import { IconChevronDown, IconChevronRight, IconEpic, IconGripVertical } from "./Icons";
 
@@ -31,33 +38,6 @@ export interface EpicsGroupedListProps {
   handleMoveSubItemBetweenEpics: (fromEpicId: string, itemId: string, toEpicId: string) => void;
 }
 
-function resolveGroupedEpicBadge(
-  ep: EpicGroup,
-  groupId: string
-): { badgeClass: string; badgeText: string } {
-  if (groupId === "todo") return { badgeClass: "", badgeText: "" };
-  const conflictOrCiCount = ep.items.filter(
-    (i) => i.health === "draft_conflict" || i.health === "draft_ci_failed"
-  ).length;
-  const decisionCount = ep.items.filter(
-    (i) => i.stage !== "todo" && i.health === "needs_decision"
-  ).length;
-  if (conflictOrCiCount > 0) {
-    return { badgeClass: "badge-draft_conflict", badgeText: `要対応 ${conflictOrCiCount + decisionCount}件` };
-  }
-  if (decisionCount > 0) {
-    return { badgeClass: "badge-needs_decision", badgeText: `判断待ち ${decisionCount}件` };
-  }
-  const runningCount = ep.items.filter((i) => i.health === "running_in_worktree").length;
-  if (runningCount > 0) {
-    return { badgeClass: "badge-running_in_worktree", badgeText: `自走中 ${runningCount}件` };
-  }
-  if (groupId === "in_review") {
-    return { badgeClass: "badge-ready_for_review", badgeText: "レビュー可" };
-  }
-  return { badgeClass: "badge-merged_unreleased", badgeText: "リリース可" };
-}
-
 export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
   const {
     quickSessions,
@@ -82,14 +62,19 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                   {(
                     [
                       {
+                        id: "attention",
+                        title: "要対応",
+                        rule: "返答・承認待ち・エラー停止・CI失敗など確認が必要",
+                      },
+                      {
                         id: "in_progress",
                         title: "実装中",
-                        rule: "Worktree稼働中・AI自走中",
+                        rule: "AIが自走中・指示待ち",
                       },
                       {
                         id: "in_review",
                         title: "PR・検証中",
-                        rule: "Draft PR / CI / コンフリクト解消",
+                        rule: "実装完了（差分あり）・PR / CI / レビュー待ち",
                       },
                       {
                         id: "todo",
@@ -104,18 +89,11 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                     ] as const
                   ).map((group) => {
                     const laneEpics = overviewFilteredEpics.filter(
-                      (ep) => (ep.stage ?? "in_progress") === group.id
+                      (ep) => resolveEpicOverviewGroup(ep) === group.id
                     );
-                    const laneQuicks = overviewFilteredQuicks.filter((qs) => {
-                      const qStage =
-                        qs.stage ??
-                        (qs.status === "done"
-                          ? "done"
-                          : qs.status === "idle"
-                          ? "todo"
-                          : "in_progress");
-                      return qStage === group.id;
-                    });
+                    const laneQuicks = overviewFilteredQuicks.filter(
+                      (qs) => resolveQuickOverviewGroup(qs) === group.id
+                    );
                     const totalLaneCount = laneEpics.length + laneQuicks.length;
 
                     return (
@@ -144,26 +122,15 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                           <div className="phase-group-rows">
                             {/* eslint-disable-next-line complexity -- グループ行内の状態集計とドロップターゲット判定のため許容 */}
                             {laneEpics.map((ep) => {
-                              const totalCount = ep.items.length;
-                              const todoCount = ep.items.filter(
-                                (i) => i.stage === "todo"
-                              ).length;
-                              const inProgressCount = ep.items.filter(
-                                (i) =>
-                                  (i.stage ?? "in_progress") === "in_progress"
-                              ).length;
-                              const inReviewCount = ep.items.filter(
-                                (i) => i.stage === "in_review"
-                              ).length;
-                              const doneCount = ep.items.filter(
-                                (i) =>
-                                  i.stage === "done" ||
-                                  i.health === "merged_unreleased"
-                              ).length;
-                              const { badgeClass, badgeText } = resolveGroupedEpicBadge(
-                                ep,
-                                group.id
-                              );
+                              const {
+                                total: totalCount,
+                                todo: todoCount,
+                                inProgress: inProgressCount,
+                                attention: attentionCount,
+                                inReview: inReviewCount,
+                                done: doneCount,
+                              } = countEpicPlacements(ep);
+                              const { badgeClass, badgeText } = resolveEpicAggregateBadge(ep);
 
                               const isSubCollapsed = !!epicSubCollapsedMap[ep.id];
                               const isRowDropTarget =
@@ -280,6 +247,12 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                             <span
                                               className="epic-prog-seg seg-review"
                                               style={{ flex: inReviewCount }}
+                                            />
+                                          )}
+                                          {attentionCount > 0 && (
+                                            <span
+                                              className="epic-prog-seg seg-attention"
+                                              style={{ flex: attentionCount }}
                                             />
                                           )}
                                           {inProgressCount > 0 && (
@@ -432,18 +405,16 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                 <span className="grouped-quick-branch">
                                   {qs.worktreeBranch}
                                 </span>
-                                {qs.status === "needs_decision" && (
-                                  <span className="mc-status-badge badge-needs_decision">
-                                    <span className="badge-dot" />
-                                    判断待ち
-                                  </span>
-                                )}
-                                {qs.status === "running" && (
-                                  <span className="mc-status-badge badge-running_in_worktree">
-                                    <span className="badge-dot" />
-                                    自走中
-                                  </span>
-                                )}
+                                {(() => {
+                                  const qBadge = resolveQuickSessionPlacement(qs).badge;
+                                  if (!qBadge.isAttention && !qBadge.isRunning) return null;
+                                  return (
+                                    <span className={`mc-status-badge ${qBadge.badgeClass}`}>
+                                      <span className="badge-dot" />
+                                      {qBadge.badgeText}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                             ))}
                           </div>
