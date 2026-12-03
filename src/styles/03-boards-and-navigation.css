@@ -1389,105 +1389,6 @@
   white-space: nowrap;
 }
 
-.gh-detail-with-sidebar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 18px;
-  align-items: flex-start;
-}
-
-.gh-detail-main-col {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  flex: 1 1 340px;
-  min-width: 0;
-}
-
-.gh-detail-sidebar {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  flex: 0 0 236px;
-  max-width: 100%;
-  box-sizing: border-box;
-  padding: 12px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.02);
-}
-
-.gh-sidebar-error {
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(239, 68, 68, 0.35);
-  background: rgba(239, 68, 68, 0.12);
-  color: #fca5a5;
-  font-size: 11px;
-  line-height: 1.4;
-}
-
-.gh-sidebar-section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
-}
-
-.gh-sidebar-section:first-child {
-  padding-top: 0;
-  border-top: none;
-}
-
-.gh-sidebar-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-muted, #9a9aa6);
-}
-
-.gh-sidebar-edit-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-muted, #9a9aa6);
-  cursor: pointer;
-  outline: none;
-}
-
-.gh-sidebar-edit-btn:hover {
-  color: var(--text-primary, #f4f4f6);
-  background: rgba(255, 255, 255, 0.08);
-}
-
-.gh-sidebar-values {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  font-size: 12px;
-}
-
-.gh-sidebar-empty {
-  font-size: 11px;
-  color: var(--text-muted, #787882);
-}
-
-.gh-sidebar-empty-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  gap: 8px;
-}
-
 .gh-sidebar-ext-link {
   display: inline-flex;
   align-items: center;
@@ -1499,40 +1400,6 @@
 
 .gh-sidebar-ext-link:hover {
   text-decoration: underline;
-}
-
-.gh-sidebar-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-primary, #e4e4ec);
-  font-size: 11px;
-}
-
-.gh-sidebar-chip-rm {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: var(--text-muted, #9a9aa6);
-  cursor: pointer;
-  outline: none;
-}
-
-.gh-sidebar-chip-rm:hover {
-  color: #fca5a5;
-}
-
-.gh-sidebar-popover {
-  width: 220px;
-  right: 0;
-  left: auto;
 }
 
 .gh-sidebar-popover-empty {
@@ -1738,8 +1605,7 @@
   color: var(--text-muted, #8e8e98);
 }
 
-.gh-issue-row-labels,
-.gh-issue-detail-tags {
+.gh-issue-row-labels {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -1767,14 +1633,6 @@
   height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
-}
-
-.gh-issue-assignee-pill {
-  font-size: 11px;
-  color: var(--text-muted, #9a9aa6);
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.04);
 }
 
 .gh-issues-detail-container {
@@ -1861,43 +1719,6 @@
   font-weight: 600;
   color: var(--text-primary, #f4f4f6);
   line-height: 1.35;
-}
-
-.gh-issue-detail-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 4px;
-}
-
-.gh-issue-action-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--text-primary, #f4f4f6);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  outline: none;
-}
-
-.gh-issue-action-btn:hover {
-  background: rgba(255, 255, 255, 0.11);
-}
-
-.gh-issue-action-btn.primary {
-  background: rgba(99, 102, 241, 0.22);
-  border-color: rgba(129, 140, 248, 0.45);
-}
-
-.gh-issue-action-btn.primary:hover {
-  background: rgba(99, 102, 241, 0.34);
 }
 
 .gh-issue-epic-popover {
@@ -3028,10 +2849,6 @@ textarea:focus {
   color: var(--text-muted, #8e8e98);
 }
 
-.gh-comment-composer-section {
-  margin-top: 14px;
-}
-
 .gh-pr-merge-box {
   margin: 8px 0 4px;
   padding: 8px 12px;
@@ -3094,40 +2911,6 @@ textarea:focus {
   cursor: pointer;
   max-width: 100%;
   min-width: 0;
-}
-
-.gh-pr-review-box {
-  margin-top: 16px;
-  padding: 12px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.025);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.gh-pr-review-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.gh-pr-review-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary, #f4f4f6);
-}
-
-.gh-self-review-notice {
-  font-size: 11.5px;
-  color: #fde68a;
-  background: rgba(245, 158, 11, 0.1);
-  border: 1px solid rgba(251, 191, 36, 0.3);
-  border-radius: 6px;
-  padding: 6px 10px;
 }
 
 .gh-fork-branch-note {
