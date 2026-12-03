@@ -89,6 +89,7 @@ import { useEpicSharedBoardAndKanban } from "./hooks/useEpicSharedBoardAndKanban
 import { useHarnessAndGitHub } from "./hooks/useHarnessAndGitHub";
 import { useRightWorkspaceDock } from "./hooks/useRightWorkspaceDock";
 import { useBrowserVaultActions } from "./hooks/useBrowserVaultActions";
+import { useLinkRouting } from "./hooks/useLinkRouting";
 import { useDialogFocus } from "./lib/useDialogFocus";
 import {
   getComposerDraftKey,
@@ -2573,7 +2574,7 @@ export function App() {
       rightMoreMenuOpen ||
       rightUrlFocused;
     if (!hasOpenPopover) return;
-    const target = e.target instanceof HTMLElement ? e.target : null;
+    const target = e.target instanceof Element ? e.target : null;
     if (
       target &&
       !target.classList.contains("popover-click-backdrop") &&
@@ -3710,22 +3711,23 @@ export function App() {
   }, [activeRightTabId, rightUrlFocused]);
 
   // Sync Native macOS Multiwebview (child WKWebView) bounds & visibility at 120fps when running in Chiasma.app
+  const isNativeBrowserModalBlocking =
+    isSettingsOpen ||
+    Boolean(diffModalState) ||
+    commandPaletteOpen ||
+    Boolean(confirmDialogState?.open) ||
+    Boolean(composerMenuOpen) ||
+    Boolean(sideChatMenuOpen) ||
+    rightMoreMenuOpen;
+
   useEffect(() => {
     const activeTabObj = rightTabs.find((t) => t.id === activeRightTabId);
-    const modalBlocking =
-      isSettingsOpen ||
-      Boolean(diffModalState) ||
-      commandPaletteOpen ||
-      Boolean(confirmDialogState?.open) ||
-      Boolean(composerMenuOpen) ||
-      Boolean(sideChatMenuOpen);
-    const isBrowserVisible =
-      Boolean(
-        isRightSideOpen &&
-          activeTabObj &&
-          activeTabObj.kind === "browser" &&
-          !modalBlocking
-      );
+    const isBrowserVisible = Boolean(
+      isRightSideOpen &&
+        activeTabObj &&
+        activeTabObj.kind === "browser" &&
+        !isNativeBrowserModalBlocking
+    );
 
     const syncNativeRect = () => {
       const el = browserViewportContainerRef.current;
@@ -3777,6 +3779,8 @@ export function App() {
     confirmDialogState,
     composerMenuOpen,
     sideChatMenuOpen,
+    rightMoreMenuOpen,
+    isNativeBrowserModalBlocking,
     browserFindOpen,
     browserDeviceToolbar,
   ]);
@@ -3871,19 +3875,12 @@ export function App() {
       tabId?: string | undefined;
       skipHistoryPush?: boolean | undefined;
       titleHint?: string | undefined;
-      forceInApp?: boolean | undefined;
     }  
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   ) => {
     const raw = (targetUrl ?? rightNavInput).trim();
     const url = normalizeBrowserUrl(raw);
     const domain = extractBrowserDomain(url);
-    const isLocalHost =
-      domain.startsWith("localhost") ||
-      domain.startsWith("127.0.0.1") ||
-      domain.endsWith(".local") ||
-      domain.startsWith("192.168.") ||
-      domain.startsWith("10.");
 
     // Check site permission block rule
     const blockedPerm = browserSitePermissions.find(
@@ -3896,22 +3893,6 @@ export function App() {
       setToastMessage(
         `⚠ サイト権限設定により ${domain} へのアクセスがブロックされています（設定 > ブラウザ で変更可能）`
       );
-      return;
-    }
-
-    // Respect browserOpenWebIn / browserOpenLocalIn setting when opening in external default browser
-    const openPref = isLocalHost ? browserOpenLocalIn : browserOpenWebIn;
-    if (openPref === "external" && !opts?.forceInApp) {
-      try {
-        await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/open`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ app: "external_browser", url }),
-        });
-        setToastMessage(`✓ デフォルトの外部ブラウザで ${domain || url} を開きました`);
-      } catch {
-        setToastMessage("⚠ 外部ブラウザの起動に失敗しました");
-      }
       return;
     }
 
@@ -4418,6 +4399,20 @@ export function App() {
       }
     }
   };
+
+  const openLink = useLinkRouting({
+    browserOpenWebIn,
+    browserOpenLocalIn,
+    openInAppBrowser: (url) => openOrActivateRightTab("browser", { url }),
+    notify: setToastMessage,
+  });
+
+  const handleOpenInDefaultBrowser = useCallback(
+    (url: string) => {
+      openLink(url, { target: "external" });
+    },
+    [openLink]
+  );
 
   // Sync Composer's displayed standard model/agent when switching to an existing Quick Session or Epic SubItem
   useEffect(() => {
@@ -9479,6 +9474,7 @@ export function App() {
           extractSearchQueryFromUrl={extractSearchQueryFromUrl}
           extractBrowserDomain={extractBrowserDomain}
           handleBrowserNavigate={handleBrowserNavigate}
+          openInDefaultBrowser={handleOpenInDefaultBrowser}
           handleBrowserHistoryStep={handleBrowserHistoryStep}
           browserLiveIframeRef={browserLiveIframeRef}
           browserViewportContainerRef={browserViewportContainerRef}

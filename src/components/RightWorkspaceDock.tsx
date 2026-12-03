@@ -87,6 +87,7 @@ export interface RightWorkspaceDockProps {
     rawUrl: string,
     opts?: { tabId?: string; skipHistoryPush?: boolean; titleHint?: string }
   ) => void | Promise<void>;
+  openInDefaultBrowser: (url: string) => void;
   handleBrowserHistoryStep: (delta: -1 | 1) => void;
   browserLiveIframeRef: React.MutableRefObject<HTMLIFrameElement | null>;
   browserViewportContainerRef: React.MutableRefObject<HTMLDivElement | null>;
@@ -268,6 +269,7 @@ export const RightWorkspaceDock = React.memo<RightWorkspaceDockProps>((props) =>
     extractSearchQueryFromUrl,
     extractBrowserDomain,
     handleBrowserNavigate,
+    openInDefaultBrowser,
     handleBrowserHistoryStep,
     browserLiveIframeRef,
     browserViewportContainerRef,
@@ -743,6 +745,7 @@ export const RightWorkspaceDock = React.memo<RightWorkspaceDockProps>((props) =>
                 setRightUrlFocused={setRightUrlFocused}
                 displayedOmniboxValue={displayedOmniboxValue}
                 handleBrowserNavigate={handleBrowserNavigate}
+                openInDefaultBrowser={openInDefaultBrowser}
                 browserHistoryItems={browserHistoryItems}
                 setBrowserHistoryItems={setBrowserHistoryItems}
                 extractSearchQueryFromUrl={extractSearchQueryFromUrl}
