@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   formatBranchDeleteNotice,
   postGitHubAction,
@@ -15,12 +15,20 @@ import type {
   GitHubPrDetail,
   QuickStandaloneSession,
 } from "../types/kanban";
-import { GitHubDetailSidebar } from "./GitHubDetailSidebar";
-import { GitHubPrMergeBox } from "./GitHubPrMergeAndReview";
+import {
+  GitHubMoreActionsMenu,
+  GitHubUnifiedCommentPanel,
+  GitHubUnifiedMergePanel,
+  GitHubUnifiedReviewPanel,
+  type ActiveActionPanel,
+  type MoreMenuItem,
+} from "./GitHubActionPanels";
+import { GitHubMetadataChipsBar } from "./GitHubMetadataChipsBar";
 import {
   GitHubPullRequestDetailTabs,
   type PrDetailTabId,
 } from "./GitHubPullRequestDetailTabs";
+import { GitHubTitleBodyEditor } from "./GitHubTitleBodyEditor";
 import { IconBranch, IconChevronDown, IconExternalIde } from "./Icons";
 
 export interface GitHubPullRequestDetailPaneProps {
@@ -35,19 +43,25 @@ export interface GitHubPullRequestDetailPaneProps {
   onRefreshAll: () => void | Promise<void>;
   epics: EpicGroup[];
   quickSessions: QuickStandaloneSession[];
+  onOpenClosingIssue: (issueNumber: number) => void;
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
   onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
-  onOpenClosingIssue: (issueNumber: number) => void;
 }
 
-function formatPrStateBadge(pr: GitHubPrDetail): { label: string; cls: string } {
-  if (pr.isDraft) return { label: "Draft", cls: "draft" };
-  const up = pr.state.toUpperCase();
-  if (up === "MERGED") return { label: "Merged", cls: "merged" };
-  if (up === "CLOSED") return { label: "Closed", cls: "closed" };
-  return { label: "Open", cls: "open" };
+function formatPrStateLabel(state: string, isDraft: boolean): string {
+  const up = state.toUpperCase();
+  if (up === "MERGED") return "Merged";
+  if (up === "CLOSED") return "Closed";
+  return isDraft ? "Draft" : "Open";
+}
+
+function formatPrStateClass(state: string, isDraft: boolean): string {
+  const up = state.toUpperCase();
+  if (up === "MERGED") return "merged";
+  if (up === "CLOSED") return "closed";
+  return isDraft ? "draft" : "open";
 }
 
 const LinkPrSessionPopover: React.FC<{
@@ -65,11 +79,7 @@ const LinkPrSessionPopover: React.FC<{
 
   return (
     <div className="codex-inline-popover-anchor">
-      <button
-        type="button"
-        className="gh-issue-action-btn"
-        onClick={() => setOpen((prev) => !prev)}
-      >
+      <button type="button" className="gh-action-btn" onClick={() => setOpen((prev) => !prev)}>
         <IconBranch />
         <span>{label}</span>
         <IconChevronDown />
@@ -78,12 +88,12 @@ const LinkPrSessionPopover: React.FC<{
         <>
           <div className="popover-click-backdrop" onClick={() => setOpen(false)} />
           <div
-            className="codex-inline-popover gh-issue-epic-popover"
+            className="codex-inline-popover drop-down align-right gh-issue-epic-popover"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="codex-popover-section-label">紐付け先のセッション</div>
+            <div className="codex-popover-section-label">紐付けるセッションを選択</div>
             {candidates.length === 0 ? (
-              <div className="codex-issue-empty">セッションがありません</div>
+              <div className="codex-issue-empty">選択できるセッションがありません</div>
             ) : (
               candidates.slice(0, 20).map((c, idx) => (
                 <button
@@ -106,172 +116,6 @@ const LinkPrSessionPopover: React.FC<{
         </>
       )}
     </div>
-  );
-};
-
-const PrDetailMetaRow: React.FC<{ detail: GitHubPrDetail }> = ({ detail }) => {
-  const badge = formatPrStateBadge(detail);
-  return (
-    <div className="gh-issue-detail-meta-top">
-      <span className={`gh-issue-state-pill ${badge.cls}`}>{badge.label}</span>
-      <span className="gh-issue-number-label">{detail.code}</span>
-      <span className="gh-issue-meta-muted">
-        {detail.headRefName} → {detail.baseRefName}
-      </span>
-      {detail.author && <span className="gh-issue-meta-muted">作成: @{detail.author}</span>}
-      {detail.reviewDecision && (
-        <span className="gh-pr-review-pill">{detail.reviewDecision}</span>
-      )}
-      {detail.url && (
-        <a
-          href={detail.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="gh-issue-github-btn"
-        >
-          <IconExternalIde />
-          <span>GitHubで開く</span>
-        </a>
-      )}
-    </div>
-  );
-};
-
-const PrStateActionButtons: React.FC<{
-  detail: GitHubPrDetail;
-  repoPath: string;
-  editing: boolean;
-  onToggleEdit: () => void;
-  onRefreshAll: () => void | Promise<void>;
-  onError: (msg: string | null) => void;
-  onBranchDeleteNotice: (notice: BranchDeleteNotice | null) => void;
-}> = ({
-  detail,
-  repoPath,
-  editing,
-  onToggleEdit,
-  onRefreshAll,
-  onError,
-  onBranchDeleteNotice,
-}) => {
-  const isFork = detail.isCrossRepository === true;
-  const [busy, setBusy] = useState(false);
-  const [confirmClose, setConfirmClose] = useState(false);
-  const [deleteBranchOnClose, setDeleteBranchOnClose] = useState(false);
-
-  const upperState = detail.state.toUpperCase();
-  const isOpen = upperState === "OPEN";
-  const isClosed = upperState === "CLOSED";
-
-  const runAction = async (path: string, payload: Record<string, unknown>, fallbackMsg: string) => {
-    setBusy(true);
-    onError(null);
-    onBranchDeleteNotice(null);
-    const res = await postGitHubAction(path, payload);
-    setBusy(false);
-    setConfirmClose(false);
-    if (!res.ok) {
-      onError(res.error || fallbackMsg);
-      return;
-    }
-    onBranchDeleteNotice(
-      formatBranchDeleteNotice(res.branchDeleteStatus, res.branchDeleteMessage)
-    );
-    await onRefreshAll();
-  };
-
-  return (
-    <>
-      <button type="button" className="gh-action-btn" disabled={busy} onClick={onToggleEdit}>
-        {editing ? "編集を閉じる" : "編集"}
-      </button>
-      {isOpen && (
-        <>
-          <button
-            type="button"
-            className="gh-action-btn"
-            disabled={busy}
-            onClick={() =>
-              void runAction(
-                "/api/github/pr/ready",
-                { number: detail.number, repo_path: repoPath, draft: !detail.isDraft },
-                "Draft 切り替えに失敗しました"
-              )
-            }
-          >
-            {detail.isDraft ? "Ready for review" : "Draft に戻す"}
-          </button>
-          {!confirmClose ? (
-            <button
-              type="button"
-              className="gh-action-btn danger"
-              disabled={busy}
-              onClick={() => setConfirmClose(true)}
-            >
-              Close
-            </button>
-          ) : (
-            <div className="gh-inline-confirm-bar">
-              <label className="gh-pr-delete-branch-label">
-                <input
-                  type="checkbox"
-                  checked={isFork ? false : deleteBranchOnClose}
-                  onChange={(e) => setDeleteBranchOnClose(e.target.checked)}
-                  disabled={busy || isFork}
-                />
-                <span>ブランチも削除</span>
-              </label>
-              {isFork && (
-                <span className="gh-fork-branch-note">フォーク PR のため削除不可</span>
-              )}
-              <button
-                type="button"
-                className="gh-action-btn danger"
-                disabled={busy}
-                onClick={() =>
-                  void runAction(
-                    "/api/github/pr/state",
-                    {
-                      number: detail.number,
-                      repo_path: repoPath,
-                      action: "close",
-                      deleteBranch: isFork ? false : deleteBranchOnClose,
-                    },
-                    "PR のクローズに失敗しました"
-                  )
-                }
-              >
-                Close を実行
-              </button>
-              <button
-                type="button"
-                className="gh-action-btn"
-                disabled={busy}
-                onClick={() => setConfirmClose(false)}
-              >
-                キャンセル
-              </button>
-            </div>
-          )}
-        </>
-      )}
-      {isClosed && (
-        <button
-          type="button"
-          className="gh-action-btn"
-          disabled={busy}
-          onClick={() =>
-            void runAction(
-              "/api/github/pr/state",
-              { number: detail.number, repo_path: repoPath, action: "reopen" },
-              "PR の再オープンに失敗しました"
-            )
-          }
-        >
-          Reopen
-        </button>
-      )}
-    </>
   );
 };
 
@@ -299,13 +143,9 @@ const PrLinkedSessionChips: React.FC<{
         {onUnlinkPrFromSession && (
           <button
             type="button"
-            className="gh-issue-action-btn"
+            className="gh-action-btn"
             onClick={() =>
-              onUnlinkPrFromSession({
-                kind: "epic_sub_item",
-                epicId: m.epicId,
-                itemId: m.itemId,
-              })
+              onUnlinkPrFromSession({ kind: "epic_sub_item", epicId: m.epicId, itemId: m.itemId })
             }
           >
             解除
@@ -325,13 +165,8 @@ const PrLinkedSessionChips: React.FC<{
         {onUnlinkPrFromSession && (
           <button
             type="button"
-            className="gh-issue-action-btn"
-            onClick={() =>
-              onUnlinkPrFromSession({
-                kind: "quick",
-                quickId: q.quickId,
-              })
-            }
+            className="gh-action-btn"
+            onClick={() => onUnlinkPrFromSession({ kind: "quick", quickId: q.quickId })}
           >
             解除
           </button>
@@ -341,62 +176,388 @@ const PrLinkedSessionChips: React.FC<{
   </>
 );
 
-function renderPrUnavailableState(
-  props: GitHubPullRequestDetailPaneProps
-): React.ReactElement | null {
+const PrDetailMetaRow: React.FC<{ detail: GitHubPrDetail }> = ({ detail }) => (
+  <div className="gh-issue-detail-meta-top">
+    <span className={`gh-issue-state-pill ${formatPrStateClass(detail.state, detail.isDraft)}`}>
+      {formatPrStateLabel(detail.state, detail.isDraft)}
+    </span>
+    <span className="gh-issue-number-label">#{detail.number}</span>
+    <span className="gh-issue-meta-muted">
+      {detail.headRefName} → {detail.baseRefName}
+    </span>
+    {detail.author && <span className="gh-issue-meta-muted">作成: @{detail.author}</span>}
+    {detail.url && (
+      <a
+        href={detail.url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="gh-issue-github-btn"
+      >
+        <IconExternalIde />
+        <span>GitHubで開く</span>
+      </a>
+    )}
+  </div>
+);
+
+function buildPrMoreMenuItems(
+  detail: GitHubPrDetail,
+  onToggleDraft: () => void,
+  onOpenClose: () => void,
+  onReopen: () => void
+): MoreMenuItem[] {
+  const up = detail.state.toUpperCase();
+  if (up === "OPEN") {
+    return [
+      {
+        id: "toggle-draft",
+        label: detail.isDraft ? "Ready にする" : "Draft に戻す",
+        onClick: onToggleDraft,
+      },
+      { id: "close-pr", label: "PR を閉じる", danger: true, onClick: onOpenClose },
+    ];
+  }
+  if (up === "CLOSED") {
+    return [{ id: "reopen-pr", label: "PR を再開する", onClick: onReopen }];
+  }
+  return [];
+}
+
+const PrUnifiedPanelSlot: React.FC<{
+  activePanel: ActiveActionPanel;
+  detail: GitHubPrDetail;
+  repoPath: string;
+  viewerLogin?: string | undefined;
+  commentDraft: string;
+  reviewDraft: string;
+  deleteBranchOnClose: boolean;
+  busy: boolean;
+  onChangeCommentDraft: (v: string) => void;
+  onChangeReviewDraft: (v: string) => void;
+  onChangeDeleteBranch: (v: boolean) => void;
+  onClosePanel: () => void;
+  onRefreshAll: () => void | Promise<void>;
+  onBranchDeleteNotice: (n: BranchDeleteNotice | null) => void;
+  onRunClose: () => void;
+  onPostNotice: (msg: string) => void;
+}> = (p) => {
+  const isFork = p.detail.isCrossRepository === true;
+  if (p.activePanel === "close_confirm") {
+    return (
+      <div className="gh-inline-confirm-bar">
+        <label className="gh-pr-delete-branch-label">
+          <input
+            type="checkbox"
+            checked={isFork ? false : p.deleteBranchOnClose}
+            onChange={(e) => p.onChangeDeleteBranch(e.target.checked)}
+            disabled={p.busy || isFork}
+          />
+          <span>ブランチも削除</span>
+        </label>
+        {isFork && <span className="gh-fork-branch-note">フォーク PR のため削除不可</span>}
+        <button type="button" className="gh-action-btn danger" disabled={p.busy} onClick={p.onRunClose}>
+          {p.busy ? "処理中..." : "閉じるを実行"}
+        </button>
+        <button type="button" className="gh-action-btn" disabled={p.busy} onClick={p.onClosePanel}>
+          キャンセル
+        </button>
+      </div>
+    );
+  }
+  if (p.activePanel === "merge") {
+    return (
+      <GitHubUnifiedMergePanel
+        detail={p.detail}
+        repoPath={p.repoPath}
+        onRefreshAll={p.onRefreshAll}
+        onBranchDeleteNotice={p.onBranchDeleteNotice}
+        onClose={p.onClosePanel}
+      />
+    );
+  }
+  if (p.activePanel === "comment") {
+    return (
+      <GitHubUnifiedCommentPanel
+        kind="pr"
+        number={p.detail.number}
+        repoPath={p.repoPath}
+        draft={p.commentDraft}
+        onChangeDraft={p.onChangeCommentDraft}
+        onSubmitted={async () => {
+          p.onClosePanel();
+          p.onPostNotice("コメントを投稿しました");
+          await p.onRefreshAll();
+        }}
+        onClose={p.onClosePanel}
+      />
+    );
+  }
+  if (p.activePanel === "review") {
+    return (
+      <GitHubUnifiedReviewPanel
+        detail={p.detail}
+        repoPath={p.repoPath}
+        viewerLogin={p.viewerLogin}
+        draft={p.reviewDraft}
+        onChangeDraft={p.onChangeReviewDraft}
+        onSubmitted={async () => {
+          p.onClosePanel();
+          p.onPostNotice("レビューを投稿しました");
+          await p.onRefreshAll();
+        }}
+        onClose={p.onClosePanel}
+      />
+    );
+  }
+  if (p.activePanel === "edit") {
+    return (
+      <GitHubTitleBodyEditor
+        kind="pr"
+        number={p.detail.number}
+        repoPath={p.repoPath}
+        prAuthor={p.detail.author}
+        initialTitle={p.detail.title}
+        initialBody={p.detail.body}
+        onSaved={async () => {
+          p.onClosePanel();
+          await p.onRefreshAll();
+        }}
+        onCancel={p.onClosePanel}
+      />
+    );
+  }
+  return null;
+};
+
+const PrUnifiedControls: React.FC<{
+  detail: GitHubPrDetail;
+  repoPath: string;
+  metadata: GitHubMetadataPayload | null;
+  epics: EpicGroup[];
+  quickSessions: QuickStandaloneSession[];
+  hasLinked: boolean;
+  onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
+  onRefreshDetail: () => void;
+  onRefreshAll: () => void | Promise<void>;
+  onScrollToComments: () => void;
+}> = (props) => {
+  const { detail } = props;
+  const [activePanel, setActivePanel] = useState<ActiveActionPanel>("none");
+  const [commentDraft, setCommentDraft] = useState("");
+  const [reviewDraft, setReviewDraft] = useState("");
+  const [deleteBranchOnClose, setDeleteBranchOnClose] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [branchDeleteNotice, setBranchDeleteNotice] = useState<BranchDeleteNotice | null>(null);
+  const [postNotice, setPostNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActivePanel("none");
+    setCommentDraft("");
+    setReviewDraft("");
+    setDeleteBranchOnClose(false);
+    setActionError(null);
+    setBranchDeleteNotice(null);
+    setPostNotice(null);
+  }, [detail.number]);
+
+  const isOpen = detail.state.toUpperCase() === "OPEN";
+  const isFork = detail.isCrossRepository === true;
+
+  const runPrAction = async (
+    path: string,
+    payload: Record<string, unknown>,
+    fallbackMsg: string
+  ) => {
+    setBusy(true);
+    setActionError(null);
+    setBranchDeleteNotice(null);
+    const res = await postGitHubAction(path, payload);
+    setBusy(false);
+    setActivePanel("none");
+    if (!res.ok) {
+      setActionError(res.error || fallbackMsg);
+      return;
+    }
+    setBranchDeleteNotice(
+      formatBranchDeleteNotice(res.branchDeleteStatus, res.branchDeleteMessage)
+    );
+    await props.onRefreshAll();
+  };
+
+  const moreItems = buildPrMoreMenuItems(
+    detail,
+    () =>
+      void runPrAction(
+        "/api/github/pr/ready",
+        { number: detail.number, repo_path: props.repoPath, draft: !detail.isDraft },
+        "Draft 切り替えに失敗しました"
+      ),
+    () => setActivePanel("close_confirm"),
+    () =>
+      void runPrAction(
+        "/api/github/pr/state",
+        { number: detail.number, repo_path: props.repoPath, action: "reopen" },
+        "PR の再オープンに失敗しました"
+      )
+  );
+
+  const togglePanel = (target: ActiveActionPanel) => {
+    setActionError(null);
+    setPostNotice(null);
+    setActivePanel((prev) => (prev === target ? "none" : target));
+  };
+
+  return (
+    <div className="gh-unified-controls">
+      <div className="gh-unified-action-row">
+        {isOpen && (
+          <button
+            type="button"
+            className={`gh-action-btn primary ${activePanel === "merge" ? "active" : ""}`}
+            disabled={busy}
+            onClick={() => togglePanel("merge")}
+          >
+            マージ
+          </button>
+        )}
+        <button
+          type="button"
+          className={`gh-action-btn ${activePanel === "comment" ? "active" : ""}`}
+          disabled={busy}
+          onClick={() => togglePanel("comment")}
+        >
+          コメント
+        </button>
+        <button
+          type="button"
+          className={`gh-action-btn ${activePanel === "review" ? "active" : ""}`}
+          disabled={busy}
+          onClick={() => togglePanel("review")}
+        >
+          レビュー
+        </button>
+        <button
+          type="button"
+          className={`gh-action-btn ${activePanel === "edit" ? "active" : ""}`}
+          disabled={busy}
+          onClick={() => togglePanel("edit")}
+        >
+          編集
+        </button>
+        <LinkPrSessionPopover
+          epics={props.epics}
+          quickSessions={props.quickSessions}
+          headRefName={detail.headRefName}
+          label={props.hasLinked ? "紐付け変更" : "セッションに紐付け"}
+          onSelect={(target) => props.onLinkPrToSession(target, detail)}
+        />
+        {moreItems.length > 0 && <GitHubMoreActionsMenu disabled={busy} items={moreItems} />}
+      </div>
+
+      <GitHubMetadataChipsBar
+        kind="pr"
+        number={detail.number}
+        itemUrl={detail.url}
+        repoPath={props.repoPath}
+        prAuthor={detail.author}
+        assignees={detail.assignees}
+        labels={detail.labels}
+        reviewRequests={detail.reviewRequests}
+        milestone={detail.milestone}
+        projectItems={detail.projectItems}
+        metadata={props.metadata}
+        onRefreshDetail={props.onRefreshDetail}
+        onError={setActionError}
+      />
+
+      {actionError && (
+        <div className="gh-action-error" role="alert">
+          {actionError}
+        </div>
+      )}
+
+      {branchDeleteNotice && (
+        <div className={`gh-branch-delete-notice ${branchDeleteNotice.tone}`} role="status">
+          {branchDeleteNotice.text}
+        </div>
+      )}
+
+      {postNotice && (
+        <div className="gh-branch-delete-notice info gh-post-notice-bar" role="status">
+          <span>{postNotice}</span>
+          <button type="button" className="gh-action-btn" onClick={props.onScrollToComments}>
+            コメントへ移動
+          </button>
+        </div>
+      )}
+
+      <PrUnifiedPanelSlot
+        activePanel={activePanel}
+        detail={detail}
+        repoPath={props.repoPath}
+        viewerLogin={props.metadata?.viewerLogin}
+        commentDraft={commentDraft}
+        reviewDraft={reviewDraft}
+        deleteBranchOnClose={deleteBranchOnClose}
+        busy={busy}
+        onChangeCommentDraft={setCommentDraft}
+        onChangeReviewDraft={setReviewDraft}
+        onChangeDeleteBranch={setDeleteBranchOnClose}
+        onClosePanel={() => setActivePanel("none")}
+        onRefreshAll={props.onRefreshAll}
+        onBranchDeleteNotice={setBranchDeleteNotice}
+        onPostNotice={setPostNotice}
+        onRunClose={() =>
+          void runPrAction(
+            "/api/github/pr/state",
+            {
+              number: detail.number,
+              repo_path: props.repoPath,
+              action: "close",
+              deleteBranch: isFork ? false : deleteBranchOnClose,
+            },
+            "PR のクローズに失敗しました"
+          )
+        }
+      />
+    </div>
+  );
+};
+
+function renderPrUnavailableState(props: GitHubPullRequestDetailPaneProps) {
   if (!props.selectedNumber) {
     return (
       <div className="gh-issues-detail-empty">
         <IconBranch />
-        <p>左の一覧から PR を選択してください</p>
+        <p>左の一覧から Pull Request を選択してください</p>
       </div>
     );
   }
-  if (props.loading) {
-    return <div className="gh-issues-detail-empty">PR #{props.selectedNumber} を読み込み中...</div>;
+  if (props.loading && !props.detail) {
+    return (
+      <div className="gh-issues-detail-empty">PR #{props.selectedNumber} を読み込み中...</div>
+    );
   }
   if (!props.ghAvailable || props.error || !props.detail) {
     return (
       <div className="gh-issues-detail-empty">
-        <p>{props.error || "PR の詳細を取得できませんでした"}</p>
+        <p>{props.error || "Pull Request の詳細を取得できませんでした"}</p>
       </div>
     );
   }
   return null;
 }
 
-const PrFeedbackBanners: React.FC<{
-  actionError: string | null;
-  branchDeleteNotice: BranchDeleteNotice | null;
-}> = ({ actionError, branchDeleteNotice }) => (
-  <>
-    {actionError && (
-      <div className="gh-action-error" role="alert">
-        {actionError}
-      </div>
-    )}
-    {branchDeleteNotice && (
-      <div className={`gh-branch-delete-notice ${branchDeleteNotice.tone}`} role="status">
-        {branchDeleteNotice.text}
-      </div>
-    )}
-  </>
-);
-
 export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPaneProps> = (
   props
 ) => {
   const { detail, epics, quickSessions } = props;
   const [activeTab, setActiveTab] = useState<PrDetailTabId>("conversation");
-  const [editing, setEditing] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [branchDeleteNotice, setBranchDeleteNotice] = useState<BranchDeleteNotice | null>(null);
+  const commentsRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     setActiveTab("conversation");
-    setEditing(false);
-    setActionError(null);
-    setBranchDeleteNotice(null);
   }, [props.selectedNumber]);
 
   const locations = useMemo(
@@ -413,21 +574,14 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
   }
 
   const hasLinked = locations.epicMatches.length > 0 || locations.quickMatches.length > 0;
-  const assigneeSummary =
-    detail.assignees.length > 0 ? `担当: @${detail.assignees.join(", @")}` : "担当: 未割り当て";
 
   return (
     <div className="gh-issue-detail-pane">
       <header className="gh-issue-detail-header">
         <PrDetailMetaRow detail={detail} />
-
         <h2 className="gh-issue-detail-title">{detail.title}</h2>
 
-        <div className="gh-issue-detail-tags">
-          <span className="gh-issue-assignee-pill">{assigneeSummary}</span>
-        </div>
-
-        {detail.closingIssues.length > 0 && (
+        {(detail.closingIssues.length > 0 || hasLinked) && (
           <div className="gh-issue-linked-bar">
             {detail.closingIssues.map((num) => (
               <button
@@ -439,79 +593,39 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
                 <span>Fixes #{num}（Issueを開く）</span>
               </button>
             ))}
+            <PrLinkedSessionChips
+              locations={locations}
+              onNavigateToEpicItem={props.onNavigateToEpicItem}
+              onNavigateToQuickSession={props.onNavigateToQuickSession}
+              onUnlinkPrFromSession={props.onUnlinkPrFromSession}
+            />
           </div>
         )}
-
-        <div className="gh-issue-detail-actions">
-          <PrStateActionButtons
-            detail={detail}
-            repoPath={props.repoPath}
-            editing={editing}
-            onToggleEdit={() => {
-              setEditing((prev) => {
-                if (!prev) setActiveTab("conversation");
-                return !prev;
-              });
-            }}
-            onRefreshAll={props.onRefreshAll}
-            onError={setActionError}
-            onBranchDeleteNotice={setBranchDeleteNotice}
-          />
-          <LinkPrSessionPopover
-            epics={epics}
-            quickSessions={quickSessions}
-            headRefName={detail.headRefName}
-            label={hasLinked ? "紐付け先を変更" : "セッションに紐付け"}
-            onSelect={(target) => props.onLinkPrToSession(target, detail)}
-          />
-          <PrLinkedSessionChips
-            locations={locations}
-            onNavigateToEpicItem={props.onNavigateToEpicItem}
-            onNavigateToQuickSession={props.onNavigateToQuickSession}
-            onUnlinkPrFromSession={props.onUnlinkPrFromSession}
-          />
-        </div>
-
-        <PrFeedbackBanners
-          actionError={actionError}
-          branchDeleteNotice={branchDeleteNotice}
-        />
       </header>
 
-      <GitHubPrMergeBox
+      <PrUnifiedControls
         detail={detail}
         repoPath={props.repoPath}
+        metadata={props.metadata}
+        epics={epics}
+        quickSessions={quickSessions}
+        hasLinked={hasLinked}
+        onLinkPrToSession={props.onLinkPrToSession}
+        onRefreshDetail={props.onRefreshDetail}
         onRefreshAll={props.onRefreshAll}
-        onBranchDeleteNotice={setBranchDeleteNotice}
+        onScrollToComments={() => {
+          setActiveTab("conversation");
+          setTimeout(() => commentsRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+        }}
       />
 
-      <div className="gh-detail-with-sidebar">
-        <div className="gh-detail-main-col">
-          <GitHubPullRequestDetailTabs
-            detail={detail}
-            repoPath={props.repoPath}
-            viewerLogin={props.metadata?.viewerLogin}
-            activeTab={activeTab}
-            editing={editing}
-            onCancelEdit={() => setEditing(false)}
-            onChangeTab={setActiveTab}
-            onRefreshAll={props.onRefreshAll}
-          />
-        </div>
-
-        <GitHubDetailSidebar
-          kind="pr"
-          number={detail.number}
-          itemUrl={detail.url}
+      <div className="gh-detail-content-full">
+        <GitHubPullRequestDetailTabs
+          detail={detail}
           repoPath={props.repoPath}
-          prAuthor={detail.author}
-          assignees={detail.assignees}
-          labels={detail.labels}
-          reviewRequests={detail.reviewRequests}
-          milestone={detail.milestone}
-          projectItems={detail.projectItems}
-          metadata={props.metadata}
-          onRefreshDetail={props.onRefreshDetail}
+          activeTab={activeTab}
+          onChangeTab={setActiveTab}
+          commentsRef={commentsRef}
         />
       </div>
     </div>
