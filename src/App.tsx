@@ -75,6 +75,13 @@ import {
 } from "./lib/sessionStream";
 import { describeExecutionError } from "./lib/executionError";
 import {
+  isDefaultSessionTitle,
+  resolveLightweightEpicName,
+  resolveLightweightSessionTitle,
+  resolveProvisionalTitle,
+  shouldSummarizeInitSession,
+} from "./lib/sessionTitle";
+import {
   type GlobalSettingsPayload,
   GLOBAL_SETTINGS_SCHEMA_VERSION,
   LOCAL_STORAGE_GLOBAL_SETTINGS_KEY,
@@ -4521,7 +4528,8 @@ export function App() {
   const syncWorktreeWithBackend = async (
     cardId: string,
     title: string,
-    epicId?: string  
+    epicId?: string,
+    worktreePath?: string
   ) => {
     try {
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/ensure`, {
@@ -4531,6 +4539,7 @@ export function App() {
           card_id: cardId,
           title,
           base_branch: workspaceInfo.currentBranch || "main",
+          worktree_path: worktreePath || undefined,
         }),
       });
       const data = await readJsonRecord(res);
@@ -4782,7 +4791,7 @@ export function App() {
     />
   );
 
-  // Name new sessions locally and use the lightweight model for explicit summaries and compression.
+  // Summarize session titles and state using the lightweight model (including initial naming when enabled).
   const summarizeSessionWithLightweightModel = async (params: {
     sessionId: string;
     epicId?: string | undefined;
@@ -4793,6 +4802,7 @@ export function App() {
     additions?: number | undefined;
     deletions?: number | undefined;
     updateEpicTitle?: boolean | undefined;
+    provisionalTitle?: string | undefined;
   }): Promise<{
     title: string;
     branchSlug: string;
@@ -4808,7 +4818,7 @@ export function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: params.mode,
-          use_live_llm: params.mode !== "init",
+          use_live_llm: true,
           prompt: params.prompt,
           recent_logs: params.recentLogs || "",
           branch: params.branch || "",
@@ -4835,13 +4845,23 @@ export function App() {
             ep.id === params.epicId
               ? {
                   ...ep,
-                  name: params.updateEpicTitle ? nextTitle : ep.name,
+                  name: resolveLightweightEpicName({
+                    currentName: ep.name,
+                    nextTitle,
+                    updateEpicTitle: params.updateEpicTitle,
+                    provisionalTitle: params.provisionalTitle,
+                  }),
                   items: ep.items.map((it) =>
                     it.id === params.sessionId
                       ? {
                           ...it,
-                          title:
-                            params.mode === "init" ? nextTitle : it.title,
+                          title: resolveLightweightSessionTitle({
+                            mode: params.mode,
+                            currentTitle: it.title,
+                            nextTitle,
+                            provisionalTitle: params.provisionalTitle,
+                            hasLinkedIssue: Boolean(it.issueNumber),
+                          }),
                           ...(params.mode !== "init" ? { stateSummary: nextSummaryLine } : {}),
                           pulseDigest: {
                             ...it.pulseDigest,
@@ -4861,7 +4881,13 @@ export function App() {
             qs.id === params.sessionId
               ? {
                   ...qs,
-                  title: params.mode === "init" ? nextTitle : qs.title,
+                  title: resolveLightweightSessionTitle({
+                    mode: params.mode,
+                    currentTitle: qs.title,
+                    nextTitle,
+                    provisionalTitle: params.provisionalTitle,
+                    hasLinkedIssue: Boolean(qs.issueNumber),
+                  }),
                   ...(params.mode !== "init" ? { summary: nextSummaryLine } : {}),
                   pulseDigest: {
                     ...qs.pulseDigest,
@@ -5197,6 +5223,7 @@ export function App() {
           subagent_model: queued ? `${queued.subagent.modelId}@${queued.subagent.effort}` : subagentModel,
           approval_mode: queued?.approval ?? approvalMode,
           worktree_mode: normalizedWorktreeMode,
+          worktree_path: existingSession?.worktreePath || undefined,
           harness_mode: harnessMode,
           resume_external_session_id: resumeExternalSessionId,
           worktree_dep_strategy: worktreeDepStrategy,
@@ -6342,7 +6369,7 @@ export function App() {
     if (targetItems.length === 0) return;
 
     for (const item of targetItems) {
-      await syncWorktreeWithBackend(item.id, item.title, epicId);
+      await syncWorktreeWithBackend(item.id, item.title, epicId, item.worktreePath);
       const itemBranch = formatBranchLabel(
         item.worktreeBranch,
         workspaceInfo.currentBranch
@@ -6755,7 +6782,10 @@ export function App() {
         draftSessionConfig.worktreeMode,
         workspaceInfo.currentBranch || "main"
       );
-      const title = existing?.title || managedIssueFields.title;
+      const isManagedDefaultTitle = Boolean(existing && isDefaultSessionTitle(existing.title));
+      const title = isManagedDefaultTitle
+        ? rawText.slice(0, 32)
+        : existing?.title || managedIssueFields.title;
       const managedIssueNumber = existing?.issueNumber ?? managedIssueFields.issueNumber;
       const managedBackendPrompt = existing?.issueNumber
         ? enrichFirstTurnPromptWithIssue(
@@ -6892,6 +6922,7 @@ export function App() {
                           item.id === sessionId
                             ? {
                                 ...item,
+                                ...(isManagedDefaultTitle ? { title } : {}),
                                 worktreeBranch: managedBranch,
                                 worktreePath: managedPath,
                                 stateSummary: supplement ? item.stateSummary : stateMsg,
@@ -6947,6 +6978,7 @@ export function App() {
                   item.id === sessionId
                     ? {
                         ...item,
+                        ...(isManagedDefaultTitle ? { title } : {}),
                         worktreeBranch: managedBranch,
                         worktreePath: managedPath,
                         summary: supplement ? item.summary : stateMsg,
@@ -6992,6 +7024,22 @@ export function App() {
         setCenterMode("focus_card");
         if (!existing && linkedDraftIssue) {
           setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
+        }
+        if (
+          shouldSummarizeInitSession({
+            title: existing?.title ?? title,
+            isNewSession: !existing,
+            issueNumber: managedIssueNumber,
+          })
+        ) {
+          void summarizeSessionWithLightweightModel({
+            sessionId,
+            epicId: targetEpic?.id,
+            mode: "init",
+            prompt: rawText,
+            branch: managedBranch,
+            provisionalTitle: title,
+          });
         }
         if (isOrch) {
           setOrchestratorRefresh((v) => v + 1);
@@ -7133,14 +7181,17 @@ export function App() {
           setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
         }
 
-        void summarizeSessionWithLightweightModel({
-          sessionId: newSubId,
-          epicId: targetEpic.id,
-          mode: "init",
-          prompt: rawText,
-          branch: branchSlug,
-          updateEpicTitle: shouldAutoRenameEpic,
-        });
+        if (!issueFields.issueNumber) {
+          void summarizeSessionWithLightweightModel({
+            sessionId: newSubId,
+            epicId: targetEpic.id,
+            mode: "init",
+            prompt: rawText,
+            branch: branchSlug,
+            updateEpicTitle: shouldAutoRenameEpic,
+            provisionalTitle: autoTitle,
+          });
+        }
 
         void runAgentSessionOnBackend(
           newSubId,
@@ -7231,12 +7282,15 @@ export function App() {
           setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
         }
 
-        void summarizeSessionWithLightweightModel({
-          sessionId: newId,
-          mode: "init",
-          prompt: rawText,
-          branch: branchSlug,
-        });
+        if (!issueFields.issueNumber) {
+          void summarizeSessionWithLightweightModel({
+            sessionId: newId,
+            mode: "init",
+            prompt: rawText,
+            branch: branchSlug,
+            provisionalTitle: autoTitle,
+          });
+        }
 
         void runAgentSessionOnBackend(
           newId,
@@ -7281,7 +7335,8 @@ export function App() {
         ? effectiveRawText.slice(0, 32)
         : activeQuickSession.title;
 
-      if (!waitingForTurn && !mentionSpec) setQuickSessions((prev) =>
+      const shouldUpdateQuickState = !waitingForTurn && !mentionSpec;
+      if (shouldUpdateQuickState) setQuickSessions((prev) =>
         prev.map((q) =>
           q.id === activeQuickSession.id
             ? {
@@ -7310,12 +7365,17 @@ export function App() {
         queuedConfig
       );
       void extractDeltaReflectionFromPrompt(activeQuickSession.id, rawText);
-      if (isDefaultTitle) {
+      if (isDefaultTitle && !activeQuickSession.issueNumber) {
         void summarizeSessionWithLightweightModel({
           sessionId: activeQuickSession.id,
           mode: "init",
           prompt: rawText,
           branch: activeQuickSession.worktreeBranch,
+          provisionalTitle: resolveProvisionalTitle({
+            appliedToState: shouldUpdateQuickState,
+            resolvedTitle,
+            currentTitle: activeQuickSession.title,
+          }),
         });
       }
       return;
@@ -7345,7 +7405,8 @@ export function App() {
         });
       }
 
-      if (!waitingForTurn && !mentionSpec) setEpics((prev) =>
+      const shouldUpdateSubState = !waitingForTurn && !mentionSpec;
+      if (shouldUpdateSubState) setEpics((prev) =>
         prev.map((ep) =>
           ep.id === activeEpic.id
             ? {
@@ -7381,13 +7442,18 @@ export function App() {
         queuedConfig
       );
       void extractDeltaReflectionFromPrompt(focusedSubItem.id, rawText);
-      if (isDefaultSubTitle) {
+      if (isDefaultSubTitle && !focusedSubItem.issueNumber) {
         void summarizeSessionWithLightweightModel({
           sessionId: focusedSubItem.id,
           epicId: activeEpic.id,
           mode: "init",
           prompt: rawText,
           branch: focusedSubItem.worktreeBranch,
+          provisionalTitle: resolveProvisionalTitle({
+            appliedToState: shouldUpdateSubState,
+            resolvedTitle,
+            currentTitle: focusedSubItem.title,
+          }),
         });
       }
       return;
@@ -7509,6 +7575,7 @@ export function App() {
         prompt: rawText,
         branch: branchSlug,
         updateEpicTitle: shouldAutoRenameEpic,
+        provisionalTitle: subTitle,
       });
       void runAgentSessionOnBackend(
         newSubId,

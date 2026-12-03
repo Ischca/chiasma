@@ -248,6 +248,11 @@ impl LocalBridgeServer {
                     .get("issue_number")
                     .and_then(|v| v.as_u64())
                     .filter(|&n| n > 0);
+                let requested_worktree_path = parsed
+                    .get("worktree_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
 
                 state.set_direct_turn_id(session_id, request);
                 let spawn_res = state.spawn_direct_worktree_session_full(
@@ -268,6 +273,7 @@ impl LocalBridgeServer {
                     Some(&subagent),
                     target_repo_path,
                     issue_number,
+                    requested_worktree_path,
                 );
                 match spawn_res {
                     Ok((sid, pid, wt, cmd_preview, harness_gen)) => {
@@ -1441,10 +1447,8 @@ impl LocalBridgeServer {
                 } else {
                     clean_text.chars().take(34).collect()
                 };
-                let mut semantic_title = if mode == "init" && !use_live_llm {
-                    raw_prompt.lines().find(|line| !line.trim().is_empty())
-                        .map(|line| line.trim().chars().take(32).collect())
-                        .unwrap_or(base_chars)
+                let mut semantic_title = if mode == "init" {
+                    fallback_init_title(raw_prompt, &base_chars)
                 } else if !clean_text.contains("実装")
                     && !clean_text.contains("検証")
                     && !clean_text.contains("修正")
@@ -1599,44 +1603,46 @@ impl LocalBridgeServer {
 
                 let mut summarized_by = "ローカル";
                 let repo_dir = state.current_repo_path();
-                if !cfg!(test) && use_live_llm && !raw_prompt.is_empty() {
-                    let mut recent_start = recent_logs.len().saturating_sub(8192);
-                    while !recent_logs.is_char_boundary(recent_start) {
-                        recent_start += 1;
-                    }
-                    let llm_instruction = format!(
-                        "以下のタスク入力と実行ログから、簡潔なJSONのみを1行で出力してください（マークダウンや説明不要）。\nスキーマ: {{\"title\":\"24文字以内の日本語タスク名\",\"branch_slug\":\"feat/またはfix/で始まる英語ブランチ名\",\"summary_line\":\"1行要約\",\"conclusion_lines\":[\"結論1\",\"結論2\",\"結論3\"]}}\nモード: {}\nプロンプト: {}\n直近ログ: {}\n差分: +{} -{}",
-                        mode, raw_prompt, &recent_logs[recent_start..], additions, deletions
-                    );
-                    if let Some(raw_out) = state.invoke_cli_llm_oneshot(model_id, effort, &llm_instruction, &repo_dir) {
-                        let json_slice = if let (Some(s), Some(e)) = (raw_out.find('{'), raw_out.rfind('}')) {
-                            &raw_out[s..=e]
-                        } else {
-                            raw_out.as_str()
-                        };
-                        if let Ok(llm_json) = JsonValue::parse(json_slice) {
+                if !cfg!(test) && use_live_llm && !raw_prompt.trim().is_empty() {
+                    if mode == "init" {
+                        let prompt = build_init_title_prompt(raw_prompt);
+                        if let Some(llm_title) = state
+                            .invoke_cli_llm_oneshot(model_id, effort, &prompt, &repo_dir)
+                            .and_then(|raw_out| sanitize_init_title(&raw_out))
+                        {
+                            semantic_title = llm_title;
                             summarized_by = &model_badge;
-                            if let Some(t) = llm_json.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                semantic_title = t.to_string();
-                            }
-                            if let Some(b) = llm_json.get("branch_slug").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                branch_slug = b.to_string();
-                            }
-                            if let Some(sl) = llm_json.get("summary_line").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                summary_line = sl.to_string();
-                            }
-                            if let Some(arr) = llm_json.get("conclusion_lines").and_then(|v| v.as_array()) {
-                                if let Some(l0) = arr.first().and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                    line1 = l0.to_string();
-                                }
-                                if let Some(l1) = arr.get(1).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                    line2 = l1.to_string();
-                                }
-                                if let Some(l2) = arr.get(2).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                    line3 = l2.to_string();
-                                }
-                            }
+                            summary_line = format!("進行中: {} ({})", semantic_title, branch_slug);
+                            line1 = format!("目的: {}", semantic_title);
                         }
+                    } else {
+                        let req = NonInitSummaryRequest {
+                            model_id,
+                            effort,
+                            mode,
+                            raw_prompt,
+                            recent_logs,
+                            additions,
+                            deletions,
+                            repo_dir: &repo_dir,
+                        };
+                        let mut fields = SummaryOutputFields {
+                            semantic_title,
+                            branch_slug,
+                            summary_line,
+                            line1,
+                            line2,
+                            line3,
+                        };
+                        if apply_non_init_llm_summary(state, &req, &mut fields) {
+                            summarized_by = &model_badge;
+                        }
+                        semantic_title = fields.semantic_title;
+                        branch_slug = fields.branch_slug;
+                        summary_line = fields.summary_line;
+                        line1 = fields.line1;
+                        line2 = fields.line2;
+                        line3 = fields.line3;
                     }
                 }
 
@@ -1915,5 +1921,188 @@ impl LocalBridgeServer {
             }
             _ => return None,
         })
+    }
+}
+
+struct NonInitSummaryRequest<'a> {
+    model_id: &'a str,
+    effort: &'a str,
+    mode: &'a str,
+    raw_prompt: &'a str,
+    recent_logs: &'a str,
+    additions: u32,
+    deletions: u32,
+    repo_dir: &'a str,
+}
+
+struct SummaryOutputFields {
+    semantic_title: String,
+    branch_slug: String,
+    summary_line: String,
+    line1: String,
+    line2: String,
+    line3: String,
+}
+
+fn fallback_init_title(raw_prompt: &str, base_chars: &str) -> String {
+    raw_prompt
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().chars().take(32).collect())
+        .unwrap_or_else(|| base_chars.to_string())
+}
+
+fn build_init_title_prompt(raw_prompt: &str) -> String {
+    format!(
+        "次の依頼文から、セッション一覧に表示する短い日本語タイトルを1つだけ出力してください。\n条件:\n- 24文字程度以内の体言止め\n- 「〜してほしい」「〜してください」などの依頼表現や指示文のそのままの切り抜きは禁止\n- タイトル文字列のみを1行で出力し、引用符・バッククォート・括弧・説明・Markdownは付けない\n\n依頼文:\n{}",
+        raw_prompt.trim()
+    )
+}
+
+fn is_title_wrapper_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+                | '['
+                | ']'
+                | '【'
+                | '】'
+        )
+}
+
+fn sanitize_init_title(raw_output: &str) -> Option<String> {
+    let first_line = raw_output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if first_line.starts_with('{')
+        || first_line.starts_with('[')
+        || first_line.starts_with("```")
+    {
+        return None;
+    }
+    let unwrapped = first_line.trim_matches(is_title_wrapper_char);
+    let collapsed = unwrapped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = collapsed.trim_matches(is_title_wrapper_char);
+    let truncated: String = cleaned.chars().take(32).collect();
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated)
+    }
+}
+
+fn apply_non_init_llm_summary(
+    state: &DesktopAppState,
+    req: &NonInitSummaryRequest<'_>,
+    fields: &mut SummaryOutputFields,
+) -> bool {
+    let mut recent_start = req.recent_logs.len().saturating_sub(8192);
+    while !req.recent_logs.is_char_boundary(recent_start) {
+        recent_start += 1;
+    }
+    let llm_instruction = format!(
+        "以下のタスク入力と実行ログから、簡潔なJSONのみを1行で出力してください（マークダウンや説明不要）。\nスキーマ: {{\"title\":\"24文字以内の日本語タスク名\",\"branch_slug\":\"feat/またはfix/で始まる英語ブランチ名\",\"summary_line\":\"1行要約\",\"conclusion_lines\":[\"結論1\",\"結論2\",\"結論3\"]}}\nモード: {}\nプロンプト: {}\n直近ログ: {}\n差分: +{} -{}",
+        req.mode,
+        req.raw_prompt,
+        &req.recent_logs[recent_start..],
+        req.additions,
+        req.deletions
+    );
+    let Some(raw_out) =
+        state.invoke_cli_llm_oneshot(req.model_id, req.effort, &llm_instruction, req.repo_dir)
+    else {
+        return false;
+    };
+    let json_slice = if let (Some(s), Some(e)) = (raw_out.find('{'), raw_out.rfind('}')) {
+        &raw_out[s..=e]
+    } else {
+        raw_out.as_str()
+    };
+    let Ok(llm_json) = JsonValue::parse(json_slice) else {
+        return false;
+    };
+    if let Some(t) = llm_json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        fields.semantic_title = t.to_string();
+    }
+    if let Some(b) = llm_json
+        .get("branch_slug")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        fields.branch_slug = b.to_string();
+    }
+    if let Some(sl) = llm_json
+        .get("summary_line")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        fields.summary_line = sl.to_string();
+    }
+    if let Some(arr) = llm_json
+        .get("conclusion_lines")
+        .and_then(|v| v.as_array())
+    {
+        if let Some(l0) = arr.first().and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            fields.line1 = l0.to_string();
+        }
+        if let Some(l1) = arr.get(1).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            fields.line2 = l1.to_string();
+        }
+        if let Some(l2) = arr.get(2).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            fields.line3 = l2.to_string();
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_init_title;
+
+    #[test]
+    fn sanitize_init_title_strips_quotes_brackets_and_picks_first_line() {
+        assert_eq!(
+            sanitize_init_title("\n  「セッションタイトル生成」  \n補足説明です"),
+            Some("セッションタイトル生成".to_string())
+        );
+        assert_eq!(
+            sanitize_init_title("`\"(  初回  タイトル   整形  )\"`"),
+            Some("初回 タイトル 整形".to_string())
+        );
+    }
+
+    #[test]
+    fn sanitize_init_title_truncates_to_32_chars_and_rejects_empty() {
+        let long = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめも";
+        let sanitized = sanitize_init_title(long).unwrap();
+        assert_eq!(sanitized.chars().count(), 32);
+        assert_eq!(sanitize_init_title("  \n 「」  ` ` \n "), None);
+    }
+
+    #[test]
+    fn sanitize_init_title_rejects_json_array_and_code_fence() {
+        assert_eq!(sanitize_init_title(r#"{"title":"テスト"}"#), None);
+        assert_eq!(sanitize_init_title(r#"  ["タイトル"]"#), None);
+        assert_eq!(sanitize_init_title("```json\n{\"title\":\"テスト\"}\n```"), None);
+        assert_eq!(sanitize_init_title("```\nタイトル\n```"), None);
     }
 }
