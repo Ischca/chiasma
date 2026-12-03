@@ -35,6 +35,7 @@ export interface ComposerGlobalState {
 
 export interface LayoutGlobalState {
   isRightSideOpen?: boolean | undefined;
+  isSessionMenuOpen?: boolean | undefined;
   isLeftSidebarCollapsed?: boolean | undefined;
 }
 
@@ -332,6 +333,7 @@ function pickComposerGlobalState(source: Record<string, unknown>): ComposerGloba
 function pickLayoutGlobalState(source: Record<string, unknown>): LayoutGlobalState {
   const out: LayoutGlobalState = {};
   assignIfDefined(out, "isRightSideOpen", asBoolean(source["isRightSideOpen"]));
+  assignIfDefined(out, "isSessionMenuOpen", asBoolean(source["isSessionMenuOpen"]));
   assignIfDefined(out, "isLeftSidebarCollapsed", asBoolean(source["isLeftSidebarCollapsed"]));
   return out;
 }

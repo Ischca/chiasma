@@ -84,7 +84,12 @@ export interface UseEpicSharedBoardAndKanbanParams {
     title: string,
     content: string
   ) => Promise<void>;
-  syncWorktreeWithBackend: (sessionId: string, title: string, epicId?: string) => Promise<unknown>;
+  syncWorktreeWithBackend: (
+    sessionId: string,
+    title: string,
+    epicId?: string,
+    worktreePath?: string
+  ) => Promise<unknown>;
   handleVerifyWorktreeWithHarness: (opts: {
     sessionId?: string | undefined;
     title: string;
@@ -566,7 +571,12 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
     const triggerKanbanStageSideEffect = (existingItem: EpicSubItem, stageChanged: boolean) => {
       if (!stageChanged) return;
       if (targetStage === "in_progress") {
-        void syncWorktreeWithBackend(existingItem.id, existingItem.title, epicId);
+        void syncWorktreeWithBackend(
+          existingItem.id,
+          existingItem.title,
+          epicId,
+          existingItem.worktreePath
+        );
       } else if (targetStage === "in_review" && (shadowReviewEnabled || autoReflectionEnabled)) {
         void handleVerifyWorktreeWithHarness({
           sessionId: existingItem.id,

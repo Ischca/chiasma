@@ -168,7 +168,7 @@ const ERROR_MATCH_RULES: readonly ErrorMatchRule[] = [
     title: "ログインを確認してください",
     action: "auth",
     buildMessage: () =>
-      "設定の「エージェント & CLI」で接続状態を確認し、再ログイン後に再実行してください。",
+      "設定の「エージェント & CLI」で接続状態を確認し、再ログイン後に再実行してください。すぐに続けたい場合は、別のエージェントに切り替えて再実行できます。",
   },
   {
     kind: "quota",

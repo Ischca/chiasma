@@ -35,6 +35,9 @@ function attachOptionalIssueFields(
     : [];
   if (labelDetails.length > 0) issue.labelDetails = labelDetails;
   if (typeof raw["state"] === "string") issue.state = raw["state"];
+  if (typeof raw["stateReason"] === "string" && raw["stateReason"]) {
+    issue.stateReason = raw["stateReason"];
+  }
   if (typeof raw["author"] === "string") issue.author = raw["author"];
   if (assignees.length > 0) issue.assignees = assignees;
   if (typeof raw["updatedAt"] === "string") issue.updatedAt = raw["updatedAt"];
@@ -63,18 +66,51 @@ export function parseLinkedGitHubIssue(raw: unknown): LinkedGitHubIssue | null {
   );
 }
 
+export interface GitHubIssueCounts {
+  open: number;
+  closed: number;
+}
+
+export interface ParsedGitHubIssuesResponse {
+  ghAvailable: boolean;
+  issues: LinkedGitHubIssue[];
+  error?: string | undefined;
+  counts?: GitHubIssueCounts | undefined;
+}
+
+function parseIssueCounts(raw: unknown): GitHubIssueCounts | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const open = raw["open"];
+  const closed = raw["closed"];
+  if (
+    typeof open === "number" &&
+    Number.isFinite(open) &&
+    typeof closed === "number" &&
+    Number.isFinite(closed)
+  ) {
+    return { open, closed };
+  }
+  return undefined;
+}
+
 export function parseGitHubIssuesResponse(
   data: Record<string, unknown> | null
-): { ghAvailable: boolean; issues: LinkedGitHubIssue[] } {
+): ParsedGitHubIssuesResponse {
   if (!data) return { ghAvailable: false, issues: [] };
   const ghAvailable = data["ghAvailable"] === true;
+  const rawError = typeof data["error"] === "string" ? data["error"].trim() : "";
+  const error =
+    data["status"] === "error" || rawError.length > 0
+      ? rawError || "GitHub Issue 一覧の取得に失敗しました"
+      : undefined;
+  const counts = parseIssueCounts(data["counts"]);
   const rawList = Array.isArray(data["issues"]) ? data["issues"] : [];
   const issues: LinkedGitHubIssue[] = [];
   for (const item of rawList) {
     const parsed = parseLinkedGitHubIssue(item);
     if (parsed) issues.push(parsed);
   }
-  return { ghAvailable, issues };
+  return { ghAvailable, issues, error, counts };
 }
 
 export function buildIssueContextPrefix(issue: {
@@ -384,6 +420,19 @@ export interface ParsedIssueDetailResponse {
   error?: string | undefined;
 }
 
+export function parseImageUrlMap(raw: unknown): Record<string, string> | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === "string" && (v.startsWith("https://") || v.startsWith("http://"))) {
+      out[k] = v;
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
 export function parseGitHubIssueDetailResponse(
   data: Record<string, unknown> | null
 ): ParsedIssueDetailResponse {
@@ -404,6 +453,7 @@ export function parseGitHubIssueDetailResponse(
     ? rawIssue["assignees"].filter((item): item is string => typeof item === "string")
     : [];
   const comments = parseIssueComments(rawIssue["comments"]);
+  const imageUrlMap = parseImageUrlMap(data["imageUrlMap"] ?? rawIssue["imageUrlMap"]);
   const issue: GitHubIssueDetail = {
     id: asString(rawIssue["id"], `gh-issue-${num}`),
     number: num,
@@ -411,6 +461,9 @@ export function parseGitHubIssueDetailResponse(
     title: asString(rawIssue["title"], `Issue #${num}`),
     body: asString(rawIssue["body"], ""),
     state: asString(rawIssue["state"], "OPEN"),
+    ...(typeof rawIssue["stateReason"] === "string" && rawIssue["stateReason"]
+      ? { stateReason: rawIssue["stateReason"] }
+      : {}),
     url: asString(rawIssue["url"], ""),
     branch: asString(rawIssue["branch"], `feat/issue-${num}`),
     author: asString(rawIssue["author"], ""),
@@ -420,8 +473,23 @@ export function parseGitHubIssueDetailResponse(
     updatedAt: asString(rawIssue["updatedAt"], ""),
     comments,
     commentsCount: asNumber(rawIssue["commentsCount"], comments.length),
+    ...(imageUrlMap ? { imageUrlMap } : {}),
   };
   return { ghAvailable, status, issue, note, error };
+}
+
+export function formatClosedIssueStateLabel(state?: string, stateReason?: string): string {
+  if ((state ?? "").toUpperCase() !== "CLOSED") return "Open";
+  switch ((stateReason ?? "").toUpperCase()) {
+    case "COMPLETED":
+      return "Closed（完了）";
+    case "NOT_PLANNED":
+      return "Closed（対象外）";
+    case "DUPLICATE":
+      return "Closed（重複）";
+    default:
+      return "Closed";
+  }
 }
 
 export interface LinkedIssueLocations {

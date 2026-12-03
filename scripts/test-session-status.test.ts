@@ -14,6 +14,7 @@ import {
   resolveManagedRunIndicator,
   resolvePostTurnTransition,
   resolveQuickOverviewGroup,
+  resolveQuickSessionPlacement,
   resolveQuickSessionStage,
   resolveRunStartStage,
   resolveSessionBadge,
@@ -21,6 +22,7 @@ import {
   resolveSubItemStage,
 } from "../src/lib/sessionStatus";
 import { evaluateKanbanDrop } from "../src/lib/epicBoardHelpers";
+import { demoteGhostEpicItems, demoteGhostQuickSessions } from "../src/lib/workspaceSessionReconcile";
 import type { EpicGroup, EpicSubItem, QuickStandaloneSession } from "../src/types/kanban";
 
 function makeSubItem(overrides: Partial<EpicSubItem> = {}): EpicSubItem {
@@ -825,5 +827,56 @@ describe("sessionStatus unified stage, transition, and badge resolution", () => 
         makeQuickSession({ stage: "done", status: "done" })
       )
     ).toBe("done");
+  });
+
+  it("places ghost-running demoted sessions into in_review with diff or attention without diff", () => {
+    const ghostEpic = makeEpic([
+      makeSubItem({
+        id: "ghost-diff",
+        stage: "in_progress",
+        health: "running_in_worktree",
+        additions: 12,
+        sessionLogs: [{ id: "u1", role: "user", timestamp: "", content: "実装して" }],
+      }),
+      makeSubItem({
+        id: "ghost-nodiff",
+        stage: "in_progress",
+        health: "running_in_worktree",
+        additions: 0,
+        deletions: 0,
+        sessionLogs: [{ id: "u2", role: "user", timestamp: "", content: "調査して" }],
+      }),
+    ]);
+    const demotedEpics = demoteGhostEpicItems([ghostEpic], new Set(["ghost-diff", "ghost-nodiff"]));
+    const [diffItem, noDiffItem] = demotedEpics[0].items;
+    expect(resolveSubItemPlacement(diffItem).lane).toBe("in_review");
+    const noDiffPlacement = resolveSubItemPlacement(noDiffItem);
+    expect(noDiffPlacement.lane).toBe("attention");
+    expect(noDiffPlacement.badge.badgeText).toBe("確認待ち");
+
+    const demotedQuicks = demoteGhostQuickSessions(
+      [
+        makeQuickSession({
+          id: "q-diff",
+          stage: "in_progress",
+          status: "running",
+          additions: 5,
+          sessionLogs: [{ id: "u3", role: "user", timestamp: "", content: "修正して" }],
+        }),
+        makeQuickSession({
+          id: "q-nodiff",
+          stage: "in_progress",
+          status: "running",
+          additions: 0,
+          deletions: 0,
+          sessionLogs: [{ id: "u4", role: "user", timestamp: "", content: "確認して" }],
+        }),
+      ],
+      new Set(["q-diff", "q-nodiff"])
+    );
+    expect(resolveQuickSessionPlacement(demotedQuicks[0]).lane).toBe("in_review");
+    const quickNoDiffPlacement = resolveQuickSessionPlacement(demotedQuicks[1]);
+    expect(quickNoDiffPlacement.lane).toBe("attention");
+    expect(quickNoDiffPlacement.badge.badgeText).toBe("確認待ち");
   });
 });

@@ -62,7 +62,12 @@ const STAGE_ORDER: Record<WorkStage, number> = {
   done: 3,
 };
 
-const MANAGED_ACTIVE_STATUSES = new Set([
+/**
+ * Managed run statuses where the AI worker is actively executing.
+ * Unlike `MANAGED_ACTIVE_STATUSES` in `workspaceSessionReconcile.ts` (which tracks backend
+ * ownership including `needs_input` and `approval_wait`), this set excludes human-wait states.
+ */
+const MANAGED_WORKING_STATUSES = new Set([
   "planning", "planning_active", "planning_review", "ready_subtask",
   "executing_subtask", "ready_review", "reviewing", "ready_work",
   "working", "ready_check", "checking", "finishing", "retrying", "queued",
@@ -371,7 +376,7 @@ function isSessionRunning(input: SessionStatusInput): boolean {
   return Boolean(
     input.health === "running_in_worktree" ||
       input.status === "running" ||
-      (input.managedStatus && MANAGED_ACTIVE_STATUSES.has(input.managedStatus))
+      (input.managedStatus && MANAGED_WORKING_STATUSES.has(input.managedStatus))
   );
 }
 

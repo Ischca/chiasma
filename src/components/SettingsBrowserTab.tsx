@@ -398,7 +398,7 @@ export const SettingsBrowserTab = React.memo<SettingsBrowserTabProps>(
                                 ウェブ URL とリンクの開き先
                               </div>
                               <div className="settings-row-desc">
-                                外部の http/https URL とリンクを規定で開く場所を選択します
+                                チャットや GitHub などのリンクを開く場所を選びます（⌘クリックで逆の開き先）
                               </div>
                             </div>
                             <div className="codex-inline-popover-anchor">
@@ -466,7 +466,7 @@ export const SettingsBrowserTab = React.memo<SettingsBrowserTabProps>(
                                 ローカル URL の開き先
                               </div>
                               <div className="settings-row-desc">
-                                localhost、127.0.0.1、.local ホスト、プライベートネットワーク IP を規定で開く場所を選択します
+                                localhost、127.0.0.1、.local、プライベート IP を開く場所を選びます（⌘クリックで逆の開き先）
                               </div>
                             </div>
                             <div className="codex-inline-popover-anchor">

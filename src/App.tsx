@@ -104,6 +104,13 @@ import {
 } from "./lib/sessionStream";
 import { describeExecutionError } from "./lib/executionError";
 import {
+  isDefaultSessionTitle,
+  resolveLightweightEpicName,
+  resolveLightweightSessionTitle,
+  resolveProvisionalTitle,
+  shouldSummarizeInitSession,
+} from "./lib/sessionTitle";
+import {
   type GlobalSettingsPayload,
   GLOBAL_SETTINGS_SCHEMA_VERSION,
   LOCAL_STORAGE_GLOBAL_SETTINGS_KEY,
@@ -118,6 +125,7 @@ import { useEpicSharedBoardAndKanban } from "./hooks/useEpicSharedBoardAndKanban
 import { useHarnessAndGitHub } from "./hooks/useHarnessAndGitHub";
 import { useRightWorkspaceDock } from "./hooks/useRightWorkspaceDock";
 import { useBrowserVaultActions } from "./hooks/useBrowserVaultActions";
+import { useLinkRouting } from "./hooks/useLinkRouting";
 import { useDialogFocus } from "./lib/useDialogFocus";
 import {
   getComposerDraftKey,
@@ -141,6 +149,7 @@ import { CenterHeader } from "./components/CenterHeader";
 import { EpicsOverviewBoard } from "./components/EpicsOverviewBoard";
 import { EpicDetailKanbanBoard } from "./components/EpicDetailKanbanBoard";
 import { GitHubIssuesView } from "./components/GitHubIssuesView";
+import { SessionGitHubMenuPane } from "./components/SessionGitHubMenuPane";
 import { RightWorkspaceDock } from "./components/RightWorkspaceDock";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { SidebarEpicRow, SidebarQuickRow } from "./components/SidebarSessionRows";
@@ -176,6 +185,17 @@ import type { ContinuousGoal } from "./components/GoalPanel";
 import type { OrchestratorRun } from "./components/OrchestratorPanel";
 import { goalRequest } from "./lib/goalClient";
 import {
+  MANAGED_ACTIVE_STATUSES,
+  type RunningCandidate,
+  classifyDirectProbe,
+  collectRunningCandidates,
+  dedupeEpicItems,
+  dedupeSessionsById,
+  demoteGhostEpicItems,
+  demoteGhostQuickSessions,
+  findGhostRunningSessionIds,
+} from "./lib/workspaceSessionReconcile";
+import {
   type JsonRecord,
   type ReloadComposerState,
   asNumber,
@@ -203,6 +223,7 @@ import {
   parseJsonRecord,
   parseJsonUnknown,
   parseLinkedPrInfo,
+  parsePositiveNumberArray,
   readJsonRecord,
   stripSavedImageDataUrls,
 } from "./lib/workspaceGuards";
@@ -458,6 +479,9 @@ export function App() {
   const [stoppingSessionId, setStoppingSessionId] = useState<string>();
   const currentOrchestrators = useRef(new Map<string, string>());
   const [managedRunStates, setManagedRunStates] = useState<Record<string, string>>({});
+  // Stream recovery waits until restored "running" sessions are checked against the backend.
+  const [runningReconcilePending, setRunningReconcilePending] = useState(false);
+  const runningReconcileGenerationRef = useRef(0);
   const [approvalMode, setApprovalMode] = useState<
     "auto_approve" | "ask_permission" | "plan_only"
   >("auto_approve");
@@ -666,6 +690,12 @@ export function App() {
 
   // Right Collapsible Multi-Tab Workspace Dock (Codex Desktop Style + Browser Use + Computer Use)
   const [isRightSideOpen, setIsRightSideOpen] = useState<boolean>(true);
+  const [isSessionMenuOpen, setIsSessionMenuOpen] = useState<boolean>(false);
+  const [gitHubViewTarget, setGitHubViewTarget] = useState<{
+    tab: "issues" | "prs";
+    number: number;
+    seq: number;
+  } | null>(null);
   const [rightPanelExpanded, setRightPanelExpanded] = useState<boolean>(false);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(() => {
     try {
@@ -2104,9 +2134,61 @@ export function App() {
       if (typeof layout.isRightSideOpen === "boolean") {
         setIsRightSideOpen(layout.isRightSideOpen);
       }
+      if (typeof layout.isSessionMenuOpen === "boolean") {
+        setIsSessionMenuOpen(layout.isSessionMenuOpen);
+      }
       if (typeof layout.isLeftSidebarCollapsed === "boolean") {
         setIsLeftSidebarCollapsed(layout.isLeftSidebarCollapsed);
       }
+    }
+  };
+
+  const probeDirectSession = async (sessionId: string) => {
+    const response = await apiFetch(
+      `${BRIDGE_BASE_URL}/api/session/stream/${encodeURIComponent(sessionId)}?include_git=0&since=${Number.MAX_SAFE_INTEGER}`,
+      { signal: AbortSignal.timeout(15000) }
+    );
+    const snapshot = response.ok ? await readJsonRecord(response) : null;
+    return classifyDirectProbe(response.status, snapshot?.["process_status"]);
+  };
+
+  const listAllManagedRuns = async (): Promise<unknown[]> => {
+    const [orchestrator, goals] = await Promise.all([
+      goalRequest<{ runs?: unknown }>("/api/orchestrator"),
+      goalRequest<{ goals?: unknown }>("/api/goals"),
+    ]);
+    if (!Array.isArray(orchestrator.runs) || !Array.isArray(goals.goals)) {
+      throw new Error("managed run lists unavailable");
+    }
+    return [...filterArray(orchestrator.runs, isJsonRecord), ...filterArray(goals.goals, isJsonRecord)];
+  };
+
+  // A restored snapshot can claim "running" for work that died with the previous app process.
+  // Demote only sessions the backend positively reports as gone; unreachable means unknown.
+  const reconcileRestoredRunningSessions = async (candidates: RunningCandidate[]) => {
+    const generation = ++runningReconcileGenerationRef.current;
+    const epoch = repoEpochRef.current;
+    setRunningReconcilePending(candidates.length > 0);
+    if (candidates.length === 0) return;
+    try {
+      const ghostIds = await findGhostRunningSessionIds(candidates, {
+        listManagedRuns: listAllManagedRuns,
+        probeDirect: probeDirectSession,
+      });
+      if (repoEpochRef.current !== epoch || runningReconcileGenerationRef.current !== generation) return;
+      const demotable = new Set(
+        [...ghostIds].filter(
+          (id) => !activePollingSessionsRef.current.has(id) && !directTurnsInFlight.current.has(id)
+        )
+      );
+      if (demotable.size > 0) {
+        setQuickSessions((prev) => demoteGhostQuickSessions(prev, demotable));
+        setEpics((prev) => demoteGhostEpicItems(prev, demotable));
+      }
+    } catch {
+      // Without the managed run lists nothing can be ruled out, so keep the restored state.
+    } finally {
+      if (runningReconcileGenerationRef.current === generation) setRunningReconcilePending(false);
     }
   };
 
@@ -2120,6 +2202,8 @@ export function App() {
         data["workspaceSaveVersion"]
       );
     }
+    let restoredEpics: EpicGroup[] = [];
+    let restoredQuickSessions: QuickStandaloneSession[] = [];
     if (Array.isArray(data["epics"])) {
       const normalizedEpics = filterArray(data["epics"], isEpicGroup).map((ep) => ({
         ...ep,
@@ -2127,7 +2211,7 @@ export function App() {
         artifacts: Array.isArray(ep.artifacts) ? ep.artifacts : [],
         changes: Array.isArray(ep.changes) ? ep.changes : [],
         items: Array.isArray(ep.items)
-          ? ep.items.map((item) => ({
+          ? dedupeSessionsById(ep.items).map((item) => ({
               ...item,
               worktreeBranch:
                 typeof item.worktreeBranch === "string"
@@ -2143,6 +2227,7 @@ export function App() {
               issueLabels: Array.isArray(item.issueLabels) ? item.issueLabels : undefined,
               issueState: typeof item.issueState === "string" ? item.issueState : undefined,
               linkedPr: parseLinkedPrInfo(item.linkedPr),
+              suppressedAutoPrNumbers: parsePositiveNumberArray(item.suppressedAutoPrNumbers),
               pulseDigest: {
                 conclusionLines: Array.isArray(item.pulseDigest.conclusionLines)
                   ? item.pulseDigest.conclusionLines
@@ -2155,6 +2240,7 @@ export function App() {
             }))
           : [],
       }));
+      restoredEpics = normalizedEpics;
       setEpics(normalizedEpics);
       if (normalizedEpics.length > 0 && typeof normalizedEpics[0]?.id === "string") {
         setActiveEpicId(normalizedEpics[0].id);
@@ -2167,8 +2253,9 @@ export function App() {
     }
 
     if (Array.isArray(data["quickSessions"])) {
-      setQuickSessions(
-        filterArray(data["quickSessions"], isQuickStandaloneSession).map((q) => ({
+      restoredQuickSessions = dedupeSessionsById(
+        filterArray(data["quickSessions"], isQuickStandaloneSession)
+      ).map((q) => ({
           ...q,
           prOrIssueCode: typeof q.prOrIssueCode === "string" ? q.prOrIssueCode : undefined,
           issueNumber: typeof q.issueNumber === "number" ? q.issueNumber : undefined,
@@ -2177,6 +2264,7 @@ export function App() {
           issueLabels: Array.isArray(q.issueLabels) ? q.issueLabels : undefined,
           issueState: typeof q.issueState === "string" ? q.issueState : undefined,
           linkedPr: parseLinkedPrInfo(q.linkedPr),
+          suppressedAutoPrNumbers: parsePositiveNumberArray(q.suppressedAutoPrNumbers),
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
           pulseDigest: {
@@ -2188,11 +2276,14 @@ export function App() {
               ? q.pulseDigest.options
               : [],
           },
-        }))
-      );
+        }));
+      setQuickSessions(restoredQuickSessions);
     } else {
       setQuickSessions([]);
     }
+    void reconcileRestoredRunningSessions(
+      collectRunningCandidates(restoredQuickSessions, restoredEpics)
+    );
 
     if (Array.isArray(data["compressedCapsules"])) {
       setCompressedCapsules(
@@ -2614,7 +2705,7 @@ export function App() {
       rightMoreMenuOpen ||
       rightUrlFocused;
     if (!hasOpenPopover) return;
-    const target = e.target instanceof HTMLElement ? e.target : null;
+    const target = e.target instanceof Element ? e.target : null;
     if (
       target &&
       !target.classList.contains("popover-click-backdrop") &&
@@ -2683,14 +2774,14 @@ export function App() {
     workspaceDirtyRef.current = false;
     workspaceDataDirtyRef.current = false;
 
-    const persistedEpics = epics.map((ep) => ({
+    const persistedEpics = dedupeEpicItems(epics).map((ep) => ({
       ...ep,
       items: ep.items.map((it) => ({
         ...it,
         sessionLogs: stripSavedImageDataUrls(it.sessionLogs),
       })),
     }));
-    const persistedQuickSessions = quickSessions.map((qs) => ({
+    const persistedQuickSessions = dedupeSessionsById(quickSessions).map((qs) => ({
       ...qs,
       sessionLogs: stripSavedImageDataUrls(qs.sessionLogs),
     }));
@@ -2987,6 +3078,7 @@ export function App() {
       },
       layoutState: {
         isRightSideOpen,
+        isSessionMenuOpen,
         isLeftSidebarCollapsed,
       },
     };
@@ -3053,6 +3145,7 @@ export function App() {
     approvalMode,
     draftSessionConfig.worktreeMode,
     isRightSideOpen,
+    isSessionMenuOpen,
     isLeftSidebarCollapsed,
   ]);
 
@@ -3755,22 +3848,23 @@ export function App() {
   }, [activeRightTabId, rightUrlFocused]);
 
   // Sync Native macOS Multiwebview (child WKWebView) bounds & visibility at 120fps when running in Chiasma.app
+  const isNativeBrowserModalBlocking =
+    isSettingsOpen ||
+    Boolean(diffModalState) ||
+    commandPaletteOpen ||
+    Boolean(confirmDialogState?.open) ||
+    Boolean(composerMenuOpen) ||
+    Boolean(sideChatMenuOpen) ||
+    rightMoreMenuOpen;
+
   useEffect(() => {
     const activeTabObj = rightTabs.find((t) => t.id === activeRightTabId);
-    const modalBlocking =
-      isSettingsOpen ||
-      Boolean(diffModalState) ||
-      commandPaletteOpen ||
-      Boolean(confirmDialogState?.open) ||
-      Boolean(composerMenuOpen) ||
-      Boolean(sideChatMenuOpen);
-    const isBrowserVisible =
-      Boolean(
-        isRightSideOpen &&
-          activeTabObj &&
-          activeTabObj.kind === "browser" &&
-          !modalBlocking
-      );
+    const isBrowserVisible = Boolean(
+      isRightSideOpen &&
+        activeTabObj &&
+        activeTabObj.kind === "browser" &&
+        !isNativeBrowserModalBlocking
+    );
 
     const syncNativeRect = () => {
       const el = browserViewportContainerRef.current;
@@ -3822,6 +3916,8 @@ export function App() {
     confirmDialogState,
     composerMenuOpen,
     sideChatMenuOpen,
+    rightMoreMenuOpen,
+    isNativeBrowserModalBlocking,
     browserFindOpen,
     browserDeviceToolbar,
   ]);
@@ -3916,19 +4012,12 @@ export function App() {
       tabId?: string | undefined;
       skipHistoryPush?: boolean | undefined;
       titleHint?: string | undefined;
-      forceInApp?: boolean | undefined;
     }  
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   ) => {
     const raw = (targetUrl ?? rightNavInput).trim();
     const url = normalizeBrowserUrl(raw);
     const domain = extractBrowserDomain(url);
-    const isLocalHost =
-      domain.startsWith("localhost") ||
-      domain.startsWith("127.0.0.1") ||
-      domain.endsWith(".local") ||
-      domain.startsWith("192.168.") ||
-      domain.startsWith("10.");
 
     // Check site permission block rule
     const blockedPerm = browserSitePermissions.find(
@@ -3941,22 +4030,6 @@ export function App() {
       setToastMessage(
         `⚠ サイト権限設定により ${domain} へのアクセスがブロックされています（設定 > ブラウザ で変更可能）`
       );
-      return;
-    }
-
-    // Respect browserOpenWebIn / browserOpenLocalIn setting when opening in external default browser
-    const openPref = isLocalHost ? browserOpenLocalIn : browserOpenWebIn;
-    if (openPref === "external" && !opts?.forceInApp) {
-      try {
-        await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/open`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ app: "external_browser", url }),
-        });
-        setToastMessage(`✓ デフォルトの外部ブラウザで ${domain || url} を開きました`);
-      } catch {
-        setToastMessage("⚠ 外部ブラウザの起動に失敗しました");
-      }
       return;
     }
 
@@ -4464,6 +4537,20 @@ export function App() {
     }
   };
 
+  const openLink = useLinkRouting({
+    browserOpenWebIn,
+    browserOpenLocalIn,
+    openInAppBrowser: (url) => openOrActivateRightTab("browser", { url }),
+    notify: setToastMessage,
+  });
+
+  const handleOpenInDefaultBrowser = useCallback(
+    (url: string) => {
+      openLink(url, { target: "external" });
+    },
+    [openLink]
+  );
+
   // Sync Composer's displayed standard model/agent when switching to an existing Quick Session or Epic SubItem
   useEffect(() => {
     if (!composerSession) return;
@@ -4580,7 +4667,8 @@ export function App() {
   const syncWorktreeWithBackend = async (
     cardId: string,
     title: string,
-    epicId?: string  
+    epicId?: string,
+    worktreePath?: string
   ) => {
     try {
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/ensure`, {
@@ -4590,6 +4678,7 @@ export function App() {
           card_id: cardId,
           title,
           base_branch: workspaceInfo.currentBranch || "main",
+          worktree_path: worktreePath || undefined,
         }),
       });
       const data = await readJsonRecord(res);
@@ -4843,7 +4932,7 @@ export function App() {
 
   const autoSummarizeTimersRef = useRef<Map<string, number>>(new Map());
 
-  // Name new sessions locally and use the lightweight model for explicit summaries and compression.
+  // Summarize session titles and state using the lightweight model (including initial naming when enabled).
   const summarizeSessionWithLightweightModel = async (params: {
     sessionId: string;
     epicId?: string | undefined;
@@ -4856,6 +4945,7 @@ export function App() {
     finalStatus?: string | undefined;
     useLiveLlm?: boolean | undefined;
     updateEpicTitle?: boolean | undefined;
+    provisionalTitle?: string | undefined;
   }): Promise<{
     title: string;
     branchSlug: string;
@@ -4873,7 +4963,7 @@ export function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: params.mode,
-          use_live_llm: params.useLiveLlm ?? params.mode !== "init",
+          use_live_llm: params.useLiveLlm ?? true,
           prompt: params.prompt,
           recent_logs: params.recentLogs || "",
           branch: params.branch || "",
@@ -4903,34 +4993,49 @@ export function App() {
       const nextBlocker = questionText ? `返答待ち: ${questionText}` : blockerText;
 
       if (params.epicId) {
-        const applySummaryToSubItem = (it: EpicSubItem): EpicSubItem => {
-          if (it.id !== params.sessionId) return it;
-          if (params.mode === "init") {
-            return {
-              ...it,
-              title: nextTitle,
-              pulseDigest: { ...it.pulseDigest, conclusionLines: nextLines, summarizedBy },
-            };
-          }
-          return applyTurnSummaryToSession(it, {
-            summaryLine: nextSummaryLine,
-            conclusionLines: nextLines,
-            summarizedBy,
-            blockerReason: nextBlocker,
-            nextActionText,
-            needsHuman: rawNeedsHuman,
-            finalStatus: params.finalStatus,
-            requestedAt,
-            managedStatus: resolveManagedStatusForSession(it.id, managedRunStates),
-          });
-        };
         setEpics((prev) =>
           prev.map((ep) => {
             if (ep.id !== params.epicId) return ep;
-            const nextItems = ep.items.map(applySummaryToSubItem);
+            const nextName = resolveLightweightEpicName({
+              currentName: ep.name,
+              nextTitle,
+              updateEpicTitle: params.updateEpicTitle,
+              provisionalTitle: params.provisionalTitle,
+            });
+            const nextItems = ep.items.map((it) => {
+              if (it.id !== params.sessionId) return it;
+              const resolvedTitle = resolveLightweightSessionTitle({
+                mode: params.mode,
+                currentTitle: it.title,
+                nextTitle,
+                provisionalTitle: params.provisionalTitle,
+                hasLinkedIssue: Boolean(it.issueNumber),
+              });
+              if (params.mode === "init") {
+                return {
+                  ...it,
+                  title: resolvedTitle,
+                  pulseDigest: { ...it.pulseDigest, conclusionLines: nextLines, summarizedBy },
+                };
+              }
+              return applyTurnSummaryToSession(
+                { ...it, title: resolvedTitle },
+                {
+                  summaryLine: nextSummaryLine,
+                  conclusionLines: nextLines,
+                  summarizedBy,
+                  blockerReason: nextBlocker,
+                  nextActionText,
+                  needsHuman: rawNeedsHuman,
+                  finalStatus: params.finalStatus,
+                  requestedAt,
+                  managedStatus: resolveManagedStatusForSession(it.id, managedRunStates),
+                }
+              );
+            });
             const nextEpic = {
               ...ep,
-              name: params.updateEpicTitle ? nextTitle : ep.name,
+              name: nextName,
               stage: computeEpicStageFromItems(nextItems),
               items: nextItems,
             };
@@ -4948,23 +5053,33 @@ export function App() {
         setQuickSessions((prev) =>
           prev.map((qs) => {
             if (qs.id !== params.sessionId) return qs;
+            const resolvedTitle = resolveLightweightSessionTitle({
+              mode: params.mode,
+              currentTitle: qs.title,
+              nextTitle,
+              provisionalTitle: params.provisionalTitle,
+              hasLinkedIssue: Boolean(qs.issueNumber),
+            });
             if (params.mode === "init") {
               return {
                 ...qs,
-                title: nextTitle,
+                title: resolvedTitle,
                 pulseDigest: { ...qs.pulseDigest, conclusionLines: nextLines, summarizedBy },
               };
             }
-            return applyTurnSummaryToSession(qs, {
-              summaryLine: nextSummaryLine,
-              conclusionLines: nextLines,
-              summarizedBy,
-              blockerReason: nextBlocker,
-              needsHuman: rawNeedsHuman,
-              finalStatus: params.finalStatus,
-              requestedAt,
-              managedStatus: resolveManagedStatusForSession(qs.id, managedRunStates),
-            });
+            return applyTurnSummaryToSession(
+              { ...qs, title: resolvedTitle },
+              {
+                summaryLine: nextSummaryLine,
+                conclusionLines: nextLines,
+                summarizedBy,
+                blockerReason: nextBlocker,
+                needsHuman: rawNeedsHuman,
+                finalStatus: params.finalStatus,
+                requestedAt,
+                managedStatus: resolveManagedStatusForSession(qs.id, managedRunStates),
+              }
+            );
           })
         );
       }
@@ -5293,6 +5408,7 @@ export function App() {
           subagent_model: queued ? `${queued.subagent.modelId}@${queued.subagent.effort}` : subagentModel,
           approval_mode: queued?.approval ?? approvalMode,
           worktree_mode: normalizedWorktreeMode,
+          worktree_path: existingSession?.worktreePath || undefined,
           harness_mode: harnessMode,
           resume_external_session_id: resumeExternalSessionId,
           worktree_dep_strategy: worktreeDepStrategy,
@@ -6110,7 +6226,7 @@ export function App() {
   };
 
   useEffect(() => {
-    if (!stateLoaded || isSwitchingRepoRef.current) return;
+    if (!stateLoaded || isSwitchingRepoRef.current || runningReconcilePending) return;
     const isManagedActive = (sid: string) =>
       Boolean(managedRunStates[`orchestrator:${sid}`] || managedRunStates[`goal:${sid}`]);
     // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
@@ -6141,7 +6257,7 @@ export function App() {
       }
     }, 1000);
     return () => window.clearTimeout(timer);
-  }, [stateLoaded, quickSessions, epics, managedRunStates]);
+  }, [stateLoaded, runningReconcilePending, quickSessions, epics, managedRunStates]);
 
   // Pending messages live in their conversation so a view reload or session switch
   // preserves both order and the selected model. The bridge checks managed work too.
@@ -6163,16 +6279,11 @@ export function App() {
       const isSessionRunning = epicId
         ? "health" in session && session.health === "running_in_worktree"
         : "status" in session && session.status === "running";
-      const managedBlockingStatuses = [
-        "planning", "planning_active", "planning_review", "ready_subtask", "executing_subtask",
-        "ready_review", "reviewing", "ready_work", "working", "ready_check", "checking",
-        "finishing", "retrying", "queued", "needs_input", "approval_wait",
-      ];
       const orchStatus = managedRunStates[`orchestrator:${session.id}`];
       const goalStatus = managedRunStates[`goal:${session.id}`];
       const hasActiveManagedRun =
-        (!!orchStatus && managedBlockingStatuses.includes(orchStatus)) ||
-        (!!goalStatus && managedBlockingStatuses.includes(goalStatus));
+        (!!orchStatus && MANAGED_ACTIVE_STATUSES.includes(orchStatus)) ||
+        (!!goalStatus && MANAGED_ACTIVE_STATUSES.includes(goalStatus));
       if (!entry.queuedTurn || isSessionRunning || hasActiveManagedRun ||
           directTurnsInFlight.current.has(session.id) ||
           activePollingSessionsRef.current.has(session.id) || stopRequestedSessionsRef.current.has(session.id) ||
@@ -6779,7 +6890,7 @@ export function App() {
     if (targetItems.length === 0) return;
 
     for (const item of targetItems) {
-      await syncWorktreeWithBackend(item.id, item.title, epicId);
+      await syncWorktreeWithBackend(item.id, item.title, epicId, item.worktreePath);
       const itemBranch = formatBranchLabel(
         item.worktreeBranch,
         workspaceInfo.currentBranch
@@ -7193,7 +7304,10 @@ export function App() {
         draftSessionConfig.worktreeMode,
         workspaceInfo.currentBranch || "main"
       );
-      const title = existing?.title || managedIssueFields.title;
+      const isManagedDefaultTitle = Boolean(existing && isDefaultSessionTitle(existing.title));
+      const title = isManagedDefaultTitle
+        ? rawText.slice(0, 32)
+        : existing?.title || managedIssueFields.title;
       const managedIssueNumber = existing?.issueNumber ?? managedIssueFields.issueNumber;
       const managedBackendPrompt = existing?.issueNumber
         ? enrichFirstTurnPromptWithIssue(
@@ -7326,6 +7440,7 @@ export function App() {
                     item.id === sessionId
                       ? {
                           ...item,
+                          ...(isManagedDefaultTitle ? { title } : {}),
                           stage: resolveRunStartStage(resolveSubItemStage(item)),
                           worktreeBranch: managedBranch,
                           worktreePath: managedPath,
@@ -7386,6 +7501,7 @@ export function App() {
                   item.id === sessionId
                     ? {
                         ...item,
+                        ...(isManagedDefaultTitle ? { title } : {}),
                         worktreeBranch: managedBranch,
                         worktreePath: managedPath,
                         summary: supplement ? item.summary : stateMsg,
@@ -7431,6 +7547,22 @@ export function App() {
         setCenterMode("focus_card");
         if (!existing && linkedDraftIssue) {
           setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
+        }
+        if (
+          shouldSummarizeInitSession({
+            title: existing?.title ?? title,
+            isNewSession: !existing,
+            issueNumber: managedIssueNumber,
+          })
+        ) {
+          void summarizeSessionWithLightweightModel({
+            sessionId,
+            epicId: targetEpic?.id,
+            mode: "init",
+            prompt: rawText,
+            branch: managedBranch,
+            provisionalTitle: title,
+          });
         }
         if (isOrch) {
           setOrchestratorRefresh((v) => v + 1);
@@ -7572,14 +7704,17 @@ export function App() {
           setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
         }
 
-        void summarizeSessionWithLightweightModel({
-          sessionId: newSubId,
-          epicId: targetEpic.id,
-          mode: "init",
-          prompt: rawText,
-          branch: branchSlug,
-          updateEpicTitle: shouldAutoRenameEpic,
-        });
+        if (!issueFields.issueNumber) {
+          void summarizeSessionWithLightweightModel({
+            sessionId: newSubId,
+            epicId: targetEpic.id,
+            mode: "init",
+            prompt: rawText,
+            branch: branchSlug,
+            updateEpicTitle: shouldAutoRenameEpic,
+            provisionalTitle: autoTitle,
+          });
+        }
 
         void runAgentSessionOnBackend(
           newSubId,
@@ -7670,12 +7805,15 @@ export function App() {
           setDraftSessionConfig((prev) => ({ ...prev, linkedIssue: null }));
         }
 
-        void summarizeSessionWithLightweightModel({
-          sessionId: newId,
-          mode: "init",
-          prompt: rawText,
-          branch: branchSlug,
-        });
+        if (!issueFields.issueNumber) {
+          void summarizeSessionWithLightweightModel({
+            sessionId: newId,
+            mode: "init",
+            prompt: rawText,
+            branch: branchSlug,
+            provisionalTitle: autoTitle,
+          });
+        }
 
         void runAgentSessionOnBackend(
           newId,
@@ -7720,7 +7858,8 @@ export function App() {
         ? effectiveRawText.slice(0, 32)
         : activeQuickSession.title;
 
-      if (!waitingForTurn && !mentionSpec) setQuickSessions((prev) =>
+      const shouldUpdateQuickState = !waitingForTurn && !mentionSpec;
+      if (shouldUpdateQuickState) setQuickSessions((prev) =>
         prev.map((q) =>
           q.id === activeQuickSession.id
             ? {
@@ -7749,12 +7888,17 @@ export function App() {
         queuedConfig
       );
       void extractDeltaReflectionFromPrompt(activeQuickSession.id, rawText);
-      if (isDefaultTitle) {
+      if (isDefaultTitle && !activeQuickSession.issueNumber) {
         void summarizeSessionWithLightweightModel({
           sessionId: activeQuickSession.id,
           mode: "init",
           prompt: rawText,
           branch: activeQuickSession.worktreeBranch,
+          provisionalTitle: resolveProvisionalTitle({
+            appliedToState: shouldUpdateQuickState,
+            resolvedTitle,
+            currentTitle: activeQuickSession.title,
+          }),
         });
       }
       return;
@@ -7784,7 +7928,8 @@ export function App() {
         });
       }
 
-      if (!waitingForTurn && !mentionSpec) setEpics((prev) =>
+      const shouldUpdateSubState = !waitingForTurn && !mentionSpec;
+      if (shouldUpdateSubState) setEpics((prev) =>
         prev.map((ep) =>
           ep.id === activeEpic.id
             ? {
@@ -7820,13 +7965,18 @@ export function App() {
         queuedConfig
       );
       void extractDeltaReflectionFromPrompt(focusedSubItem.id, rawText);
-      if (isDefaultSubTitle) {
+      if (isDefaultSubTitle && !focusedSubItem.issueNumber) {
         void summarizeSessionWithLightweightModel({
           sessionId: focusedSubItem.id,
           epicId: activeEpic.id,
           mode: "init",
           prompt: rawText,
           branch: focusedSubItem.worktreeBranch,
+          provisionalTitle: resolveProvisionalTitle({
+            appliedToState: shouldUpdateSubState,
+            resolvedTitle,
+            currentTitle: focusedSubItem.title,
+          }),
         });
       }
       return;
@@ -7948,6 +8098,7 @@ export function App() {
         prompt: rawText,
         branch: branchSlug,
         updateEpicTitle: shouldAutoRenameEpic,
+        provisionalTitle: subTitle,
       });
       void runAgentSessionOnBackend(
         newSubId,
@@ -8139,6 +8290,9 @@ export function App() {
     handleLinkIssueToCurrentSession,
     handleUnlinkIssueFromCurrentSession,
     handleLinkPrToSession,
+    handleUnlinkPrFromSession,
+    handleLinkPrToCurrentSession,
+    handleUnlinkPrFromCurrentSession,
     handleSyncAllWorktreesAndPrs,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,
@@ -9374,6 +9528,8 @@ export function App() {
           handleOpenInExternalApp={handleOpenInExternalApp}
           isRightSideOpen={isRightSideOpen}
           setIsRightSideOpen={setIsRightSideOpen}
+          isSessionMenuOpen={isSessionMenuOpen}
+          setIsSessionMenuOpen={setIsSessionMenuOpen}
           rightTabs={rightTabs}
           activeRightTabId={activeRightTabId}
           openOrActivateRightTab={openOrActivateRightTab}
@@ -9388,8 +9544,6 @@ export function App() {
           promptInput={promptInput}
           pastedImages={pastedImages}
           attachedContextItems={attachedContextItems}
-          onLinkIssueToCurrentSession={handleLinkIssueToCurrentSession}
-          onUnlinkIssueFromCurrentSession={handleUnlinkIssueFromCurrentSession}
         />
         {workspaceSaveStatus === "error" && (
           <div className="workspace-save-error" role="alert">
@@ -9404,6 +9558,8 @@ export function App() {
         )}
 
         {/* Center Content Body */}
+        <div className="center-body-with-menu">
+        <div className="center-main-column">
         <div className="center-scroll-content">
           {!stateLoaded ? (isLeftSidebarCollapsed ? workspaceRestoreNotice : null) : activeQuickSession ? (
             <QuickSessionStage
@@ -9491,11 +9647,13 @@ export function App() {
               repoPath={workspaceInfo.repoPath}
               epics={epics}
               quickSessions={quickSessions}
+              initialTarget={gitHubViewTarget}
               onStartQuickSession={handleStartQuickSessionFromIssue}
               onAssignToEpic={(epicId, issue) =>
                 handleAssignIssueToEpicLane(epicId, "todo", issue)
               }
               onLinkPrToSession={handleLinkPrToSession}
+              onUnlinkPrFromSession={handleUnlinkPrFromSession}
               onNavigateToEpicItem={(epicId, itemId) => {
                 setActiveEpicId(epicId);
                 setSelectedQuickId(null);
@@ -9886,6 +10044,49 @@ export function App() {
             />
           </div>
         )}
+        </div>
+        {stateLoaded && isSessionMenuOpen && (activeQuickSession || (selectedSubItemId && focusedSubItem)) && (
+          <SessionGitHubMenuPane
+            repoPath={selectedSessionRepoPath || workspaceInfo.repoPath}
+            worktreeBranch={
+              activeQuickSession?.worktreeBranch ?? focusedSubItem?.worktreeBranch ?? ""
+            }
+            issueNumber={activeQuickSession?.issueNumber ?? focusedSubItem?.issueNumber}
+            issueUrl={activeQuickSession?.issueUrl ?? focusedSubItem?.issueUrl}
+            issueLabels={activeQuickSession?.issueLabels ?? focusedSubItem?.issueLabels}
+            issueState={activeQuickSession?.issueState ?? focusedSubItem?.issueState}
+            linkedPr={activeQuickSession?.linkedPr ?? focusedSubItem?.linkedPr}
+            activeEpic={
+              !activeQuickSession && activeEpic
+                ? { id: activeEpic.id, name: activeEpic.name }
+                : undefined
+            }
+            onClose={() => setIsSessionMenuOpen(false)}
+            onLinkIssue={handleLinkIssueToCurrentSession}
+            onUnlinkIssue={handleUnlinkIssueFromCurrentSession}
+            onLinkPr={handleLinkPrToCurrentSession}
+            onUnlinkPr={handleUnlinkPrFromCurrentSession}
+            onOpenIssueInView={(issueNumber) => {
+              setGitHubViewTarget({ tab: "issues", number: issueNumber, seq: Date.now() });
+              setCenterMode("github_issues");
+            }}
+            onOpenPrInView={(prNumber) => {
+              setGitHubViewTarget({ tab: "prs", number: prNumber, seq: Date.now() });
+              setCenterMode("github_issues");
+            }}
+            onNavigateToEpic={
+              !activeQuickSession && activeEpic
+                ? (epicId) => {
+                    setActiveEpicId(epicId);
+                    setSelectedSubItemId(null);
+                    setSelectedQuickId(null);
+                    setCenterMode("table");
+                  }
+                : undefined
+            }
+          />
+        )}
+        </div>
       </main>
 
       {/* ================= CODEX-STYLE MULTI-TAB RIGHT WORKSPACE DOCK (In-App Browser, Changes, Terminal, Files, Side Chat) ================= */}
@@ -9930,6 +10131,7 @@ export function App() {
           extractSearchQueryFromUrl={extractSearchQueryFromUrl}
           extractBrowserDomain={extractBrowserDomain}
           handleBrowserNavigate={handleBrowserNavigate}
+          openInDefaultBrowser={handleOpenInDefaultBrowser}
           handleBrowserHistoryStep={handleBrowserHistoryStep}
           browserLiveIframeRef={browserLiveIframeRef}
           browserViewportContainerRef={browserViewportContainerRef}

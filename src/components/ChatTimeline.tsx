@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import { ExecutionError } from "./ExecutionError";
 import { isGenericExitError } from "../lib/executionError";
+import { shouldRenderSubmissionReply, stopReasonTurnId } from "../lib/orchestratorTimeline";
 import { appendStreamLogEntries, collectDelegatedSubagents, isAssistantReplyEntry, isResumeSessionNotFoundText, matchToolResults, processIncomingStreamEvents, type DelegatedSubagent } from "../lib/sessionStream";
 import type {
   AgentKind,
@@ -1124,6 +1125,8 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
     const lastPlan = phases.lastIndexOf("plan");
     const lastReview = activity.map((item) => item.status === "superseded" ? "" : item.phase).lastIndexOf("review");
     const workerTaskIds = new Set(activity.filter((item) => item.phase === "worker").map((item) => item.task_id));
+    const activityAfterIds = new Set(activity.map((item) => item.after_log_id).filter((id): id is string => !!id));
+    const stopTurn = stopReasonTurnId(run, activityAfterIds, visibleTurnIds);
     const rowsByTurn = new Map<string, React.ReactNode[]>();
     const rowsFor = (id: string) => {
       const rows = rowsByTurn.get(id) ?? [];
@@ -1267,12 +1270,21 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       conversation = after && visibleTurnIds.has(after) ? rowsFor(after) : originalRows;
       addReply(`${run.id}-review`, run.review_summary, "オーケストレーター");
     }
-    const activityAfterIds = new Set(activity.map((item) => item.after_log_id).filter(Boolean));
     for (const submission of run.submissions ?? []) {
-      if (!submission.reply) continue;
-      if (!submission.question && activityAfterIds.has(submission.id)) continue;
+      if (!shouldRenderSubmissionReply(submission, activityAfterIds, logIds)) continue;
       conversation = visibleTurnIds.has(submission.id) ? rowsFor(submission.id) : originalRows;
       addReply(`${run.id}-answer-${submission.id}`, submission.reply, "オーケストレーター");
+    }
+    if (stopTurn) {
+      rowsFor(stopTurn).push(
+        <ExecutionError
+          key={`${run.id}-stop-${stopTurn}`}
+          error={run.last_error}
+          providerStatuses={providerStatuses}
+          currentAgent={run.worker_agent}
+          onSwitchModelAndRetry={callbacksRef.current.onSwitchModelAndRetry}
+        />
+      );
     }
     return rowsByTurn;
   };
@@ -1289,6 +1301,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
     [orchRuns]
   );
   const visibleTurnIds = useMemo(() => new Set(turns.map((turn) => turn.key)), [turns]);
+  const logIds = useMemo(() => new Set(orderedLogs.map((entry) => entry.id)), [orderedLogs]);
   const orchestratorRowsByTurn = useMemo(() => {
     const map = new Map<string, React.ReactNode[]>();
     const addOrchestratorRows = (run: OrchestratorRun, anchor: string, groups?: TimelineGroup[]) => {
@@ -1312,6 +1325,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
     turns,
     orchestratorPhases,
     visibleTurnIds,
+    logIds,
     nativeChildren,
     providerStatuses,
     currentAgent,
