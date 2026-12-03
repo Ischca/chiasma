@@ -298,9 +298,20 @@ describe("GitHub Issue integration helpers", () => {
       id: "quick-1",
       prOrIssueCode: "#12",
       issueNumber: 12,
+      issueState: "OPEN",
       issueBody: "Body text",
       issueUrl: "https://github.com/Ischca/chiasma/issues/12",
       issueLabels: ["feat"],
+      linkedPr: {
+        number: 88,
+        title: "feat: issue picker",
+        url: "https://github.com/Ischca/chiasma/pull/88",
+        state: "OPEN",
+        isDraft: false,
+        headRefName: "feat/issue-12",
+        mergeable: "MERGEABLE",
+      },
+      lastAgentEventAt: 1733000000000,
       title: "#12 Issue picker",
       agent: "claude_code",
       status: "idle",
@@ -315,7 +326,10 @@ describe("GitHub Issue integration helpers", () => {
     });
     expect(bundled.prOrIssueCode).toBe("#12");
     expect(bundled.issueNumber).toBe(12);
+    expect(bundled.issueState).toBe("OPEN");
     expect(bundled.issueBody).toBe("Body text");
+    expect(bundled.linkedPr?.number).toBe(88);
+    expect(bundled.lastAgentEventAt).toBe(1733000000000);
 
     const firstTurn = resolveSessionFirstTurnIssue(quick, "着手");
     expect(firstTurn.issueNumber).toBe(12);

@@ -1,5 +1,6 @@
 import { useState, type Dispatch, type MouseEvent, type MutableRefObject, type SetStateAction } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
+import { computeEpicStageFromItems, resolveRunStartStage, resolveSubItemStage } from "../lib/sessionStatus";
 import {
   assignIssueToEpic,
   buildNewSessionIssueFields,
@@ -199,25 +200,26 @@ function markSubItemIssueStarted(
   worktreeBranch: string
 ): EpicGroup[] {
   const now = Date.now();
-  return epics.map((ep) =>
-    ep.id !== epicId
-      ? ep
-      : {
-          ...ep,
-          items: ep.items.map((it) =>
-            it.id !== itemId
-              ? it
-              : {
-                  ...it,
-                  stage: it.stage === "todo" ? "in_progress" : it.stage,
-                  health: "running_in_worktree",
-                  worktreeBranch,
-                  stateSummary: "Issue 対応を開始",
-                  updatedAtRank: now,
-                }
-          ),
-        }
-  );
+  return epics.map((ep) => {
+    if (ep.id !== epicId) return ep;
+    const nextItems = ep.items.map((it): EpicSubItem =>
+      it.id !== itemId
+        ? it
+        : {
+            ...it,
+            stage: resolveRunStartStage(resolveSubItemStage(it)),
+            health: "running_in_worktree",
+            worktreeBranch,
+            stateSummary: "Issue 対応を開始",
+            updatedAtRank: now,
+          }
+    );
+    return {
+      ...ep,
+      stage: computeEpicStageFromItems(nextItems),
+      items: nextItems,
+    };
+  });
 }
 
 export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {

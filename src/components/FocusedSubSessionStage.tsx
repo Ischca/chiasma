@@ -1,5 +1,6 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import { extractRecentTurnLogs } from "../lib/epicSummary";
 import type {
   AgentKind,
   DecisionOption,
@@ -321,7 +322,7 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
                 sessionId: focusedSubItem.id,
                 mode: "turn_complete",
                 prompt: focusedSubItem.title,
-                recentLogs: (focusedSubItem.sessionLogs ?? []).map((l) => l.content).join("\n"),
+                recentLogs: extractRecentTurnLogs(focusedSubItem.sessionLogs),
                 branch: focusedSubItem.worktreeBranch,
                 additions: focusedSubItem.additions,
                 deletions: focusedSubItem.deletions,

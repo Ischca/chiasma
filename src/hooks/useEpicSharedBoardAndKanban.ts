@@ -4,12 +4,12 @@ import {
   applyBundledSubItemToEpics,
   applyMcpBoardMutations,
   buildBundledSubItem,
-  computeEpicOverallStage,
-  computeNextEpicItemState,
+  evaluateKanbanDrop,
   mergeBackendBoardIntoEpic,
   parseBackendBoardEntries,
   resolveBundleTargetUi,
 } from "../lib/epicBoardHelpers";
+import { computeEpicStageFromItems, resolveSubItemStage } from "../lib/sessionStatus";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import { asString, isJsonRecord, readJsonRecord } from "../lib/workspaceGuards";
 import type {
@@ -568,12 +568,6 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
     targetStage: WorkStage,
     beforeItemId?: string
   ) => {
-    const stageLabels: Record<WorkStage, string> = {
-      todo: "未着手",
-      in_progress: "実装中",
-      in_review: "PR・検証中",
-      done: "完了",
-    };
     const triggerKanbanStageSideEffect = (existingItem: EpicSubItem, stageChanged: boolean) => {
       if (!stageChanged) return;
       if (targetStage === "in_progress") {
@@ -596,21 +590,19 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
     };
     const existingItem = epics.find((e) => e.id === epicId)?.items.find((i) => i.id === itemId);
     if (!existingItem) return;
-    const prevStage: WorkStage =
-      existingItem.stage ??
-      (existingItem.health === "merged_unreleased"
-        ? "done"
-        : existingItem.health === "needs_decision"
-          ? "in_progress"
-          : "in_review");
+    const evaluation = evaluateKanbanDrop({ existing: existingItem, targetLane: targetStage });
+    if (!evaluation.accepted || !evaluation.updatedItem) {
+      if (evaluation.toastMessage) setToastMessage(evaluation.toastMessage);
+      return;
+    }
+    const updatedItem = evaluation.updatedItem;
+    const prevStage: WorkStage = resolveSubItemStage(existingItem);
     const stageChanged = prevStage !== targetStage;
     triggerKanbanStageSideEffect(existingItem, stageChanged);
     setEpics((prev) =>
       prev.map((ep) => {
         if (ep.id !== epicId) return ep;
-        const existing = ep.items.find((i) => i.id === itemId);
-        if (!existing) return ep;
-        const updatedItem = computeNextEpicItemState(existing, targetStage);
+        if (!ep.items.some((i) => i.id === itemId)) return ep;
         const without = ep.items.filter((i) => i.id !== itemId);
         const insertIdx = beforeItemId && beforeItemId !== itemId
           ? without.findIndex((i) => i.id === beforeItemId)
@@ -619,14 +611,14 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
         else without.push(updatedItem);
         return {
           ...ep,
-          stage: computeEpicOverallStage(without),
+          stage: computeEpicStageFromItems(without),
           updatedAtRank: Date.now(),
           items: without,
         };
       })
     );
-    if (stageChanged) {
-      setToastMessage(`✓ 「${existingItem.title}」を「${stageLabels[targetStage]}」へ移動しました`);
+    if (evaluation.toastMessage) {
+      setToastMessage(evaluation.toastMessage);
     }
   };
 

@@ -53,6 +53,7 @@ export interface LeftSidebarProps {
   bridgeConnected: boolean;
   centerMode: CenterMode;
   setCenterMode: React.Dispatch<React.SetStateAction<CenterMode>>;
+  attentionQueueCount?: number | undefined;
   selectedQuickId: string | null;
   setSelectedQuickId: React.Dispatch<React.SetStateAction<string | null>>;
   setSelectedSubItemId: React.Dispatch<React.SetStateAction<string | null>>;
@@ -1133,6 +1134,28 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                               >
                                 <IconIssue />
                                 <span>Issues / PRs</span>
+                              </button>
+                              <button
+                                type="button"
+                                className={`sidebar-project-nav-btn ${
+                                  !selectedQuickId && centerMode === "attention_queue"
+                                    ? "selected"
+                                    : ""
+                                }`}
+                                style={{ outline: "none" }}
+                                onClick={() => {
+                                  setSelectedQuickId(null);
+                                  setSelectedSubItemId(null);
+                                  setCenterMode("attention_queue");
+                                }}
+                              >
+                                <IconLayers />
+                                <span>要対応</span>
+                                {(props.attentionQueueCount ?? 0) > 0 && (
+                                  <span className="sidebar-nav-badge">
+                                    {props.attentionQueueCount}
+                                  </span>
+                                )}
                               </button>
                             </div>
 

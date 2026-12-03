@@ -537,6 +537,30 @@ body {
 }
 
 /* ================= 4-STAGE EPIC BOARD & STATUS BADGE CARDS ================= */
+.epic-status-summary-bar {
+  width: 100%;
+  max-width: 1240px;
+  margin: 0 auto 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.epic-status-summary-line {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.epic-status-summary-line.is-attention {
+  color: #fde68a;
+  font-weight: 500;
+}
+
 .epic-lanes-board {
   display: grid;
   grid-template-columns: repeat(4, minmax(240px, 1fr));
@@ -546,6 +570,11 @@ body {
   max-width: 1240px;
   margin: 0 auto;
   overflow-x: auto;
+}
+
+.epic-lanes-board.five-stages {
+  grid-template-columns: repeat(5, minmax(210px, 1fr));
+  max-width: 1480px;
 }
 
 .epic-lane {
@@ -576,6 +605,8 @@ body {
   font-size: 12.5px;
   font-weight: 700;
   color: var(--text-main);
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .lane-stage-dot {
@@ -591,6 +622,10 @@ body {
 
 .lane-stage-dot.dot-in_progress {
   background: var(--accent-blue);
+}
+
+.lane-stage-dot.dot-attention {
+  background: var(--accent-amber);
 }
 
 .lane-stage-dot.dot-in_review {
@@ -662,6 +697,41 @@ body {
   border-left: 3px solid #525252;
 }
 
+.kanban-attention-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.kanban-attention-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.kanban-attention-open-btn {
+  margin-left: auto;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-main);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+}
+
+.kanban-attention-open-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
 .mc-header-row {
   display: flex;
   justify-content: space-between;
@@ -725,6 +795,170 @@ body {
   color: #86efac;
 }
 
+.mc-status-badge.badge-idle {
+  background: rgba(148, 163, 184, 0.12);
+  color: #cbd5e1;
+}
+
+.sidebar-nav-badge {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+}
+
+.attention-queue-panel {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 20px 24px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.attention-queue-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.attention-queue-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.attention-queue-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.attention-queue-count {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-muted);
+}
+
+.attention-queue-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.attention-queue-empty {
+  margin: 64px auto 0;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.attention-queue-empty-icon {
+  color: #787882;
+  display: inline-flex;
+}
+
+.attention-queue-empty h3 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 500;
+  color: #f4f4f6;
+}
+
+.attention-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.attention-queue-card {
+  background: #1a1a1a;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.attention-queue-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.attention-queue-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.attention-queue-epic {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.attention-queue-session-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.attention-queue-summary {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.attention-queue-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.attention-queue-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.attention-option-btn,
+.attention-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-main);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.attention-option-btn.recommended {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+}
+
 .mc-title {
   margin: 0;
   font-size: 13px;
@@ -776,6 +1010,10 @@ body {
 
 .epic-prog-seg.seg-review {
   background: var(--accent-amber);
+}
+
+.epic-prog-seg.seg-attention {
+  background: var(--accent-red);
 }
 
 .epic-prog-seg.seg-progress {

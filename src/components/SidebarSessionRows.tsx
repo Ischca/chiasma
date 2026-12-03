@@ -1,5 +1,11 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import {
+  countEpicAttentionItems,
+  resolveEpicOverviewGroup,
+  resolveQuickSessionPlacement,
+  resolveSubItemPlacement,
+} from "../lib/sessionStatus";
 import type {
   CenterMode,
   EpicGroup,
@@ -50,6 +56,7 @@ const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => 
         props.editingTitleTarget?.surface === "sidebar" &&
         props.editingTitleTarget.kind === "sub_item" &&
         props.editingTitleTarget.id === sub.id;
+      const subPlacement = resolveSubItemPlacement(sub);
       return (
         <div
           key={sub.id}
@@ -111,7 +118,9 @@ const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => 
             </div>
           )}
           <span
-            className={`mini-health-dot ${sub.stage === "todo" ? "todo" : sub.health}`}
+            className={`mini-health-dot ${
+              subPlacement.lane === "todo" ? "todo" : subPlacement.badge.health
+            }`}
           />
         </div>
       );
@@ -268,20 +277,16 @@ const SidebarEpicRowBody = React.memo<SidebarEpicRowBodyProps>(
   }
 );
 
-function countEpicConflicts(ep: EpicGroup): number {
-  return ep.items.filter(
-    (i) =>
-      i.stage !== "todo" &&
-      (i.health === "draft_conflict" ||
-        i.health === "draft_ci_failed" ||
-        i.health === "needs_decision")
-  ).length;
-}
-
 function canDropToEpic(draggedPayload: DraggedOverviewPayload, epicId: string): boolean {
   if (!draggedPayload) return false;
   if (draggedPayload.kind === "quick_session") return true;
   return draggedPayload.kind === "epic_sub_item" && draggedPayload.fromEpicId !== epicId;
+}
+
+function isEpicRunningInOverview(ep: EpicGroup, conflictCount: number): boolean {
+  if (conflictCount > 0) return false;
+  if (resolveEpicOverviewGroup(ep) !== "in_progress") return false;
+  return ep.items.some((i) => resolveSubItemPlacement(i).badge.isRunning);
 }
 
 export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
@@ -291,10 +296,8 @@ export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
     props.centerMode === "table" &&
     props.activeEpicId === ep.id &&
     props.selectedSubItemId === null;
-  const conflictCount = countEpicConflicts(ep);
-  const isRunningEpic =
-    conflictCount === 0 &&
-    ep.items.some((i) => i.stage !== "todo" && i.health === "running_in_worktree");
+  const conflictCount = countEpicAttentionItems(ep);
+  const isRunningEpic = isEpicRunningInOverview(ep, conflictCount);
   const canDrop = canDropToEpic(props.draggedPayload, ep.id);
   const isEditing =
     props.editingTitleTarget?.surface === "sidebar" &&
@@ -450,11 +453,16 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
           </button>
         </div>
       )}
-      {qs.status === "needs_decision" ? (
-        <span className="attention-dot" title="判断待ち">!</span>
-      ) : qs.status === "running" ? (
-        <span className="mini-status-dot running" title="自走中" />
-      ) : null}
+      {(() => {
+        const qPlacement = resolveQuickSessionPlacement(qs);
+        if (qPlacement.lane === "attention" || qPlacement.badge.isAttention) {
+          return <span className="attention-dot" title={qPlacement.badge.badgeText}>!</span>;
+        }
+        if (qPlacement.badge.isRunning) {
+          return <span className="mini-status-dot running" title={qPlacement.badge.badgeText} />;
+        }
+        return null;
+      })()}
     </div>
   );
 });
