@@ -855,6 +855,7 @@ export interface AgentCapabilityItem {
 
 export type SettingsTabId =
   | "general"
+  | "reply_display"
   | "agents"
   | "browser"
   | "computer_use"

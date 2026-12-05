@@ -4,8 +4,10 @@ import {
   countEpicPlacements,
   resolveEpicAggregateBadge,
   resolveEpicOverviewGroup,
+  resolvePlacementDotClass,
   resolveQuickOverviewGroup,
   resolveQuickSessionPlacement,
+  resolveSubItemPlacement,
 } from "../lib/sessionStatus";
 import type { CenterMode, EpicGroup, QuickStandaloneSession } from "../types/kanban";
 import { IconChevronDown, IconChevronRight, IconEpic, IconGripVertical } from "./Icons";
@@ -337,11 +339,9 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                           }}
                                         >
                                           <span
-                                            className={`mini-health-dot ${
-                                              sub.stage === "todo"
-                                                ? "todo"
-                                                : sub.health
-                                            }`}
+                                            className={`mini-health-dot ${resolvePlacementDotClass(
+                                              resolveSubItemPlacement(sub)
+                                            )}`}
                                           />
                                           <span className="sub-bullet-title">
                                             {sub.title}
@@ -394,7 +394,9 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                   <IconGripVertical />
                                 </span>
                                 <span
-                                  className={`mini-status-dot ${qs.status}`}
+                                  className={`mini-health-dot ${resolvePlacementDotClass(
+                                    resolveQuickSessionPlacement(qs)
+                                  )}`}
                                 />
                                 <span className="grouped-quick-tag">
                                   単発セッション

@@ -19,6 +19,8 @@ import type {
 import { SettingsSystemTabs } from "./SettingsSystemTabs";
 import { SettingsAgentsTab } from "./SettingsAgentsTab";
 import { SettingsBrowserTab } from "./SettingsBrowserTab";
+import { SettingsReplyDisplayTab } from "./SettingsReplyDisplayTab";
+import type { ReplyPolishSettings } from "../lib/replyHooks/settings";
 import { SettingsLeftRail, SettingsPaneHeader } from "./SettingsModalChrome";
 
 export interface SettingsModalProps {
@@ -101,6 +103,8 @@ export interface SettingsModalProps {
   setLightweightModelId: React.Dispatch<React.SetStateAction<string>>;
   lightweightEffort: ReasoningEffort;
   setLightweightEffort: React.Dispatch<React.SetStateAction<ReasoningEffort>>;
+  replyPolishSettings: ReplyPolishSettings;
+  setReplyPolishSettings: React.Dispatch<React.SetStateAction<ReplyPolishSettings>>;
   sideChatModelId: string;
   setSideChatModelId: React.Dispatch<React.SetStateAction<string>>;
   sideChatEffort: ReasoningEffort;
@@ -441,6 +445,16 @@ export const SettingsModal = React.memo<SettingsModalProps>((props) => {
           />
           <div className="settings-pane-body">
             {renderSystemTabs(props)}
+            {props.settingsTab === "reply_display" && (
+              <SettingsReplyDisplayTab
+                settings={props.replyPolishSettings}
+                setSettings={props.setReplyPolishSettings}
+                lightweightModelId={props.lightweightModelId}
+                openSettingsPopover={props.openSettingsPopover}
+                setOpenSettingsPopover={props.setOpenSettingsPopover}
+                setToastMessage={props.setToastMessage}
+              />
+            )}
             {props.settingsTab === "agents" && renderAgentsTab(props)}
             {props.settingsTab === "browser" && renderBrowserTab(props)}
           </div>

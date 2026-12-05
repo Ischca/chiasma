@@ -1100,7 +1100,7 @@ body {
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 
-.quick-bullet-card .mini-status-dot {
+.quick-bullet-card .mini-health-dot {
   margin-top: 5px;
 }
 
