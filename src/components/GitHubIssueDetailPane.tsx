@@ -39,6 +39,7 @@ export interface GitHubIssueDetailPaneProps {
   onStartQuickSession: (issue: LinkedGitHubIssue) => void;
   onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
   onLinkIssueToSession?: ((target: SessionLinkTarget, issue: LinkedGitHubIssue) => void) | undefined;
+  onUnlinkIssueFromSession?: ((target: SessionLinkTarget, issueNumber: number) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
 }
@@ -95,29 +96,58 @@ const IssueDetailLinkedBar: React.FC<{
   locations: ReturnType<typeof findLinkedIssueLocations>;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
-}> = ({ locations, onNavigateToEpicItem, onNavigateToQuickSession }) => {
+  onUnlinkIssueFromSession?: ((target: SessionLinkTarget) => void) | undefined;
+}> = ({ locations, onNavigateToEpicItem, onNavigateToQuickSession, onUnlinkIssueFromSession }) => {
   if (locations.epicMatches.length === 0 && locations.quickMatches.length === 0) return null;
   return (
-    <div className="gh-issue-linked-bar">
+    <div className="gh-issue-linked-bar" data-testid="gh-issue-linked-sessions">
       {locations.epicMatches.map((m) => (
-        <button
-          key={`${m.epicId}:${m.itemId}`}
-          type="button"
-          className="gh-issue-linked-chip"
-          onClick={() => onNavigateToEpicItem(m.epicId, m.itemId)}
-        >
-          <span>紐づき中: {m.epicName} へ移動</span>
-        </button>
+        <span className="gh-linked-session-group" key={`${m.epicId}:${m.itemId}`}>
+          <button
+            type="button"
+            className="gh-issue-linked-chip"
+            title={`${m.epicName} / ${m.itemTitle} へ移動`}
+            onClick={() => onNavigateToEpicItem(m.epicId, m.itemId)}
+          >
+            <span>
+              {m.linked ? "紐づき中" : "関連"}: {m.itemTitle}
+            </span>
+          </button>
+          {m.linked && onUnlinkIssueFromSession && (
+            <button
+              type="button"
+              className="gh-action-btn"
+              onClick={() =>
+                onUnlinkIssueFromSession({ kind: "epic_sub_item", epicId: m.epicId, itemId: m.itemId })
+              }
+            >
+              外す
+            </button>
+          )}
+        </span>
       ))}
       {locations.quickMatches.map((q) => (
-        <button
-          key={q.quickId}
-          type="button"
-          className="gh-issue-linked-chip"
-          onClick={() => onNavigateToQuickSession(q.quickId)}
-        >
-          <span>Quickセッション「{q.title}」へ移動</span>
-        </button>
+        <span className="gh-linked-session-group" key={q.quickId}>
+          <button
+            type="button"
+            className="gh-issue-linked-chip"
+            title={`Quick / ${q.title} へ移動`}
+            onClick={() => onNavigateToQuickSession(q.quickId)}
+          >
+            <span>
+              {q.linked ? "紐づき中" : "関連"}: {q.title}
+            </span>
+          </button>
+          {q.linked && onUnlinkIssueFromSession && (
+            <button
+              type="button"
+              className="gh-action-btn"
+              onClick={() => onUnlinkIssueFromSession({ kind: "quick", quickId: q.quickId })}
+            >
+              外す
+            </button>
+          )}
+        </span>
       ))}
     </div>
   );
@@ -266,7 +296,7 @@ const IssueUnifiedControls: React.FC<{
             epics={props.epics}
             quickSessions={props.quickSessions}
             issueNumber={detail.number}
-            label={props.hasLinked ? "紐付け変更" : "セッションに紐付け"}
+            label="セッションに紐付け"
             onSelect={(target) => props.onLinkIssueToSession?.(target, linkedIssue)}
           />
         )}
@@ -445,6 +475,11 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
           locations={locations}
           onNavigateToEpicItem={props.onNavigateToEpicItem}
           onNavigateToQuickSession={props.onNavigateToQuickSession}
+          onUnlinkIssueFromSession={
+            props.onUnlinkIssueFromSession
+              ? (target) => props.onUnlinkIssueFromSession?.(target, detail.number)
+              : undefined
+          }
         />
       </header>
 

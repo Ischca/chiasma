@@ -397,13 +397,14 @@ export const SessionLinkPopover: React.FC<{
   quickSessions: QuickStandaloneSession[];
   headRefName?: string | undefined;
   issueNumber?: number | undefined;
+  prNumber?: number | undefined;
   label: string;
   onSelect: (target: SessionLinkTarget) => void;
-}> = ({ epics, quickSessions, headRefName, issueNumber, label, onSelect }) => {
+}> = ({ epics, quickSessions, headRefName, issueNumber, prNumber, label, onSelect }) => {
   const [open, setOpen] = useState(false);
   const candidates = useMemo(
-    () => collectSessionLinkCandidates(epics, quickSessions, { headRefName, issueNumber }),
-    [epics, quickSessions, headRefName, issueNumber]
+    () => collectSessionLinkCandidates(epics, quickSessions, { headRefName, issueNumber, prNumber }),
+    [epics, quickSessions, headRefName, issueNumber, prNumber]
   );
 
   return (
@@ -420,7 +421,7 @@ export const SessionLinkPopover: React.FC<{
             className="codex-inline-popover drop-down align-right gh-issue-epic-popover"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="codex-popover-section-label">紐付けるセッションを選択</div>
+            <div className="codex-popover-section-label">紐付けを追加するセッションを選択</div>
             {candidates.length === 0 ? (
               <div className="codex-issue-empty">選択できるセッションがありません</div>
             ) : (
@@ -428,6 +429,7 @@ export const SessionLinkPopover: React.FC<{
                 <button
                   key={idx}
                   type="button"
+                  disabled={c.alreadyLinked}
                   className={`codex-popover-option ${c.branchMatches ? "active" : ""}`}
                   onClick={() => {
                     onSelect(c.target);
@@ -437,6 +439,7 @@ export const SessionLinkPopover: React.FC<{
                   <span>
                     {c.branchMatches ? "★ " : ""}
                     {c.label}
+                    {c.alreadyLinked ? "（紐付け済み）" : ""}
                   </span>
                 </button>
               ))

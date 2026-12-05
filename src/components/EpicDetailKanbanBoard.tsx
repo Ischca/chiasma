@@ -26,7 +26,6 @@ import {
   IconChevronDown,
   IconClose,
   IconExternalIde,
-  IconIssue,
   IconPlus,
   IconSearch,
   IconSliders,
@@ -35,6 +34,8 @@ import { StandaloneIssuePickerPopover } from "./ComposerIssuePicker";
 import { describeExecutionError } from "../lib/executionError";
 import { AGENT_LABELS, UNIFIED_MODEL_CATALOG } from "../lib/modelCatalog";
 import { EpicLinkedGitHubPanel } from "./EpicLinkedGitHubPanel";
+import { SessionLinkBadges, type SessionLinkOpenHandlers } from "./SessionLinkBadges";
+import { getPrimaryIssue, resolveLinkedIssues, resolveLinkedPrs } from "../lib/sessionLinks";
 import { EpicSharedBoardPopover } from "./EpicSharedBoardPopover";
 import type { EditingTitleTargetType } from "./CenterHeader";
 import type { DraggedOverviewPayload } from "./EpicsGroupedList";
@@ -135,6 +136,8 @@ export interface EpicDetailKanbanBoardProps {
   handleStartIssueSubSession?: (epicId: string, item: EpicSubItem) => void;
   managedRunStates?: Record<string, string> | undefined;
   handleDecisionOptionClick?: ((item: EpicSubItem, opt: DecisionOption) => void) | undefined;
+  onOpenIssue?: ((issueNumber: number) => void) | undefined;
+  onOpenPr?: ((prNumber: number) => void) | undefined;
 }
 
 function KanbanAttentionCardActions(props: {
@@ -195,6 +198,8 @@ interface KanbanLaneCardProps {
   handleMoveSubItemOnKanban: EpicDetailKanbanBoardProps["handleMoveSubItemOnKanban"];
   handleStartIssueSubSession?: EpicDetailKanbanBoardProps["handleStartIssueSubSession"];
   handleDecisionOptionClick?: EpicDetailKanbanBoardProps["handleDecisionOptionClick"];
+  onOpenIssue?: EpicDetailKanbanBoardProps["onOpenIssue"];
+  onOpenPr?: EpicDetailKanbanBoardProps["onOpenPr"];
 }
 
 function KanbanCardTitle(props: {
@@ -284,6 +289,8 @@ function KanbanLaneCard(props: KanbanLaneCardProps) {
     handleMoveSubItemOnKanban,
     handleStartIssueSubSession,
     handleDecisionOptionClick,
+    onOpenIssue,
+    onOpenPr,
   } = props;
   const { summaryText, attentionView } = resolveCardSummary(
     item,
@@ -344,7 +351,7 @@ function KanbanLaneCard(props: KanbanLaneCardProps) {
       onKeyDown={handleCardKeyDown}
     >
       <div className="mc-header-row">
-        <KanbanCardCodeBadge item={item} />
+        <KanbanCardCodeBadge item={item} onOpenIssue={onOpenIssue} onOpenPr={onOpenPr} />
         <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
           {laneId !== "todo" && (
             <span className={`mc-status-badge ${placement.badge.badgeClass}`}>
@@ -423,46 +430,32 @@ function canStartIssueFromCard(item: EpicSubItem, laneId: WorkStage): boolean {
   );
 }
 
-const KanbanCardCodeBadge: React.FC<{ item: EpicSubItem }> = ({ item }) => (
-  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-    {item.issueNumber && item.issueNumber > 0 ? (
-      <span className="mc-code mc-issue-badge" title={`GitHub Issue #${item.issueNumber}`}>
-        <IconIssue />
-        <span>#{item.issueNumber}</span>
-      </span>
-    ) : (
-      <span className="mc-code">{item.prOrIssueCode}</span>
-    )}
-    {item.issueUrl && (
-      <a
-        href={item.issueUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="mc-issue-github-link"
-        title="GitHub で開く"
-        aria-label={`Issue #${item.issueNumber ?? ""} をGitHubで開く`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <IconExternalIde />
-      </a>
-    )}
-    {item.linkedPr && (
-      <a
-        href={item.linkedPr.url || "#"}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="mc-code mc-pr-badge"
-        title={`PR #${item.linkedPr.number} (${item.linkedPr.state})`}
-        onClick={(e) => {
-          e.stopPropagation();
-          if (!item.linkedPr?.url) e.preventDefault();
-        }}
-      >
-        PR #{item.linkedPr.number}
-      </a>
-    )}
-  </div>
-);
+const KanbanCardCodeBadge: React.FC<
+  { item: EpicSubItem } & SessionLinkOpenHandlers
+> = ({ item, onOpenIssue, onOpenPr }) => {
+  const primaryIssue = getPrimaryIssue(item);
+  return (
+    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+      {resolveLinkedIssues(item).length === 0 && resolveLinkedPrs(item).length === 0 && (
+        <span className="mc-code">{item.prOrIssueCode}</span>
+      )}
+      <SessionLinkBadges session={item} max={3} onOpenIssue={onOpenIssue} onOpenPr={onOpenPr} />
+      {primaryIssue?.url && (
+        <a
+          href={primaryIssue.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="mc-issue-github-link"
+          title="GitHub で開く"
+          aria-label={`Issue #${primaryIssue.number} をGitHubで開く`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <IconExternalIde />
+        </a>
+      )}
+    </div>
+  );
+};
 
 const KanbanCardIssueStartAction: React.FC<{
   epicId: string;
@@ -537,6 +530,8 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
     handleStartIssueSubSession,
     managedRunStates,
     handleDecisionOptionClick,
+    onOpenIssue,
+    onOpenPr,
   } = props;
 
   const [issuePickerLane, setIssuePickerLane] = React.useState<WorkStage | null>(null);
@@ -850,6 +845,8 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                 activeEpic={activeEpic}
                 setSelectedSubItemId={setSelectedSubItemId}
                 setCenterMode={setCenterMode}
+                onOpenIssue={onOpenIssue}
+                onOpenPr={onOpenPr}
               />
 
               <div className="epic-lanes-board five-stages">
@@ -1005,6 +1002,8 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                               handleMoveSubItemOnKanban={handleMoveSubItemOnKanban}
                               handleStartIssueSubSession={handleStartIssueSubSession}
                               handleDecisionOptionClick={handleDecisionOptionClick}
+                              onOpenIssue={onOpenIssue}
+                              onOpenPr={onOpenPr}
                             />
                           ))
                         )}

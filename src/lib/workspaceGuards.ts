@@ -7,6 +7,7 @@ import type {
   EpicGroup,
   HarnessComponentItem,
   HarnessLessonItem,
+  LinkedIssueInfo,
   LinkedPrInfo,
   PastedImageAttachment,
   PrDetailsData,
@@ -19,7 +20,9 @@ import type {
   ToolchainStatus,
   WorkspaceInfo,
   WorktreeFileStat,
+  SessionLinkSource,
 } from "../types/kanban";
+import { normalizeSessionLinks, type SessionLinkFields } from "./sessionLinks";
 import type { StreamRawEvent } from "./sessionStream";
 
 export type JsonRecord = Record<string, unknown>;
@@ -305,10 +308,60 @@ export function parseLinkedPrInfo(value: unknown): LinkedPrInfo | undefined {
   const result: LinkedPrInfo = { number: num, url, state };
   if (typeof value["isDraft"] === "boolean") result.isDraft = value["isDraft"];
   if (typeof value["reviewDecision"] === "string") result.reviewDecision = value["reviewDecision"];
-  if (value["linkSource"] === "manual" || value["linkSource"] === "auto") {
-    result.linkSource = value["linkSource"];
-  }
+  const source = parseSessionLinkSource(value["linkSource"]);
+  if (source) result.linkSource = source;
   return result;
+}
+
+function parseSessionLinkSource(value: unknown): SessionLinkSource | undefined {
+  return value === "manual" || value === "auto" || value === "issue_start" ? value : undefined;
+}
+
+export function parseLinkedIssueInfo(value: unknown): LinkedIssueInfo | undefined {
+  if (!isJsonRecord(value)) return undefined;
+  const num = value["number"];
+  if (typeof num !== "number" || !Number.isSafeInteger(num) || num <= 0) return undefined;
+  const result: LinkedIssueInfo = {
+    number: num,
+    url: typeof value["url"] === "string" ? value["url"] : "",
+    state: typeof value["state"] === "string" ? value["state"] : "OPEN",
+  };
+  if (typeof value["body"] === "string") result.body = value["body"];
+  if (Array.isArray(value["labels"])) {
+    result.labels = value["labels"].filter((l): l is string => typeof l === "string");
+  }
+  const source = parseSessionLinkSource(value["linkSource"]);
+  if (source) result.linkSource = source;
+  return result;
+}
+
+function parseLinkArray<T>(value: unknown, parse: (v: unknown) => T | undefined): T[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: T[] = [];
+  for (const v of value) {
+    const parsed = parse(v);
+    if (parsed !== undefined) out.push(parsed);
+  }
+  return out;
+}
+
+/**
+ * 保存データから Issue / PR 紐付けのフィールドを復元する。配列がなく単一フィールドだけの
+ * 古い保存データは配列へ移し、単一フィールドは主の Issue / PR のミラーに揃える。
+ */
+export function parseSessionLinkFields(raw: SessionLinkFields): SessionLinkFields {
+  return normalizeSessionLinks({
+    issueNumber: typeof raw.issueNumber === "number" ? raw.issueNumber : undefined,
+    issueBody: typeof raw.issueBody === "string" ? raw.issueBody : undefined,
+    issueUrl: typeof raw.issueUrl === "string" ? raw.issueUrl : undefined,
+    issueLabels: Array.isArray(raw.issueLabels) ? raw.issueLabels : undefined,
+    issueState: typeof raw.issueState === "string" ? raw.issueState : undefined,
+    linkedPr: parseLinkedPrInfo(raw.linkedPr),
+    linkedIssues: parseLinkArray(raw.linkedIssues, parseLinkedIssueInfo),
+    linkedPrs: parseLinkArray(raw.linkedPrs, parseLinkedPrInfo),
+    suppressedAutoPrNumbers: parsePositiveNumberArray(raw.suppressedAutoPrNumbers),
+    suppressedAutoIssueNumbers: parsePositiveNumberArray(raw.suppressedAutoIssueNumbers),
+  });
 }
 
 export function isLinkedPrInfo(value: unknown): value is LinkedPrInfo {

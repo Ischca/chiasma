@@ -117,6 +117,9 @@ impl AgentToolRegistry {
                     "chiasma_update_task".to_string(),
                     "chiasma_epic_read".to_string(),
                     "chiasma_epic_upsert".to_string(),
+                    "chiasma_session_links_read".to_string(),
+                    "chiasma_session_link_add".to_string(),
+                    "chiasma_session_link_remove".to_string(),
                     "chiasma_read_turn_context".to_string(),
                     "chiasma_project_read".to_string(),
                     "chiasma_project_knowledge_upsert".to_string(),
@@ -1381,6 +1384,9 @@ impl AgentToolRegistry {
                 | "chiasma_update_task"
                 | "chiasma_epic_read"
                 | "chiasma_epic_upsert"
+                | "chiasma_session_links_read"
+                | "chiasma_session_link_add"
+                | "chiasma_session_link_remove"
                 | "chiasma_read_turn_context"
                 | "chiasma_project_read"
                 | "chiasma_project_knowledge_upsert"
@@ -1453,6 +1459,21 @@ impl KanbanMcpServer {
                 name: "chiasma_epic_upsert".to_string(),
                 description: "Upsert a shared Epic board entry by (slot, key) in place and increment the Epic board revision (epic_id auto-resolves from session_id if omitted).".to_string(),
                 input_schema_json: r#"{"type":"object","properties":{"epic_id":{"type":"string"},"session_id":{"type":"string"},"slot":{"type":"string","enum":["intent","contract","decision"]},"key":{"type":"string"},"summary":{"type":"string"},"scope":{"type":"string"},"updated_by":{"type":"string"}},"required":["slot","key","summary"]}"#.to_string(),
+            },
+            McpToolDefinition {
+                name: "chiasma_session_links_read".to_string(),
+                description: "List the GitHub Issues and Pull Requests linked to the session you are running in (session_id auto-resolves from env). Returns number, url, state and linkSource for each.".to_string(),
+                input_schema_json: r#"{"type":"object","properties":{"session_id":{"type":"string"}}}"#.to_string(),
+            },
+            McpToolDefinition {
+                name: "chiasma_session_link_add".to_string(),
+                description: "Link a GitHub Issue or Pull Request to the session you are running in. The Issue/PR is verified read-only with gh and its url, title and state are filled in; nothing is written to GitHub. To fix a wrong link, remove it and add the right one.".to_string(),
+                input_schema_json: r#"{"type":"object","properties":{"session_id":{"type":"string"},"kind":{"type":"string","enum":["issue","pr"]},"number":{"type":"integer","minimum":1}},"required":["kind","number"]}"#.to_string(),
+            },
+            McpToolDefinition {
+                name: "chiasma_session_link_remove".to_string(),
+                description: "Remove a GitHub Issue or Pull Request link from the session you are running in. The removed number is not auto-linked again. Only the calling session's links can be changed.".to_string(),
+                input_schema_json: r#"{"type":"object","properties":{"session_id":{"type":"string"},"kind":{"type":"string","enum":["issue","pr"]},"number":{"type":"integer","minimum":1}},"required":["kind","number"]}"#.to_string(),
             },
             McpToolDefinition {
                 name: "chiasma_read_turn_context".to_string(),
@@ -1559,6 +1580,9 @@ impl KanbanMcpServer {
                 | "chiasma_update_task"
                 | "chiasma_epic_read"
                 | "chiasma_epic_upsert"
+                | "chiasma_session_links_read"
+                | "chiasma_session_link_add"
+                | "chiasma_session_link_remove"
                 | "chiasma_read_turn_context"
                 | "chiasma_project_read"
                 | "chiasma_project_knowledge_upsert"
@@ -1700,6 +1724,9 @@ impl KanbanMcpServer {
             | "chiasma_update_task"
             | "chiasma_epic_read"
             | "chiasma_epic_upsert"
+            | "chiasma_session_links_read"
+            | "chiasma_session_link_add"
+            | "chiasma_session_link_remove"
             | "chiasma_read_turn_context"
             | "chiasma_project_read"
             | "chiasma_project_knowledge_upsert"
@@ -1903,10 +1930,13 @@ mod tests {
             .to_string();
         let mut reg = AgentToolRegistry::default_with_discovery(&repo_root, "cua-driver");
         let defs = KanbanMcpServer::tool_definitions();
-        assert_eq!(defs.len(), 25, "KanbanMcpServer::list_tools() must expose all 25 tools");
+        assert_eq!(defs.len(), 28, "KanbanMcpServer::list_tools() must expose all 28 tools");
         for name in [
             "chiasma_epic_read",
             "chiasma_epic_upsert",
+            "chiasma_session_links_read",
+            "chiasma_session_link_add",
+            "chiasma_session_link_remove",
             "chiasma_read_turn_context",
             "chiasma_project_read",
             "chiasma_project_knowledge_upsert",

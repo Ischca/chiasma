@@ -501,7 +501,7 @@ impl GitHubIssuesAdapter {
             args.push(a.to_string());
         }
         args.push("--json".into());
-        args.push("number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences".into());
+        args.push("number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,isCrossRepository,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences".into());
         args
     }
 
@@ -681,7 +681,7 @@ impl GitHubIssuesAdapter {
             "view".into(),
             branch.into(),
             "--json".into(),
-            "number,title,state,headRefName,isDraft,reviewDecision,url,closingIssuesReferences".into(),
+            "number,title,state,headRefName,isDraft,isCrossRepository,reviewDecision,url,closingIssuesReferences".into(),
         ]
     }
 
@@ -834,6 +834,10 @@ impl GitHubIssuesAdapter {
         }
         let branch = item.get("headRefName").and_then(JsonValue::as_str).unwrap_or("").trim();
         if branch.is_empty() {
+            return None;
+        }
+        // フォークからのPRは同名ブランチでも別物なので、同じリポジトリのPRだけを対象にする
+        if item.get("isCrossRepository").and_then(JsonValue::as_bool).unwrap_or(false) {
             return None;
         }
         let title = item.get("title").and_then(JsonValue::as_str).unwrap_or("");
@@ -1629,7 +1633,7 @@ mod tests {
                 "--author",
                 "alice",
                 "--json",
-                "number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences",
+                "number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,isCrossRepository,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences",
             ]
         );
         assert_eq!(
@@ -1684,6 +1688,17 @@ mod tests {
         assert_eq!(by_branch.len(), 1);
         assert_eq!(by_branch[0].0, "feat/issue-15");
         assert_eq!(by_branch[0].1.get("number").and_then(JsonValue::as_u64), Some(15));
+    }
+
+    #[test]
+    fn test_prs_by_branch_skips_cross_repository_prs() {
+        let sample = r#"[
+            {"number": 1, "headRefName": "feat/a", "state": "OPEN", "isCrossRepository": true},
+            {"number": 2, "headRefName": "feat/a", "state": "OPEN", "isCrossRepository": false}
+        ]"#;
+        let by_branch = GitHubIssuesAdapter::parse_prs_by_branch_map(sample).expect("by branch");
+        assert_eq!(by_branch.len(), 1);
+        assert_eq!(by_branch[0].1.get("number").and_then(JsonValue::as_u64), Some(2));
     }
 
     #[test]

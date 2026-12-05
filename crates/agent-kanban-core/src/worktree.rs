@@ -1387,6 +1387,68 @@ impl WorktreeManager {
         Ok(format!("{} で {} を開きました", label, target_arg))
     }
 
+    /// Parses `git reflog` subjects (`checkout: moving from A to B`) into the distinct branch names,
+    /// newest first, skipping detached SHAs and the given default branches.
+    pub fn parse_reflog_checkout_branches(
+        reflog_subjects: &str,
+        exclude: &[&str],
+        limit: usize,
+    ) -> Vec<String> {
+        let looks_like_sha = |name: &str| {
+            name.len() >= 7 && name.len() <= 40 && name.chars().all(|c| c.is_ascii_hexdigit())
+        };
+        let mut out: Vec<String> = Vec::new();
+        for line in reflog_subjects.lines() {
+            let Some(rest) = line.trim().strip_prefix("checkout: moving from ") else {
+                continue;
+            };
+            let Some((from, to)) = rest.split_once(" to ") else {
+                continue;
+            };
+            for name in [to.trim(), from.trim()] {
+                if name.is_empty()
+                    || name == "HEAD"
+                    || looks_like_sha(name)
+                    || exclude.contains(&name)
+                    || out.iter().any(|b| b == name)
+                {
+                    continue;
+                }
+                out.push(name.to_string());
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out.truncate(limit);
+        out
+    }
+
+    /// Branches this worktree's HEAD has recently been on (from its reflog), excluding default branches.
+    pub fn recent_head_branches(&self, worktree_path: &str, limit: usize) -> Vec<String> {
+        let wt_path = Path::new(worktree_path);
+        if !wt_path.exists() {
+            return Vec::new();
+        }
+        let out = match Self::run_git(wt_path, &["reflog", "show", "HEAD", "-n", "100", "--format=%gs"])
+        {
+            Ok(o) if o.status.success() => o,
+            _ => return Vec::new(),
+        };
+        let default_branch = match Self::run_git(
+            wt_path,
+            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        ) {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .trim_start_matches("origin/")
+                .to_string(),
+            _ => String::new(),
+        };
+        let exclude = ["main", "master", default_branch.as_str()];
+        Self::parse_reflog_checkout_branches(&String::from_utf8_lossy(&out.stdout), &exclude, limit)
+    }
+
     /// Checks whether a worktree currently has unmerged Git conflict markers (`UU`, `AA`, `DD`, etc.).
     pub fn has_unmerged_conflicts(&self, worktree_path: &str) -> bool {
         let wt_path = Path::new(worktree_path);
@@ -2062,6 +2124,15 @@ pub fn slugify(input: &str) -> String {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_parse_reflog_checkout_branches_dedupes_and_skips_defaults() {
+        let reflog = "commit: x\ncheckout: moving from feat/b to feat/c\ncheckout: moving from main to feat/b\ncheckout: moving from 1a2b3c4d5e to feat/b\ncheckout: moving from feat/a to main\n";
+        let got = WorktreeManager::parse_reflog_checkout_branches(reflog, &["main", "master"], 10);
+        assert_eq!(got, vec!["feat/c", "feat/b", "feat/a"]);
+        let limited = WorktreeManager::parse_reflog_checkout_branches(reflog, &["main"], 1);
+        assert_eq!(limited, vec!["feat/c"]);
+    }
 
     #[test]
     fn test_compute_worktree_spec_and_numstat() {

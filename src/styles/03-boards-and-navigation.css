@@ -1732,7 +1732,20 @@
   margin-top: 2px;
 }
 
+.gh-linked-session-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .gh-issue-linked-chip {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   appearance: none;
   border: 1px solid rgba(86, 211, 100, 0.3);
   background: rgba(63, 185, 80, 0.1);
@@ -1804,6 +1817,7 @@
 
 /* Epic Linked GitHub PR & Issue Panel */
 .epic-linked-gh-panel {
+  flex-shrink: 0;
   margin: 0 0 12px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
@@ -1853,7 +1867,7 @@
 }
 
 .epic-linked-gh-table-wrap {
-  max-height: 220px;
+  max-height: 320px;
   overflow-y: auto;
 }
 
@@ -1906,7 +1920,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
 
 .epic-gh-unlinked {
@@ -3085,3 +3100,180 @@ textarea:focus {
 }
 
 
+
+/* セッションに紐付いた Issue / PR の小さなバッジ（左の一覧・Epic カード・Issue/PR 一覧で共通） */
+.session-link-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.session-link-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted, #9a9aa6);
+  cursor: pointer;
+}
+
+.session-link-badge svg {
+  width: 10px;
+  height: 10px;
+}
+
+.session-link-badge.more {
+  cursor: default;
+}
+
+.session-link-badge.open {
+  color: #56d364;
+  background: rgba(63, 185, 80, 0.12);
+  border-color: rgba(63, 185, 80, 0.3);
+}
+
+.session-link-badge.merged {
+  color: #bc8cff;
+  background: rgba(163, 113, 247, 0.12);
+  border-color: rgba(163, 113, 247, 0.3);
+}
+
+.session-link-badge.closed {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.12);
+  border-color: rgba(248, 113, 113, 0.3);
+}
+
+.session-link-badge.draft {
+  color: #9a9aa6;
+}
+
+.session-link-badge.primary {
+  font-weight: 700;
+}
+
+.session-link-badge:not(.more):hover {
+  filter: brightness(1.25);
+}
+
+/* Issue / PR 一覧の各行に出す「紐付いているセッション」 */
+.gh-row-session-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.gh-row-session-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 18px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  line-height: 1;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted, #9a9aa6);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gh-row-session-chip:hover {
+  color: var(--text-primary, #f4f4f6);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.gh-row-session-chip.more {
+  cursor: default;
+}
+
+/* セッションメニューペインの紐付け一覧 */
+.session-gh-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-gh-menu-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 6px;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 999px;
+  color: var(--text-muted, #9a9aa6);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.session-gh-menu-tag.primary {
+  color: #7cc4ff;
+  border-color: rgba(124, 196, 255, 0.4);
+  background: rgba(124, 196, 255, 0.1);
+}
+
+.session-gh-menu-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.epic-gh-cell-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 左の一覧: 紐付けバッジは主の1件と +N だけにして、タイトルの幅を奪わない */
+.session-item-actions.has-link-badges {
+  position: relative;
+  width: 58px;
+  min-width: 58px;
+  align-self: stretch;
+  justify-content: flex-end;
+}
+
+.session-link-badges.in-actions-slot {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  z-index: 2;
+  transform: translateY(-50%);
+}
+
+/* ホバー時の操作ボタンは、バッジの枠から左へずらしてタイトル末尾に重ねる。バッジは押せるまま残す */
+.session-item-btn:hover .session-item-actions.has-link-badges > button,
+.session-item-btn:focus-within .session-item-actions.has-link-badges > button {
+  transform: translateX(-62px);
+  background: var(--bg-card);
+}
+
+.session-item-btn.selected:hover .session-item-actions.has-link-badges > button,
+.session-item-btn.selected:focus-within .session-item-actions.has-link-badges > button {
+  background: #282828;
+}
+
+.session-link-badges.compact .session-link-badge svg {
+  display: none;
+}
+
+.session-link-badges.compact .session-link-badge {
+  padding: 0 4px;
+}

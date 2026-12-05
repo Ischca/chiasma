@@ -945,14 +945,15 @@ describe("Session PR & Issue linking helpers", () => {
     expect(autoLinked.linkedPr?.linkSource).toBe("auto");
     expect(autoLinked.issueNumber).toBe(99);
 
-    // Switching branch again replaces an auto-linked PR with the new branch's PR
+    // Switching branch again adds the new branch's PR; the earlier auto link is never dropped
     const switchedAgain: QuickStandaloneSession = {
       ...autoLinked,
       liveBranch: "feat/another-branch",
     };
     const autoReplaced = applyPrSyncToQuickSession(switchedAgain, prsByBranch, new Map());
-    expect(autoReplaced.linkedPr?.number).toBe(202);
-    expect(autoReplaced.linkedPr?.linkSource).toBe("auto");
+    expect(autoReplaced.linkedPrs?.map((p) => p.number)).toEqual([201, 202]);
+    expect(autoReplaced.linkedPr?.number).toBe(201);
+    expect(autoReplaced.linkedPrs?.every((p) => p.linkSource === "auto")).toBe(true);
 
     // Manual link is preserved even if liveBranch points to a different PR
     const manualRes = linkPrToSession([epic], [switchedAgain], { kind: "quick", quickId: "quick-1" }, {
@@ -992,7 +993,9 @@ describe("Session PR & Issue linking helpers", () => {
       },
       new Map()
     );
-    expect(afterUnlinkSync.linkedPr).toBeUndefined();
+    // Unlinking without a number removes the primary PR (#300); the suppressed number stays out
+    expect(afterUnlinkSync.linkedPrs?.some((p) => p.number === 300)).toBe(false);
+    expect(afterUnlinkSync.suppressedAutoPrNumbers).toEqual([300]);
 
     // Epic worktree matching by path also preserves worktreeBranch and sets liveBranch
     const epicWithPath: EpicGroup = {

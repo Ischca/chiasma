@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import {
   formatClosedIssueStateLabel,
@@ -9,6 +9,7 @@ import {
   type SessionLinkTarget,
 } from "../lib/githubIssues";
 import { isImeComposingEvent } from "../lib/ime";
+import { buildIssueSessionIndex, type LinkedSessionRef } from "../lib/sessionLinkDisplay";
 import { readJsonRecord } from "../lib/workspaceGuards";
 import type {
   EpicGroup,
@@ -20,6 +21,7 @@ import type {
 } from "../types/kanban";
 import { GitHubIssueDetailPane } from "./GitHubIssueDetailPane";
 import { GitHubPullRequestsPane } from "./GitHubPullRequestsPane";
+import { GitHubRowSessionChips, type SessionNavigationHandlers } from "./GitHubRowSessionChips";
 import { IconBranch, IconClose, IconIssue, IconRefresh, IconSearch } from "./Icons";
 
 export type IssueStateFilter = "open" | "closed" | "all";
@@ -34,7 +36,8 @@ export interface GitHubIssuesViewProps {
   onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
   onLinkIssueToSession?: ((target: SessionLinkTarget, issue: LinkedGitHubIssue) => void) | undefined;
   onLinkPrToSession?: ((target: SessionLinkTarget, pr: GitHubPrDetail) => void) | undefined;
-  onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
+  onUnlinkIssueFromSession?: ((target: SessionLinkTarget, issueNumber: number) => void) | undefined;
+  onUnlinkPrFromSession?: ((target: SessionLinkTarget, prNumber: number) => void) | undefined;
   onSyncLinkedIssue?: ((detail: GitHubIssueDetail) => void) | undefined;
   onSyncLinkedPr?: ((detail: GitHubPrDetail) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
@@ -87,11 +90,14 @@ function resolveIssueLabelItems(issue: LinkedGitHubIssue) {
     : issue.labels.map((name) => ({ name, color: "" }));
 }
 
-const IssueListRow: React.FC<{
-  issue: LinkedGitHubIssue;
-  selected: boolean;
-  onSelect: (num: number) => void;
-}> = ({ issue, selected, onSelect }) => {
+const IssueListRow: React.FC<
+  {
+    issue: LinkedGitHubIssue;
+    selected: boolean;
+    onSelect: (num: number) => void;
+    sessions: readonly LinkedSessionRef[] | undefined;
+  } & SessionNavigationHandlers
+> = ({ issue, selected, onSelect, sessions, onNavigateToEpicItem, onNavigateToQuickSession }) => {
   const isClosed = issue.state?.toUpperCase() === "CLOSED";
   const labelItems = resolveIssueLabelItems(issue);
 
@@ -135,11 +141,18 @@ const IssueListRow: React.FC<{
           })}
         </div>
       )}
+      <GitHubRowSessionChips
+        sessions={sessions}
+        onNavigateToEpicItem={onNavigateToEpicItem}
+        onNavigateToQuickSession={onNavigateToQuickSession}
+      />
     </button>
   );
 };
 
-const IssueListScrollContent: React.FC<{
+const IssueListScrollContent: React.FC<
+  {
+  sessionIndex: Map<number, LinkedSessionRef[]>;
   listLoading: boolean;
   listError: string | null;
   ghAvailable: boolean;
@@ -148,7 +161,11 @@ const IssueListScrollContent: React.FC<{
   limit: number;
   onSelect: (num: number) => void;
   onLoadMore: () => void;
-}> = ({
+  } & SessionNavigationHandlers
+> = ({
+  sessionIndex,
+  onNavigateToEpicItem,
+  onNavigateToQuickSession,
   listLoading,
   listError,
   ghAvailable,
@@ -183,6 +200,9 @@ const IssueListScrollContent: React.FC<{
           issue={iss}
           selected={selectedNumber === iss.number}
           onSelect={onSelect}
+          sessions={sessionIndex.get(iss.number)}
+          onNavigateToEpicItem={onNavigateToEpicItem}
+          onNavigateToQuickSession={onNavigateToQuickSession}
         />
       ))}
       {issues.length >= limit && limit < MAX_ISSUE_LIMIT && (
@@ -226,6 +246,10 @@ const IssueCountsSummaryBar: React.FC<{
 
 export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   const [activeTab, setActiveTab] = useState<GitHubHubTab>("issues");
+  const issueSessionIndex = useMemo(
+    () => buildIssueSessionIndex(props.epics, props.quickSessions),
+    [props.epics, props.quickSessions]
+  );
   const [stateFilter, setStateFilter] = useState<IssueStateFilter>("open");
   const [labelFilter, setLabelFilter] = useState("");
   const [searchInput, setSearchInput] = useState("");
@@ -443,7 +467,9 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
             props.initialTarget?.tab === "prs" ? props.initialTarget : null
           }
           onLinkPrToSession={(target, pr) => props.onLinkPrToSession?.(target, pr)}
-          onUnlinkPrFromSession={(target) => props.onUnlinkPrFromSession?.(target)}
+          onUnlinkPrFromSession={(target, prNumber) =>
+            props.onUnlinkPrFromSession?.(target, prNumber)
+          }
           onSyncLinkedPr={props.onSyncLinkedPr}
           onNavigateToEpicItem={props.onNavigateToEpicItem}
           onNavigateToQuickSession={props.onNavigateToQuickSession}
@@ -507,6 +533,9 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
 
             <div className="gh-issues-list-scroll" tabIndex={0} onKeyDown={handleListKeyDown}>
               <IssueListScrollContent
+                sessionIndex={issueSessionIndex}
+                onNavigateToEpicItem={props.onNavigateToEpicItem}
+                onNavigateToQuickSession={props.onNavigateToQuickSession}
                 listLoading={listLoading}
                 listError={listError}
                 ghAvailable={ghAvailable}
@@ -537,6 +566,7 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
               onStartQuickSession={props.onStartQuickSession}
               onAssignToEpic={props.onAssignToEpic}
               onLinkIssueToSession={props.onLinkIssueToSession}
+              onUnlinkIssueFromSession={props.onUnlinkIssueFromSession}
               onNavigateToEpicItem={props.onNavigateToEpicItem}
               onNavigateToQuickSession={props.onNavigateToQuickSession}
             />

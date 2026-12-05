@@ -8,6 +8,15 @@ import type {
   LinkedPrInfo,
 } from "../types/kanban";
 import {
+  formatSessionLinkToneLabel,
+  issueTone,
+  orderLinkedIssues,
+  orderLinkedPrs,
+  prTone,
+} from "../lib/sessionLinkDisplay";
+import { resolveLinkedIssues, resolveLinkedPrs } from "../lib/sessionLinks";
+import {
+  IconBranch,
   IconChevronDown,
   IconChevronRight,
   IconExternalIde,
@@ -18,70 +27,64 @@ export interface EpicLinkedGitHubPanelProps {
   activeEpic: EpicGroup;
   setSelectedSubItemId: React.Dispatch<React.SetStateAction<string | null>>;
   setCenterMode: React.Dispatch<React.SetStateAction<CenterMode>>;
-}
-
-function formatPrStateLabel(pr: LinkedPrInfo): string {
-  if (pr.isDraft) return "Draft";
-  const upper = pr.state.toUpperCase();
-  if (upper === "MERGED") return "Merged";
-  if (upper === "CLOSED") return "Closed";
-  return "Open";
+  onOpenIssue?: ((issueNumber: number) => void) | undefined;
+  onOpenPr?: ((prNumber: number) => void) | undefined;
 }
 
 function resolveCiBadge(
   item: EpicSubItem,
+  pr: LinkedPrInfo,
+  isPrimary: boolean,
   changes: ChangePrItem[]
 ): { label: string; tone: "passed" | "failed" | "draft" } | null {
   const matched = changes.find(
-    (c) =>
-      c.sessionId === item.id ||
-      (item.linkedPr?.number && c.prNumber === item.linkedPr.number)
+    (c) => c.prNumber === pr.number || (isPrimary && c.sessionId === item.id)
   );
   if (!matched) return null;
   const label =
     matched.ciStatusLabel ||
-    (matched.ciStatus === "failed"
-      ? "CI失敗"
-      : matched.ciStatus === "draft"
-      ? "Draft"
-      : "CI通過");
+    (matched.ciStatus === "failed" ? "CI失敗" : matched.ciStatus === "draft" ? "Draft" : "CI通過");
   return { label, tone: matched.ciStatus };
 }
 
 const IssueCell: React.FC<{
   item: EpicSubItem;
-  onOpenViewer: () => void;
-}> = ({ item, onOpenViewer }) => {
-  if (!item.issueNumber || item.issueNumber <= 0) {
-    return <span className="epic-gh-unlinked">未紐付け</span>;
-  }
-  const isClosed = item.issueState?.toUpperCase() === "CLOSED";
+  onOpenIssue: (issueNumber: number) => void;
+}> = ({ item, onOpenIssue }) => {
+  const issues = orderLinkedIssues(resolveLinkedIssues(item));
+  if (issues.length === 0) return <span className="epic-gh-unlinked">未紐付け</span>;
   return (
-    <div className="epic-gh-cell-wrap">
-      <span className={`epic-gh-pill ${isClosed ? "closed" : "open"}`}>
-        {isClosed ? "Closed" : "Open"}
-      </span>
-      <span className="epic-gh-code">#{item.issueNumber}</span>
-      <button
-        type="button"
-        className="epic-gh-link-btn"
-        title="Issue閲覧ビューで開く"
-        onClick={onOpenViewer}
-      >
-        <IconIssue />
-        <span>閲覧</span>
-      </button>
-      {item.issueUrl && (
-        <a
-          href={item.issueUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="epic-gh-ext-link"
-          title="GitHub で Issue を開く"
-        >
-          <IconExternalIde />
-        </a>
-      )}
+    <div className="epic-gh-cell-list">
+      {issues.map((issue, idx) => {
+        const tone = issueTone(issue.state);
+        return (
+          <div className="epic-gh-cell-wrap" key={issue.number}>
+            <span className={`epic-gh-pill ${tone}`}>{formatSessionLinkToneLabel(tone)}</span>
+            <span className="epic-gh-code">#{issue.number}</span>
+            {idx === 0 && issues.length > 1 && <span className="epic-gh-review-tag">主</span>}
+            <button
+              type="button"
+              className="epic-gh-link-btn"
+              title="Chiasma の Issue 画面で開く"
+              onClick={() => onOpenIssue(issue.number)}
+            >
+              <IconIssue />
+              <span>閲覧</span>
+            </button>
+            {issue.url && (
+              <a
+                href={issue.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="epic-gh-ext-link"
+                title="GitHub で Issue を開く"
+              >
+                <IconExternalIde />
+              </a>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 };
@@ -89,46 +92,59 @@ const IssueCell: React.FC<{
 const PrCell: React.FC<{
   item: EpicSubItem;
   changes: ChangePrItem[];
-}> = ({ item, changes }) => {
-  const pr = item.linkedPr;
-  if (!pr) {
-    return <span className="epic-gh-unlinked">未紐付け</span>;
-  }
-  const ci = resolveCiBadge(item, changes);
-  const upperState = pr.state.toUpperCase();
-  const stateTone =
-    upperState === "MERGED"
-      ? "merged"
-      : upperState === "CLOSED"
-      ? "closed"
-      : pr.isDraft
-      ? "draft"
-      : "open";
+  onOpenPr: (prNumber: number) => void;
+}> = ({ item, changes, onOpenPr }) => {
+  const prs = orderLinkedPrs(resolveLinkedPrs(item));
+  if (prs.length === 0) return <span className="epic-gh-unlinked">未紐付け</span>;
   return (
-    <div className="epic-gh-cell-wrap">
-      <span className={`epic-gh-pill ${stateTone}`}>{formatPrStateLabel(pr)}</span>
-      <span className="epic-gh-code">PR #{pr.number}</span>
-      {ci && <span className={`epic-gh-ci-pill ${ci.tone}`}>{ci.label}</span>}
-      {pr.reviewDecision && (
-        <span className="epic-gh-review-tag">{pr.reviewDecision}</span>
-      )}
-      {pr.url && (
-        <a
-          href={pr.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="epic-gh-ext-link"
-          title="GitHub で PR を開く"
-        >
-          <IconExternalIde />
-        </a>
-      )}
+    <div className="epic-gh-cell-list">
+      {prs.map((pr, idx) => {
+        const tone = prTone(pr);
+        const ci = resolveCiBadge(item, pr, idx === 0, changes);
+        return (
+          <div className="epic-gh-cell-wrap" key={pr.number}>
+            <span className={`epic-gh-pill ${tone}`}>{formatSessionLinkToneLabel(tone)}</span>
+            <span className="epic-gh-code">PR #{pr.number}</span>
+            {idx === 0 && prs.length > 1 && <span className="epic-gh-review-tag">主</span>}
+            {ci && <span className={`epic-gh-ci-pill ${ci.tone}`}>{ci.label}</span>}
+            {pr.reviewDecision && <span className="epic-gh-review-tag">{pr.reviewDecision}</span>}
+            <button
+              type="button"
+              className="epic-gh-link-btn"
+              title="Chiasma の PR 画面で開く"
+              onClick={() => onOpenPr(pr.number)}
+            >
+              <IconBranch />
+              <span>閲覧</span>
+            </button>
+            {pr.url && (
+              <a
+                href={pr.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="epic-gh-ext-link"
+                title="GitHub で PR を開く"
+              >
+                <IconExternalIde />
+              </a>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 };
 
 export const EpicLinkedGitHubPanel: React.FC<EpicLinkedGitHubPanelProps> = (props) => {
   const { activeEpic, setSelectedSubItemId, setCenterMode } = props;
+  const openIssue = (n: number) => {
+    if (props.onOpenIssue) props.onOpenIssue(n);
+    else setCenterMode("github_issues");
+  };
+  const openPr = (n: number) => {
+    if (props.onOpenPr) props.onOpenPr(n);
+    else setCenterMode("github_issues");
+  };
   const [expanded, setExpanded] = useState(true);
 
   const summary = useMemo(() => summarizeEpicGitHubLinks(activeEpic), [activeEpic]);
@@ -183,13 +199,10 @@ export const EpicLinkedGitHubPanel: React.FC<EpicLinkedGitHubPanelProps> = (prop
                       </button>
                     </td>
                     <td>
-                      <IssueCell
-                        item={item}
-                        onOpenViewer={() => setCenterMode("github_issues")}
-                      />
+                      <IssueCell item={item} onOpenIssue={openIssue} />
                     </td>
                     <td>
-                      <PrCell item={item} changes={activeEpic.changes} />
+                      <PrCell item={item} changes={activeEpic.changes} onOpenPr={openPr} />
                     </td>
                   </tr>
                 ))}

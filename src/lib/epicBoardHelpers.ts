@@ -4,6 +4,7 @@ import {
   resolveSubItemStage,
   type KanbanBoardLane,
 } from "./sessionStatus";
+import { normalizeSessionLinks } from "./sessionLinks";
 import { asString, isAgentKind, isJsonRecord } from "./workspaceGuards";
 import type {
   AgentKind,
@@ -399,12 +400,18 @@ export function buildBundledSubItem(
   return {
     id: quick.id,
     prOrIssueCode: opts.newCode,
-    issueNumber: quick.issueNumber,
-    issueState: quick.issueState,
-    issueBody: quick.issueBody,
-    issueUrl: quick.issueUrl,
-    issueLabels: quick.issueLabels,
-    linkedPr: quick.linkedPr,
+    ...normalizeSessionLinks({
+      issueNumber: quick.issueNumber,
+      issueState: quick.issueState,
+      issueBody: quick.issueBody,
+      issueUrl: quick.issueUrl,
+      issueLabels: quick.issueLabels,
+      linkedPr: quick.linkedPr,
+      linkedIssues: quick.linkedIssues,
+      linkedPrs: quick.linkedPrs,
+      suppressedAutoPrNumbers: quick.suppressedAutoPrNumbers,
+      suppressedAutoIssueNumbers: quick.suppressedAutoIssueNumbers,
+    }),
     lastAgentEventAt: quick.lastAgentEventAt,
     title: quick.title,
     repo: opts.repoName || "workspace",
