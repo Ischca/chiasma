@@ -132,6 +132,14 @@ import {
   useComposerDrafts,
 } from "./lib/useComposerDrafts";
 import { useSessionComposerSettings } from "./hooks/useSessionComposerSettings";
+import { useSessionUiState } from "./hooks/useSessionUiState";
+import {
+  findDockSessionId,
+  toSessionUiKey,
+  DEFAULT_SIDE_CHAT_EFFORT,
+  DEFAULT_SIDE_CHAT_MODEL_ID,
+  type SessionUiSnapshot,
+} from "./lib/sessionUiState";
 import {
   findSessionModelSnapshot,
   resolveSessionComposerSettings,
@@ -1012,6 +1020,74 @@ export function App() {
     const item = epic?.items.find((i) => i.id === selectedSubItemId) ?? epic?.items[0];
     return item ? { id: item.id, snapshot: findSessionModelSnapshot(quickSessions, epics, item.id) } : null;
   }, [stateLoaded, selectedQuickId, quickSessions, epics, centerMode, activeEpicId, selectedSubItemId]);
+  // Right dock / file pane / side chat state follows the session whose worktree the dock uses.
+  const dockSessionId = useMemo(
+    () => (stateLoaded ? findDockSessionId(quickSessions, epics, activeEpicId, selectedQuickId, selectedSubItemId) : null),
+    [stateLoaded, quickSessions, epics, activeEpicId, selectedQuickId, selectedSubItemId]
+  );
+  const sessionUi = useSessionUiState({
+    enabled: stateLoaded,
+    slot: toSessionUiKey(dockSessionId),
+    live: {
+      dock: { isRightSideOpen, isSessionMenuOpen, tabs: rightTabs, activeTabId: activeRightTabId },
+      panes: {
+        selectedRightFile,
+        selectedRightFileContent,
+        rightFileDirty,
+        rightFileTruncated,
+        rightFileEditMode,
+        rightFileLoading,
+        rightFileFilter,
+        rightFileSearchMode,
+        rightChangesSelectedFile,
+        rightChangesFilter,
+        rightCommitMessage,
+        sideChatMessages,
+        sideChatInput,
+        sideChatModelId,
+        sideChatEffort,
+        sideChatLoading,
+      },
+    },
+    apply: (snapshot: SessionUiSnapshot) => {
+      const { dock, panes } = snapshot;
+      setIsRightSideOpen(dock.isRightSideOpen);
+      setIsSessionMenuOpen(dock.isSessionMenuOpen);
+      setRightTabs(dock.tabs);
+      setActiveRightTabId(dock.activeTabId);
+      const browserTab = dock.tabs.find((t) => t.id === dock.activeTabId && t.kind === "browser");
+      if (browserTab?.url) {
+        setBrowserActiveUrl(browserTab.url);
+        setRightNavInput(browserTab.url);
+      }
+      setSelectedRightFile(panes.selectedRightFile);
+      setSelectedRightFileContent(panes.selectedRightFileContent);
+      setRightFileDirty(panes.rightFileDirty);
+      setRightFileTruncated(panes.rightFileTruncated);
+      setRightFileEditMode(panes.rightFileEditMode);
+      setRightFileLoading(panes.rightFileLoading);
+      setRightFileFilter(panes.rightFileFilter);
+      setRightFileSearchMode(panes.rightFileSearchMode);
+      setRightChangesSelectedFile(panes.rightChangesSelectedFile);
+      setRightChangesFilter(panes.rightChangesFilter);
+      setRightCommitMessage(panes.rightCommitMessage);
+      setSideChatMessages(panes.sideChatMessages);
+      setSideChatInput(panes.sideChatInput);
+      setSideChatModelId(panes.sideChatModelId);
+      setSideChatEffort(panes.sideChatEffort);
+      setSideChatLoading(panes.sideChatLoading);
+      setSideChatMenuOpen(null);
+      setHighlightedRightFileLine(null);
+      setRightGrepMatches([]);
+      setRightGrepLoading(false);
+      setRightChangesDiff(null);
+      setPrDetailsOpen(false);
+      setPrDetailsState(null);
+    },
+    setSideChatMessages,
+    setSideChatLoading,
+    setRightCommitMessage,
+  });
   const resolvedComposer = useMemo<ComposerDefaults>(
     () =>
       composerTarget
@@ -1692,6 +1768,7 @@ export function App() {
       index: 0,
     });
 
+    sessionUi.reset();
     setRightTabs([{ id: "rtab-changes", kind: "changes", title: "変更" }]);
     setActiveRightTabId("rtab-changes");
     setRightChangesDiff(null);
@@ -1712,6 +1789,10 @@ export function App() {
     setSideChatMessages([]);
     setSideChatInput("");
     setSideChatLoading(false);
+    setSideChatModelId(DEFAULT_SIDE_CHAT_MODEL_ID);
+    setSideChatEffort(DEFAULT_SIDE_CHAT_EFFORT);
+    setRightFileSearchMode("files");
+    setRightFileLoading(false);
     setConfirmDialogState(null);
   };
 
@@ -2451,6 +2532,11 @@ export function App() {
       }
     );
 
+    sessionUi.hydrate(
+      isJsonRecord(data["uiSessionState"]) ? data["uiSessionState"]["sessionUiState"] : undefined,
+      { isRightSideOpen: true, isSessionMenuOpen: false }
+    );
+
     if (isJsonRecord(data["uiSessionState"])) {
       const ui = data["uiSessionState"];
       if (typeof ui["activeEpicId"] === "string" && ui["activeEpicId"]) {
@@ -2916,6 +3002,9 @@ export function App() {
         sessionComposerSettings: sessionComposer.serialize(
           new Set([...quickSessions.map((q) => q.id), ...epics.flatMap((e) => e.items.map((i) => i.id))])
         ),
+        sessionUiState: sessionUi.serialize(
+          new Set([...quickSessions.map((q) => q.id), ...epics.flatMap((e) => e.items.map((i) => i.id))])
+        ),
       },
     });
     let savedLocally = false;
@@ -3036,6 +3125,7 @@ export function App() {
     harnessMode,
     toolRegistry,
     sessionComposer.settings,
+    sessionUi.persistToken,
     autoArchiveIdleHours,
   ]);
 
@@ -3058,6 +3148,7 @@ export function App() {
     harnessMode,
     toolRegistry,
     sessionComposer.settings,
+    sessionUi.persistToken,
     autoArchiveIdleHours,
     activeEpicId,
     selectedQuickId,
@@ -3104,6 +3195,7 @@ export function App() {
     harnessMode,
     toolRegistry,
     sessionComposer.settings,
+    sessionUi.persistToken,
     autoArchiveIdleHours,
     activeEpicId,
     selectedQuickId,
@@ -3175,8 +3267,8 @@ export function App() {
         draftWorktreeMode: draftSessionConfig.worktreeMode,
       },
       layoutState: {
-        isRightSideOpen,
-        isSessionMenuOpen,
+        isRightSideOpen: sessionUi.commonLayout.isRightSideOpen,
+        isSessionMenuOpen: sessionUi.commonLayout.isSessionMenuOpen,
         isLeftSidebarCollapsed,
       },
     };
@@ -3242,8 +3334,8 @@ export function App() {
     globalExecutionSettings,
     defaultApprovalMode,
     draftSessionConfig.worktreeMode,
-    isRightSideOpen,
-    isSessionMenuOpen,
+    sessionUi.commonLayout.isRightSideOpen,
+    sessionUi.commonLayout.isSessionMenuOpen,
     isLeftSidebarCollapsed,
   ]);
 
@@ -3478,7 +3570,16 @@ export function App() {
     setActiveRightTabId,
     setConfirmDialogState,
     setToastMessage,
+    getSessionSlot: sessionUi.getSlot,
+    updateSessionPanes: sessionUi.updatePanes,
   });
+
+  // The diff belongs to a worktree: reload it after switching to a session that shows it.
+  useEffect(() => {
+    if (sessionUi.swapCount === 0) return;
+    const kind = rightTabs.find((t) => t.id === activeRightTabId)?.kind;
+    if (kind === "changes" || kind === "files") void handleLoadRightChangesDiff();
+  }, [sessionUi.swapCount]);
 
   const appendImageFiles = (files: File[]) => {
     const allowed = files
@@ -8549,7 +8650,7 @@ export function App() {
     autoSmartArchiveEnabled,
     setDiffModalState,
     setToastMessage,
-    setRightCommitMessage,
+    setRightCommitMessage: sessionUi.bound.setRightCommitMessage,
     appendSessionTurn,
     handleSyncAllWorktreesAndPrs,
     handleCompressSubItem,
@@ -10332,11 +10433,11 @@ export function App() {
           sideChatEffort={sideChatEffort}
           setSideChatEffort={setSideChatEffort}
           sideChatMessages={sideChatMessages}
-          setSideChatMessages={setSideChatMessages}
+          setSideChatMessages={sessionUi.bound.setSideChatMessages}
           sideChatInput={sideChatInput}
           setSideChatInput={setSideChatInput}
           sideChatLoading={sideChatLoading}
-          setSideChatLoading={setSideChatLoading}
+          setSideChatLoading={sessionUi.bound.setSideChatLoading}
           sideChatMenuOpen={sideChatMenuOpen}
           setSideChatMenuOpen={setSideChatMenuOpen}
           renderCodexModelEffortPopover={renderCodexModelEffortPopover}
@@ -10346,7 +10447,7 @@ export function App() {
           rightChangesSelectedFile={rightChangesSelectedFile}
           setRightChangesSelectedFile={setRightChangesSelectedFile}
           rightCommitMessage={rightCommitMessage}
-          setRightCommitMessage={setRightCommitMessage}
+          setRightCommitMessage={sessionUi.bound.setRightCommitMessage}
           prDetailsOpen={prDetailsOpen}
           setPrDetailsOpen={setPrDetailsOpen}
           prDetailsState={prDetailsState}
