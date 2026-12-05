@@ -98,6 +98,54 @@ pub fn providers_to_json_string(items: &[ProviderAuthQuotaStatus]) -> String {
     J::Array(items.iter().map(ProviderAuthQuotaStatus::json).collect()).to_json_string()
 }
 
+pub const CODEX_LOGIN_COMMAND: &str = "codex login";
+pub const CLAUDE_LOGIN_COMMAND: &str = "claude auth login";
+pub const ANTIGRAVITY_LOGIN_COMMAND: &str = "agy";
+
+/// Maps a provider id to its fixed login command, so the frontend never sends a shell string.
+#[must_use]
+pub fn login_command_for_agent(agent: &str) -> Option<&'static str> {
+    match agent {
+        "codex" => Some(CODEX_LOGIN_COMMAND),
+        "claude_code" => Some(CLAUDE_LOGIN_COMMAND),
+        "antigravity" => Some(ANTIGRAVITY_LOGIN_COMMAND),
+        _ => None,
+    }
+}
+
+fn applescript_string_literal(raw: &str) -> String {
+    format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn build_terminal_login_script(command: &str) -> String {
+    format!(
+        "tell application \"Terminal\"\n  activate\n  do script {}\nend tell",
+        applescript_string_literal(command)
+    )
+}
+
+/// Opens Terminal.app and runs the provider's login command there (macOS only).
+///
+/// # Errors
+/// Returns an error for an unknown agent id, or when `osascript` cannot open Terminal.app.
+pub fn launch_login_in_external_terminal(agent: &str) -> Result<&'static str, String> {
+    let command = login_command_for_agent(agent)
+        .ok_or_else(|| format!("未対応のエージェントです: {agent}"))?;
+    let output = Command::new("osascript")
+        .args(["-e", &build_terminal_login_script(command)])
+        .output()
+        .map_err(|e| format!("外部ターミナルを起動できませんでした: {e}"))?;
+    if output.status.success() {
+        return Ok(command);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        "外部ターミナルを起動できませんでした".to_string()
+    } else {
+        stderr
+    })
+}
+
 fn format_window_mins(mins: u64) -> String {
     match mins {
         10080 => "7日間枠".to_string(),
@@ -381,7 +429,7 @@ fn build_codex_status_from_rpc(
         secondary_remaining_percent,
         secondary_window_label,
         usage_summary,
-        login_command_hint: "codex login".to_string(),
+        login_command_hint: CODEX_LOGIN_COMMAND.to_string(),
         cooldown_until_epoch: None,
         cooldown_reason: None,
         exhausted_models: Vec::new(),
@@ -550,7 +598,7 @@ fn build_claude_status_from_json(
         secondary_remaining_percent: None,
         secondary_window_label: None,
         usage_summary,
-        login_command_hint: "claude auth login".to_string(),
+        login_command_hint: CLAUDE_LOGIN_COMMAND.to_string(),
         cooldown_until_epoch: None,
         cooldown_reason: None,
         exhausted_models: Vec::new(),
@@ -723,7 +771,7 @@ fn build_antigravity_status_from_acp(
         secondary_remaining_percent: None,
         secondary_window_label: None,
         usage_summary,
-        login_command_hint: "agy".to_string(),
+        login_command_hint: ANTIGRAVITY_LOGIN_COMMAND.to_string(),
         cooldown_until_epoch: None,
         cooldown_reason: None,
         exhausted_models: Vec::new(),
@@ -878,6 +926,21 @@ pub fn probe_all_providers(state: &DesktopAppState, force_live: bool) -> Vec<Pro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn login_command_is_fixed_per_agent() {
+        assert_eq!(super::login_command_for_agent("claude_code"), Some("claude auth login"));
+        assert_eq!(super::login_command_for_agent("codex"), Some("codex login"));
+        assert_eq!(super::login_command_for_agent("antigravity"), Some("agy"));
+        assert_eq!(super::login_command_for_agent("rm -rf /"), None);
+    }
+
+    #[test]
+    fn terminal_login_script_quotes_command() {
+        let script = super::build_terminal_login_script(r#"echo "a\b""#);
+        assert!(script.contains(r#"do script "echo \"a\\b\"""#), "{script}");
+        assert!(script.starts_with("tell application \"Terminal\""));
+    }
+
     use super::*;
 
     #[test]

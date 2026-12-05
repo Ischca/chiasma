@@ -1,6 +1,7 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import { extractRecentTurnLogs } from "../lib/epicSummary";
+import { resolveSubItemPlacement } from "../lib/sessionStatus";
 import type {
   AgentKind,
   DecisionOption,
@@ -50,8 +51,10 @@ interface FocusedDigestCardProps {
 
 const FocusedSubDigestCard = React.memo<FocusedDigestCardProps>((props) => {
   const { item } = props;
+  const isAuth = resolveSubItemPlacement(item).badge.stopReason === "auth_required";
+  const statusKey = isAuth ? "auth_required" : item.health;
   return (
-    <section className={`session-digest-card digest-${item.health}`}>
+    <section className={`session-digest-card digest-${statusKey}`}>
       <div
         className="session-digest-header"
         role="button"
@@ -68,9 +71,9 @@ const FocusedSubDigestCard = React.memo<FocusedDigestCardProps>((props) => {
       >
         <div className="digest-header-left">
           <span className="digest-section-tag">現在のサマリー</span>
-          <span className={`mc-status-badge badge-${item.health}`}>
+          <span className={`mc-status-badge badge-${statusKey}`}>
             <span className="badge-dot" />
-            {HEALTH_LABELS[item.health]}
+            {isAuth ? "認証待ち" : HEALTH_LABELS[item.health]}
           </span>
           <span className="digest-blocker-text">{item.pulseDigest.blockerReason}</span>
         </div>

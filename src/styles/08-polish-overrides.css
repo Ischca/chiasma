@@ -593,6 +593,51 @@ textarea.codex-prompt-input:focus-visible,
   border-color: rgba(255, 255, 255, 0.24);
 }
 
+.chat-error-card.is-auth {
+  border-color: rgba(167, 139, 250, 0.38);
+  background: rgba(139, 92, 246, 0.1);
+  color: #e9e5ff;
+}
+
+.chat-error-auth-badge {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #ddd6fe;
+  background: rgba(167, 139, 250, 0.16);
+  border: 1px solid rgba(167, 139, 250, 0.34);
+}
+
+.chat-error-login-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.chat-error-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: 2px;
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.chat-error-row-label svg,
+.chat-error-failover-pill svg {
+  width: 12px;
+  height: 12px;
+}
+
+.chat-error-login-watch {
+  font-size: 11px;
+  color: #c4b5fd;
+}
+
 .chat-error-actions {
   display: flex;
   flex-wrap: wrap;

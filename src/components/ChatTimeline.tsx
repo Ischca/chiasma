@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ExecutionError } from "./ExecutionError";
-import { isGenericExitError } from "../lib/executionError";
+import { findFailureDiagnostic, isGenericExitError } from "../lib/executionError";
 import { shouldRenderSubmissionReply, stopReasonTurnId } from "../lib/orchestratorTimeline";
-import { appendStreamLogEntries, collectDelegatedSubagents, isAssistantReplyEntry, isResumeSessionNotFoundText, matchToolResults, processIncomingStreamEvents, type DelegatedSubagent } from "../lib/sessionStream";
+import { appendStreamLogEntries, collectDelegatedSubagents, isAssistantReplyEntry, matchToolResults, processIncomingStreamEvents, type DelegatedSubagent } from "../lib/sessionStream";
 import type {
   AgentKind,
   ChatImageAttachment,
@@ -96,15 +96,6 @@ function activityLogEntries(activity: OrchestratorActivity, key: string): Sessio
     rawEvents: activity.events,
   });
   return newLogEntries;
-}
-
-function diagnoseFailure(entries: SessionLogEntry[], failure?: SessionLogEntry) {
-  if (!failure || !isGenericExitError(failure.content)) return undefined;
-  const diagnostics = [...entries].reverse().filter((entry) =>
-    entry.eventKind === "stderr_line" && entry.managedRun === failure.managedRun
-  );
-  return diagnostics.find((entry) => isResumeSessionNotFoundText(entry.content)) ??
-    diagnostics.find((entry) => /\b(?:error|fatal|unauthorized|authentication)\b/i.test(entry.content));
 }
 
 function resolveChatImageSrc(img: ChatImageAttachment): string {
@@ -1098,7 +1089,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       addReply(`${key}-summary`, savedSummary);
     }
 
-    const diagnostic = diagnoseFailure(entries, failure);
+    const diagnostic = findFailureDiagnostic(entries, failure);
     const visibleGroups = delegatedWorker
       ? groups.filter((group) => group.key === failure?.id)
       : groups;
@@ -1351,7 +1342,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
         }).at(-1)
       : undefined;
     const failure = (terminalFailure ?? legacyFailure)?.entries[0];
-    const diagnostic = diagnoseFailure(groups.flatMap((group) => group.entries), failure);
+    const diagnostic = findFailureDiagnostic(groups.flatMap((group) => group.entries), failure);
     return renderOrderedResponses(groups, isActiveTurn, failure, () => failure && (
       <ExecutionError
         error={failure.content || lastError || ""}

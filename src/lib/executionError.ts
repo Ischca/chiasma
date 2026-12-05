@@ -1,4 +1,5 @@
 import { isResumeSessionNotFoundText } from "./sessionStream";
+import type { SessionLogEntry } from "../types/kanban";
 
 export type ExecutionErrorKind =
   | "rate_limit"
@@ -22,6 +23,26 @@ export interface ExecutionErrorDescription {
 
 export function isGenericExitError(text: string): boolean {
   return /^(?:ACP )?プロセスが終了コード -?\d+ で終了しました$/.test(text.trim());
+}
+
+const AUTH_ERROR_PATTERN =
+  /unauthorized|unauthenticated|authentication|not authenticated|not logged in|auth required|invalid[_ ]api[_ ]key|token expired|expired token|login required|please log ?in|re-?authenticate|\b401\b|ログインが必要|認証が必要/i;
+
+/**
+ * CLI が「終了コード N」だけを返したとき、同じ実行の stderr から原因の行を探す。
+ * エラーカードと状態判定が同じ行を見るように、ここで一本化する。
+ */
+export function findFailureDiagnostic(
+  entries: readonly SessionLogEntry[],
+  failure?: SessionLogEntry
+): SessionLogEntry | undefined {
+  if (!failure || !isGenericExitError(failure.content)) return undefined;
+  const diagnostics = [...entries].reverse().filter((entry) =>
+    entry.eventKind === "stderr_line" && entry.managedRun === failure.managedRun
+  );
+  return diagnostics.find((entry) => isResumeSessionNotFoundText(entry.content)) ??
+    diagnostics.find((entry) => AUTH_ERROR_PATTERN.test(entry.content)) ??
+    diagnostics.find((entry) => /\b(?:error|fatal)\b/i.test(entry.content));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -163,8 +184,7 @@ const ERROR_MATCH_RULES: readonly ErrorMatchRule[] = [
   {
     kind: "auth",
     codes: ["unauthorized", "authentication_error"],
-    pattern:
-      /unauthorized|authentication|not authenticated|invalid[_ ]api[_ ]key|token expired|expired token|login required|ログインが必要/i,
+    pattern: AUTH_ERROR_PATTERN,
     title: "ログインを確認してください",
     action: "auth",
     buildMessage: () =>

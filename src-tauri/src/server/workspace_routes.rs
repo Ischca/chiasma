@@ -68,6 +68,17 @@ impl LocalBridgeServer {
                     crate::providers::providers_to_json_string(&providers)
                 )
             }
+            ("POST", "/api/providers/login-terminal") => {
+                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                let agent = parsed.get("agent").and_then(|v| v.as_str()).unwrap_or_default();
+                match crate::providers::launch_login_in_external_terminal(agent) {
+                    Ok(command) => format!(
+                        r#"{{"status":"ok","command":"{}"}}"#,
+                        escape_json_str(command)
+                    ),
+                    Err(e) => format!(r#"{{"status":"error","error":"{}"}}"#, escape_json_str(&e)),
+                }
+            }
             ("POST", "/api/providers/clear-cooldown") => {
                 let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
                 let agent = parsed.get("agent").and_then(|v| v.as_str());
