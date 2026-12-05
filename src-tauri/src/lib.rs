@@ -4598,7 +4598,7 @@ mod tests {
         let state = DesktopAppState::new(dir.to_str().unwrap());
         let saved = r#"{"workspaceSaveVersion":1,"quickSessions":[{"id":"quick-1","title":"q","linkedPrs":[{"number":5,"url":"https://github.com/o/r/pull/5","state":"OPEN"}]}],"epics":[{"id":"ep-1","name":"E","items":[{"id":"sub-1","title":"s","issueNumber":7,"issueUrl":"https://github.com/o/r/issues/7","issueState":"OPEN"}]}]}"#;
         assert_eq!(state.save_workspace_state_json(saved), Ok(true));
-        let call = |tool: &str, args: &str| {
+        let call_raw = |tool: &str, args: &str| {
             server::LocalBridgeServer::route_request(
                 &state,
                 "POST",
@@ -4606,19 +4606,28 @@ mod tests {
                 &format!(r#"{{"tool":"{tool}","arguments":{args}}}"#),
             )
         };
+        // The stdio bridge pins `caller_session_id` from CHIASMA_SESSION_ID; mimic that here.
+        let call_as = |caller: &str, tool: &str, args: &str| {
+            let rest = args.trim_start_matches('{');
+            let sep = if rest.trim_start().starts_with('}') { "" } else { "," };
+            call_raw(tool, &format!(r#"{{"caller_session_id":"{caller}"{sep}{rest}"#))
+        };
+        let call = |tool: &str, args: &str| call_as("quick-1", tool, args);
 
         let quick = call("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#);
         assert!(quick.contains(r#""owner_kind":"quick_session""#), "{quick}");
         assert!(quick.contains(r#""number":5"#), "{quick}");
-        let epic_child = call("chiasma_session_links_read", r#"{"session_id":"sub-1"}"#);
+        let epic_child = call_as("sub-1", "chiasma_session_links_read", r#"{"session_id":"sub-1"}"#);
         assert!(epic_child.contains(r#""owner_kind":"epic_session""#), "{epic_child}");
         assert!(epic_child.contains(r#""number":7"#), "{epic_child}");
-        let orch = call(
+        let orch = call_as(
+            "orch-1796107996-1-quick-1-orch-plan",
             "chiasma_session_links_read",
             r#"{"session_id":"orch-1796107996-1-quick-1-orch-plan"}"#,
         );
         assert!(orch.contains(r#""session_id":"quick-1""#), "{orch}");
-        let orch_worker = call(
+        let orch_worker = call_as(
+            "orch-1796107996-2-sub-1-w-subtask-1",
             "chiasma_session_links_read",
             r#"{"session_id":"orch-1796107996-2-sub-1-w-subtask-1"}"#,
         );
@@ -4627,11 +4636,36 @@ mod tests {
         for (args, code) in [
             (r#"{"session_id":"ghost"}"#, "session_not_found"),
             (r#"{"session_id":"orch-1796107996-1-ghost-orch-plan"}"#, "session_not_found"),
-            (r#"{}"#, "missing_session_id"),
+            (r#"{"session_id":"sub-1"}"#, "session_forbidden"),
+            (r#"{"session_id":"orch-1796107996-2-sub-1-w-subtask-1"}"#, "session_forbidden"),
         ] {
             let res = call("chiasma_session_links_read", args);
             assert!(res.contains(&format!(r#""code":"{code}""#)), "{args}: {res}");
         }
+        // Omitting session_id acts on the caller itself; an unknown caller is refused outright.
+        let implicit = call("chiasma_session_links_read", r#"{}"#);
+        assert!(implicit.contains(r#""session_id":"quick-1""#), "{implicit}");
+        for (tool, args) in [
+            ("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#),
+            ("chiasma_session_link_add", r#"{"session_id":"quick-1","kind":"pr","number":3}"#),
+            ("chiasma_session_link_remove", r#"{"session_id":"quick-1","kind":"pr","number":5}"#),
+        ] {
+            let res = call_raw(tool, args);
+            assert!(res.contains(r#""code":"caller_unknown""#), "{tool}: {res}");
+        }
+        // A caller that is another real session cannot touch quick-1, nor can an unmapped caller.
+        for (tool, args) in [
+            ("chiasma_session_link_add", r#"{"session_id":"quick-1","kind":"pr","number":3}"#),
+            ("chiasma_session_link_remove", r#"{"session_id":"quick-1","kind":"pr","number":5}"#),
+            ("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#),
+        ] {
+            let res = call_as("sub-1", tool, args);
+            assert!(res.contains(r#""code":"session_forbidden""#), "{tool}: {res}");
+            let res = call_as("ghost", tool, args);
+            assert!(res.contains(r#""code":"session_not_found""#), "{tool}: {res}");
+        }
+        let still = call("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#);
+        assert!(still.contains(r#""number":5"#), "{still}");
         let bad_kind = call(
             "chiasma_session_link_add",
             r#"{"session_id":"quick-1","kind":"commit","number":3}"#,
@@ -4648,7 +4682,8 @@ mod tests {
         );
         assert!(foreign.contains("session_not_found"), "{foreign}");
 
-        let removed = call(
+        let removed = call_as(
+            "orch-1796107996-1-quick-1-orch-plan",
             "chiasma_session_link_remove",
             r#"{"session_id":"orch-1796107996-1-quick-1-orch-plan","kind":"pr","number":5}"#,
         );

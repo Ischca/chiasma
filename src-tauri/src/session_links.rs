@@ -507,6 +507,37 @@ fn session_id_arg(args: &JsonValue) -> &str {
     args.get("session_id").and_then(JsonValue::as_str).unwrap_or("")
 }
 
+/// Resolves the session a link tool may act on: always the caller's own owner session.
+/// `caller_session_id` is pinned by the stdio bridge from `CHIASMA_SESSION_ID`; an explicit
+/// `session_id` argument is only accepted when it maps to that same owner.
+fn resolve_caller_scoped(state: &DesktopAppState, args: &JsonValue) -> Result<(String, OwnerKind), String> {
+    let caller_raw = args
+        .get("caller_session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    if caller_raw.is_empty() {
+        return Err(err_json(
+            "caller_unknown",
+            "the calling session is unknown (CHIASMA_SESSION_ID is not set); session link tools only act on the caller's own session",
+        ));
+    }
+    let (caller_owner, kind) = resolve_owner(state, caller_raw)?;
+    let target_raw = session_id_arg(args).trim();
+    if !target_raw.is_empty() {
+        let (target_owner, _) = resolve_owner(state, target_raw)?;
+        if target_owner != caller_owner {
+            return Err(err_json(
+                "session_forbidden",
+                &format!(
+                    "session '{target_raw}' belongs to another session; session link tools only act on the caller's own session ('{caller_owner}')"
+                ),
+            ));
+        }
+    }
+    Ok((caller_owner, kind))
+}
+
 impl DesktopAppState {
     /// Reads the owner session's links from the saved workspace state.
     fn read_owner_links(&self, owner: &str) -> JsonValue {
@@ -540,7 +571,7 @@ impl DesktopAppState {
     }
 
     fn links_read_json(&self, args: &JsonValue) -> String {
-        let (owner, owner_kind) = match resolve_owner(self, session_id_arg(args)) {
+        let (owner, owner_kind) = match resolve_caller_scoped(self, args) {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -570,7 +601,7 @@ impl DesktopAppState {
             (Ok(k), Ok(n)) => (k, n),
             (Err(e), _) | (_, Err(e)) => return e,
         };
-        let (owner, _) = match resolve_owner(self, session_id_arg(args)) {
+        let (owner, _) = match resolve_caller_scoped(self, args) {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -607,7 +638,7 @@ impl DesktopAppState {
             (Ok(k), Ok(n)) => (k, n),
             (Err(e), _) | (_, Err(e)) => return e,
         };
-        let (owner, _) = match resolve_owner(self, session_id_arg(args)) {
+        let (owner, _) = match resolve_caller_scoped(self, args) {
             Ok(v) => v,
             Err(e) => return e,
         };
