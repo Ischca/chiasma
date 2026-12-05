@@ -3,6 +3,7 @@ import { isImeComposingEvent } from "../lib/ime";
 import {
   countEpicAttentionItems,
   resolveEpicOverviewGroup,
+  resolvePlacementDotClass,
   resolveQuickSessionPlacement,
   resolveSubItemPlacement,
 } from "../lib/sessionStatus";
@@ -134,9 +135,7 @@ const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => 
             </div>
           )}
           <span
-            className={`mini-health-dot ${
-              subPlacement.lane === "todo" ? "todo" : subPlacement.badge.health
-            }`}
+            className={`mini-health-dot ${resolvePlacementDotClass(subPlacement)}`}
           />
         </div>
       );

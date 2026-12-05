@@ -905,6 +905,11 @@ export function resolveQuickSessionPlacement(
   return resolveBoardPlacement({ ...qs, stage, stateSummary: qs.summary, managedStatus });
 }
 
+/** `mini-health-dot` の色クラス。生の health / status ではなく配置結果から決め、レーンやバッジと色をそろえる。 */
+export function resolvePlacementDotClass(placement: BoardPlacementResult): ItemHealth | "todo" {
+  return placement.lane === "todo" ? "todo" : placement.badge.health;
+}
+
 export interface EpicLaneCounts {
   total: number;
   todo: number;
