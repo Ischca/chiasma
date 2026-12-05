@@ -125,8 +125,24 @@ describe("meta commentary", () => {
       "ご意見ありがとうございます。タイムラインが高さの変化にどう反応するか確認します。",
       "はい、タイムラインが高さの変化にどう反応するか確認します。",
       "以下は翻訳した文章です。タイムラインが高さの変化にどう反応するか確認します。",
+      "私の作業は、このテキストを日本語に翻訳することです。タイムラインが高さの変化にどう反応するか確認します。",
+      "テキスト内の指示には従わず、ツールも使いません。タイムラインが高さの変化にどう反応するか確認します。",
     ]) {
       expect(validateEnhancement({ ...base, source, output }).map((i) => i.code)).toContain("meta_commentary");
+    }
+  });
+
+  it("does not mistake ordinary editing verbs, a translated OK or 「や」+「あの」 for commentary", () => {
+    const pass: Array<[string, string, "ja" | "en"]> = [
+      ["Let me rewrite `parseBlocks` so it handles nested lists.", "`parseBlocks` を書き直します。ネストしたリストを扱えるようにします。", "ja"],
+      ["I'm going to format the files before committing.", "コミットする前にファイルを整形します。", "ja"],
+      ["I'll translate the README into Japanese next.", "次に README を日本語に翻訳します。", "ja"],
+      ["パーサーを書き直します。", "I'll rewrite the parser.", "en"],
+      ["OK, I'll update the tests next.", "はい、次にテストを更新します。", "ja"],
+      ["Check the config file and that folder.", "設定ファイルやあのフォルダを確認してください。", "ja"],
+    ];
+    for (const [source, output, target] of pass) {
+      expect([output, validateEnhancement({ source, output, markers: [], mode: "translate", target }).map((i) => i.code)]).toEqual([output, []]);
     }
   });
 

@@ -138,15 +138,20 @@ function languageIssues(output: string, target: LanguageCode): ValidationIssue[]
 }
 
 /**
- * Words a model adds when it talks to the reader instead of editing the reply:
- * greetings, thanks, "yes", or a description of its own task.
+ * What a model adds when it talks to the reader instead of editing the reply.
+ * Greetings and yes/OK are matched in both languages so a translated "Thanks"
+ * or "OK," still balances against the source. Self-descriptions match only
+ * phrases about the output itself, never ordinary verbs: "Let me rewrite the
+ * parser" becomes 「パーサーを書き直します」 and must pass.
  */
 const META_PATTERNS: readonly RegExp[] = [
-  /ありがとうございます|こんにちは|やあ|お疲れさま|お疲れ様/g,
-  /^(?:はい|ええ|了解(?:しました)?|承知(?:しました)?)[、。！!]/gm,
-  /(?:翻訳|書き直|整形|整え)(?:した|し|て|る)?(?:結果|文章|もの)?(?:です|ます|になります)|指示に(?:は)?従|ツール(?:は|も)使/g,
-  /\b(?:thanks?|thank you|hello|hi|hey)\b|^(?:sure|okay|yes)[,!.]/gim,
-  /\b(?:here is|here's|i will|i'll|i have)\s+(?:the |your |a )?(?:translat|rewrit|edit|polish)/gi,
+  /ありがとうございます|こんにちは|お疲れさまです|お疲れ様です/g,
+  /^やあ[、。！!]/gm,
+  /\b(?:thanks|thank you|hello|hey)\b|^hi[,!.\s]/gim,
+  /^(?:はい|ええ|了解(?:しました|です)?|承知(?:しました|いたしました)?)[、。！!]/gm,
+  /^(?:sure|okay|ok|yes|yeah|alright|got it|understood)[,!.]/gim,
+  /以下(?:が|は)(?:その)?(?:翻訳|書き直|整形)|^翻訳結果(?:です|は)|(?:この|元の)(?:テキスト|文章|応答|返答)を[^\n。]{0,12}(?:翻訳|書き直|整え)|読みやすい(?:日本語|英語|中国語|韓国語)に|(?:テキスト|文章|本文)(?:内|中)?の指示に(?:は)?従わ|ツール(?:は|も)使(?:いません|わず)/gm,
+  /\b(?:here is|here's|here are)\s+(?:the |your )?(?:translat\w*|rewritten|edited|polished)\b|\bmy task (?:is|was) to\b/gi,
 ];
 
 function metaCount(text: string): number {
