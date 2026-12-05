@@ -120,6 +120,7 @@ impl AgentToolRegistry {
                     "chiasma_session_links_read".to_string(),
                     "chiasma_session_link_add".to_string(),
                     "chiasma_session_link_remove".to_string(),
+                    "chiasma_session_propose".to_string(),
                     "chiasma_read_turn_context".to_string(),
                     "chiasma_project_read".to_string(),
                     "chiasma_project_knowledge_upsert".to_string(),
@@ -1387,6 +1388,7 @@ impl AgentToolRegistry {
                 | "chiasma_session_links_read"
                 | "chiasma_session_link_add"
                 | "chiasma_session_link_remove"
+                | "chiasma_session_propose"
                 | "chiasma_read_turn_context"
                 | "chiasma_project_read"
                 | "chiasma_project_knowledge_upsert"
@@ -1474,6 +1476,11 @@ impl KanbanMcpServer {
                 name: "chiasma_session_link_remove".to_string(),
                 description: "Remove a GitHub Issue or Pull Request link from the session you are running in. The removed number is not auto-linked again. Only the calling session's links can be changed.".to_string(),
                 input_schema_json: r#"{"type":"object","properties":{"session_id":{"type":"string"},"kind":{"type":"string","enum":["issue","pr"]},"number":{"type":"integer","minimum":1}},"required":["kind","number"]}"#.to_string(),
+            },
+            McpToolDefinition {
+                name: "chiasma_session_propose".to_string(),
+                description: "Propose starting a separate session for work whose concern differs from the current one (another bug or improvement found along the way). The user sees a card and chooses to start a new session or do it here; nothing starts until the user clicks, so do not start that work yourself. The new session receives only `prompt` (no context from this session), so make it self-contained. Proposals from an Epic session start inside the same Epic and can read its shared board.".to_string(),
+                input_schema_json: r#"{"type":"object","properties":{"session_id":{"type":"string"},"title":{"type":"string","description":"Short title for the new session"},"prompt":{"type":"string","description":"Self-contained first instruction for the new session"},"reason":{"type":"string","description":"Why this should be a separate session"},"issues":{"type":"array","items":{"type":"integer","minimum":1},"description":"GitHub Issue numbers to link to the new session"},"prs":{"type":"array","items":{"type":"integer","minimum":1},"description":"GitHub PR numbers to link to the new session"},"worktree_mode":{"type":"string","enum":["isolated_worktree","current_branch"],"description":"isolated_worktree (default) or current_branch"}},"required":["title","prompt","reason"]}"#.to_string(),
             },
             McpToolDefinition {
                 name: "chiasma_read_turn_context".to_string(),
@@ -1583,6 +1590,7 @@ impl KanbanMcpServer {
                 | "chiasma_session_links_read"
                 | "chiasma_session_link_add"
                 | "chiasma_session_link_remove"
+                | "chiasma_session_propose"
                 | "chiasma_read_turn_context"
                 | "chiasma_project_read"
                 | "chiasma_project_knowledge_upsert"
@@ -1727,6 +1735,7 @@ impl KanbanMcpServer {
             | "chiasma_session_links_read"
             | "chiasma_session_link_add"
             | "chiasma_session_link_remove"
+            | "chiasma_session_propose"
             | "chiasma_read_turn_context"
             | "chiasma_project_read"
             | "chiasma_project_knowledge_upsert"
@@ -1930,13 +1939,14 @@ mod tests {
             .to_string();
         let mut reg = AgentToolRegistry::default_with_discovery(&repo_root, "cua-driver");
         let defs = KanbanMcpServer::tool_definitions();
-        assert_eq!(defs.len(), 28, "KanbanMcpServer::list_tools() must expose all 28 tools");
+        assert_eq!(defs.len(), 29, "KanbanMcpServer::list_tools() must expose all 29 tools");
         for name in [
             "chiasma_epic_read",
             "chiasma_epic_upsert",
             "chiasma_session_links_read",
             "chiasma_session_link_add",
             "chiasma_session_link_remove",
+            "chiasma_session_propose",
             "chiasma_read_turn_context",
             "chiasma_project_read",
             "chiasma_project_knowledge_upsert",

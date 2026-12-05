@@ -9,6 +9,7 @@ pub mod providers;
 pub mod pty;
 pub mod server;
 pub mod session_links;
+pub mod session_proposals;
 mod subagents;
 mod workspace_store;
 
@@ -246,6 +247,8 @@ pub enum McpBoardMutationKind {
     },
     /// The session's own AI added or removed an Issue / PR link.
     SessionLink(session_links::SessionLinkChange),
+    /// A session's AI or the orchestrator reviewer proposed starting a separate session.
+    SessionProposal(session_proposals::SessionProposal),
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +319,7 @@ impl DesktopAppState {
         };
         match &kind {
             McpBoardMutationKind::SessionLink(change) => self.patch_workspace_state_session_link(change),
+            McpBoardMutationKind::SessionProposal(p) => self.patch_workspace_state_session_proposal(p),
             _ => self.patch_workspace_state_board_mutation(&kind),
         }
         rev
@@ -331,7 +335,9 @@ impl DesktopAppState {
                 subtask_id,
                 completed,
             } => (card_id.as_str(), None, Some((subtask_id.as_str(), *completed))),
-            McpBoardMutationKind::SpawnedSubagent { .. } | McpBoardMutationKind::SessionLink(_) => return,
+            McpBoardMutationKind::SpawnedSubagent { .. }
+            | McpBoardMutationKind::SessionLink(_)
+            | McpBoardMutationKind::SessionProposal(_) => return,
         };
         let stage_label = move_col.map(|c| match c {
             "done" => "完了",
@@ -2626,8 +2632,13 @@ mod tests {
             .expect("should generate gh cli sync args");
         assert!(gh_args.contains(&"status:in-review".to_string()));
         let mcp_tools = state.list_mcp_tools();
-        assert_eq!(mcp_tools.len(), 28);
-        for name in ["chiasma_session_links_read", "chiasma_session_link_add", "chiasma_session_link_remove"] {
+        assert_eq!(mcp_tools.len(), 29);
+        for name in [
+            "chiasma_session_links_read",
+            "chiasma_session_link_add",
+            "chiasma_session_link_remove",
+            "chiasma_session_propose",
+        ] {
             assert!(mcp_tools.iter().any(|t| t.name == name), "missing tool {name}");
         }
     }
@@ -4701,6 +4712,71 @@ mod tests {
         state.tool_registry.lock().unwrap().set_enabled("kanban_mcp", false);
         let blocked = call("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#);
         assert!(blocked.contains("opted out"), "{blocked}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn propose_fixture() -> (PathBuf, DesktopAppState) {
+        let dir = workspace_test_dir();
+        let state = DesktopAppState::new(dir.to_str().unwrap());
+        let saved = r#"{"workspaceSaveVersion":1,"quickSessions":[{"id":"quick-1","title":"q"}],"epics":[{"id":"ep-1","name":"E","items":[{"id":"sub-1","title":"s"}]}]}"#;
+        assert_eq!(state.save_workspace_state_json(saved), Ok(true));
+        (dir, state)
+    }
+
+    fn call_propose(state: &DesktopAppState, args: &str) -> String {
+        server::LocalBridgeServer::route_request(
+            state,
+            "POST",
+            "/mcp",
+            &format!(r#"{{"tool":"chiasma_session_propose","arguments":{args}}}"#),
+        )
+    }
+
+    #[test]
+    fn session_propose_tool_rejects_other_sessions_and_bad_arguments() {
+        let (dir, state) = propose_fixture();
+        for (args, code) in [
+            (r#"{"title":"t","prompt":"p","reason":"r"}"#, "caller_unknown"),
+            (r#"{"caller_session_id":"ghost","title":"t","prompt":"p","reason":"r"}"#, "session_not_found"),
+            (r#"{"caller_session_id":"quick-1","session_id":"sub-1","title":"t","prompt":"p","reason":"r"}"#, "session_forbidden"),
+            (r#"{"caller_session_id":"quick-1","title":"t","prompt":"p"}"#, "invalid_arguments"),
+            (r#"{"caller_session_id":"quick-1","title":"","prompt":"p","reason":"r"}"#, "invalid_arguments"),
+            (r#"{"caller_session_id":"quick-1","title":"t","prompt":"p","reason":"r","worktree_mode":"x"}"#, "invalid_arguments"),
+            (r#"{"caller_session_id":"quick-1","title":"t","prompt":"p","reason":"r","issues":[0]}"#, "invalid_arguments"),
+        ] {
+            let res = call_propose(&state, args);
+            assert!(res.contains(&format!(r#""code":"{code}""#)), "{args}: {res}");
+        }
+        let muts = server::LocalBridgeServer::route_request(&state, "GET", "/api/board/mutations?since_rev=0", "");
+        assert!(!muts.contains("session_proposal"), "{muts}");
+        state.tool_registry.lock().unwrap().set_enabled("kanban_mcp", false);
+        let blocked = call_propose(&state, r#"{"caller_session_id":"quick-1","title":"t","prompt":"p","reason":"r"}"#);
+        assert!(blocked.contains("opted out"), "{blocked}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_propose_tool_records_a_user_gated_card_on_the_callers_session() {
+        let (dir, state) = propose_fixture();
+        let call = |args: &str| call_propose(&state, args);
+        let ok = call(r#"{"caller_session_id":"quick-1","title":"Fix login","prompt":"Fix the login bug","reason":"Different concern"}"#);
+        assert!(ok.contains(r#""status":"ok""#), "{ok}");
+        assert!(ok.contains(r#""session_id":"quick-1""#), "{ok}");
+        assert!(ok.contains("Do not start this work yourself"), "{ok}");
+        // An orchestrator worker of the Epic child proposes onto the visible Epic child.
+        let epic = call(r#"{"caller_session_id":"orch-1796107996-2-sub-1-w-subtask-1","title":"Docs","prompt":"Write docs","reason":"Later","worktree_mode":"current_branch"}"#);
+        assert!(epic.contains(r#""session_id":"sub-1""#), "{epic}");
+
+
+        let muts = server::LocalBridgeServer::route_request(&state, "GET", "/api/board/mutations?since_rev=0", "");
+        assert_eq!(muts.matches(r#""kind":"session_proposal""#).count(), 2, "{muts}");
+        assert!(muts.contains(r#""sessionId":"quick-1""#), "{muts}");
+        assert!(muts.contains(r#""epicId":"ep-1""#), "{muts}");
+        assert!(muts.contains(r#""worktreeMode":"current_branch""#), "{muts}");
+        assert!(muts.contains(r#""origin":"agent""#), "{muts}");
+        let persisted = fs::read_to_string(DesktopAppState::state_file_path_for_repo(dir.to_str().unwrap())).unwrap();
+        assert_eq!(persisted.matches(r#""status":"pending""#).count(), 2, "{persisted}");
+        assert!(persisted.contains("Fix the login bug"), "{persisted}");
         let _ = fs::remove_dir_all(&dir);
     }
 

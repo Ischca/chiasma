@@ -380,6 +380,38 @@ export interface LinkedIssueInfo {
   linkSource?: SessionLinkSource | undefined;
 }
 
+export type SessionProposalStatus = "pending" | "started" | "here" | "dismissed";
+
+/** 別セッションで扱う Issue / PR。番号だけのとき url と title は空になる。 */
+export interface SessionProposalLink {
+  kind: "issue" | "pr";
+  number: number;
+  url: string;
+  title: string;
+  state: string;
+}
+
+/**
+ * エージェント（chiasma_session_propose）やオーケストレーターのレビュー（separate_sessions）が出した、
+ * 別セッションを始める提案。ユーザーが押すまでセッションは始まらない。
+ */
+export interface SessionProposal {
+  id: string;
+  title: string;
+  /** 新しいセッションへ渡す唯一の指示。元のセッションの文脈は持ち込まない。 */
+  prompt: string;
+  reason: string;
+  worktreeMode: "isolated_worktree" | "current_branch";
+  origin: "agent" | "orchestrator";
+  runId?: string | undefined;
+  /** Epic の子セッションで出た提案のとき、その Epic。 */
+  epicId?: string | undefined;
+  links: SessionProposalLink[];
+  status: SessionProposalStatus;
+  createdAt: number;
+  startedSessionId?: string | undefined;
+}
+
 export interface AutoResumeState {
   dateKey: string;
   countToday: number;
@@ -404,6 +436,7 @@ export interface EpicSubItem {
   linkedPr?: LinkedPrInfo | undefined;
   suppressedAutoPrNumbers?: number[] | undefined;
   suppressedAutoIssueNumbers?: number[] | undefined;
+  sessionProposals?: SessionProposal[] | undefined;
   title: string;
   repo: string;
   stage?: WorkStage | undefined; // 左→右へ一方向に進む工程（未着手 / 実装中 / PR・検証中 / 完了）
@@ -506,6 +539,7 @@ export interface QuickStandaloneSession {
   linkedPr?: LinkedPrInfo | undefined;
   suppressedAutoPrNumbers?: number[] | undefined;
   suppressedAutoIssueNumbers?: number[] | undefined;
+  sessionProposals?: SessionProposal[] | undefined;
   title: string;
   agent: AgentKind;
   modelId?: string | undefined;

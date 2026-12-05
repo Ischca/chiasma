@@ -208,6 +208,7 @@ fn build_board_mutations_json(state: &DesktopAppState, since_rev: u64) -> String
                     .str("worktreePath", worktree_path)
                     .build(),
                 crate::McpBoardMutationKind::SessionLink(change) => change.to_mutation_json(m.rev),
+                crate::McpBoardMutationKind::SessionProposal(p) => p.to_mutation_json(m.rev),
             })
             .collect();
         (guard.0, list)
@@ -377,6 +378,18 @@ impl LocalBridgeServer {
                             );
                         }
                         state.call_session_link_tool(tool, &args)
+                    }
+                    "chiasma_session_propose" => {
+                        if !is_tool_enabled("kanban_mcp") {
+                            return Some(
+                                JsonObjectBuilder::new()
+                                    .str("status", "error")
+                                    .str("error", "capability 'kanban_mcp' is opted out")
+                                    .str("tool", tool)
+                                    .build_string(),
+                            );
+                        }
+                        state.call_session_propose_tool(&args)
                     }
                     "chiasma_context_brief" => {
                         if !is_tool_enabled("kanban_mcp") {

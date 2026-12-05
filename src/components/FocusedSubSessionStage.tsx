@@ -11,6 +11,8 @@ import type {
 } from "../types/kanban";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import { ChatTimeline } from "./ChatTimeline";
+import { SessionProposalCards } from "./SessionProposalCards";
+import type { SessionProposalHandlers } from "../hooks/useSessionProposals";
 import {
   IconApproval,
   IconCheck,
@@ -251,6 +253,7 @@ export interface FocusedSubSessionStageProps {
   handleDecisionOptionClick: (item: EpicSubItem, opt: DecisionOption) => void;
   runningPpc: boolean;
   handleRunProposeProbeCompose: () => Promise<void>;
+  proposalHandlers: SessionProposalHandlers;
 }
 
 const FocusedDecisionOptionsBar = React.memo<{
@@ -368,6 +371,11 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
           onCopyText={props.handleTimelineCopyText}
           onFeedback={props.handleFocusedFeedback}
           onA2UIAction={props.handleTimelineA2UIAction}
+        />
+        <SessionProposalCards
+          ownerSessionId={focusedSubItem.id}
+          proposals={focusedSubItem.sessionProposals}
+          handlers={props.proposalHandlers}
         />
         <FocusedDecisionOptionsBar
           item={focusedSubItem}

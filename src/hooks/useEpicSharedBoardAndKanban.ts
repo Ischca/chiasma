@@ -37,6 +37,8 @@ import type {
 
 export interface UseEpicSharedBoardAndKanbanParams {
   stateLoaded: boolean;
+  /** Receives every polled board mutation batch (e.g. separate-session proposals). */
+  onBoardMutations?: ((mutations: readonly unknown[]) => void) | undefined;
   epics: EpicGroup[];
   setEpics: Dispatch<SetStateAction<EpicGroup[]>>;
   activeEpicId: string;
@@ -108,6 +110,7 @@ export interface UseEpicSharedBoardAndKanbanParams {
 export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanParams) {
   const {
     stateLoaded,
+    onBoardMutations,
     epics,
     setEpics,
     activeEpicId,
@@ -194,6 +197,7 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
         setEpics((prev) =>
           applyMcpBoardMutations(prev, mutations, activeEpicId, workspaceInfo.repoName)
         );
+        onBoardMutations?.(mutations);
         const linkMutations = extractSessionLinkMutations(mutations);
         if (linkMutations.length > 0) {
           setEpics((prev) => applySessionLinkMutationsToEpics(prev, linkMutations));
@@ -207,7 +211,7 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
     };
     const timer = window.setInterval(() => void pollMutations(), 2500);
     return () => window.clearInterval(timer);
-  }, [stateLoaded, activeEpicId, workspaceInfo.repoName, setEpics, setQuickSessions, isSwitchingRepoRef]);
+  }, [stateLoaded, activeEpicId, workspaceInfo.repoName, setEpics, setQuickSessions, isSwitchingRepoRef, onBoardMutations]);
 
   const syncEpicBoardEntryToBackend = (opts: {
     epicId: string;

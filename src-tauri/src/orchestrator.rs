@@ -3,6 +3,7 @@ use crate::goals::{
     number, obj, parse_image_paths, process_alive_since, report_from_messages,
     result_from_messages, result_json, s, text, worker_failure, worker_report,
 };
+use crate::session_proposals::MAX_PROPOSALS_PER_REVIEW;
 use crate::subagents::{native_model, SubagentOverrides};
 use crate::{server::LocalBridgeServer, DesktopAppState};
 use agent_kanban_core::{
@@ -381,6 +382,9 @@ pub struct OrchestratorRun {
     recorded_spine_status: String,
     last_failure_prefix: String,
     consecutive_same_failures: u32,
+    /// `separate_sessions` of the latest review verdict, recorded as proposals after the store lock
+    /// is released. Not persisted: a proposal lives on the owner session once recorded.
+    pending_separate_sessions: Vec<J>,
 }
 
 impl OrchestratorRun {
@@ -526,6 +530,7 @@ impl OrchestratorRun {
             },
             last_failure_prefix: String::new(),
             consecutive_same_failures: 0,
+            pending_separate_sessions: Vec::new(),
             activity: v
                 .get("activity")
                 .and_then(J::as_array)
@@ -1747,6 +1752,7 @@ impl OrchestratorStore {
             recorded_spine_status: String::new(),
             last_failure_prefix: String::new(),
             consecutive_same_failures: 0,
+            pending_separate_sessions: Vec::new(),
         };
         let json = run.json();
         inner.records.push(run);
@@ -2023,7 +2029,7 @@ impl OrchestratorStore {
             }
         }
 
-        let (question_launches, run_launches) = {
+        let (question_launches, run_launches, separate_proposals) = {
             let mut inner = lock_or_recover(&self.inner);
             if inner.repo != repo_snapshot {
                 return;
@@ -2039,6 +2045,7 @@ impl OrchestratorStore {
             }
             let mut q_launches = Vec::new();
             let mut r_launches = Vec::new();
+            let mut separate = Vec::new();
             for run in inner.records.iter_mut() {
                 if run.is_direct_managed() {
                     continue;
@@ -2075,9 +2082,17 @@ impl OrchestratorStore {
                 if before != run.status {
                     run.updated_at = next_rev();
                 }
+                if !run.pending_separate_sessions.is_empty() {
+                    let entries = std::mem::take(&mut run.pending_separate_sessions);
+                    separate.push((run.id.clone(), run.session_id.clone(), entries));
+                }
             }
-            (q_launches, r_launches)
+            (q_launches, r_launches, separate)
         };
+        // Recorded outside the store lock: recording reads and patches the workspace state.
+        for (run_id, session_id, entries) in &separate_proposals {
+            state.record_orchestrator_proposals(run_id, session_id, entries);
+        }
 
         let mut q_outcomes = Vec::with_capacity(question_launches.len());
         for q_plan in question_launches {
@@ -2589,6 +2604,7 @@ impl OrchestratorStore {
             recorded_spine_status: String::new(),
             last_failure_prefix: String::new(),
             consecutive_same_failures: 0,
+            pending_separate_sessions: Vec::new(),
         };
         run.subtasks = parse_plan(&mut run, body, SubtaskSource::Plan)?;
         let json = run.json();
@@ -2914,7 +2930,8 @@ fn worker_prompt(run: &OrchestratorRun, task: &OrchestratorSubtask) -> String {
 }
 
 fn review_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
-    let mut prompt = "全要件を読み取り専用で検証し、最終判定をJSONのみで返してください。afterは参照する先行タスク番号（独立なら[]）。形式: {\"verdict\":\"complete|continue|needs_input\",\"summary\":\"根拠\",\"follow_up_subtasks\":[{\"title\":\"...\",\"role\":\"implementer|verifier\",\"prompt\":\"指示\",\"after\":[1]}],\"question\":\"判断が必要な場合の質問\"}".to_string();
+    let mut prompt = "全要件を読み取り専用で検証し、最終判定をJSONのみで返してください。afterは参照する先行タスク番号（独立なら[]）。形式: {\"verdict\":\"complete|continue|needs_input\",\"summary\":\"根拠\",\"follow_up_subtasks\":[{\"title\":\"...\",\"role\":\"implementer|verifier\",\"prompt\":\"指示\",\"after\":[1]}],\"question\":\"判断が必要な場合の質問\",\"separate_sessions\":[{\"title\":\"...\",\"prompt\":\"自己完結した指示\",\"reason\":\"...\"}]}".to_string();
+    prompt.push_str("\n目的と関心の違う作業はfollow_up_subtasksでなくseparate_sessionsへ（別セッション化はユーザーが判断）。");
     prompt.push_str("\n通常の質問や補足を受けても作業を続けてください。ユーザーの判断がなければ進めない場合だけ verdict を needs_input とし、question に理由と質問を記載してください。");
     prompt.push_str("\n補足と既存の結果を照合し、continue には未達要件を進める作業だけを挙げてください。質問には summary で答えてください。");
     prompt.push_str("\nsummary/questionはMarkdownで記述(改行\\n、段落\\n\\n、箇条書き- 、要点**太字**、ファイルpath:line)。");
@@ -3655,6 +3672,11 @@ fn advance_or_plan(
             if !summary.is_empty() {
                 run.review_summary = summary;
             }
+            run.pending_separate_sessions = json
+                .get("separate_sessions")
+                .and_then(J::as_array)
+                .map(|list| list.iter().take(MAX_PROPOSALS_PER_REVIEW).cloned().collect())
+                .unwrap_or_default();
             if verdict == "needs_input" {
                 run.question = if question.is_empty() {
                     "Orchestrator から確認が必要です。続行方針を入力してください。".into()
@@ -5970,6 +5992,51 @@ emit({"type": "result", "subtype": "success", "is_error": False})
         assert_eq!(calls2.len(), 4);
         assert_claude_orch_call(&calls2[3], None, "認証キャッシュを実装してください", None);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn review_separate_sessions_become_user_gated_proposals_once() {
+        let (root, state) = fixture();
+        let sid = "quick-sep";
+        let saved = format!(
+            r#"{{"workspaceSaveVersion":1,"quickSessions":[{{"id":"{sid}","title":"q"}}],"epics":[]}}"#
+        );
+        assert_eq!(state.save_workspace_state_json(&saved), Ok(true));
+        let created = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s(sid)), ("prompt", s("実装して検証する")), ("trigger_log_id", s("u-sep")),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")), ("base_branch", s("main")),
+        ])).unwrap();
+        let run_id = text(&created, "id").to_string();
+        let verdict = r#"{"verdict":"needs_input","question":"どちらにしますか","separate_sessions":[{"title":"別のバグ","prompt":"Xを直す","reason":"関心が違う","issues":[12]},{"title":"改善","prompt":"Yを整理"},{"title":"","prompt":"無効"},{"title":"上限超え","prompt":"捨てる"}]}"#;
+        let pending = {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = inner.records.iter_mut().find(|r| r.id == run_id).unwrap();
+            for task in &mut run.subtasks { task.status = "completed".into(); }
+            let mut review = Activity::new("review", String::new(), 42);
+            review.status = "completed".into();
+            review.answer_len = Some(run.answer.len() as u64);
+            review.events.push(obj(vec![("kind", s("agent_message")), ("text", s(verdict))]));
+            run.activity.push(review);
+            run.status = "reviewing".into();
+            advance_or_plan(&state, run, false).unwrap();
+            assert_eq!(run.status, "needs_input", "needs_input still stops the run");
+            std::mem::take(&mut run.pending_separate_sessions)
+        };
+        assert_eq!(pending.len(), MAX_PROPOSALS_PER_REVIEW);
+        assert!(review_prompt(&OrchestratorRun::read(&created).unwrap(), None).contains("separate_sessions"));
+
+        state.record_orchestrator_proposals(&run_id, &format!("{run_id}-orch-plan"), &pending);
+        let muts = LocalBridgeServer::route_request(&state, "GET", "/api/board/mutations?since_rev=0", "");
+        assert_eq!(muts.matches(r#""kind":"session_proposal""#).count(), 2, "{muts}");
+        assert!(muts.contains(&format!(r#""sessionId":"{sid}""#)), "{muts}");
+        assert!(muts.contains(r#""origin":"orchestrator""#), "{muts}");
+        assert!(muts.contains(r#""number":12"#), "{muts}");
+        assert!(muts.contains("全体レビューで"), "default reason fills a missing one: {muts}");
+        // A repeated verdict with the same suggestion is not shown again.
+        state.record_orchestrator_proposals(&run_id, sid, &pending);
+        let again = LocalBridgeServer::route_request(&state, "GET", "/api/board/mutations?since_rev=0", "");
+        assert_eq!(again.matches(r#""kind":"session_proposal""#).count(), 2, "{again}");
         let _ = fs::remove_dir_all(root);
     }
 }
