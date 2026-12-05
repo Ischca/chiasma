@@ -45,6 +45,22 @@ pub fn resolve_chiasma_home_dir(boot_repo: &str, active_repo: &str) -> PathBuf {
     PathBuf::from(boot_repo).join(".chiasma")
 }
 
+/// Normalizes a repository path for equality checks: worktree -> owning repo root,
+/// symlinks resolved, trailing `/` removed. Unresolvable paths keep their trimmed text.
+pub fn normalize_repo_root(raw_path: &str) -> String {
+    let root = resolve_project_repo_root(raw_path);
+    if root.is_empty() {
+        return root;
+    }
+    let canon = fs::canonicalize(&root)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or(root);
+    match canon.trim_end_matches('/') {
+        "" => canon,
+        trimmed => trimmed.to_string(),
+    }
+}
+
 pub fn is_non_project_boot_path(path: &str) -> bool {
     let trimmed = path.trim();
     trimmed.is_empty() || trimmed == "/" || trimmed.contains(".app/Contents")
