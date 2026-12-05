@@ -121,6 +121,7 @@ export function useProjectsAndSpaces(params: UseProjectsAndSpacesParams) {
     setProjectsPayload,
     setExpandedProjectIds,
     setWorkspaceInfo,
+    setSelectedSessionRepoPath,
     setSelectedQuickId,
     setSelectedSubItemId,
     setCenterMode,

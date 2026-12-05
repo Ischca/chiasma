@@ -1264,3 +1264,90 @@ pub fn project_summary_json(
     }
     val.to_json_string()
 }
+
+fn normalize_repo_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_slash = trimmed.trim_end_matches('/');
+    let base = if without_slash.is_empty() { trimmed } else { without_slash };
+    fs::canonicalize(base)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| base.to_string())
+}
+
+fn is_same_or_under(path: &str, repo: &str) -> bool {
+    path == repo || path.strip_prefix(repo).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Decides which repository a session run targets. `target` (from the UI) is honoured only when
+/// it belongs to the active project; otherwise the session's own worktree path decides, so a
+/// stale UI selection can no longer block follow-ups to an existing session.
+pub fn resolve_run_repo(
+    storage_root: &str,
+    project_name: &str,
+    project_repos: &[String],
+    target: Option<&str>,
+    worktree_path: Option<&str>,
+) -> Result<String, String> {
+    let mut allowed: Vec<String> = project_repos
+        .iter()
+        .chain(std::iter::once(&storage_root.to_string()))
+        .map(|r| normalize_repo_key(&resolve_project_repo_root(r)))
+        .filter(|r| !r.is_empty())
+        .collect();
+    allowed.dedup();
+
+    let from_worktree = worktree_path.map(str::trim).filter(|s| !s.is_empty()).and_then(|wt| {
+        let raw = normalize_repo_key(wt);
+        let resolved = normalize_repo_key(&resolve_project_repo_root(wt));
+        allowed
+            .iter()
+            .find(|a| **a == resolved || is_same_or_under(&raw, a))
+            .cloned()
+    });
+
+    match target.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(req) => {
+            let req_key = normalize_repo_key(&resolve_project_repo_root(req));
+            if let Some(hit) = allowed.iter().find(|a| **a == req_key) {
+                return Ok(hit.clone());
+            }
+            from_worktree.ok_or_else(|| {
+                format!(
+                    "指定されたリポジトリ '{}' はアクティブなプロジェクト '{}' に属していません。そのリポジトリのプロジェクトに切り替えてから送信してください",
+                    req, project_name
+                )
+            })
+        }
+        None => Ok(from_worktree.unwrap_or_else(|| storage_root.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod run_repo_tests {
+    use super::resolve_run_repo;
+
+    #[test]
+    fn trailing_slash_and_worktree_path_are_normalized() {
+        let repos = vec!["/nonexistent/eng/".to_string()];
+        assert_eq!(
+            resolve_run_repo("/nonexistent/other", "eng", &repos, Some("/nonexistent/eng"), None),
+            Ok("/nonexistent/eng".to_string())
+        );
+        assert_eq!(
+            resolve_run_repo(
+                "/nonexistent/other",
+                "eng",
+                &repos,
+                Some("/nonexistent/stale"),
+                Some("/nonexistent/eng/.worktrees/s1")
+            ),
+            Ok("/nonexistent/eng".to_string())
+        );
+    }
+
+    #[test]
+    fn foreign_repo_error_names_target_and_project() {
+        let err = resolve_run_repo("/nonexistent/a", "eng", &[], Some("/nonexistent/b"), None).unwrap_err();
+        assert!(err.contains("/nonexistent/b") && err.contains("'eng'"), "{err}");
+    }
+}

@@ -1,3 +1,4 @@
+import { activeProjectRepoPaths, resolveRunTargetRepoPath } from "./lib/sessionRepoTarget";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isImeComposingEvent } from "./lib/ime";
 import { extractSessionSummaryInput, summarizeEpicStatuses } from "./lib/epicSummary";
@@ -5769,7 +5770,14 @@ export function App() {
           resume_external_session_id: resumeExternalSessionId,
           worktree_dep_strategy: worktreeDepStrategy,
           image_paths: imagePaths?.length ? imagePaths : undefined,
-          target_repo_path: selectedSessionRepoPath || undefined,
+          target_repo_path: resolveRunTargetRepoPath({
+            sessionRepoPath: existingQuick?.repoPath,
+            sessionWorktreePath: existingSession?.worktreePath,
+            isExistingSession: Boolean(existingSession),
+            selectedRepoPath: selectedSessionRepoPath,
+            projectRepoPaths: activeProjectRepoPaths(projectsPayload).all,
+            primaryRepoPath: activeProjectRepoPaths(projectsPayload).primary,
+          }),
         }),
       });
       const data = await readJsonRecord(res);
