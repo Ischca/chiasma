@@ -50,6 +50,24 @@ export function detectUserLanguage(text: string): LanguageCode | undefined {
   return weights.en >= LATIN_CONFIDENCE_UNITS ? "en" : undefined;
 }
 
+const LANGUAGE_REQUEST_RES: readonly RegExp[] = [
+  /(?:英語|英文|日本語|和文|中国語|中文|韓国語|ハングル)(?:で|に|へ|の(?:文章|文|メッセージ|コメント))/,
+  /翻訳|訳して|訳す/,
+  /\b(?:in|into|to)\s+(?:english|japanese|chinese|korean)\b|\btranslat/i,
+  /(?:用|翻译成|译成|翻译为)(?:英文|英语|日文|日语|中文|韩文|韩语)/,
+  /(?:영어|일본어|중국어|한국어)로|번역/,
+];
+
+/**
+ * True when the user asked for a specific output language or a translation
+ * ("英語でコミットメッセージを書いて"). Such replies are meant to be in that
+ * language, so the lightweight model must not translate them back.
+ */
+export function requestsSpecificLanguage(userText: string): boolean {
+  const prose = proseForAnalysis(userText);
+  return LANGUAGE_REQUEST_RES.some((re) => re.test(prose));
+}
+
 /**
  * The language replies should be shown in. "auto" follows the user's message;
  * when the message cannot tell, the caller's fallback (the last confident

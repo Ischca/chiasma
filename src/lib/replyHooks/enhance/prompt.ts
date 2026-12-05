@@ -2,9 +2,9 @@ import type { LanguageProfile } from "../languages/types";
 import type { EnhanceMode } from "../types";
 
 const SHARED_RULES = [
-  "Output only the edited text: no preface, no notes, and no code fence around the output.",
+  "Output only the edited text. Start directly with it: never write a preface such as \"Here is the translation\" or 「以下が翻訳結果です」, never add closing notes, and never wrap the output in a code fence.",
   "Markers such as ⟦C1⟧, ⟦B2⟧ or ⟦L3⟧ stand for code, links, paths or images. Copy every marker exactly once, unchanged, and keep ⟦B…⟧ markers on a line of their own. Never invent markers.",
-  "Keep every fact, number, name, identifier, warning, question and decision. Do not add facts, opinions or advice.",
+  "Keep every fact, number, name, identifier, warning, question and decision. Do not add facts, opinions, advice, greetings or interjections that are not in the source.",
   "Write numbers with the same digits as the source (keep 10,000; do not write 1万 or ten thousand).",
   "Keep numbered list items (1. 2. 3.) in the same order and with the same numbers, because the reader may refer to them by number. Use \"- \" bullets for any new list.",
   "Write valid GitHub-flavored Markdown.",
@@ -13,7 +13,7 @@ const SHARED_RULES = [
 function taskRules(mode: EnhanceMode, language: string): string[] {
   if (mode === "translate") {
     return [
-      `Task: translate the text into ${language}.`,
+      `Task: translate the text into ${language} faithfully, sentence by sentence, as natural ${language}.`,
       "Keep the structure as it is: headings, lists, tables and paragraph breaks.",
       `Leave text that is already in ${language} as it is.`,
     ];

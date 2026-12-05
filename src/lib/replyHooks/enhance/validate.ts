@@ -57,6 +57,18 @@ function normalizeDigits(text: string): string {
   return text.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
 }
 
+/** English output may spell out small counts ("retries once", "two files"). */
+const NUMBER_WORDS: Readonly<Record<string, string>> = {
+  once: "1", twice: "2", one: "1", two: "2", three: "3", four: "4", five: "5",
+  six: "6", seven: "7", eight: "8", nine: "9", ten: "10",
+};
+
+function spelledNumbers(text: string): string[] {
+  return [...text.toLowerCase().matchAll(/\b(?:once|twice|one|two|three|four|five|six|seven|eight|nine|ten)\b/g)].flatMap(
+    (match) => (NUMBER_WORDS[match[0]] ? [NUMBER_WORDS[match[0]] ?? ""] : [])
+  );
+}
+
 /** Numbers in prose, ignoring markers and ordered-list markers. "1,000" and "1000" compare equal. */
 function extractNumbers(text: string): Set<string> {
   const prose = normalizeDigits(withoutMarkers(text)).replace(/^\s*\d+[.)]\s/gm, " ");
@@ -68,7 +80,7 @@ function extractNumbers(text: string): Set<string> {
 }
 
 function numberIssues(source: string, output: string): ValidationIssue[] {
-  const found = extractNumbers(output);
+  const found = new Set([...extractNumbers(output), ...spelledNumbers(withoutMarkers(output))]);
   const missing = [...extractNumbers(source)].filter((n) => !found.has(n));
   return missing.length > 0 ? [{ code: "number_missing", detail: `numbers missing: ${missing.join(", ")}` }] : [];
 }

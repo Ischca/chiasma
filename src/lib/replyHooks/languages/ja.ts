@@ -65,7 +65,7 @@ export const JA_PROFILE: LanguageProfile = {
   styleGuide: [
     "Write natural Japanese for software engineers, in です・ます style throughout. Use plain noun-ending phrases only inside bullet lists.",
     "Keep sentences short, about 60 characters or fewer. Split sentences that chain several clauses with 〜が、〜ので、〜して.",
-    "Use 、 and 。, half-width alphanumerics, and no spaces between Japanese characters.",
+    "Use 、 and 。, full-width ？ and ！ in Japanese sentences, half-width alphanumerics, and no spaces between Japanese characters.",
     "Keep technical terms in the form Japanese engineers use (コミット, プルリクエスト or PR, worktree, API). Never translate code identifiers.",
     "Avoid literal translation from English: use natural Japanese word order, and drop needless subjects such as 私は and あなたは.",
   ],

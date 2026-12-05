@@ -1,11 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { createDefaultReplyHookRegistry } from "../src/lib/replyHooks/builtin";
 import { parseReplyDocument, serializeReplyDocument } from "../src/lib/replyHooks/document";
-import { detectUserLanguage, languageFromLocale, resolveTargetLanguage } from "../src/lib/replyHooks/languages";
+import { detectUserLanguage, languageFromLocale, requestsSpecificLanguage, resolveTargetLanguage } from "../src/lib/replyHooks/languages";
+import { REPLY_POLISH_FIXTURES } from "./reply-polish-fixtures";
 import { classifySentence } from "../src/lib/replyHooks/languages/script";
 import { assessReply, runTransformHooks } from "../src/lib/replyHooks/pipeline";
 import { createReplyHookRegistry } from "../src/lib/replyHooks/registry";
 import { DEFAULT_REPLY_POLISH_SETTINGS, parseReplyPolishSettings } from "../src/lib/replyHooks/settings";
+import { hasPersistedGlobalSettings, mergeGlobalSettings } from "../src/lib/globalSettings";
 import type { DocumentTransformHook, ReplyHookContext } from "../src/lib/replyHooks/types";
 
 const registry = createDefaultReplyHookRegistry();
@@ -147,6 +149,15 @@ describe("language detection", () => {
     ).toBe("ja");
   });
 
+  it("notices when the user asked for a specific language or a translation", () => {
+    expect(requestsSpecificLanguage("英語でコミットメッセージを書いて")).toBe(true);
+    expect(requestsSpecificLanguage("この README を日本語に訳して")).toBe(true);
+    expect(requestsSpecificLanguage("Write the release notes in Japanese")).toBe(true);
+    expect(requestsSpecificLanguage("把这段话翻译成英文")).toBe(true);
+    expect(requestsSpecificLanguage("保存の不具合を直して")).toBe(false);
+    expect(requestsSpecificLanguage("Fix the failing build")).toBe(false);
+  });
+
   it("resolves the target with fallbacks", () => {
     expect(resolveTargetLanguage("auto", "ok", "ja")).toBe("ja");
     expect(resolveTargetLanguage("en", "日本語で書いています", "ja")).toBe("en");
@@ -185,6 +196,14 @@ describe("assessment", () => {
     const mixed =
       "設定を変更しました。保存の動きも直しました。この方法は安全だ。ほかの画面にも同じ問題がある。次はテストを追加します。";
     expect(assess(mixed).findings.map((f) => f.code)).toContain("politeness_mix");
+  });
+
+  it("decides every fixture as expected", () => {
+    for (const fixture of REPLY_POLISH_FIXTURES) {
+      const ctx = { phase: "final" as const, target: fixture.target };
+      const polished = runTransformHooks(registry, fixture.text, ctx).text;
+      expect([fixture.id, assessReply(registry, polished, ctx).recommendation]).toEqual([fixture.id, fixture.expected]);
+    }
   });
 
   it("skips analyzers the user switched off", () => {
@@ -257,5 +276,17 @@ describe("reply polish settings", () => {
       disabledHooks: ["a"],
     });
     expect(parseReplyPolishSettings("nope")).toBeUndefined();
+  });
+
+  it("round-trips through the global settings file", () => {
+    const saved = { replyPolish: { llmEnabled: true, consentAsked: true, targetLanguage: "en" } };
+    expect(hasPersistedGlobalSettings(saved)).toBe(true);
+    expect(mergeGlobalSettings(saved, null).replyPolish).toEqual({
+      ...DEFAULT_REPLY_POLISH_SETTINGS,
+      llmEnabled: true,
+      consentAsked: true,
+      targetLanguage: "en",
+    });
+    expect(mergeGlobalSettings({}, null).replyPolish).toBeUndefined();
   });
 });

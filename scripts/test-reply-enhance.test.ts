@@ -269,3 +269,19 @@ describe("enhance store", () => {
     expect(store.getSnapshot("f").status).toBe("done");
   });
 });
+
+describe("preface removal and spelled numbers", () => {
+  it("drops prefaces but keeps content that merely starts with 以下", () => {
+    expect(cleanLlmOutput("以下が翻訳結果です。\n\n本文です。")).toBe("本文です。");
+    expect(cleanLlmOutput("以下は書き直した文章です。本文です。")).toBe("本文です。");
+    expect(cleanLlmOutput("Sure! Here's the rewritten text:\n\nBody.")).toBe("Body.");
+    expect(cleanLlmOutput("以下の3点を修正しました。")).toBe("以下の3点を修正しました。");
+    expect(cleanLlmOutput("Here is what changed in the build.")).toBe("Here is what changed in the build.");
+  });
+
+  it("accepts small counts spelled out in English", () => {
+    const source = "書き込みが失敗したら1回だけ再試行し、2つのファイルを更新します。";
+    const output = "If a write fails, it retries once, and it updates two files.";
+    expect(validateEnhancement({ source, output, markers: [], mode: "translate", target: "en" })).toEqual([]);
+  });
+});

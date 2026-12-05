@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { EnhanceSnapshot } from "../lib/replyHooks/enhance/store";
 import { planEnhanceJob } from "../lib/replyHooks/enhance/plan";
-import { detectUserLanguage } from "../lib/replyHooks/languages";
+import { detectUserLanguage, requestsSpecificLanguage } from "../lib/replyHooks/languages";
 import { assessReply, runTransformHooks } from "../lib/replyHooks/pipeline";
 import { ReplyPolishContext, ReplyTurnContext } from "../lib/replyHooks/ReplyPolishContext";
 import {
@@ -90,11 +90,13 @@ export function useReplyPolish(input: ReplyPolishInput): ReplyPolishView {
     [settings.staticEnabled, input.text, phase, target, isEnabled]
   );
 
+  const languageRequested = useMemo(() => (userText ? requestsSpecificLanguage(userText) : false), [userText]);
+
   const job = useMemo(() => {
-    if (input.live || !settings.llmEnabled || !batchKey) return undefined;
+    if (input.live || !settings.llmEnabled || !batchKey || languageRequested) return undefined;
     const assessment = assessReply(replyHookRegistry, polished, { phase: "final", target }, isEnabled);
     return planEnhanceJob({ raw: input.text, polished, assessment, strength: settings.strength, target, batchKey });
-  }, [input.live, input.text, settings.llmEnabled, settings.strength, batchKey, polished, target, isEnabled]);
+  }, [input.live, input.text, settings.llmEnabled, settings.strength, batchKey, languageRequested, polished, target, isEnabled]);
 
   // Idempotent; recorded during render so a reply that finishes before any effect runs still counts.
   if (input.live && batchKey) markReplyBatchLive(batchKey);
