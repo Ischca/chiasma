@@ -239,14 +239,13 @@ const SingleTerminalSplitPane = React.memo<SingleTerminalSplitPaneProps>(({
     }
   }, []);
 
-  const createPty = useCallback(async () => {
+  const createPty = useCallback(async (lifecycle: { cancelled: boolean }) => {
     setErrorMsg(null);
     offsetRef.current = 0;
     try {
       const term = termRef.current;
       fitTerminalIfVisible(fitAddonRef.current, term, containerRef.current);
-      const cols = term && term.cols >= 20 ? term.cols : 100;
-      const rows = term && term.rows >= 5 ? term.rows : 28;
+      const { cols, rows } = ptyCreateSize(term);
       const res = await apiFetch("/api/pty/create", {
         method: "POST",
         body: JSON.stringify({
@@ -259,7 +258,10 @@ const SingleTerminalSplitPane = React.memo<SingleTerminalSplitPaneProps>(({
       });
       const raw: unknown = await res.json();
       const parsed = parsePtyCreateResponse(raw, cwd);
-      if (parsed.ptyId) {
+      if (lifecycle.cancelled) {
+        // Unmounted or re-keyed while the create request was in flight: nobody owns this PTY.
+        if (parsed.ptyId) await closePty(parsed.ptyId);
+      } else if (parsed.ptyId) {
         ptyIdRef.current = parsed.ptyId;
         setPtyId(parsed.ptyId);
         setActiveCwd(parsed.cwd);
@@ -272,7 +274,7 @@ const SingleTerminalSplitPane = React.memo<SingleTerminalSplitPaneProps>(({
       setErrorMsg(e instanceof Error ? e.message : "PTY 接続エラー");
       setAlive(false);
     }
-  }, [cwd, branch, paneSessionKey]);
+  }, [cwd, branch, paneSessionKey, closePty]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -385,7 +387,7 @@ const SingleTerminalSplitPane = React.memo<SingleTerminalSplitPaneProps>(({
       }
       if (!lifecycle.cancelled) {
         termRef.current?.reset();
-        await createPty();
+        await createPty(lifecycle);
       }
     })();
     return () => {
@@ -674,6 +676,13 @@ const SingleTerminalSplitPane = React.memo<SingleTerminalSplitPaneProps>(({
     </div>
   );
 });
+
+function ptyCreateSize(term: { cols: number; rows: number } | null | undefined): { cols: number; rows: number } {
+  return {
+    cols: term && term.cols >= 20 ? term.cols : 100,
+    rows: term && term.rows >= 5 ? term.rows : 28,
+  };
+}
 
 export const TerminalPane = React.memo<TerminalPaneProps>(({
   cwd,

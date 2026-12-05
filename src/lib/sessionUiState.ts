@@ -263,3 +263,34 @@ export function findDockSessionId(
   const item = epic?.items.find((i) => i.id === selectedSubItemId) ?? epic?.items[0];
   return item?.id ?? null;
 }
+
+interface WorktreeRef extends SessionRef {
+  worktreePath?: string | undefined;
+  worktreeBranch?: string | undefined;
+}
+interface WorktreeEpicRef {
+  items: WorktreeRef[];
+}
+
+/**
+ * cwd and branch the right dock uses, derived from the applied slot instead of the current
+ * selection. Tabs swap with the slot, so deriving both from it keeps them in the same render
+ * (a terminal never spawns a PTY in another session's worktree). The common slot uses the repo.
+ */
+export function resolveDockWorkspace(
+  slot: string,
+  quickSessions: readonly WorktreeRef[],
+  epics: readonly WorktreeEpicRef[],
+  repoPath: string,
+  repoBranch: string
+): { path: string; branch: string } {
+  const session =
+    slot === COMMON_SESSION_UI_KEY
+      ? undefined
+      : (quickSessions.find((q) => toSessionUiKey(q.id) === slot) ??
+        epics.flatMap((e) => e.items).find((i) => toSessionUiKey(i.id) === slot));
+  return {
+    path: session?.worktreePath || repoPath,
+    branch: session?.worktreeBranch || repoBranch,
+  };
+}

@@ -9,6 +9,7 @@ import {
   mergeSessionUiState,
   parseSessionUiState,
   patchSnapshotPanes,
+  resolveDockWorkspace,
   pruneSessionUiState,
   serializeSessionUiState,
   tabsForPersistence,
@@ -169,5 +170,23 @@ describe("findDockSessionId", () => {
   it("returns null when nothing is selected", () => {
     expect(findDockSessionId(quick, epics, "e1", null, null)).toBeNull();
     expect(findDockSessionId(quick, epics, "e1", "gone", null)).toBeNull();
+  });
+});
+
+describe("resolveDockWorkspace", () => {
+  const quick = [{ id: "quick:a", worktreePath: "/wt/a", worktreeBranch: "feat/a" }, { id: "quick:n" }];
+  const epics = [{ items: [{ id: "sub:b", worktreePath: "/wt/b", worktreeBranch: "feat/b" }] }];
+  const resolve = (slot: string) => resolveDockWorkspace(slot, quick, epics, "/repo", "main");
+
+  it("derives path and branch from the slot's session", () => {
+    expect(resolve(toSessionUiKey("quick:a"))).toEqual({ path: "/wt/a", branch: "feat/a" });
+    expect(resolve(toSessionUiKey("sub:b"))).toEqual({ path: "/wt/b", branch: "feat/b" });
+  });
+
+  it("uses the repo for the common slot, unknown slots, and sessions without a worktree", () => {
+    const repo = { path: "/repo", branch: "main" };
+    expect(resolve(COMMON_SESSION_UI_KEY)).toEqual(repo);
+    expect(resolve("missing")).toEqual(repo);
+    expect(resolve(toSessionUiKey("quick:n"))).toEqual(repo);
   });
 });

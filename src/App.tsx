@@ -135,6 +135,7 @@ import { useSessionComposerSettings } from "./hooks/useSessionComposerSettings";
 import { useSessionUiState } from "./hooks/useSessionUiState";
 import {
   findDockSessionId,
+  resolveDockWorkspace,
   toSessionUiKey,
   DEFAULT_SIDE_CHAT_EFFORT,
   DEFAULT_SIDE_CHAT_MODEL_ID,
@@ -3522,6 +3523,14 @@ export function App() {
     (selectedSubItemId && focusedSubItem?.worktreeBranch) ||
     workspaceInfo.currentBranch;
 
+  const dockWorkspace = resolveDockWorkspace(
+    sessionUi.slot,
+    quickSessions,
+    epics,
+    workspaceInfo.repoPath,
+    workspaceInfo.currentBranch
+  );
+
   const {
     handleLoadRightChangesDiff,
     refreshWorkspaceFiles,
@@ -3535,8 +3544,8 @@ export function App() {
   } = useRightWorkspaceDock({
     stateLoaded,
     isSwitchingRepoRef,
-    currentWorktreePath,
-    currentWorktreeBranch,
+    currentWorktreePath: dockWorkspace.path,
+    currentWorktreeBranch: dockWorkspace.branch,
     workspaceInfo,
     setRightChangesDiff,
     setRepoFiles,
@@ -10352,8 +10361,8 @@ export function App() {
           focusedSubItem={focusedSubItem}
           selectedSubItemId={selectedSubItemId}
           centerMode={centerMode}
-          currentWorktreeBranch={currentWorktreeBranch}
-          currentWorktreePath={currentWorktreePath}
+          currentWorktreeBranch={dockWorkspace.branch}
+          currentWorktreePath={dockWorkspace.path}
           preferredExternalEditor={preferredExternalEditor}
           handleOpenInExternalApp={handleOpenInExternalApp}
           setSubagentPaneHost={setSubagentPaneHost}
