@@ -748,7 +748,7 @@ pub struct HarnessCrossCompiler;
 pub const A2UI_PROTOCOL_GUIDANCE: &str = "[Chiasma A2UI Protocol] Use A2UI only when interactive controls or structured UI are needed (choices, forms, status cards); write regular explanations in Markdown. Emit an ```a2ui fenced block (JSONL surfaceUpdate/dataModelUpdate/beginRendering OR single JSON {\"surfaceId\",\"root\",\"dataModel\",\"components\"}) or call `chiasma_emit_a2ui`. Components: Column, Row, Card, Text, Badge, KeyValue, ProgressBar, Divider, Tabs, List, TextField, CheckBox, ChoicePicker, Slider, Button(action:{name,context}). User clicks send back `userAction` JSON.";
 
 pub const RESPONSE_FORMAT_GUIDANCE: &str = "[Chiasma Response Format] \
-Write every reply, including headings, summaries and progress notes, in the language the user writes in (a short reply such as \"ok\" does not change it), even when tool output, code or logs are in another language. \
+Reply in the language the user writes in, including headings and summaries, even when tool output or logs use another language; a short reply like \"ok\" does not change it. \
 Format responses in GitHub-flavored Markdown. \
 In Japanese, keep each paragraph to 2-3 sentences and insert a blank line when the topic shifts. \
 Use bullet or numbered lists for 3+ items or steps, and Markdown tables for comparisons. \

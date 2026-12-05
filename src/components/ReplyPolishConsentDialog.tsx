@@ -62,7 +62,7 @@ export const ReplyPolishConsentDialog: React.FC<ReplyPolishConsentDialogProps> =
             指定と違う言語の応答や読みにくい応答を、{modelLabel(lightweightModelId)} で翻訳・書き直しして表示します。そのため、応答の本文がモデルの提供元に送られます。
           </p>
           <p className="chiasma-confirm-body">
-            エージェントには原文がそのまま渡ります。設定の「応答の表示」から、いつでもオフにできます。
+            エージェントには原文がそのまま渡ります。設定の「応答の表示」からいつでもオフにできます。
           </p>
         </div>
         <div className="chiasma-confirm-actions">
