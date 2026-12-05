@@ -546,7 +546,7 @@ function isAgentKind(value: unknown): value is AgentKind {
   return value === "claude_code" || value === "codex" || value === "antigravity";
 }
 
-function isReasoningEffort(value: unknown): value is ReasoningEffort {
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   switch (value) {
     case "off":
     case "minimal":
@@ -730,6 +730,12 @@ export function getModelSpecById(
     throw new Error("Model catalog is empty");
   }
   return fallback;
+}
+
+/** Spec for an ID in the current catalog (legacy IDs are mapped forward), or undefined. Unlike getModelSpecById, never substitutes another model. */
+export function findCatalogModelSpec(modelId: string): AgentModelSpec | undefined {
+  const normalizedId = normalizeCatalogModelId(modelId);
+  return UNIFIED_MODEL_CATALOG.find((m) => m.id === normalizedId);
 }
 
 export function getEffortShortLabel(

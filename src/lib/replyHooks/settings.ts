@@ -1,3 +1,5 @@
+import { isReasoningEffort } from "../modelCatalog";
+import type { ReasoningEffort } from "../../types/kanban";
 import type { LanguageCode } from "./types";
 
 export type ReplyTargetLanguageSetting = "auto" | LanguageCode;
@@ -16,6 +18,10 @@ export interface ReplyPolishSettings {
   readonly strength: ReplyRewriteStrength;
   /** Hook ids the user switched off. */
   readonly disabledHooks: readonly string[];
+  /** Model used for LLM polishing. "" follows the shared lightweight model. */
+  readonly modelId: string;
+  /** Effort for `modelId`. "" follows the model's default; ignored while `modelId` is "". */
+  readonly effort: ReasoningEffort | "";
 }
 
 export const DEFAULT_REPLY_POLISH_SETTINGS: ReplyPolishSettings = {
@@ -25,6 +31,8 @@ export const DEFAULT_REPLY_POLISH_SETTINGS: ReplyPolishSettings = {
   consentAsked: false,
   strength: "rewrite",
   disabledHooks: [],
+  modelId: "",
+  effort: "",
 };
 
 const TARGET_SETTINGS: readonly ReplyTargetLanguageSetting[] = ["auto", "ja", "en", "zh", "ko"];
@@ -50,6 +58,14 @@ function pickHookIds(value: unknown): string[] {
   return value.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 64);
 }
 
+function pickModelId(value: unknown): string {
+  return typeof value === "string" && value.length <= 128 ? value : "";
+}
+
+function pickEffort(value: unknown): ReasoningEffort | "" {
+  return isReasoningEffort(value) ? value : "";
+}
+
 /** Parses persisted settings, filling unknown or missing fields with defaults. */
 export function parseReplyPolishSettings(value: unknown): ReplyPolishSettings | undefined {
   if (!isRecord(value)) return undefined;
@@ -61,6 +77,8 @@ export function parseReplyPolishSettings(value: unknown): ReplyPolishSettings | 
     consentAsked: pickBoolean(value["consentAsked"], defaults.consentAsked),
     strength: pickStrength(value["strength"]),
     disabledHooks: pickHookIds(value["disabledHooks"]),
+    modelId: pickModelId(value["modelId"]),
+    effort: pickEffort(value["effort"]),
   };
 }
 

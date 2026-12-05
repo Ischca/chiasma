@@ -415,7 +415,7 @@ export const SettingsAgentsTab = React.memo<SettingsAgentsTabProps>((props) => {
                                   <span>4. セッションタイトル・ブランチ名・3行サマリ・スマート圧縮生成</span>
                                 </div>
                                 <div className="settings-row-desc">
-                                  セッション作成時・ターン完了時・スマート圧縮時に自動生成を担当 ({utilSpec.effortMechanismLabel})
+                                  セッション作成時・ターン完了時・スマート圧縮時に自動生成を担当。「応答の表示」で別のモデルを選ばない限り、応答の翻訳・書き直しもこのモデルを使います ({utilSpec.effortMechanismLabel})
                                 </div>
                               </div>
                               <span className="settings-role-model-badge" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>

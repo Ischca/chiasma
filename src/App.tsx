@@ -163,6 +163,7 @@ import {
 } from "./lib/sessionComposerSettings";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ReplyPolishConsentDialog } from "./components/ReplyPolishConsentDialog";
+import { resolveReplyPolishModel } from "./lib/replyHooks/model";
 import { ReplyPolishProvider } from "./lib/replyHooks/ReplyPolishContext";
 import { DEFAULT_REPLY_POLISH_SETTINGS, type ReplyPolishSettings } from "./lib/replyHooks/settings";
 import {
@@ -1158,6 +1159,12 @@ export function App() {
   const workspaceSaveVersionRef = useRef(0);
   const pendingLocalBackupFailedRef = useRef<"unversioned" | "versioned" | null>(null);
   const [modelCatalogSyncVersion, setModelCatalogSyncVersion] = useState(0);
+  // Resolved at run time (not on load) so a model the catalog sync has not listed yet stays selected.
+  const replyPolishModel = useMemo(
+    () => resolveReplyPolishModel(replyPolishSettings, lightweightModelId, lightweightEffort),
+    // modelCatalogSyncVersion: the catalog behind the lookup changes in place.
+    [replyPolishSettings, lightweightModelId, lightweightEffort, modelCatalogSyncVersion]
+  );
   const { goalMode } = executionSettings;
   const executionConfig = useMemo(
     () => normalizeExecutionConfig(executionSettings.executionConfig),
@@ -9845,7 +9852,7 @@ export function App() {
 
   return (
     <ProviderAuthContext.Provider value={providerAuthActions}>
-    <ReplyPolishProvider settings={replyPolishSettings} modelId={lightweightModelId} effort={lightweightEffort}>
+    <ReplyPolishProvider settings={replyPolishSettings} modelId={replyPolishModel.modelId} effort={replyPolishModel.effort}>
     <div
       className="claude-desktop-layout"
       style={
@@ -10795,6 +10802,7 @@ export function App() {
         lightweightModelId={lightweightModelId}
         setLightweightModelId={setLightweightModelId}
         lightweightEffort={lightweightEffort}
+        replyPolishModel={replyPolishModel}
         replyPolishSettings={replyPolishSettings}
         setReplyPolishSettings={setReplyPolishSettings}
         setLightweightEffort={setLightweightEffort}
@@ -10997,7 +11005,7 @@ export function App() {
 
       <ReplyPolishConsentDialog
         open={replyPolishConsentOpen}
-        lightweightModelId={lightweightModelId}
+        polishModelId={replyPolishModel.modelId}
         onAccept={handleReplyPolishConsentAccept}
         onDecline={handleReplyPolishConsentDecline}
       />
