@@ -146,15 +146,22 @@ impl LocalBridgeServer {
                     if !request.is_empty() && receipt.request == request {
                         return Some(receipt.response.clone());
                     }
-                    if receipt.in_flight.is_some()
-                        || state.runner.session_busy(session_id)
-                        || state.orchestrator.blocks_direct_turn(
-                            session_id,
-                            parsed.get("after_orchestrator").and_then(JsonValue::as_str),
-                        )
-                        || state.goals.has_active_run_in(Some(session_id))
-                    {
-                        return Some(r#"{"status":"busy","message":"先行する作業の完了待ち"}"#.into());
+                    let busy_reason = if receipt.in_flight.is_some() {
+                        Some(BUSY_REASON_STARTING)
+                    } else if state.runner.session_busy(session_id) {
+                        Some(BUSY_REASON_PROCESS)
+                    } else if state.orchestrator.blocks_direct_turn(
+                        session_id,
+                        parsed.get("after_orchestrator").and_then(JsonValue::as_str),
+                    ) {
+                        Some(BUSY_REASON_ORCHESTRATOR)
+                    } else if state.goals.has_active_run_in(Some(session_id)) {
+                        Some(BUSY_REASON_GOAL)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = busy_reason {
+                        return Some(busy_response_json(reason));
                     }
                     receipt.in_flight = Some(if request.is_empty() {
                         "__active__".to_string()
@@ -330,7 +337,7 @@ impl LocalBridgeServer {
                     Err(err) if err == agent_kanban_core::runner::SESSION_BUSY => {
                         let mut receipt = lock_or_recover(&slot);
                         receipt.in_flight = None;
-                        r#"{"status":"busy","message":"先行する作業の完了待ち"}"#.into()
+                        busy_response_json(BUSY_REASON_PROCESS)
                     }
                     Err(err) => {
                         let mut receipt = lock_or_recover(&slot);
@@ -2189,9 +2196,41 @@ fn apply_llm_summarize_json(raw_out: &str, out: &mut SummarizeResult) -> bool {
     true
 }
 
+/// `busy` 応答の待ち理由。フロントエンドが送信待ちの理由を表示するために使う。
+const BUSY_REASON_STARTING: &str = "starting";
+const BUSY_REASON_PROCESS: &str = "process";
+const BUSY_REASON_ORCHESTRATOR: &str = "orchestrator";
+const BUSY_REASON_GOAL: &str = "goal";
+
+fn busy_response_json(reason: &str) -> String {
+    format!(
+        r#"{{"status":"busy","message":"先行する作業の完了待ち","reason":"{}"}}"#,
+        escape_json_str(reason)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_response_carries_reason_and_legacy_fields() {
+        for reason in [
+            BUSY_REASON_STARTING,
+            BUSY_REASON_PROCESS,
+            BUSY_REASON_ORCHESTRATOR,
+            BUSY_REASON_GOAL,
+        ] {
+            let parsed = JsonValue::parse(&busy_response_json(reason))
+                .expect("busy response must be valid JSON");
+            assert_eq!(parsed.get("status").and_then(JsonValue::as_str), Some("busy"));
+            assert_eq!(
+                parsed.get("message").and_then(JsonValue::as_str),
+                Some("先行する作業の完了待ち")
+            );
+            assert_eq!(parsed.get("reason").and_then(JsonValue::as_str), Some(reason));
+        }
+    }
 
     #[test]
     fn turn_complete_template_marks_unverified_when_no_test_evidence() {

@@ -11,6 +11,13 @@ import type {
   SessionLogEntry,
 } from "../types/kanban";
 import { BRIDGE_BASE_URL, withAuthUrl } from "../lib/api";
+import {
+  formatRunElapsed,
+  describeQueuedBubble,
+  resolveRunActivity,
+  type RunClock,
+  type TurnDeliveryView,
+} from "../lib/queuedTurns";
 import { useStickToBottom } from "../hooks/useStickToBottom";
 import { ImagePreview } from "./ImagePreview";
 import {
@@ -69,6 +76,10 @@ export interface ChatTimelineProps {
   goalSession?: GoalSessionConfig | undefined;
   subagentPaneHost?: HTMLElement | null | undefined;
   onOpenSubagentPane?: (() => void) | undefined;
+  /** 先頭の送信待ちターンの配送状態。一致するターンだけに渡る。 */
+  turnDelivery?: TurnDeliveryView | undefined;
+  /** 実行中表示の経過時間と無更新時間の基準時刻。 */
+  runClock?: RunClock | undefined;
 }
 
 interface TimelineGroup {
@@ -521,7 +532,35 @@ interface ChatTurnSectionProps {
   onResendCancelled?: ((turnId: string) => void) | undefined;
   onSendQueuedNow?: ((turnId: string) => void) | undefined;
   onPreviewImage: (img: { src: string; name: string }) => void;
+  delivery?: TurnDeliveryView | undefined;
+  runClock?: RunClock | undefined;
 }
+
+function useSecondClock(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+const RunningIndicator = React.memo<{ agentLabel: string; clock?: RunClock | undefined }>(({ agentLabel, clock }) => {
+  const now = useSecondClock(true);
+  const activity = resolveRunActivity({ runStartedAt: clock?.runStartedAt, lastAgentEventAt: clock?.lastAgentEventAt, now });
+  const notes = [
+    activity.elapsedMs !== undefined && formatRunElapsed(activity.elapsedMs),
+    activity.quietNotice,
+  ].filter(Boolean);
+  return (
+    <div className="chat-running-indicator" data-quiet={activity.quietNotice ? "true" : undefined}>
+      <span className="mini-status-dot running" />
+      <span>{agentLabel} が実行中…{notes.length > 0 && ` · ${notes.join(" · ")}`}</span>
+    </div>
+  );
+});
 
 const TurnDeliveryStatus = React.memo<{
   turnKey: string;
@@ -529,12 +568,17 @@ const TurnDeliveryStatus = React.memo<{
   cancelledBeforeStart?: boolean | undefined;
   onSendQueuedNow?: ((turnId: string) => void) | undefined;
   onResendCancelled?: ((turnId: string) => void) | undefined;
-}>(({ turnKey, queuedTurn, cancelledBeforeStart, onSendQueuedNow, onResendCancelled }) => {
+  delivery?: TurnDeliveryView | undefined;
+}>(({ turnKey, queuedTurn, cancelledBeforeStart, onSendQueuedNow, onResendCancelled, delivery }) => {
+  const now = useSecondClock(Boolean(queuedTurn && delivery?.dispatch));
   if (queuedTurn) {
+    const bubble = describeQueuedBubble(delivery, now);
     return (
-      <div className="chat-delivery-state" role="status">
-        <span>送信待ち</span>
-        {onSendQueuedNow && (
+      <div className="chat-delivery-state" role="status" data-phase={bubble.kind}>
+        {bubble.kind === "starting" && <span className="mini-status-dot running" />}
+        <span>{bubble.label}</span>
+        {bubble.kind === "stalled" && bubble.detail && <span className="chat-delivery-detail">{bubble.detail}</span>}
+        {onSendQueuedNow && bubble.canSendNow && (
           <button
             type="button"
             title="実行中のターンを中断してこのメッセージをすぐに送信します"
@@ -561,6 +605,48 @@ const TurnDeliveryStatus = React.memo<{
   return null;
 });
 
+const UserTurnBubble = React.memo<{
+  turnKey: string;
+  user: SessionLogEntry;
+  delivery?: TurnDeliveryView | undefined;
+  onSendQueuedNow?: ((turnId: string) => void) | undefined;
+  onResendCancelled?: ((turnId: string) => void) | undefined;
+  onPreviewImage: (img: { src: string; name: string }) => void;
+}>(({ turnKey, user, delivery, onSendQueuedNow, onResendCancelled, onPreviewImage }) => (
+  <div className="chat-msg-row user">
+    <div className="chat-user-bubble">
+      {user.images && user.images.length > 0 && (
+        <div className="codex-message-images">
+          {user.images.map((img) => {
+            const src = resolveChatImageSrc(img);
+            if (!src) return null;
+            return (
+              <button
+                key={img.id}
+                type="button"
+                className="chat-image-button"
+                aria-label={`${img.name}を拡大`}
+                onClick={() => onPreviewImage({ src, name: img.name })}
+              >
+                <img src={src} alt={img.name} />
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <MarkdownMessage text={formatUserMessageContent(user.content, Boolean(user.images?.length))} />
+      <TurnDeliveryStatus
+        turnKey={turnKey}
+        queuedTurn={user.queuedTurn}
+        cancelledBeforeStart={user.cancelledBeforeStart}
+        onSendQueuedNow={onSendQueuedNow}
+        onResendCancelled={onResendCancelled}
+        delivery={delivery}
+      />
+    </div>
+  </div>
+));
+
 const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
   turn,
   groups,
@@ -575,47 +661,21 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
   onResendCancelled,
   onSendQueuedNow,
   onPreviewImage,
+  delivery,
+  runClock,
 }) => {
   if (isActiveTurn) markReplyBatchLive(turn.key);
   return (
   <section className="chat-turn" data-turn-id={turn.key}>
     {turn.user && (
-      <div className="chat-msg-row user">
-        <div className="chat-user-bubble">
-          {turn.user.images && turn.user.images.length > 0 && (
-            <div className="codex-message-images">
-              {turn.user.images.map((img) => {
-                const src = resolveChatImageSrc(img);
-                if (!src) return null;
-                return (
-                  <button
-                    key={img.id}
-                    type="button"
-                    className="chat-image-button"
-                    aria-label={`${img.name}を拡大`}
-                    onClick={() => onPreviewImage({ src, name: img.name })}
-                  >
-                    <img src={src} alt={img.name} />
-                  </button>
-                );
-              })}
-            </div>
-          )}
-          <MarkdownMessage
-            text={formatUserMessageContent(
-              turn.user.content,
-              Boolean(turn.user.images?.length)
-            )}
-          />
-          <TurnDeliveryStatus
-            turnKey={turn.key}
-            queuedTurn={turn.user.queuedTurn}
-            cancelledBeforeStart={turn.user.cancelledBeforeStart}
-            onSendQueuedNow={onSendQueuedNow}
-            onResendCancelled={onResendCancelled}
-          />
-        </div>
-      </div>
+      <UserTurnBubble
+        turnKey={turn.key}
+        user={turn.user}
+        delivery={delivery}
+        onSendQueuedNow={onSendQueuedNow}
+        onResendCancelled={onResendCancelled}
+        onPreviewImage={onPreviewImage}
+      />
     )}
 
     <ReplyTurnProvider turnKey={turn.key} userText={turn.user?.content}>
@@ -624,11 +684,8 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
       {orchestratorRows}
       {goalActivityRows}
     </ReplyTurnProvider>
-    {isActiveTurn && (groups.length === 0 || groups.at(-1)?.mergedAssistantText !== undefined) && (
-      <div className="chat-running-indicator">
-        <span className="mini-status-dot running" />
-        <span>{agentLabel} が実行中...</span>
-      </div>
+    {isActiveTurn && (
+      <RunningIndicator agentLabel={agentLabel} clock={runClock} />
     )}
   </section>
   );
@@ -652,6 +709,8 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
   prev.turnTaskKeysSize === next.turnTaskKeysSize &&
   prev.onResendCancelled === next.onResendCancelled &&
   prev.onSendQueuedNow === next.onSendQueuedNow &&
+  prev.delivery === next.delivery &&
+  prev.runClock === next.runClock &&
   (prev.turnChildren === next.turnChildren ||
     (prev.turnChildren.size === 0 && next.turnChildren.size === 0))
 ));
@@ -679,6 +738,8 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
   goalSession,
   subagentPaneHost,
   onOpenSubagentPane,
+  turnDelivery,
+  runClock,
 // eslint-disable-next-line complexity -- 大規模既存チャットタイムラインコンポーネントのため段階的に分割予定
 }) => {
   const [goal, setGoal] = useState<ContinuousGoal>();
@@ -1547,6 +1608,8 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
               onResendCancelled={handleResendCancelled}
               onSendQueuedNow={handleSendQueuedNow}
               onPreviewImage={setPreviewImage}
+              delivery={turn.user?.queuedTurn && turnDelivery?.queuedTurnId === turn.key ? turnDelivery : undefined}
+              runClock={isActiveTurn ? runClock : undefined}
             />
           );
         })}

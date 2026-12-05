@@ -4,27 +4,17 @@
 // Run: node scripts/test-auth-ui.cjs
 // Override paths with CHIASMA_TEST_PLAYWRIGHT, CHIASMA_TEST_CHROMIUM, CHIASMA_TEST_BINARY, or CHIASMA_TEST_ESBUILD.
 // Set CHIASMA_TEST_SCREENSHOT_DIR to keep the screenshots.
-// HOME and CHIASMA_HOME_DIR point at a temp dir and fake CLIs come first on PATH,
-// so the real claude / codex / agy credentials are never touched.
+// The bridge runs through isolated-ui-bridge.cjs (temp repo / HOME / CHIASMA_HOME_DIR, no inherited CHIASMA_*),
+// and fake CLIs come first on PATH, so the real claude / codex / agy credentials are never touched.
 const assert = require('node:assert/strict');
-const { execFileSync, spawn } = require('node:child_process');
-const { once } = require('node:events');
 const fs = require('node:fs');
-const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const { startIsolatedBridge } = require('./isolated-ui-bridge.cjs');
 
 const AUTH_TITLE = 'QA 認証切れで止まったセッション';
 const QUESTION_TITLE = 'QA 返答待ちのセッション';
-
-async function availablePort() {
-  const server = net.createServer();
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
 
 async function waitFor(label, check, timeoutMs = 20_000) {
   const started = Date.now();
@@ -43,10 +33,10 @@ function writeFakeCli(bin, name, script) {
   fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + script + '\n', { mode: 0o755 });
 }
 
-function seedState(stateFile) {
+function seedState() {
   const now = Date.now();
   const pulseDigest = { conclusionLines: [], blockerReason: '', options: [] };
-  fs.writeFileSync(stateFile, JSON.stringify({
+  return {
     epics: [],
     quickSessions: [
       {
@@ -71,21 +61,13 @@ function seedState(stateFile) {
     autoReflectionEnabled: false,
     notifyNeedsDecisionOnly: true,
     uiSessionState: { selectedQuickId: 'qa-auth', centerMode: 'focus_card' },
-  }));
+  };
 }
 
-function prepareFixture(root) {
-  const repo = path.join(root, 'repo');
+/** Fake CLIs and the login marker live in their own temp dir; the bridge sandbox is owned by the helper. */
+function prepareFakeClis(root) {
   const bin = path.join(root, 'bin');
-  const home = path.join(root, 'home');
-  const ui = path.join(root, 'ui');
-  const stateFile = path.join(repo, '.chiasma', 'workspace-state.json');
-  for (const dir of [bin, home, ui, path.dirname(stateFile)]) fs.mkdirSync(dir, { recursive: true });
-  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
-  git('init', '-b', 'main');
-  git('-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-    '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Fixture');
-  seedState(stateFile);
+  fs.mkdirSync(bin, { recursive: true });
   const marker = path.join(root, 'claude-login.marker');
   writeFakeCli(bin, 'claude', [
     'if [ "$1" = "--version" ]; then echo "9.9.9 (Claude Code fixture)"; exit 0; fi',
@@ -95,17 +77,7 @@ function prepareFixture(root) {
   ].join('\n'));
   writeFakeCli(bin, 'codex', 'if [ "$1" = "--version" ]; then echo "codex-cli 999.0.0"; fi\nexit 0');
   writeFakeCli(bin, 'agy', 'exit 0');
-  return { repo, bin, home, ui, marker };
-}
-
-function bundleUi(project, ui) {
-  execFileSync(process.env.CHIASMA_TEST_ESBUILD || path.join(project, 'node_modules/.bin/esbuild'),
-    ['src/main.tsx', '--bundle', '--jsx=automatic', '--outfile=' + path.join(ui, 'bundle.js')],
-    { cwd: project });
-  // esbuild writes bundle.css from the CSS imports in main.tsx, with the @import chain resolved.
-  fs.writeFileSync(path.join(ui, 'index.html'), `<!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><link rel="stylesheet" href="/bundle.css"></head>
-<body><div id="root"></div><script src="/bundle.js"></script></body></html>`);
+  return { bin, marker };
 }
 
 async function mockProviderRoutes(page, marker, externalCalls) {
@@ -180,56 +152,35 @@ async function checkSettingsLogin(page, marker, shotDir) {
 
 async function verify() {
   const { chromium } = require(process.env.CHIASMA_TEST_PLAYWRIGHT || 'playwright');
-  const project = path.resolve(__dirname, '..');
-  const binary = path.resolve(process.env.CHIASMA_TEST_BINARY ||
-    path.resolve(project, process.env.CARGO_TARGET_DIR || 'target', 'debug/agent-kanban-desktop'));
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chiasma-test-auth-ui-'));
   const shotDir = process.env.CHIASMA_TEST_SCREENSHOT_DIR;
   if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
-  const fixture = prepareFixture(root);
-  bundleUi(project, fixture.ui);
-  const port = await availablePort();
-  const base = 'http://127.0.0.1:' + port;
-  const log = fs.openSync(path.join(root, 'bridge.log'), 'w');
-  const bridge = spawn(binary, ['--server-only'], {
-    cwd: fixture.repo,
-    stdio: ['ignore', log, log],
-    env: {
-      ...process.env,
-      HOME: fixture.home,
-      CHIASMA_HOME_DIR: path.join(fixture.home, '.chiasma'),
-      PATH: fixture.bin + path.delimiter + process.env.PATH,
-      SHELL: '/bin/zsh',
-      CHIASMA_DEV_PREVIEW: '1',
-      CHIASMA_DIST_DIR: fixture.ui,
-      CHIASMA_PORT: String(port),
-    },
-  });
-  fs.closeSync(log);
+  const cliRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'chiasma-test-auth-clis-'));
+  const clis = prepareFakeClis(cliRoot);
+  let qa;
   let browser;
   try {
-    await waitFor('bridge readiness', async () => {
-      try { return (await fetch(base)).ok; } catch { return false; }
+    qa = await startIsolatedBridge({
+      seedState: seedState(),
+      env: { PATH: clis.bin + path.delimiter + process.env.PATH, SHELL: '/bin/zsh' },
+      keep: Boolean(process.env.CHIASMA_TEST_KEEP),
     });
     browser = await chromium.launch({ executablePath: process.env.CHIASMA_TEST_CHROMIUM });
     const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
     page.setDefaultTimeout(15_000);
     const externalCalls = [];
-    await mockProviderRoutes(page, fixture.marker, externalCalls);
-    await page.goto(base);
+    await mockProviderRoutes(page, clis.marker, externalCalls);
+    await page.goto(qa.base);
     const card = await checkStatusDisplay(page, shotDir);
     await checkErrorCard(page, card, externalCalls, shotDir);
-    await checkSettingsLogin(page, fixture.marker, shotDir);
+    await checkSettingsLogin(page, clis.marker, shotDir);
     console.log('auth UI verification passed');
   } catch (error) {
-    console.error('bridge log: ' + path.join(root, 'bridge.log'));
+    if (qa) console.error('bridge log: ' + qa.bridgeLog);
     throw error;
   } finally {
     await browser?.close();
-    const exited = bridge.exitCode === null ? once(bridge, 'exit') : Promise.resolve();
-    bridge.kill();
-    await Promise.race([exited, delay(5_000)]);
-    if (!process.env.CHIASMA_TEST_KEEP) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await qa?.stop();
+    fs.rmSync(cliRoot, { recursive: true, force: true });
   }
 }
 

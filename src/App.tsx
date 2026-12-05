@@ -132,6 +132,8 @@ import { useProjectsAndSpaces } from "./hooks/useProjectsAndSpaces";
 import { useSmartArchive } from "./hooks/useSmartArchive";
 import { useWorktreeGitActions } from "./hooks/useWorktreeGitActions";
 import { useEpicSharedBoardAndKanban } from "./hooks/useEpicSharedBoardAndKanban";
+import { useSessionProposals } from "./hooks/useSessionProposals";
+import { parseSessionProposals } from "./lib/sessionProposals";
 import { useHarnessAndGitHub } from "./hooks/useHarnessAndGitHub";
 import { useRightWorkspaceDock } from "./hooks/useRightWorkspaceDock";
 import { useBrowserVaultActions } from "./hooks/useBrowserVaultActions";
@@ -212,14 +214,26 @@ import { ProjectQuickJumpModal } from "./components/ProjectQuickJumpModal";
 import {
   dequeueTargetTurnForImmediateSend,
   findNextQueuedTurnEntry,
+  findTurnDispatch,
+  parseBusyReason,
   planImmediateQueuedTurnSend,
+  reduceTurnDispatch,
+  restoreQueuedTurnEntry,
+  resolveComposerStatusLabel,
+  TURN_START_SLOW_MS,
+  TURN_START_STALL_MS,
+  resolveQueuedTurnBlocker,
+  resolveTurnDeliveryPhase,
+  type RunClock,
+  type TurnDeliveryView,
+  type TurnDispatchEvent,
+  type TurnDispatchMap,
 } from "./lib/queuedTurns";
 import { ImagePreview } from "./components/ImagePreview";
 import type { ContinuousGoal } from "./components/GoalPanel";
 import type { OrchestratorRun } from "./components/OrchestratorPanel";
 import { goalRequest } from "./lib/goalClient";
 import {
-  MANAGED_ACTIVE_STATUSES,
   type RunningCandidate,
   classifyDirectProbe,
   collectRunningCandidates,
@@ -228,6 +242,7 @@ import {
   demoteGhostEpicItems,
   demoteGhostQuickSessions,
   findGhostRunningSessionIds,
+  MANAGED_ACTIVE_STATUSES,
 } from "./lib/workspaceSessionReconcile";
 import {
   type JsonRecord,
@@ -502,6 +517,13 @@ export function App() {
   const [composerSubmitting, setComposerSubmitting] = useState(false);
   const directTurnsInFlight = useRef(new Map<string, symbol>());
   const activePollingSessionsRef = useRef(new Set<string>());
+  /** 送信直後の状態表示専用。送信してよいかの判定には directTurnsInFlight / activePollingSessionsRef を使う。 */
+  const [turnDispatchBySession, setTurnDispatchBySession] = useState<TurnDispatchMap>({});
+  const turnDispatchRef = useRef<TurnDispatchMap>({});
+  turnDispatchRef.current = turnDispatchBySession;
+  const dispatchTurn = useCallback((sessionId: string, event: TurnDispatchEvent) => {
+    setTurnDispatchBySession((previous) => reduceTurnDispatch(previous, sessionId, event));
+  }, []);
   const streamGenerationsRef = useRef(new Map<string, symbol>());
   const stopRequestedSessionsRef = useRef(new Set<string>());
   const [stoppingSessionId, setStoppingSessionId] = useState<string>();
@@ -1757,6 +1779,7 @@ export function App() {
     streamGenerationsRef.current.clear();
     activePollingSessionsRef.current.clear();
     directTurnsInFlight.current.clear();
+    setTurnDispatchBySession({});
     stopRequestedSessionsRef.current.clear();
     goalSessionIdsRef.current.clear();
     currentOrchestrators.current.clear();
@@ -2460,6 +2483,7 @@ export function App() {
                   ? item.prOrIssueCode
                   : "",
               ...parseSessionLinkFields(item),
+              sessionProposals: parseSessionProposals(item.sessionProposals),
               pulseDigest: {
                 conclusionLines: Array.isArray(item.pulseDigest.conclusionLines)
                   ? item.pulseDigest.conclusionLines
@@ -2491,6 +2515,7 @@ export function App() {
           ...q,
           prOrIssueCode: typeof q.prOrIssueCode === "string" ? q.prOrIssueCode : undefined,
           ...parseSessionLinkFields(q),
+          sessionProposals: parseSessionProposals(q.sessionProposals),
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
           liveBranch: typeof q.liveBranch === "string" ? q.liveBranch : undefined,
@@ -3518,19 +3543,54 @@ export function App() {
     (!activeQuickSession && centerMode === "focus_card" && focusedSubItem?.health === "needs_decision") ||
     managedNeedsDecision;
   const pendingTurnCount = composerSession?.sessionLogs?.filter((entry) => entry.queuedTurn).length ?? 0;
+  const composerQueuedTurnId = composerSession?.sessionLogs?.find((entry) => entry.queuedTurn)?.id;
+  const composerPendingApproval = !!composerSession?.pendingApproval && !composerSession.pendingApproval.resolved;
+  const composerDeliveryInput = useMemo<TurnDeliveryView>(() => ({
+    queuedTurnId: composerQueuedTurnId,
+    dispatch: composerSessionId ? turnDispatchBySession[composerSessionId] : undefined,
+    blocker: composerQueuedTurnId && composerSessionId
+      ? resolveQueuedTurnBlocker({
+          isSessionRunning: composerRunning && !composerManagedRunning,
+          orchestratorStatus: managedRunStates[`orchestrator:${composerSessionId}`],
+          goalStatus: managedRunStates[`goal:${composerSessionId}`],
+          hasDirectTurnInFlight: directTurnsInFlight.current.has(composerSessionId),
+          hasActivePoller: activePollingSessionsRef.current.has(composerSessionId),
+          stopRequested: composerStopping,
+          hasUnresolvedApproval: composerPendingApproval,
+        })
+      : null,
+    isSessionRunning: composerRunning,
+  }), [composerQueuedTurnId, composerSessionId, turnDispatchBySession, composerRunning, composerManagedRunning, managedRunStates, composerStopping, composerPendingApproval]);
+  const composerDeliveryPhase = resolveTurnDeliveryPhase({ ...composerDeliveryInput, now: Date.now() });
   const composerAuthRequired = !!composerSession && !composerRunning &&
     resolveSessionStopReasonFor(composerSession, managedRunStates) === "auth_required";
-  const composerActivityLabel = composerStopping ? "停止中…"
-    : composerRunning ? "実行中"
-    : composerSummary?.startsWith("実行状態を確認できません") ? "接続確認中"
-    : composerAuthRequired ? "認証待ち"
-    : composerNeedsDecision ? "確認待ち"
-    : managedPlanQueued ? "計画の順番待ち"
-    : composerSummary?.startsWith("実行停止") ? "停止済み"
-    : pendingTurnCount > 0 ? ""
-    : composerSession?.sessionLogs?.length ? "完了" : "待機中";
-  const composerStatusLabel = [composerActivityLabel, pendingTurnCount > 0 && `送信待ち ${pendingTurnCount}件`]
-    .filter(Boolean).join(" · ");
+  const composerActivityInput = {
+    stopping: composerStopping,
+    running: composerRunning,
+    summary: composerSummary,
+    phase: composerDeliveryPhase,
+    needsDecision: composerNeedsDecision,
+    authRequired: composerAuthRequired,
+    managedPlanQueued,
+    pendingTurnCount,
+    hasLogs: !!composerSession?.sessionLogs?.length,
+  };
+  const composerStatusLabel = resolveComposerStatusLabel(composerActivityInput);
+  const [, bumpDeliveryClock] = useState(0);
+  const composerDispatchSince = composerDeliveryInput.dispatch?.since;
+  useEffect(() => {
+    if (composerDispatchSince === undefined) return;
+    const timers = [TURN_START_SLOW_MS, TURN_START_STALL_MS].map((threshold) =>
+      window.setTimeout(() => bumpDeliveryClock((value) => value + 1), Math.max(0, composerDispatchSince + threshold + 50 - Date.now()))
+    );
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [composerDispatchSince]);
+  const composerRunClock = useMemo<RunClock>(() => ({
+    runStartedAt: turnDispatchBySession[composerSessionId ?? ""]?.state === "running"
+      ? turnDispatchBySession[composerSessionId ?? ""]?.since
+      : undefined,
+    lastAgentEventAt: activeQuickSession?.lastAgentEventAt ?? focusedSubItem?.lastAgentEventAt,
+  }), [turnDispatchBySession, composerSessionId, activeQuickSession?.lastAgentEventAt, focusedSubItem?.lastAgentEventAt]);
 
   const getEffectiveAgentForItem = (item: EpicSubItem): AgentKind => {
     return sessionComposer.getEntry(item.id)?.executionConfig.standard.agent ?? item.assignedAgent;
@@ -5491,6 +5551,29 @@ export function App() {
   };
 
   // Run an actual CLI agent session on the Rust backend with model_id, effort, approval_mode, and Harness² closed-loop streaming
+  const recordQueuedTurnBusy = (busy: {
+    sessionId: string;
+    epicId?: string | undefined;
+    turnId: string;
+    requeue?: NonNullable<SessionLogEntry["queuedTurn"]> | undefined;
+    reason?: ReturnType<typeof parseBusyReason>;
+    message?: string | undefined;
+  }) => {
+    const { sessionId, epicId, turnId, requeue } = busy;
+    if (requeue) {
+      const restore = (logs: SessionLogEntry[] | undefined) => restoreQueuedTurnEntry(logs, turnId, requeue);
+      if (epicId) {
+        setEpics((prev) => prev.map((ep) => ep.id !== epicId ? ep : {
+          ...ep,
+          items: ep.items.map((it) => it.id === sessionId ? { ...it, sessionLogs: restore(it.sessionLogs) } : it),
+        }));
+      } else {
+        setQuickSessions((prev) => prev.map((qs) => qs.id === sessionId ? { ...qs, sessionLogs: restore(qs.sessionLogs) } : qs));
+      }
+    }
+    dispatchTurn(sessionId, { type: "busy", turnId, now: Date.now(), reason: busy.reason, message: busy.message });
+  };
+
   const runAgentSessionOnBackend = async (
     sessionId: string,
     title: string,
@@ -5506,6 +5589,8 @@ export function App() {
       freshSession?: boolean | undefined;
       queuedTurn?: SessionLogEntry["queuedTurn"] | undefined;
       issueNumber?: number | undefined;
+      /** 即時送信で送信待ちから外した後に busy で断られたら、送信待ちへ戻す。 */
+      requeueOnBusy?: boolean | undefined;
     }  
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   ) => {
@@ -5568,6 +5653,7 @@ export function App() {
           )
         );
       }
+      dispatchTurn(sessionId, { type: "clear" });
       setToastMessage(`エージェント起動失敗: ${errMsg}`);
       const errKind = describeExecutionError(errMsg).kind;
       if (errKind === "rate_limit" || errKind === "quota" || errKind === "overloaded") {
@@ -5579,8 +5665,10 @@ export function App() {
     const runEpoch = repoEpochRef.current;
     const launch = Symbol(sessionId);
     let handedOffToPoller = false;
+    let busyHeld = false;
     directTurnsInFlight.current.set(sessionId, launch);
     activePollingSessionsRef.current.add(sessionId);
+    if (turnId) dispatchTurn(sessionId, { type: "start", turnId, now: Date.now() });
     try {
       const existingSub = epicId
         ? epics.find((e) => e.id === epicId)?.items.find((i) => i.id === sessionId)
@@ -5686,7 +5774,21 @@ export function App() {
       });
       const data = await readJsonRecord(res);
       if (repoEpochRef.current !== runEpoch) return;
-      if (directTurnsInFlight.current.get(sessionId) !== launch || (queued && data?.["status"] === "busy")) return;
+      if (directTurnsInFlight.current.get(sessionId) !== launch) return;
+      if (queued && data?.["status"] === "busy") {
+        if (turnId) {
+          busyHeld = true;
+          recordQueuedTurnBusy({
+            sessionId,
+            epicId,
+            turnId,
+            requeue: runOptions.requeueOnBusy ? queued : undefined,
+            reason: parseBusyReason(data["reason"]),
+            message: typeof data["message"] === "string" ? data["message"] : undefined,
+          });
+        }
+        return;
+      }
       if (!res.ok || !data || data["status"] !== "ok") {
         const errMsg = asString(
           data?.["error"] ?? data?.["message"],
@@ -5795,6 +5897,7 @@ export function App() {
       }
 
       handedOffToPoller = true;
+      if (turnId) dispatchTurn(sessionId, { type: "running", turnId, now: Date.now() });
       await pollSessionStreamUntilExit(
         sessionId,
         title,
@@ -5821,6 +5924,7 @@ export function App() {
     } finally {
       if (directTurnsInFlight.current.get(sessionId) === launch) {
         directTurnsInFlight.current.delete(sessionId);
+        if (!busyHeld) dispatchTurn(sessionId, { type: "clear" });
         if (!handedOffToPoller) {
           activePollingSessionsRef.current.delete(sessionId);
         }
@@ -6547,23 +6651,24 @@ export function App() {
     epics.forEach((epic) => epic.items.forEach((session) => collect(session, epic.id)));
     return sessions;
   }, [epics, quickSessions]);
+  const isSessionRunningForQueue = (session: QuickStandaloneSession | EpicSubItem, epicId?: string) =>
+    epicId
+      ? "health" in session && session.health === "running_in_worktree"
+      : "status" in session && session.status === "running";
   const drainQueuedTurns = useRef(() => {});
-  // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   drainQueuedTurns.current = () => {
     if (!stateLoaded || isSwitchingRepoRef.current) return;
     for (const { session, epicId, entry } of pendingSessions) {
-      const isSessionRunning = epicId
-        ? "health" in session && session.health === "running_in_worktree"
-        : "status" in session && session.status === "running";
-      const orchStatus = managedRunStates[`orchestrator:${session.id}`];
-      const goalStatus = managedRunStates[`goal:${session.id}`];
-      const hasActiveManagedRun =
-        (!!orchStatus && MANAGED_ACTIVE_STATUSES.includes(orchStatus)) ||
-        (!!goalStatus && MANAGED_ACTIVE_STATUSES.includes(goalStatus));
-      if (!entry.queuedTurn || isSessionRunning || hasActiveManagedRun ||
-          directTurnsInFlight.current.has(session.id) ||
-          activePollingSessionsRef.current.has(session.id) || stopRequestedSessionsRef.current.has(session.id) ||
-          (session.pendingApproval && !session.pendingApproval.resolved)) continue;
+      const blocked = resolveQueuedTurnBlocker({
+        isSessionRunning: isSessionRunningForQueue(session, epicId),
+        orchestratorStatus: managedRunStates[`orchestrator:${session.id}`],
+        goalStatus: managedRunStates[`goal:${session.id}`],
+        hasDirectTurnInFlight: directTurnsInFlight.current.has(session.id),
+        hasActivePoller: activePollingSessionsRef.current.has(session.id),
+        stopRequested: stopRequestedSessionsRef.current.has(session.id),
+        hasUnresolvedApproval: !!session.pendingApproval && !session.pendingApproval.resolved,
+      });
+      if (!entry.queuedTurn || blocked) continue;
       const config = entry.queuedTurn;
       void runAgentSessionOnBackend(session.id, session.title, config.agent, entry.content, epicId, config, {
         turnId: entry.id, queuedTurn: config, includeHandoff: true, worktreeMode: session.worktreeMode,
@@ -7075,6 +7180,7 @@ export function App() {
     }
     // Late results from the stopped process must not overwrite its successor.
     directTurnsInFlight.current.delete(sessionId);
+    dispatchTurn(sessionId, { type: "clear" });
     streamGenerationsRef.current.delete(sessionId);
     activePollingSessionsRef.current.delete(sessionId);
     setManagedRunStates((previous) => ({ ...previous, [`goal:${sessionId}`]: "paused", [`orchestrator:${sessionId}`]: "paused" }));
@@ -7352,6 +7458,7 @@ export function App() {
       setStoppingSessionId((id) => (id === sessionId ? undefined : id));
     }
     directTurnsInFlight.current.delete(sessionId);
+    dispatchTurn(sessionId, { type: "clear" });
     streamGenerationsRef.current.delete(sessionId);
     activePollingSessionsRef.current.delete(sessionId);
     setManagedRunStates((previous) => ({
@@ -7425,16 +7532,17 @@ export function App() {
     const target = findQueuedTurnTarget(sessionId, turnId, epicId);
     if (!target) return;
     const { session, entry, config } = target;
+    const ownDispatch = findTurnDispatch(turnDispatchRef.current, sessionId, turnId);
+    // 起動中の自分のターンを中断して送り直さない。
+    if (ownDispatch?.state === "starting") return;
 
-    const isSessionRunning = epicId
-      ? "health" in session && session.health === "running_in_worktree"
-      : "status" in session && session.status === "running";
     const plan = planImmediateQueuedTurnSend({
       agent: config.agent,
-      isRunning: isSessionRunning,
+      isRunning: isSessionRunningForQueue(session, epicId),
       hasActiveManagedRun: isSessionManagedActive(session.id),
       hasDirectTurnInFlight: directTurnsInFlight.current.has(sessionId),
       hasActivePoller: activePollingSessionsRef.current.has(sessionId),
+      backendBusy: ownDispatch?.state === "busy",
     });
 
     let lastStartedRequest: string | undefined;
@@ -7467,6 +7575,7 @@ export function App() {
         queuedTurn: config,
         includeHandoff: true,
         worktreeMode: session.worktreeMode,
+        requeueOnBusy: true,
       }
     );
   };
@@ -8740,6 +8849,25 @@ export function App() {
   });
   createPrFromWorktreeRef.current = handleCreatePrFromWorktree;
 
+
+  const { ingestBoardMutations, proposalHandlers } = useSessionProposals({
+    quickSessions,
+    epics,
+    setQuickSessions,
+    setEpics,
+    workspaceInfo,
+    newSessionModel: () => normalizeExecutionConfig(globalDefaultsRef.current.executionConfig).standard,
+    seedSessionComposerSettings,
+    appendSessionTurn,
+    standardTurnConfig,
+    runAgentSessionOnBackend,
+    setSelectedQuickId,
+    setSelectedSubItemId,
+    setActiveEpicId,
+    setCenterMode,
+    setToastMessage,
+    showToastWithAction,
+  });
   const {
     fetchAndMergeEpicBoardFromBackend,
     handleGraduateEpicBoardEntry,
@@ -8753,6 +8881,7 @@ export function App() {
     handleMarkPrReady,
   } = useEpicSharedBoardAndKanban({
     stateLoaded,
+    onBoardMutations: ingestBoardMutations,
     epics,
     setEpics,
     activeEpicId,
@@ -9892,6 +10021,7 @@ export function App() {
           {!stateLoaded ? (isLeftSidebarCollapsed ? workspaceRestoreNotice : null) : activeQuickSession ? (
             <QuickSessionStage
               session={activeQuickSession}
+              proposalHandlers={proposalHandlers}
               workspaceInfo={workspaceInfo}
               digestCollapsedMap={digestCollapsedMap}
               setDigestCollapsedMap={setDigestCollapsedMap}
@@ -9906,6 +10036,8 @@ export function App() {
               quickOrchestratorSession={quickOrchestratorSession}
               quickGoalSession={quickGoalSession}
               composerRunning={composerRunning}
+              turnDelivery={composerDeliveryInput}
+              runClock={composerRunClock}
               providerStatuses={providerStatuses}
               handleQuickSwitchModelAndRetry={handleQuickSwitchModelAndRetry}
               handleQuickResendCancelled={handleQuickResendCancelled}
@@ -10136,6 +10268,7 @@ export function App() {
             focusedSubItem && (
               <FocusedSubSessionStage
                 focusedSubItem={focusedSubItem}
+                proposalHandlers={proposalHandlers}
                 digestCollapsedMap={digestCollapsedMap}
                 setDigestCollapsedMap={setDigestCollapsedMap}
                 latestDeltaNotice={latestDeltaNotice}
@@ -10150,6 +10283,8 @@ export function App() {
                 focusedOrchestratorSession={focusedOrchestratorSession}
                 focusedGoalSession={focusedGoalSession}
                 composerRunning={composerRunning}
+                turnDelivery={composerDeliveryInput}
+                runClock={composerRunClock}
                 providerStatuses={providerStatuses}
                 handleFocusedSwitchModelAndRetry={handleFocusedSwitchModelAndRetry}
                 handleFocusedResendCancelled={handleFocusedResendCancelled}

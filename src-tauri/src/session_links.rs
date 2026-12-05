@@ -195,7 +195,7 @@ pub fn locate_owner(parsed: &JsonValue, id: &str) -> Option<OwnerKind> {
     in_epics.then_some(OwnerKind::EpicItem)
 }
 
-fn find_session_mut<'a>(
+pub(crate) fn find_session_mut<'a>(
     parsed: &'a mut JsonValue,
     id: &str,
 ) -> Option<&'a mut BTreeMap<String, JsonValue>> {
@@ -361,7 +361,7 @@ fn link_summary_json(v: &JsonValue) -> JsonValue {
 
 /// Resolves an id (visible session id, orchestrator run/planner/worker id, or subagent id) to the
 /// visible session that owns it.
-fn resolve_owner(state: &DesktopAppState, raw_id: &str) -> Result<(String, OwnerKind), String> {
+pub(crate) fn resolve_owner(state: &DesktopAppState, raw_id: &str) -> Result<(String, OwnerKind), String> {
     let raw = raw_id.trim();
     if raw.is_empty() {
         return Err(err_json(
@@ -510,7 +510,7 @@ fn session_id_arg(args: &JsonValue) -> &str {
 /// Resolves the session a link tool may act on: always the caller's own owner session.
 /// `caller_session_id` is pinned by the stdio bridge from `CHIASMA_SESSION_ID`; an explicit
 /// `session_id` argument is only accepted when it maps to that same owner.
-fn resolve_caller_scoped(state: &DesktopAppState, args: &JsonValue) -> Result<(String, OwnerKind), String> {
+pub(crate) fn resolve_caller_scoped(state: &DesktopAppState, args: &JsonValue) -> Result<(String, OwnerKind), String> {
     let caller_raw = args
         .get("caller_session_id")
         .and_then(JsonValue::as_str)
@@ -519,7 +519,7 @@ fn resolve_caller_scoped(state: &DesktopAppState, args: &JsonValue) -> Result<(S
     if caller_raw.is_empty() {
         return Err(err_json(
             "caller_unknown",
-            "the calling session is unknown (CHIASMA_SESSION_ID is not set); session link tools only act on the caller's own session",
+            "the calling session is unknown (CHIASMA_SESSION_ID is not set); this tool only acts on the caller's own session",
         ));
     }
     let (caller_owner, kind) = resolve_owner(state, caller_raw)?;
@@ -530,7 +530,7 @@ fn resolve_caller_scoped(state: &DesktopAppState, args: &JsonValue) -> Result<(S
             return Err(err_json(
                 "session_forbidden",
                 &format!(
-                    "session '{target_raw}' belongs to another session; session link tools only act on the caller's own session ('{caller_owner}')"
+                    "session '{target_raw}' belongs to another session; this tool only acts on the caller's own session ('{caller_owner}')"
                 ),
             ));
         }

@@ -234,6 +234,19 @@
   color: var(--text-muted);
   font-size: 12px;
 }
+.chat-delivery-state[data-phase="starting"],
+.chat-delivery-state[data-phase="blocked"] {
+  color: var(--text-main);
+}
+.chat-delivery-state[data-phase="stalled"] {
+  color: var(--accent-amber);
+}
+.chat-delivery-detail {
+  color: var(--text-muted);
+}
+.chat-running-indicator[data-quiet="true"] {
+  color: var(--accent-amber);
+}
 .chat-delivery-state button {
   min-height: 24px;
   border: 0;

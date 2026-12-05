@@ -13,6 +13,8 @@ import type {
 } from "../types/kanban";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import { ChatTimeline } from "./ChatTimeline";
+import { SessionProposalCards } from "./SessionProposalCards";
+import type { SessionProposalHandlers } from "../hooks/useSessionProposals";
 import {
   IconApproval,
   IconCheck,
@@ -246,6 +248,8 @@ export interface QuickSessionStageProps {
   quickOrchestratorSession: React.ComponentProps<typeof ChatTimeline>["orchestratorSession"];
   quickGoalSession: React.ComponentProps<typeof ChatTimeline>["goalSession"];
   composerRunning: boolean;
+  turnDelivery: React.ComponentProps<typeof ChatTimeline>["turnDelivery"];
+  runClock: React.ComponentProps<typeof ChatTimeline>["runClock"];
   providerStatuses: ProviderAuthQuotaStatus[];
   handleQuickSwitchModelAndRetry: (nextAgent: AgentKind, nextModelId: string) => void;
   handleQuickResendCancelled: (id: string) => void;
@@ -279,6 +283,7 @@ export interface QuickSessionStageProps {
     modelOverride?: { modelId: string; effort: ReasoningEffort },
     opts?: { worktreeMode?: "current_branch" | "isolated_worktree"; turnId?: string }
   ) => Promise<void>;
+  proposalHandlers: SessionProposalHandlers;
 }
 
 function handleQuickDecisionClick(
@@ -401,6 +406,8 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           orchestratorSession={props.quickOrchestratorSession}
           goalSession={props.quickGoalSession}
           isRunning={props.composerRunning}
+          turnDelivery={props.turnDelivery}
+          runClock={props.runClock}
           sessionTitle={session.title}
           agentLabel={AGENT_LABELS[session.agent].short || session.agent}
           currentAgent={session.agent}
@@ -416,6 +423,11 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           onCopyText={props.handleTimelineCopyText}
           onFeedback={props.handleQuickFeedback}
           onA2UIAction={props.handleTimelineA2UIAction}
+        />
+        <SessionProposalCards
+          ownerSessionId={session.id}
+          proposals={session.sessionProposals}
+          handlers={props.proposalHandlers}
         />
         {session.pulseDigest.options.length > 0 && (
           <div className="codex-inline-options">

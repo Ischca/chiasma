@@ -303,6 +303,21 @@ body {
   background: var(--accent-blue);
 }
 
+.mini-status-dot.running {
+  animation: mini-status-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes mini-status-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mini-status-dot.running {
+    animation: none;
+  }
+}
+
 .mini-health-dot.merged_unreleased,
 .mini-health-dot.ready_for_review,
 .mini-status-dot.done {

@@ -12,6 +12,8 @@ import type {
 } from "../types/kanban";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import { ChatTimeline } from "./ChatTimeline";
+import { SessionProposalCards } from "./SessionProposalCards";
+import type { SessionProposalHandlers } from "../hooks/useSessionProposals";
 import {
   IconApproval,
   IconCheck,
@@ -242,6 +244,8 @@ export interface FocusedSubSessionStageProps {
   focusedOrchestratorSession: React.ComponentProps<typeof ChatTimeline>["orchestratorSession"];
   focusedGoalSession: React.ComponentProps<typeof ChatTimeline>["goalSession"];
   composerRunning: boolean;
+  turnDelivery: React.ComponentProps<typeof ChatTimeline>["turnDelivery"];
+  runClock: React.ComponentProps<typeof ChatTimeline>["runClock"];
   providerStatuses: ProviderAuthQuotaStatus[];
   handleFocusedSwitchModelAndRetry: (nextAgent: AgentKind, nextModelId: string) => void;
   handleFocusedResendCancelled: (id: string) => void;
@@ -254,6 +258,7 @@ export interface FocusedSubSessionStageProps {
   handleDecisionOptionClick: (item: EpicSubItem, opt: DecisionOption) => void;
   runningPpc: boolean;
   handleRunProposeProbeCompose: () => Promise<void>;
+  proposalHandlers: SessionProposalHandlers;
 }
 
 const FocusedDecisionOptionsBar = React.memo<{
@@ -356,6 +361,8 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
           orchestratorSession={props.focusedOrchestratorSession}
           goalSession={props.focusedGoalSession}
           isRunning={props.composerRunning}
+          turnDelivery={props.turnDelivery}
+          runClock={props.runClock}
           sessionTitle={focusedSubItem.title}
           agentLabel={AGENT_LABELS[effectiveAgent].short || effectiveAgent}
           currentAgent={effectiveAgent}
@@ -371,6 +378,11 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
           onCopyText={props.handleTimelineCopyText}
           onFeedback={props.handleFocusedFeedback}
           onA2UIAction={props.handleTimelineA2UIAction}
+        />
+        <SessionProposalCards
+          ownerSessionId={focusedSubItem.id}
+          proposals={focusedSubItem.sessionProposals}
+          handlers={props.proposalHandlers}
         />
         <FocusedDecisionOptionsBar
           item={focusedSubItem}

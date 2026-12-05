@@ -21,6 +21,7 @@ import {
 } from "../src/lib/sessionStatus";
 import { classifySupervisorStopReason, planAutoResumeAction } from "../src/lib/sessionSupervisor";
 import { queueTerminalInitialInput, takeTerminalInitialInput } from "../src/lib/terminalInitialInput";
+import { resolveComposerActivityLabel, resolveQueuedTurnBlocker } from "../src/lib/queuedTurns";
 import type {
   EpicSubItem,
   ProviderAuthQuotaStatus,
@@ -185,6 +186,35 @@ describe("auth_required status and badges", () => {
   it("running sessions are not shown as auth-blocked", () => {
     const badge = resolveSessionBadge({ stage: "in_progress", status: "running", stateSummary: AUTH_REQUIRED_SUMMARY });
     expect(badge.isRunning).toBe(true);
+  });
+});
+
+describe("composer and queued turns", () => {
+  it("labels an auth halt 認証待ち instead of 確認待ち", () => {
+    const input = {
+      stopping: false,
+      running: false,
+      phase: { phase: "none" as const },
+      needsDecision: true,
+      authRequired: true,
+      managedPlanQueued: false,
+      pendingTurnCount: 0,
+      hasLogs: true,
+    };
+    expect(resolveComposerActivityLabel(input)).toBe("認証待ち");
+    expect(resolveComposerActivityLabel({ ...input, authRequired: false })).toBe("確認待ち");
+  });
+
+  it("treats a managed auth halt as waiting, not as a running run", () => {
+    const blocker = resolveQueuedTurnBlocker({
+      isSessionRunning: false,
+      orchestratorStatus: AUTH_REQUIRED_MANAGED_STATUS,
+      hasDirectTurnInFlight: false,
+      hasActivePoller: false,
+      stopRequested: false,
+      hasUnresolvedApproval: false,
+    });
+    expect(blocker).toBe("managed_waiting");
   });
 });
 
