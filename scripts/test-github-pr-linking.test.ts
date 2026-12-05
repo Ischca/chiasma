@@ -16,10 +16,14 @@ import {
   unlinkIssueFromSession,
 } from "../src/lib/githubIssues";
 import {
+  applyLiveWorktreesToEpics,
+  applyLiveWorktreesToQuickSessions,
   applyPrSyncToEpic,
   applyPrSyncToQuickSession,
   collectPrLinkCandidates,
   collectSessionBranches,
+  collectSessionLinkCandidates,
+  createCoalescedAsyncRunner,
   extractFileDiffFromUnifiedDiff,
   filterReviewerCandidates,
   findLinkedPrLocations,
@@ -28,6 +32,7 @@ import {
   parseGitHubPrDiffResponse,
   parseGitHubPrListResponse,
   parsePrsByBranchResponse,
+  resolveSessionCurrentBranch,
   summarizeEpicGitHubLinks,
   unlinkPrFromSession,
 } from "../src/lib/githubPullRequests";
@@ -885,5 +890,197 @@ describe("Session PR & Issue linking helpers", () => {
     expect(formatBranchDeleteNotice("deleted")?.tone).toBe("info");
     expect(formatBranchDeleteNotice("already_gone")?.tone).toBe("info");
     expect(formatBranchDeleteNotice(undefined)).toBeNull();
+  });
+
+  it("tracks liveBranch without mutating worktreeBranch and respects manual vs auto linkSource", () => {
+    const epic = makeBaseEpic();
+    const quick: QuickStandaloneSession = {
+      ...makeQuickSession(),
+      worktreePath: "/tmp/wt-quick-1",
+      worktreeBranch: "feat/initial-branch",
+    };
+
+    const liveWorktrees = [
+      {
+        branch: "feat/switched-branch",
+        path: "/tmp/wt-quick-1",
+        additions: 12,
+        deletions: 3,
+        modified_files: ["src/a.ts"],
+      },
+    ];
+    const updatedQuicks = applyLiveWorktreesToQuickSessions([quick], liveWorktrees);
+    expect(updatedQuicks[0]?.worktreeBranch).toBe("feat/initial-branch");
+    expect(updatedQuicks[0]?.liveBranch).toBe("feat/switched-branch");
+    expect(resolveSessionCurrentBranch(updatedQuicks[0]!)).toBe("feat/switched-branch");
+    expect(collectSessionBranches([epic], updatedQuicks)).toEqual([
+      "feat/session-1",
+      "feat/switched-branch",
+    ]);
+
+    const prsByBranch = parsePrsByBranchResponse({
+      "feat/switched-branch": {
+        number: 201,
+        title: "Switched PR",
+        url: "https://github.com/Ischca/chiasma/pull/201",
+        state: "OPEN",
+        isDraft: false,
+        reviewDecision: "",
+        closingIssues: [99],
+      },
+      "feat/another-branch": {
+        number: 202,
+        title: "Another PR",
+        url: "https://github.com/Ischca/chiasma/pull/202",
+        state: "OPEN",
+        isDraft: false,
+        reviewDecision: "",
+        closingIssues: [],
+      },
+    });
+
+    // Auto-links to PR #201 on liveBranch
+    const autoLinked = applyPrSyncToQuickSession(updatedQuicks[0]!, prsByBranch, new Map());
+    expect(autoLinked.linkedPr?.number).toBe(201);
+    expect(autoLinked.linkedPr?.linkSource).toBe("auto");
+    expect(autoLinked.issueNumber).toBe(99);
+
+    // Switching branch again replaces an auto-linked PR with the new branch's PR
+    const switchedAgain: QuickStandaloneSession = {
+      ...autoLinked,
+      liveBranch: "feat/another-branch",
+    };
+    const autoReplaced = applyPrSyncToQuickSession(switchedAgain, prsByBranch, new Map());
+    expect(autoReplaced.linkedPr?.number).toBe(202);
+    expect(autoReplaced.linkedPr?.linkSource).toBe("auto");
+
+    // Manual link is preserved even if liveBranch points to a different PR
+    const manualRes = linkPrToSession([epic], [switchedAgain], { kind: "quick", quickId: "quick-1" }, {
+      number: 300,
+      url: "https://github.com/Ischca/chiasma/pull/300",
+      state: "OPEN",
+      isDraft: false,
+      reviewDecision: "",
+    });
+    expect(manualRes.quickSessions[0]?.linkedPr?.linkSource).toBe("manual");
+    const afterAutoSync = applyPrSyncToQuickSession(
+      manualRes.quickSessions[0]!,
+      prsByBranch,
+      new Map()
+    );
+    expect(afterAutoSync.linkedPr?.number).toBe(300);
+    expect(afterAutoSync.linkedPr?.linkSource).toBe("manual");
+
+    // Unlinked (suppressed) PR is not re-linked by auto-sync
+    const unlinkedRes = unlinkPrFromSession(
+      manualRes.epics,
+      manualRes.quickSessions,
+      { kind: "quick", quickId: "quick-1" }
+    );
+    const afterUnlinkSync = applyPrSyncToQuickSession(
+      { ...unlinkedRes.quickSessions[0]!, liveBranch: "feat/switched-branch" },
+      {
+        "feat/switched-branch": {
+          number: 300,
+          title: "Manual PR",
+          url: "https://github.com/Ischca/chiasma/pull/300",
+          state: "OPEN",
+          isDraft: false,
+          reviewDecision: "",
+          closingIssues: [],
+        },
+      },
+      new Map()
+    );
+    expect(afterUnlinkSync.linkedPr).toBeUndefined();
+
+    // Epic worktree matching by path also preserves worktreeBranch and sets liveBranch
+    const epicWithPath: EpicGroup = {
+      ...epic,
+      items: [{ ...epic.items[0]!, worktreePath: "/tmp/wt-sub-1" }],
+    };
+    const syncedEpics = applyLiveWorktreesToEpics([epicWithPath], [
+      {
+        branch: "feat/sub-switched",
+        path: "/tmp/wt-sub-1",
+        additions: 1,
+        deletions: 0,
+        modified_files: [],
+      },
+    ]);
+    expect(syncedEpics[0]?.items[0]?.worktreeBranch).toBe("feat/session-1");
+    expect(syncedEpics[0]?.items[0]?.liveBranch).toBe("feat/sub-switched");
+  });
+
+  it("preserves linkSource in parseLinkedPrInfo and highlights issue candidates", () => {
+    const parsedManual = parseLinkedPrInfo({
+      number: 42,
+      url: "https://github.com/Ischca/chiasma/pull/42",
+      state: "OPEN",
+      linkSource: "manual",
+    });
+    expect(parsedManual?.linkSource).toBe("manual");
+
+    const parsedAuto = parseLinkedPrInfo({
+      number: 43,
+      url: "https://github.com/Ischca/chiasma/pull/43",
+      state: "MERGED",
+      linkSource: "auto",
+    });
+    expect(parsedAuto?.linkSource).toBe("auto");
+
+    const parsedInvalid = parseLinkedPrInfo({
+      number: 44,
+      url: "https://github.com/Ischca/chiasma/pull/44",
+      state: "OPEN",
+      linkSource: "unknown",
+    });
+    expect(parsedInvalid?.linkSource).toBeUndefined();
+
+    const epic = makeBaseEpic();
+    const quick: QuickStandaloneSession = {
+      ...makeQuickSession(),
+      issueNumber: 55,
+    };
+    const candidates = collectSessionLinkCandidates([epic], [quick], { issueNumber: 55 });
+    expect(candidates[0]?.target).toEqual({ kind: "quick", quickId: "quick-1" });
+    expect(candidates[0]?.branchMatches).toBe(true);
+  });
+
+  it("coalesces rapid sync triggers and avoids overlapping executions", async () => {
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    let runCount = 0;
+    let releaseFirst: (() => void) | undefined;
+
+    const runner = createCoalescedAsyncRunner(async () => {
+      runCount += 1;
+      activeCount += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeCount);
+      if (runCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      activeCount -= 1;
+    }, 20);
+
+    // Burst of 3 triggers coalesces into 1 run
+    const p1 = runner.trigger();
+    const p2 = runner.trigger();
+    const p3 = runner.trigger();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(runCount).toBe(1);
+    expect(maxConcurrent).toBe(1);
+
+    // Triggering while in-flight queues exactly 1 follow-up run
+    const p4 = runner.trigger();
+    const p5 = runner.trigger();
+    releaseFirst?.();
+    await Promise.all([p1, p2, p3, p4, p5]);
+
+    expect(runCount).toBe(2);
+    expect(maxConcurrent).toBe(1);
+    runner.dispose();
   });
 });

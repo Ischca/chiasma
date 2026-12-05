@@ -32,6 +32,7 @@ export interface GitHubIssuesViewProps {
   initialTarget?: { tab: GitHubHubTab; number: number; seq: number } | null | undefined;
   onStartQuickSession: (issue: LinkedGitHubIssue) => void;
   onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
+  onLinkIssueToSession?: ((target: SessionLinkTarget, issue: LinkedGitHubIssue) => void) | undefined;
   onLinkPrToSession?: ((target: SessionLinkTarget, pr: GitHubPrDetail) => void) | undefined;
   onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
   onSyncLinkedIssue?: ((detail: GitHubIssueDetail) => void) | undefined;
@@ -535,6 +536,7 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
               quickSessions={props.quickSessions}
               onStartQuickSession={props.onStartQuickSession}
               onAssignToEpic={props.onAssignToEpic}
+              onLinkIssueToSession={props.onLinkIssueToSession}
               onNavigateToEpicItem={props.onNavigateToEpicItem}
               onNavigateToQuickSession={props.onNavigateToQuickSession}
             />

@@ -365,6 +365,7 @@ export interface LinkedPrInfo {
   state: string;
   isDraft?: boolean | undefined;
   reviewDecision?: string | undefined;
+  linkSource?: "manual" | "auto" | undefined;
 }
 
 export interface AutoResumeState {
@@ -394,6 +395,7 @@ export interface EpicSubItem {
   nextActionText: string;
   health: ItemHealth;
   worktreeBranch: string;
+  liveBranch?: string | undefined;
   additions: number;
   deletions: number;
   modifiedFiles?: string[] | undefined;
@@ -492,6 +494,7 @@ export interface QuickStandaloneSession {
   stage?: WorkStage | undefined;
   status: "idle" | "running" | "needs_decision" | "done";
   worktreeBranch: string;
+  liveBranch?: string | undefined;
   worktreePath?: string | undefined;
   repo?: string | undefined;
   repoPath?: string | undefined;

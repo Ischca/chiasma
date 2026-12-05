@@ -394,7 +394,19 @@ impl LocalBridgeServer {
             if let Ok(pairs) = GitHubIssuesAdapter::parse_prs_by_branch_map(&raw) {
                 for (branch, val) in pairs {
                     if target_set.contains(branch.as_str()) {
-                        map.entry(branch).or_insert(val);
+                        match map.get_mut(&branch) {
+                            Some(existing)
+                                if GitHubIssuesAdapter::should_replace_pr_branch_entry(
+                                    existing, &val,
+                                ) =>
+                            {
+                                *existing = val;
+                            }
+                            None => {
+                                map.insert(branch, val);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }

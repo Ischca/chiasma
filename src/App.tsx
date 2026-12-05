@@ -2218,6 +2218,8 @@ export function App() {
                 typeof item.worktreeBranch === "string"
                   ? item.worktreeBranch
                   : "",
+              liveBranch:
+                typeof item.liveBranch === "string" ? item.liveBranch : undefined,
               prOrIssueCode:
                 typeof item.prOrIssueCode === "string"
                   ? item.prOrIssueCode
@@ -2268,6 +2270,7 @@ export function App() {
           suppressedAutoPrNumbers: parsePositiveNumberArray(q.suppressedAutoPrNumbers),
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
+          liveBranch: typeof q.liveBranch === "string" ? q.liveBranch : undefined,
           pulseDigest: {
             conclusionLines: Array.isArray(q.pulseDigest.conclusionLines)
               ? q.pulseDigest.conclusionLines
@@ -3176,7 +3179,9 @@ export function App() {
       !activeEpic &&
       centerMode !== "all_epics" &&
       centerMode !== "new_session" &&
-      centerMode !== "project_hub"
+      centerMode !== "project_hub" &&
+      centerMode !== "github_issues" &&
+      centerMode !== "attention_queue"
     ) {
       setCenterMode("all_epics");
       setSelectedSubItemId(null);
@@ -5562,6 +5567,7 @@ export function App() {
   };
 
   // Stream session events via SSE (with incremental /api/session/stream?since=N fallback) until exit
+  const syncSessionPrAndIssueLinksRef = useRef<() => void>(() => {});
   const pollSessionStreamUntilExit = async (
     sessionId: string,
     title: string,
@@ -5883,6 +5889,7 @@ export function App() {
       workspaceDirtyRef.current = true;
       enqueueWorkspaceSaveNowRef.current();
       if (isDisconnected) return;
+      syncSessionPrAndIssueLinksRef.current();
       if (!isManagedWorker && (finalStatus === "completed" || finalStatus === "failed")) {
         const prevTimer = autoSummarizeTimersRef.current.get(sessionId);
         if (prevTimer !== undefined) window.clearTimeout(prevTimer);
@@ -8288,6 +8295,7 @@ export function App() {
     handleAssignIssueToEpicLane,
     handleStartQuickSessionFromIssue,
     handleStartIssueSubSession,
+    handleLinkIssueToSession,
     handleLinkIssueToCurrentSession,
     handleUnlinkIssueFromCurrentSession,
     handleLinkPrToSession,
@@ -8295,6 +8303,7 @@ export function App() {
     handleLinkPrToCurrentSession,
     handleUnlinkPrFromCurrentSession,
     handleSyncAllWorktreesAndPrs,
+    syncSessionPrAndIssueLinks,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,
     handleSelfHealPrOrItem,
@@ -8341,6 +8350,25 @@ export function App() {
     recordHarnessReflection,
     createPrFromWorktree: (opts) => createPrFromWorktreeRef.current(opts),
   });
+
+  syncSessionPrAndIssueLinksRef.current = () => {
+    void syncSessionPrAndIssueLinks();
+  };
+
+  useEffect(() => {
+    if (!stateLoaded || !workspaceInfo.repoPath || isSwitchingRepoRef.current) return;
+    syncSessionPrAndIssueLinksRef.current();
+  }, [stateLoaded, workspaceInfo.repoPath]);
+
+  useEffect(() => {
+    if (!stateLoaded || !isSessionMenuOpen || isSwitchingRepoRef.current) return;
+    syncSessionPrAndIssueLinksRef.current();
+  }, [stateLoaded, isSessionMenuOpen]);
+
+  useEffect(() => {
+    if (!stateLoaded || centerMode !== "github_issues" || isSwitchingRepoRef.current) return;
+    syncSessionPrAndIssueLinksRef.current();
+  }, [stateLoaded, centerMode]);
 
   // ================= EPIC SHARED WHITEBOARD (IN-MEMORY SCHEMA + REV OFFSET SYNC) =================
   const getEffectiveEpicBoard = (ep: EpicGroup): EpicSharedBoard => {
@@ -9653,6 +9681,7 @@ export function App() {
               onAssignToEpic={(epicId, issue) =>
                 handleAssignIssueToEpicLane(epicId, "todo", issue)
               }
+              onLinkIssueToSession={handleLinkIssueToSession}
               onLinkPrToSession={handleLinkPrToSession}
               onUnlinkPrFromSession={handleUnlinkPrFromSession}
               onSyncLinkedIssue={(issueDetail) => {
@@ -10064,7 +10093,9 @@ export function App() {
           <SessionGitHubMenuPane
             repoPath={selectedSessionRepoPath || workspaceInfo.repoPath}
             worktreeBranch={
-              activeQuickSession?.worktreeBranch ?? focusedSubItem?.worktreeBranch ?? ""
+              (activeQuickSession?.liveBranch || activeQuickSession?.worktreeBranch) ??
+              (focusedSubItem?.liveBranch || focusedSubItem?.worktreeBranch) ??
+              ""
             }
             issueNumber={activeQuickSession?.issueNumber ?? focusedSubItem?.issueNumber}
             issueUrl={activeQuickSession?.issueUrl ?? focusedSubItem?.issueUrl}

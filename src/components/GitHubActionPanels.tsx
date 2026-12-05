@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   formatBranchDeleteNotice,
   isPrSelfAuthored,
@@ -6,9 +6,17 @@ import {
   summarizePrMergeReadiness,
   type BranchDeleteNotice,
 } from "../lib/githubActions";
-import type { EpicGroup, GitHubPrDetail } from "../types/kanban";
+import type { SessionLinkTarget } from "../lib/githubIssues";
+import { collectSessionLinkCandidates } from "../lib/githubPullRequests";
+import type { EpicGroup, GitHubPrDetail, QuickStandaloneSession } from "../types/kanban";
 import { GitHubMarkdownComposer } from "./GitHubMarkdownComposer";
-import { IconCheck, IconChevronRight, IconMoreHorizontal } from "./Icons";
+import {
+  IconBranch,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconMoreHorizontal,
+} from "./Icons";
 
 export type ActiveActionPanel = "none" | "comment" | "review" | "merge" | "edit" | "close_confirm";
 
@@ -377,6 +385,62 @@ export const GitHubMoreActionsMenu: React.FC<{
                 <span>{item.label}</span>
               </button>
             ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
+
+export const SessionLinkPopover: React.FC<{
+  epics: EpicGroup[];
+  quickSessions: QuickStandaloneSession[];
+  headRefName?: string | undefined;
+  issueNumber?: number | undefined;
+  label: string;
+  onSelect: (target: SessionLinkTarget) => void;
+}> = ({ epics, quickSessions, headRefName, issueNumber, label, onSelect }) => {
+  const [open, setOpen] = useState(false);
+  const candidates = useMemo(
+    () => collectSessionLinkCandidates(epics, quickSessions, { headRefName, issueNumber }),
+    [epics, quickSessions, headRefName, issueNumber]
+  );
+
+  return (
+    <div className="codex-inline-popover-anchor">
+      <button type="button" className="gh-action-btn" onClick={() => setOpen((prev) => !prev)}>
+        <IconBranch />
+        <span>{label}</span>
+        <IconChevronDown />
+      </button>
+      {open && (
+        <>
+          <div className="popover-click-backdrop" onClick={() => setOpen(false)} />
+          <div
+            className="codex-inline-popover drop-down align-right gh-issue-epic-popover"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="codex-popover-section-label">紐付けるセッションを選択</div>
+            {candidates.length === 0 ? (
+              <div className="codex-issue-empty">選択できるセッションがありません</div>
+            ) : (
+              candidates.slice(0, 20).map((c, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  className={`codex-popover-option ${c.branchMatches ? "active" : ""}`}
+                  onClick={() => {
+                    onSelect(c.target);
+                    setOpen(false);
+                  }}
+                >
+                  <span>
+                    {c.branchMatches ? "★ " : ""}
+                    {c.label}
+                  </span>
+                </button>
+              ))
+            )}
           </div>
         </>
       )}

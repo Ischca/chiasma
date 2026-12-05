@@ -305,6 +305,9 @@ export function parseLinkedPrInfo(value: unknown): LinkedPrInfo | undefined {
   const result: LinkedPrInfo = { number: num, url, state };
   if (typeof value["isDraft"] === "boolean") result.isDraft = value["isDraft"];
   if (typeof value["reviewDecision"] === "string") result.reviewDecision = value["reviewDecision"];
+  if (value["linkSource"] === "manual" || value["linkSource"] === "auto") {
+    result.linkSource = value["linkSource"];
+  }
   return result;
 }
 

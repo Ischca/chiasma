@@ -5,10 +5,7 @@ import {
   type BranchDeleteNotice,
 } from "../lib/githubActions";
 import type { SessionLinkTarget } from "../lib/githubIssues";
-import {
-  collectPrLinkCandidates,
-  findLinkedPrLocations,
-} from "../lib/githubPullRequests";
+import { findLinkedPrLocations } from "../lib/githubPullRequests";
 import type {
   EpicGroup,
   GitHubMetadataPayload,
@@ -20,6 +17,7 @@ import {
   GitHubUnifiedCommentPanel,
   GitHubUnifiedMergePanel,
   GitHubUnifiedReviewPanel,
+  SessionLinkPopover,
   type ActiveActionPanel,
   type MoreMenuItem,
 } from "./GitHubActionPanels";
@@ -29,7 +27,7 @@ import {
   type PrDetailTabId,
 } from "./GitHubPullRequestDetailTabs";
 import { GitHubTitleBodyEditor } from "./GitHubTitleBodyEditor";
-import { IconBranch, IconChevronDown, IconExternalIde } from "./Icons";
+import { IconBranch, IconExternalIde } from "./Icons";
 
 export interface GitHubPullRequestDetailPaneProps {
   selectedNumber: number | null;
@@ -63,61 +61,6 @@ function formatPrStateClass(state: string, isDraft: boolean): string {
   if (up === "CLOSED") return "closed";
   return isDraft ? "draft" : "open";
 }
-
-const LinkPrSessionPopover: React.FC<{
-  epics: EpicGroup[];
-  quickSessions: QuickStandaloneSession[];
-  headRefName: string;
-  label: string;
-  onSelect: (target: SessionLinkTarget) => void;
-}> = ({ epics, quickSessions, headRefName, label, onSelect }) => {
-  const [open, setOpen] = useState(false);
-  const candidates = useMemo(
-    () => collectPrLinkCandidates(epics, quickSessions, headRefName),
-    [epics, quickSessions, headRefName]
-  );
-
-  return (
-    <div className="codex-inline-popover-anchor">
-      <button type="button" className="gh-action-btn" onClick={() => setOpen((prev) => !prev)}>
-        <IconBranch />
-        <span>{label}</span>
-        <IconChevronDown />
-      </button>
-      {open && (
-        <>
-          <div className="popover-click-backdrop" onClick={() => setOpen(false)} />
-          <div
-            className="codex-inline-popover drop-down align-right gh-issue-epic-popover"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="codex-popover-section-label">紐付けるセッションを選択</div>
-            {candidates.length === 0 ? (
-              <div className="codex-issue-empty">選択できるセッションがありません</div>
-            ) : (
-              candidates.slice(0, 20).map((c, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className={`codex-popover-option ${c.branchMatches ? "active" : ""}`}
-                  onClick={() => {
-                    onSelect(c.target);
-                    setOpen(false);
-                  }}
-                >
-                  <span>
-                    {c.branchMatches ? "★ " : ""}
-                    {c.label}
-                  </span>
-                </button>
-              ))
-            )}
-          </div>
-        </>
-      )}
-    </div>
-  );
-};
 
 const PrLinkedSessionChips: React.FC<{
   locations: ReturnType<typeof findLinkedPrLocations>;
@@ -445,7 +388,7 @@ const PrUnifiedControls: React.FC<{
         >
           編集
         </button>
-        <LinkPrSessionPopover
+        <SessionLinkPopover
           epics={props.epics}
           quickSessions={props.quickSessions}
           headRefName={detail.headRefName}

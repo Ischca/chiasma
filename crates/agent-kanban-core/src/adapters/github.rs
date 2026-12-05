@@ -906,6 +906,23 @@ impl GitHubIssuesAdapter {
         Ok(items.iter().filter_map(Self::build_pr_list_entry_json).collect())
     }
 
+    /// Returns true if `candidate` should replace `existing` for the same head branch:
+    /// OPEN PRs take priority over non-OPEN PRs; ties break by higher PR number.
+    pub fn should_replace_pr_branch_entry(existing: &JsonValue, candidate: &JsonValue) -> bool {
+        let is_open = |v: &JsonValue| {
+            v.get("state")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .eq_ignore_ascii_case("OPEN")
+        };
+        let num = |v: &JsonValue| v.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
+        match (is_open(candidate), is_open(existing)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => num(candidate) > num(existing),
+        }
+    }
+
     /// Parses `gh pr list --json` output into `(headRefName, JsonValue)` pairs for `prsByBranch`.
     pub fn parse_prs_by_branch_map(raw_json: &str) -> Result<Vec<(String, JsonValue)>, String> {
         let root = JsonValue::parse(raw_json)?;
@@ -1667,6 +1684,21 @@ mod tests {
         assert_eq!(by_branch.len(), 1);
         assert_eq!(by_branch[0].0, "feat/issue-15");
         assert_eq!(by_branch[0].1.get("number").and_then(JsonValue::as_u64), Some(15));
+    }
+
+    #[test]
+    fn test_should_replace_pr_branch_entry_prefers_open_then_latest() {
+        let merged_new = JsonValue::parse(r#"{"number":25,"state":"MERGED"}"#).expect("json");
+        let open_old = JsonValue::parse(r#"{"number":12,"state":"OPEN"}"#).expect("json");
+        let open_new = JsonValue::parse(r#"{"number":30,"state":"OPEN"}"#).expect("json");
+        let closed_old = JsonValue::parse(r#"{"number":10,"state":"CLOSED"}"#).expect("json");
+
+        assert!(GitHubIssuesAdapter::should_replace_pr_branch_entry(&merged_new, &open_old));
+        assert!(!GitHubIssuesAdapter::should_replace_pr_branch_entry(&open_old, &merged_new));
+        assert!(GitHubIssuesAdapter::should_replace_pr_branch_entry(&open_old, &open_new));
+        assert!(!GitHubIssuesAdapter::should_replace_pr_branch_entry(&open_new, &open_old));
+        assert!(GitHubIssuesAdapter::should_replace_pr_branch_entry(&closed_old, &merged_new));
+        assert!(!GitHubIssuesAdapter::should_replace_pr_branch_entry(&merged_new, &closed_old));
     }
 
     #[test]
