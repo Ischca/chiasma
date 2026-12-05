@@ -169,6 +169,7 @@ import { EpicDetailKanbanBoard } from "./components/EpicDetailKanbanBoard";
 import { GitHubIssuesView } from "./components/GitHubIssuesView";
 import { applyIssueDetailToSessions, applyPrDetailToSessions } from "./lib/githubActions";
 import { SessionGitHubMenuPane } from "./components/SessionGitHubMenuPane";
+import { resolveLinkedIssues, resolveLinkedPrs } from "./lib/sessionLinks";
 import { RightWorkspaceDock } from "./components/RightWorkspaceDock";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { SidebarEpicRow, SidebarQuickRow } from "./components/SidebarSessionRows";
@@ -181,6 +182,7 @@ import {
 } from "./components/ComposerEnvironmentStrip";
 import { ComposerIssuePicker } from "./components/ComposerIssuePicker";
 import {
+  buildIssueStartLinkFields,
   buildNewSessionIssueFields,
   enrichFirstTurnPromptWithIssue,
 } from "./lib/githubIssues";
@@ -240,8 +242,7 @@ import {
   isWorktreeFileStat,
   parseJsonRecord,
   parseJsonUnknown,
-  parseLinkedPrInfo,
-  parsePositiveNumberArray,
+  parseSessionLinkFields,
   readJsonRecord,
   stripSavedImageDataUrls,
 } from "./lib/workspaceGuards";
@@ -2412,17 +2413,13 @@ export function App() {
                 typeof item.worktreeBranch === "string"
                   ? item.worktreeBranch
                   : "",
+              liveBranch:
+                typeof item.liveBranch === "string" ? item.liveBranch : undefined,
               prOrIssueCode:
                 typeof item.prOrIssueCode === "string"
                   ? item.prOrIssueCode
                   : "",
-              issueNumber: typeof item.issueNumber === "number" ? item.issueNumber : undefined,
-              issueBody: typeof item.issueBody === "string" ? item.issueBody : undefined,
-              issueUrl: typeof item.issueUrl === "string" ? item.issueUrl : undefined,
-              issueLabels: Array.isArray(item.issueLabels) ? item.issueLabels : undefined,
-              issueState: typeof item.issueState === "string" ? item.issueState : undefined,
-              linkedPr: parseLinkedPrInfo(item.linkedPr),
-              suppressedAutoPrNumbers: parsePositiveNumberArray(item.suppressedAutoPrNumbers),
+              ...parseSessionLinkFields(item),
               pulseDigest: {
                 conclusionLines: Array.isArray(item.pulseDigest.conclusionLines)
                   ? item.pulseDigest.conclusionLines
@@ -2453,15 +2450,10 @@ export function App() {
       ).map((q) => ({
           ...q,
           prOrIssueCode: typeof q.prOrIssueCode === "string" ? q.prOrIssueCode : undefined,
-          issueNumber: typeof q.issueNumber === "number" ? q.issueNumber : undefined,
-          issueBody: typeof q.issueBody === "string" ? q.issueBody : undefined,
-          issueUrl: typeof q.issueUrl === "string" ? q.issueUrl : undefined,
-          issueLabels: Array.isArray(q.issueLabels) ? q.issueLabels : undefined,
-          issueState: typeof q.issueState === "string" ? q.issueState : undefined,
-          linkedPr: parseLinkedPrInfo(q.linkedPr),
-          suppressedAutoPrNumbers: parsePositiveNumberArray(q.suppressedAutoPrNumbers),
+          ...parseSessionLinkFields(q),
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
+          liveBranch: typeof q.liveBranch === "string" ? q.liveBranch : undefined,
           pulseDigest: {
             conclusionLines: Array.isArray(q.pulseDigest.conclusionLines)
               ? q.pulseDigest.conclusionLines
@@ -3366,7 +3358,9 @@ export function App() {
       !activeEpic &&
       centerMode !== "all_epics" &&
       centerMode !== "new_session" &&
-      centerMode !== "project_hub"
+      centerMode !== "project_hub" &&
+      centerMode !== "github_issues" &&
+      centerMode !== "attention_queue"
     ) {
       setCenterMode("all_epics");
       setSelectedSubItemId(null);
@@ -5790,6 +5784,7 @@ export function App() {
   };
 
   // Stream session events via SSE (with incremental /api/session/stream?since=N fallback) until exit
+  const syncSessionPrAndIssueLinksRef = useRef<() => void>(() => {});
   const pollSessionStreamUntilExit = async (
     sessionId: string,
     title: string,
@@ -6001,6 +5996,8 @@ export function App() {
             fileStats: currentTarget.fileStats,
             pendingApproval: currentTarget.pendingApproval,
             linkedPr: currentTarget.linkedPr,
+            linkedPrs: currentTarget.linkedPrs,
+            linkedIssues: currentTarget.linkedIssues,
             issueState: currentTarget.issueState,
             sessionLogs: currentTarget.sessionLogs,
           }).stopReason
@@ -6022,6 +6019,8 @@ export function App() {
                 fileStats: it.fileStats,
                 pendingApproval: it.pendingApproval,
                 linkedPr: it.linkedPr,
+                linkedPrs: it.linkedPrs,
+                linkedIssues: it.linkedIssues,
                 issueState: it.issueState,
                 sessionLogs: it.sessionLogs,
               });
@@ -6072,6 +6071,8 @@ export function App() {
               fileStats: qs.fileStats,
               pendingApproval: qs.pendingApproval,
               linkedPr: qs.linkedPr,
+              linkedPrs: qs.linkedPrs,
+              linkedIssues: qs.linkedIssues,
               issueState: qs.issueState,
               sessionLogs: qs.sessionLogs,
             });
@@ -6111,6 +6112,7 @@ export function App() {
       workspaceDirtyRef.current = true;
       enqueueWorkspaceSaveNowRef.current();
       if (isDisconnected) return;
+      syncSessionPrAndIssueLinksRef.current();
       if (!isManagedWorker && (finalStatus === "completed" || finalStatus === "failed")) {
         const prevTimer = autoSummarizeTimersRef.current.get(sessionId);
         if (prevTimer !== undefined) window.clearTimeout(prevTimer);
@@ -6853,6 +6855,8 @@ export function App() {
               fileStats: qs.fileStats,
               pendingApproval: qs.pendingApproval,
               linkedPr: qs.linkedPr,
+              linkedPrs: qs.linkedPrs,
+              linkedIssues: qs.linkedIssues,
               issueState: qs.issueState,
               sessionLogs: qs.sessionLogs,
             });
@@ -6881,6 +6885,8 @@ export function App() {
                 fileStats: it.fileStats,
                 pendingApproval: it.pendingApproval,
                 linkedPr: it.linkedPr,
+                linkedPrs: it.linkedPrs,
+                linkedIssues: it.linkedIssues,
                 issueState: it.issueState,
                 sessionLogs: it.sessionLogs,
               });
@@ -7684,10 +7690,7 @@ export function App() {
                       id: sessionId,
                       title,
                       prOrIssueCode: managedIssueFields.prOrIssueCode || `#${epic.items.length + 1}`,
-                      issueNumber: managedIssueFields.issueNumber,
-                      issueBody: managedIssueFields.issueBody,
-                      issueUrl: managedIssueFields.issueUrl,
-                      issueLabels: managedIssueFields.issueLabels,
+                      ...buildIssueStartLinkFields(managedIssueFields),
                       repo: workspaceInfo.repoName || "workspace",
                       stage: "in_progress",
                       health: "ready_for_review",
@@ -7743,10 +7746,7 @@ export function App() {
                   {
                     id: sessionId,
                     prOrIssueCode: managedIssueFields.prOrIssueCode || undefined,
-                    issueNumber: managedIssueFields.issueNumber,
-                    issueBody: managedIssueFields.issueBody,
-                    issueUrl: managedIssueFields.issueUrl,
-                    issueLabels: managedIssueFields.issueLabels,
+                    ...buildIssueStartLinkFields(managedIssueFields),
                     title,
                     agent: effectiveManagedAgent,
                     modelId,
@@ -7856,10 +7856,7 @@ export function App() {
         const newSubItem: EpicSubItem = {
           id: newSubId,
           prOrIssueCode: issueFields.prOrIssueCode,
-          issueNumber: issueFields.issueNumber,
-          issueBody: issueFields.issueBody,
-          issueUrl: issueFields.issueUrl,
-          issueLabels: issueFields.issueLabels,
+          ...buildIssueStartLinkFields(issueFields),
           title: autoTitle,
           repo: workspaceInfo.repoName || "workspace",
           stage: effectiveStage,
@@ -7978,10 +7975,7 @@ export function App() {
         const newQuick: QuickStandaloneSession = {
           id: newId,
           prOrIssueCode: issueFields.prOrIssueCode || undefined,
-          issueNumber: issueFields.issueNumber,
-          issueBody: issueFields.issueBody,
-          issueUrl: issueFields.issueUrl,
-          issueLabels: issueFields.issueLabels,
+          ...buildIssueStartLinkFields(issueFields),
           title: autoTitle,
           agent: selectedAgent,
           modelId: selectedModelId,
@@ -8519,13 +8513,16 @@ export function App() {
     handleAssignIssueToEpicLane,
     handleStartQuickSessionFromIssue,
     handleStartIssueSubSession,
+    handleLinkIssueToSession,
     handleLinkIssueToCurrentSession,
     handleUnlinkIssueFromCurrentSession,
+    handleUnlinkIssueFromSession,
     handleLinkPrToSession,
     handleUnlinkPrFromSession,
     handleLinkPrToCurrentSession,
     handleUnlinkPrFromCurrentSession,
     handleSyncAllWorktreesAndPrs,
+    syncSessionPrAndIssueLinks,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,
     handleSelfHealPrOrItem,
@@ -8572,6 +8569,25 @@ export function App() {
     recordHarnessReflection,
     createPrFromWorktree: (opts) => createPrFromWorktreeRef.current(opts),
   });
+
+  syncSessionPrAndIssueLinksRef.current = () => {
+    void syncSessionPrAndIssueLinks();
+  };
+
+  useEffect(() => {
+    if (!stateLoaded || !workspaceInfo.repoPath || isSwitchingRepoRef.current) return;
+    syncSessionPrAndIssueLinksRef.current();
+  }, [stateLoaded, workspaceInfo.repoPath]);
+
+  useEffect(() => {
+    if (!stateLoaded || !isSessionMenuOpen || isSwitchingRepoRef.current) return;
+    syncSessionPrAndIssueLinksRef.current();
+  }, [stateLoaded, isSessionMenuOpen]);
+
+  useEffect(() => {
+    if (!stateLoaded || centerMode !== "github_issues" || isSwitchingRepoRef.current) return;
+    syncSessionPrAndIssueLinksRef.current();
+  }, [stateLoaded, centerMode]);
 
   // ================= EPIC SHARED WHITEBOARD (IN-MEMORY SCHEMA + REV OFFSET SYNC) =================
   const getEffectiveEpicBoard = (ep: EpicGroup): EpicSharedBoard => {
@@ -9170,7 +9186,15 @@ export function App() {
     });
   };
 
-  // Helper to render a single Epic row in the Left Sidebar (reused across grouping modes)
+  const openGitHubIssueInView = useCallback((issueNumber: number) => {
+    setGitHubViewTarget({ tab: "issues", number: issueNumber, seq: Date.now() });
+    setCenterMode("github_issues");
+  }, []);
+  const openGitHubPrInView = useCallback((prNumber: number) => {
+    setGitHubViewTarget({ tab: "prs", number: prNumber, seq: Date.now() });
+    setCenterMode("github_issues");
+  }, []);
+
   // Helper to render a single Epic row in the Left Sidebar (reused across grouping modes)
   const renderSidebarEpicRow = (ep: EpicGroup) => (
     <SidebarEpicRow
@@ -9199,6 +9223,8 @@ export function App() {
       handleCompressSubItem={handleCompressSubItem}
       handleBundleQuickSessionIntoEpic={handleBundleQuickSessionIntoEpic}
       handleMoveSubItemBetweenEpics={handleMoveSubItemBetweenEpics}
+      onOpenIssue={openGitHubIssueInView}
+      onOpenPr={openGitHubPrInView}
     />
   );
 
@@ -9221,6 +9247,8 @@ export function App() {
       setCenterMode={setCenterMode}
       handleTogglePinQuickSession={handleTogglePinQuickSession}
       handleCompressQuickSession={handleCompressQuickSession}
+      onOpenIssue={openGitHubIssueInView}
+      onOpenPr={openGitHubPrInView}
     />
   );
 
@@ -9884,6 +9912,8 @@ export function App() {
               onAssignToEpic={(epicId, issue) =>
                 handleAssignIssueToEpicLane(epicId, "todo", issue)
               }
+              onLinkIssueToSession={handleLinkIssueToSession}
+              onUnlinkIssueFromSession={handleUnlinkIssueFromSession}
               onLinkPrToSession={handleLinkPrToSession}
               onUnlinkPrFromSession={handleUnlinkPrFromSession}
               onSyncLinkedIssue={(issueDetail) => {
@@ -9983,6 +10013,8 @@ export function App() {
           ) : centerMode === "table" ? (
             /* -------- MODE B: Single-Epic 4-Column Kanban Board (Linear-Style Natural D&D + Filtering) -------- */
             <EpicDetailKanbanBoard
+              onOpenIssue={openGitHubIssueInView}
+              onOpenPr={openGitHubPrInView}
               activeEpic={activeEpic}
               quickSessions={quickSessions}
               activeEpicRepos={activeEpicRepos}
@@ -10295,13 +10327,12 @@ export function App() {
           <SessionGitHubMenuPane
             repoPath={selectedSessionRepoPath || workspaceInfo.repoPath}
             worktreeBranch={
-              activeQuickSession?.worktreeBranch ?? focusedSubItem?.worktreeBranch ?? ""
+              (activeQuickSession?.liveBranch || activeQuickSession?.worktreeBranch) ??
+              (focusedSubItem?.liveBranch || focusedSubItem?.worktreeBranch) ??
+              ""
             }
-            issueNumber={activeQuickSession?.issueNumber ?? focusedSubItem?.issueNumber}
-            issueUrl={activeQuickSession?.issueUrl ?? focusedSubItem?.issueUrl}
-            issueLabels={activeQuickSession?.issueLabels ?? focusedSubItem?.issueLabels}
-            issueState={activeQuickSession?.issueState ?? focusedSubItem?.issueState}
-            linkedPr={activeQuickSession?.linkedPr ?? focusedSubItem?.linkedPr}
+            linkedIssues={resolveLinkedIssues(activeQuickSession ?? focusedSubItem ?? {})}
+            linkedPrs={resolveLinkedPrs(activeQuickSession ?? focusedSubItem ?? {})}
             activeEpic={
               !activeQuickSession && activeEpic
                 ? { id: activeEpic.id, name: activeEpic.name }
@@ -10312,14 +10343,8 @@ export function App() {
             onUnlinkIssue={handleUnlinkIssueFromCurrentSession}
             onLinkPr={handleLinkPrToCurrentSession}
             onUnlinkPr={handleUnlinkPrFromCurrentSession}
-            onOpenIssueInView={(issueNumber) => {
-              setGitHubViewTarget({ tab: "issues", number: issueNumber, seq: Date.now() });
-              setCenterMode("github_issues");
-            }}
-            onOpenPrInView={(prNumber) => {
-              setGitHubViewTarget({ tab: "prs", number: prNumber, seq: Date.now() });
-              setCenterMode("github_issues");
-            }}
+            onOpenIssueInView={openGitHubIssueInView}
+            onOpenPrInView={openGitHubPrInView}
             onNavigateToEpic={
               !activeQuickSession && activeEpic
                 ? (epicId) => {

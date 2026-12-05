@@ -44,7 +44,8 @@ function resolveExistingSessionIssue(
   if (!source || !source.issueNumber || source.issueNumber <= 0) return null;
   return {
     number: source.issueNumber,
-    code: source.prOrIssueCode || `#${source.issueNumber}`,
+    // prOrIssueCode は Epic の子セッションでは PR 番号などの別物になり得る。表示は主の Issue 番号に揃える
+    code: `#${source.issueNumber}`,
     title: source.title,
     body: source.issueBody || "",
     url: source.issueUrl || "",
@@ -136,8 +137,9 @@ const IssueListContent: React.FC<{
   error: string | null;
   issues: LinkedGitHubIssue[];
   linkedIssueNumber: number | undefined;
+  linkedIssueNumbers?: readonly number[] | undefined;
   onSelect: (iss: LinkedGitHubIssue) => void;
-}> = ({ loading, ghAvailable, error, issues, linkedIssueNumber, onSelect }) => {
+}> = ({ loading, ghAvailable, error, issues, linkedIssueNumber, linkedIssueNumbers, onSelect }) => {
   if (loading && issues.length === 0) {
     return <div className="codex-issue-empty">読み込み中...</div>;
   }
@@ -153,7 +155,8 @@ const IssueListContent: React.FC<{
   return (
     <>
       {issues.map((iss) => {
-        const isActive = linkedIssueNumber === iss.number;
+        const isActive =
+          linkedIssueNumber === iss.number || Boolean(linkedIssueNumbers?.includes(iss.number));
         return (
           <button
             key={iss.number}
@@ -182,6 +185,7 @@ const IssuePickerPopoverContent: React.FC<{
   isOpen: boolean;
   onClose: () => void;
   linkedIssueNumber?: number | undefined;
+  linkedIssueNumbers?: readonly number[] | undefined;
   onSelectIssue: (iss: LinkedGitHubIssue) => void;
   onClearIssue?: (() => void) | undefined;
   popoverClassName?: string | undefined;
@@ -288,6 +292,7 @@ const IssuePickerPopoverContent: React.FC<{
             error={error}
             issues={filteredIssues}
             linkedIssueNumber={props.linkedIssueNumber}
+            linkedIssueNumbers={props.linkedIssueNumbers}
             onSelect={props.onSelectIssue}
           />
         </div>
@@ -303,6 +308,7 @@ export const StandaloneIssuePickerPopover: React.FC<{
   onClose: () => void;
   onSelectIssue: (iss: LinkedGitHubIssue) => void;
   linkedIssueNumber?: number | undefined;
+  linkedIssueNumbers?: readonly number[] | undefined;
   onClearIssue?: (() => void) | undefined;
   label?: string | undefined;
   title?: string | undefined;
@@ -328,6 +334,7 @@ export const StandaloneIssuePickerPopover: React.FC<{
       isOpen={props.isOpen}
       onClose={props.onClose}
       linkedIssueNumber={props.linkedIssueNumber}
+      linkedIssueNumbers={props.linkedIssueNumbers}
       onSelectIssue={(iss) => {
         props.onSelectIssue(iss);
         props.onClose();

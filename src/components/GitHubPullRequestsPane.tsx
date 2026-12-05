@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import type { SessionLinkTarget } from "../lib/githubIssues";
 import {
@@ -6,6 +6,7 @@ import {
   parseGitHubPrListResponse,
 } from "../lib/githubPullRequests";
 import { isImeComposingEvent } from "../lib/ime";
+import { buildPrSessionIndex, type LinkedSessionRef } from "../lib/sessionLinkDisplay";
 import { readJsonRecord } from "../lib/workspaceGuards";
 import type {
   EpicGroup,
@@ -15,6 +16,7 @@ import type {
   QuickStandaloneSession,
 } from "../types/kanban";
 import { GitHubPullRequestDetailPane } from "./GitHubPullRequestDetailPane";
+import { GitHubRowSessionChips, type SessionNavigationHandlers } from "./GitHubRowSessionChips";
 import { IconBranch, IconRefresh } from "./Icons";
 
 export type PrStateFilter = "open" | "merged" | "closed" | "all";
@@ -27,7 +29,7 @@ export interface GitHubPullRequestsPaneProps {
   metadata: GitHubMetadataPayload | null;
   initialPrNumber?: { number: number; seq: number } | null | undefined;
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
-  onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
+  onUnlinkPrFromSession?: ((target: SessionLinkTarget, prNumber: number) => void) | undefined;
   onSyncLinkedPr?: ((detail: GitHubPrDetail) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
@@ -66,11 +68,14 @@ function resolvePrDotClass(pr: GitHubPrSummaryItem): string {
   return "open";
 }
 
-const PrListRow: React.FC<{
-  pr: GitHubPrSummaryItem;
-  selected: boolean;
-  onSelect: (num: number) => void;
-}> = ({ pr, selected, onSelect }) => (
+const PrListRow: React.FC<
+  {
+    pr: GitHubPrSummaryItem;
+    selected: boolean;
+    onSelect: (num: number) => void;
+    sessions: readonly LinkedSessionRef[] | undefined;
+  } & SessionNavigationHandlers
+> = ({ pr, selected, onSelect, sessions, onNavigateToEpicItem, onNavigateToQuickSession }) => (
   <button
     type="button"
     className={`gh-issue-list-row ${selected ? "selected" : ""}`}
@@ -95,10 +100,19 @@ const PrListRow: React.FC<{
         </span>
       )}
     </div>
+    <GitHubRowSessionChips
+      sessions={sessions}
+      onNavigateToEpicItem={onNavigateToEpicItem}
+      onNavigateToQuickSession={onNavigateToQuickSession}
+    />
   </button>
 );
 
 export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (props) => {
+  const prSessionIndex = useMemo(
+    () => buildPrSessionIndex(props.epics, props.quickSessions),
+    [props.epics, props.quickSessions]
+  );
   const [stateFilter, setStateFilter] = useState<PrStateFilter>("open");
   const [labelFilter, setLabelFilter] = useState("");
   const [authorFilter, setAuthorFilter] = useState("");
@@ -284,6 +298,9 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
                 pr={pr}
                 selected={selectedNumber === pr.number}
                 onSelect={setSelectedNumber}
+                sessions={prSessionIndex.get(pr.number)}
+                onNavigateToEpicItem={props.onNavigateToEpicItem}
+                onNavigateToQuickSession={props.onNavigateToQuickSession}
               />
             ))
           )}

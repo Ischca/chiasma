@@ -1,5 +1,13 @@
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
+import { settleEpicItemOnLinkedWork, settleQuickOnLinkedWork } from "./sessionStatus";
 import { syncEnvironmentModelCatalog, type EnvModelInput } from "./modelCatalog";
+import {
+  getPrimaryIssueNumber,
+  resolveLinkedIssues,
+  withLinkedIssue,
+  withRefreshedLinkedIssue,
+  type SessionLinkFields,
+} from "./sessionLinks";
 import {
   asNumber,
   asString,
@@ -9,6 +17,7 @@ import {
   readJsonRecord,
 } from "./workspaceGuards";
 import type {
+  LinkedIssueInfo,
   AgentKind,
   ChangePrItem,
   DecisionOption,
@@ -100,6 +109,48 @@ function resolveSyncedIssueNumber(iss: SyncedIssueItem, fallbackId: string): num
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+function syncedIssueLatest(iss: SyncedIssueItem) {
+  return {
+    ...(iss.url ? { url: iss.url } : {}),
+    ...(iss.state ? { state: iss.state } : {}),
+    ...(iss.body !== undefined ? { body: iss.body } : {}),
+    ...(iss.labels ? { labels: iss.labels } : {}),
+  };
+}
+
+function toSyncedLinkedIssue(iss: SyncedIssueItem, number: number): LinkedIssueInfo {
+  return { number, url: iss.url ?? "", state: iss.state ?? "OPEN", ...syncedIssueLatest(iss) };
+}
+
+/**
+ * 同期で得た Issue の最新の状態を、紐付け済みの Issue に反映する。id / コードだけで対応づいた
+ * Issue 起点のカードで紐付けがまだなければ（adopt が true のとき）主の Issue として持たせる。
+ */
+function adoptAndRefreshSyncedIssue<T extends SessionLinkFields>(
+  session: T,
+  iss: SyncedIssueItem,
+  issueNumber: number | undefined,
+  adopt = true
+): T {
+  if (issueNumber === undefined) return session;
+  const adopted =
+    adopt && resolveLinkedIssues(session).length === 0
+      ? withLinkedIssue(session, toSyncedLinkedIssue(iss, issueNumber), "issue_start")
+      : session;
+  return withRefreshedLinkedIssue(adopted, { number: issueNumber, ...syncedIssueLatest(iss) });
+}
+
+/** セッション名は主の Issue のタイトルにだけ追従する。複数紐付けのとき、他の Issue の同期で名前が入れ替わらないようにする。 */
+function titleFor(
+  session: SessionLinkFields & { title: string },
+  iss: SyncedIssueItem,
+  issueNumber: number | undefined
+): string {
+  const primary = getPrimaryIssueNumber(session);
+  const followsIssue = issueNumber === undefined || primary === undefined || primary === issueNumber;
+  return followsIssue && iss.title?.trim() ? iss.title : session.title;
+}
+
 function isSyncedIssueClosed(iss: SyncedIssueItem): boolean {
   return iss.state?.toUpperCase() === "CLOSED";
 }
@@ -123,11 +174,7 @@ export function buildSyncedIssueSubItem(
   return {
     id: iid,
     prOrIssueCode: code,
-    issueNumber,
-    issueBody: iss.body,
-    issueUrl: iss.url,
-    issueLabels: iss.labels,
-    issueState: iss.state,
+    ...(issueNumber ? withLinkedIssue({}, toSyncedLinkedIssue(iss, issueNumber), "issue_start") : {}),
     title,
     repo: opts.repoName || "workspace",
     stage: isClosed ? "done" : "todo",
@@ -159,7 +206,7 @@ function findMatchingSubItemIndex(
 ): number {
   return items.findIndex(
     (it) =>
-      (issueNumber !== undefined && it.issueNumber === issueNumber) ||
+      (issueNumber !== undefined && resolveLinkedIssues(it).some((i) => i.number === issueNumber)) ||
       it.id === iid ||
       (iss.code && it.prOrIssueCode === iss.code)
   );
@@ -170,26 +217,14 @@ function applySyncedIssueToSubItem(
   iss: SyncedIssueItem,
   issueNumber: number | undefined
 ): EpicSubItem {
-  const isClosed = isSyncedIssueClosed(iss);
-  const closedPatch: Partial<EpicSubItem> = isClosed
-    ? {
-        stage: "done",
-        stateSummary:
-          cur.stateSummary === "GitHub Issue 未着手"
-            ? "GitHub Issue クローズ済"
-            : cur.stateSummary,
-      }
-    : {};
-  return {
-    ...cur,
-    issueNumber: cur.issueNumber ?? issueNumber,
-    title: iss.title?.trim() ? iss.title : cur.title,
-    issueBody: iss.body !== undefined ? iss.body : cur.issueBody,
-    issueUrl: iss.url || cur.issueUrl,
-    issueLabels: iss.labels ?? cur.issueLabels,
-    issueState: iss.state ?? cur.issueState,
-    ...closedPatch,
-  };
+  const refreshed = adoptAndRefreshSyncedIssue(cur, iss, issueNumber);
+  const settled = settleEpicItemOnLinkedWork({
+    ...refreshed,
+    title: titleFor(refreshed, iss, issueNumber),
+  });
+  return settled.stage === "done" && settled.stateSummary === "GitHub Issue 未着手"
+    ? { ...settled, stateSummary: "GitHub Issue クローズ済" }
+    : settled;
 }
 
 function mergeIssuesIntoItems(
@@ -209,37 +244,30 @@ function mergeIssuesIntoItems(
   return next;
 }
 
+function matchesSyncedIssue(qs: QuickStandaloneSession, iss: SyncedIssueItem): boolean {
+  const iid = iss.id || "";
+  const num = resolveSyncedIssueNumber(iss, iid);
+  return (
+    (num !== undefined && resolveLinkedIssues(qs).some((i) => i.number === num)) ||
+    Boolean(iid && qs.id === iid) ||
+    Boolean(iss.code && qs.prOrIssueCode === iss.code)
+  );
+}
+
+/** 紐付いた Issue すべてを更新する。Epic の子セッションと同じく、一致した同期結果を順にすべて適用する。 */
 export function syncLinkedIssuesInQuickSessions(
   quickSessions: QuickStandaloneSession[],
   syncedIssues: SyncedIssueItem[]
 ): QuickStandaloneSession[] {
   if (syncedIssues.length === 0) return quickSessions;
   return quickSessions.map((qs) => {
-    const matched = syncedIssues.find((iss) => {
-      const iid = iss.id || "";
-      const num = resolveSyncedIssueNumber(iss, iid);
-      return (
-        (num !== undefined && qs.issueNumber === num) ||
-        (iid && qs.id === iid) ||
-        (iss.code && qs.prOrIssueCode === iss.code)
-      );
-    });
-    if (!matched) return qs;
-    const isClosed = matched.state?.toUpperCase() === "CLOSED";
-    return {
-      ...qs,
-      title: matched.title?.trim() ? matched.title : qs.title,
-      issueBody: matched.body !== undefined ? matched.body : qs.issueBody,
-      issueUrl: matched.url || qs.issueUrl,
-      issueLabels: matched.labels ?? qs.issueLabels,
-      issueState: matched.state ?? qs.issueState,
-      ...(isClosed
-        ? {
-            stage: "done" as const,
-            status: qs.status === "running" ? qs.status : ("done" as const),
-          }
-        : {}),
-    };
+    const matches = syncedIssues.filter((iss) => matchesSyncedIssue(qs, iss));
+    if (matches.length === 0) return qs;
+    return matches.reduce((cur, iss) => {
+      const num = resolveSyncedIssueNumber(iss, iss.id || "");
+      const refreshed = adoptAndRefreshSyncedIssue(cur, iss, num, false);
+      return settleQuickOnLinkedWork({ ...refreshed, title: titleFor(refreshed, iss, num) });
+    }, qs);
   });
 }
 

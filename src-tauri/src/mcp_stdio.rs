@@ -51,6 +51,30 @@ fn forward_mcp_to_live_bridge(
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn is_session_link_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "chiasma_session_links_read" | "chiasma_session_link_add" | "chiasma_session_link_remove"
+    )
+}
+
+/// The session-link tools may only touch the calling agent's own session. The caller comes from
+/// the launch environment, never from tool arguments, so any agent-supplied value is replaced.
+fn pin_caller_session(
+    map: &mut std::collections::BTreeMap<String, agent_kanban_core::json::JsonValue>,
+    env_session: Option<String>,
+) {
+    use agent_kanban_core::json::JsonValue;
+    match env_session {
+        Some(val) => {
+            map.insert("caller_session_id".to_string(), JsonValue::Str(val));
+        }
+        None => {
+            map.remove("caller_session_id");
+        }
+    }
+}
+
 fn enrich_mcp_tool_args(tool_name: &str, tool_args: &agent_kanban_core::json::JsonValue) -> String {
     use agent_kanban_core::json::JsonValue;
     let mut enriched = match tool_args {
@@ -77,6 +101,10 @@ fn enrich_mcp_tool_args(tool_name: &str, tool_args: &agent_kanban_core::json::Js
                 | "chiasma_read_turn_context"
                 | "chiasma_epic_read"
                 | "chiasma_epic_upsert"
+                | "chiasma_session_links_read"
+                | "chiasma_session_link_add"
+                | "chiasma_session_link_remove"
+                | "gh_pr_create"
                 | "kanban_get_task"
                 | "kanban_toggle_subtask"
                 | "kanban_move_card"
@@ -101,6 +129,12 @@ fn enrich_mcp_tool_args(tool_name: &str, tool_args: &agent_kanban_core::json::Js
         ) {
             insert_env(map, "worktree_path", "CHIASMA_WORKTREE_PATH");
         }
+        if is_session_link_tool(tool_name) {
+            pin_caller_session(
+                map,
+                agent_kanban_core::env_config::read_env_non_empty("CHIASMA_SESSION_ID"),
+            );
+        }
         if tool_name == "kanban_spawn_subagent" {
             insert_env(map, "parent_session_id", "CHIASMA_SESSION_ID");
         } else if matches!(
@@ -124,6 +158,9 @@ fn call_local_mcp_fallback(
         tool_name,
         "chiasma_epic_read"
             | "chiasma_epic_upsert"
+            | "chiasma_session_links_read"
+            | "chiasma_session_link_add"
+            | "chiasma_session_link_remove"
             | "chiasma_read_turn_context"
             | "chiasma_project_read"
             | "chiasma_project_knowledge_upsert"
@@ -345,5 +382,66 @@ mod tests {
         assert!(resp.contains(r#""isError":true"#));
         assert!(lazy_state.is_none());
         match prev_url { Some(v) => std::env::set_var("CHIASMA_BRIDGE_URL", v), None => std::env::remove_var("CHIASMA_BRIDGE_URL") }
+    }
+
+    #[test]
+    fn mcp_stdio_session_link_tools_fail_loudly_without_a_bridge_and_inherit_session_env() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_url = agent_kanban_core::env_config::read_env_raw("CHIASMA_BRIDGE_URL");
+        let prev_sid = agent_kanban_core::env_config::read_env_raw("CHIASMA_SESSION_ID");
+        let closed_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::env::set_var("CHIASMA_BRIDGE_URL", format!("http://127.0.0.1:{}", closed_port));
+        std::env::set_var("CHIASMA_SESSION_ID", "quick-env");
+        for tool in ["chiasma_session_links_read", "chiasma_session_link_add", "chiasma_session_link_remove"] {
+            let mut lazy_state = None;
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{tool}","arguments":{{"kind":"pr","number":3}}}}}}"#
+            );
+            let resp = process_mcp_stdio_line(&line, ".", &mut lazy_state).unwrap();
+            assert!(resp.contains(r#""isError":true"#), "{tool}: {resp}");
+            assert!(resp.contains("unreachable"), "{tool}: {resp}");
+            assert!(lazy_state.is_none());
+            let enriched = enrich_mcp_tool_args(
+                tool,
+                &agent_kanban_core::json::JsonValue::parse(r#"{"kind":"pr","number":3}"#).unwrap(),
+            );
+            assert!(enriched.contains(r#""session_id":"quick-env""#), "{enriched}");
+        }
+        let enriched_pr = enrich_mcp_tool_args("gh_pr_create", &agent_kanban_core::json::JsonValue::Null);
+        assert!(enriched_pr.contains(r#""session_id":"quick-env""#), "{enriched_pr}");
+        match prev_url { Some(v) => std::env::set_var("CHIASMA_BRIDGE_URL", v), None => std::env::remove_var("CHIASMA_BRIDGE_URL") }
+        match prev_sid { Some(v) => std::env::set_var("CHIASMA_SESSION_ID", v), None => std::env::remove_var("CHIASMA_SESSION_ID") }
+    }
+
+    #[test]
+    fn session_link_tools_pin_caller_to_env_and_ignore_agent_supplied_value() {
+        use agent_kanban_core::json::JsonValue;
+        let mut forged = JsonValue::parse(r#"{"caller_session_id":"victim","session_id":"victim"}"#).unwrap();
+        let JsonValue::Object(ref mut map) = forged else { panic!("object") };
+        pin_caller_session(map, Some("me".to_string()));
+        assert_eq!(map.get("caller_session_id").and_then(JsonValue::as_str), Some("me"));
+        // No env: the forged field is dropped so the backend refuses with caller_unknown.
+        pin_caller_session(map, None);
+        assert!(!map.contains_key("caller_session_id"));
+        assert!(is_session_link_tool("chiasma_session_link_add"));
+        assert!(!is_session_link_tool("chiasma_epic_read"));
+    }
+
+    #[test]
+    fn enrich_overrides_forged_caller_with_env() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = agent_kanban_core::env_config::read_env_raw("CHIASMA_SESSION_ID");
+        std::env::set_var("CHIASMA_SESSION_ID", "real-me");
+        let args = agent_kanban_core::json::JsonValue::parse(
+            r#"{"caller_session_id":"victim","session_id":"victim","kind":"pr","number":3}"#,
+        )
+        .unwrap();
+        let enriched = enrich_mcp_tool_args("chiasma_session_link_add", &args);
+        assert!(enriched.contains(r#""caller_session_id":"real-me""#), "{enriched}");
+        assert!(!enriched.contains(r#""caller_session_id":"victim""#), "{enriched}");
+        std::env::remove_var("CHIASMA_SESSION_ID");
+        let enriched = enrich_mcp_tool_args("chiasma_session_link_add", &args);
+        assert!(!enriched.contains("caller_session_id"), "{enriched}");
+        match prev { Some(v) => std::env::set_var("CHIASMA_SESSION_ID", v), None => std::env::remove_var("CHIASMA_SESSION_ID") }
     }
 }

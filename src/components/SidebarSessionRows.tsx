@@ -21,9 +21,12 @@ import {
   IconSubTree,
 } from "./Icons";
 import type { EditingTitleTargetType } from "./CenterHeader";
+import { listSessionLinkBadges } from "../lib/sessionLinkDisplay";
+import type { SessionLinkFields } from "../lib/sessionLinks";
+import { SessionLinkBadges, type SessionLinkOpenHandlers } from "./SessionLinkBadges";
 import type { DraggedOverviewPayload } from "./EpicsGroupedList";
 
-export interface SidebarSubSessionTreeProps {
+export interface SidebarSubSessionTreeProps extends SessionLinkOpenHandlers {
   epic: EpicGroup;
   selectedQuickId: string | null;
   selectedSubItemId: string | null;
@@ -46,6 +49,11 @@ export interface SidebarSubSessionTreeProps {
     reason: string,
     e?: React.MouseEvent
   ) => void;
+}
+
+/** 紐付けバッジは、行の右端にある操作ボタンの枠に重ねる。ホバーで操作ボタンに入れ替わり、行の幅も高さも増やさない。 */
+function actionsClass(session: SessionLinkFields): string {
+  return `session-item-actions ${listSessionLinkBadges(session).length > 0 ? "has-link-badges" : ""}`;
 }
 
 const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => (
@@ -98,7 +106,15 @@ const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => 
             </button>
           )}
           {!isEditingSub && (
-            <div className="session-item-actions">
+            <div className={actionsClass(sub)}>
+              <SessionLinkBadges
+                session={sub}
+                max={1}
+                compact
+                className="in-actions-slot"
+                onOpenIssue={props.onOpenIssue}
+                onOpenPr={props.onOpenPr}
+              />
               <button
                 type="button"
                 className="row-hover-delete-btn"
@@ -328,6 +344,8 @@ export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
             setEditingTitleTarget={props.setEditingTitleTarget}
             startEditingTitle={props.startEditingTitle}
             commitEditingTitle={props.commitEditingTitle}
+            onOpenIssue={props.onOpenIssue}
+            onOpenPr={props.onOpenPr}
             setSelectedQuickId={props.setSelectedQuickId}
             setSelectedSubItemId={props.setSelectedSubItemId}
             setCenterMode={props.setCenterMode}
@@ -338,7 +356,7 @@ export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
   );
 });
 
-export interface SidebarQuickRowProps {
+export interface SidebarQuickRowProps extends SessionLinkOpenHandlers {
   qs: QuickStandaloneSession;
   selectedQuickId: string | null;
   editingTitleTarget: EditingTitleTargetType;
@@ -419,7 +437,15 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
         </button>
       )}
       {!isEditing && (
-        <div className="session-item-actions">
+        <div className={actionsClass(qs)}>
+          <SessionLinkBadges
+            session={qs}
+            max={1}
+            compact
+            className="in-actions-slot"
+            onOpenIssue={props.onOpenIssue}
+            onOpenPr={props.onOpenPr}
+          />
           <button
             type="button"
             className={`row-hover-pin-btn ${qs.pinned ? "pinned" : ""}`}

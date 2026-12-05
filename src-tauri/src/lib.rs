@@ -8,6 +8,7 @@ pub mod projects;
 pub mod providers;
 pub mod pty;
 pub mod server;
+pub mod session_links;
 mod subagents;
 mod workspace_store;
 
@@ -243,6 +244,8 @@ pub enum McpBoardMutationKind {
         branch: String,
         worktree_path: String,
     },
+    /// The session's own AI added or removed an Issue / PR link.
+    SessionLink(session_links::SessionLinkChange),
 }
 
 #[derive(Debug, Clone)]
@@ -311,7 +314,10 @@ impl DesktopAppState {
             }
             next_rev
         };
-        self.patch_workspace_state_board_mutation(&kind);
+        match &kind {
+            McpBoardMutationKind::SessionLink(change) => self.patch_workspace_state_session_link(change),
+            _ => self.patch_workspace_state_board_mutation(&kind),
+        }
         rev
     }
 
@@ -325,7 +331,7 @@ impl DesktopAppState {
                 subtask_id,
                 completed,
             } => (card_id.as_str(), None, Some((subtask_id.as_str(), *completed))),
-            McpBoardMutationKind::SpawnedSubagent { .. } => return,
+            McpBoardMutationKind::SpawnedSubagent { .. } | McpBoardMutationKind::SessionLink(_) => return,
         };
         let stage_label = move_col.map(|c| match c {
             "done" => "完了",
@@ -2619,7 +2625,11 @@ mod tests {
             .build_github_sync_args("issue-104")
             .expect("should generate gh cli sync args");
         assert!(gh_args.contains(&"status:in-review".to_string()));
-        assert_eq!(state.list_mcp_tools().len(), 25);
+        let mcp_tools = state.list_mcp_tools();
+        assert_eq!(mcp_tools.len(), 28);
+        for name in ["chiasma_session_links_read", "chiasma_session_link_add", "chiasma_session_link_remove"] {
+            assert!(mcp_tools.iter().any(|t| t.name == name), "missing tool {name}");
+        }
     }
 
     #[test]
@@ -4579,6 +4589,119 @@ mod tests {
         let fetched_after = state.read_session_logs_json("qs-heavy", None).unwrap();
         assert!(fetched_after.contains(&big_text));
         let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    #[expect(clippy::cognitive_complexity, reason = "route-level scenario test: one flow over many assertions")]
+    fn session_link_tools_map_sessions_and_gate_changes() {
+        let dir = workspace_test_dir();
+        let state = DesktopAppState::new(dir.to_str().unwrap());
+        let saved = r#"{"workspaceSaveVersion":1,"quickSessions":[{"id":"quick-1","title":"q","linkedPrs":[{"number":5,"url":"https://github.com/o/r/pull/5","state":"OPEN"}]}],"epics":[{"id":"ep-1","name":"E","items":[{"id":"sub-1","title":"s","issueNumber":7,"issueUrl":"https://github.com/o/r/issues/7","issueState":"OPEN"}]}]}"#;
+        assert_eq!(state.save_workspace_state_json(saved), Ok(true));
+        let call_raw = |tool: &str, args: &str| {
+            server::LocalBridgeServer::route_request(
+                &state,
+                "POST",
+                "/mcp",
+                &format!(r#"{{"tool":"{tool}","arguments":{args}}}"#),
+            )
+        };
+        // The stdio bridge pins `caller_session_id` from CHIASMA_SESSION_ID; mimic that here.
+        let call_as = |caller: &str, tool: &str, args: &str| {
+            let rest = args.trim_start_matches('{');
+            let sep = if rest.trim_start().starts_with('}') { "" } else { "," };
+            call_raw(tool, &format!(r#"{{"caller_session_id":"{caller}"{sep}{rest}"#))
+        };
+        let call = |tool: &str, args: &str| call_as("quick-1", tool, args);
+
+        let quick = call("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#);
+        assert!(quick.contains(r#""owner_kind":"quick_session""#), "{quick}");
+        assert!(quick.contains(r#""number":5"#), "{quick}");
+        let epic_child = call_as("sub-1", "chiasma_session_links_read", r#"{"session_id":"sub-1"}"#);
+        assert!(epic_child.contains(r#""owner_kind":"epic_session""#), "{epic_child}");
+        assert!(epic_child.contains(r#""number":7"#), "{epic_child}");
+        let orch = call_as(
+            "orch-1796107996-1-quick-1-orch-plan",
+            "chiasma_session_links_read",
+            r#"{"session_id":"orch-1796107996-1-quick-1-orch-plan"}"#,
+        );
+        assert!(orch.contains(r#""session_id":"quick-1""#), "{orch}");
+        let orch_worker = call_as(
+            "orch-1796107996-2-sub-1-w-subtask-1",
+            "chiasma_session_links_read",
+            r#"{"session_id":"orch-1796107996-2-sub-1-w-subtask-1"}"#,
+        );
+        assert!(orch_worker.contains(r#""session_id":"sub-1""#), "{orch_worker}");
+
+        for (args, code) in [
+            (r#"{"session_id":"ghost"}"#, "session_not_found"),
+            (r#"{"session_id":"orch-1796107996-1-ghost-orch-plan"}"#, "session_not_found"),
+            (r#"{"session_id":"sub-1"}"#, "session_forbidden"),
+            (r#"{"session_id":"orch-1796107996-2-sub-1-w-subtask-1"}"#, "session_forbidden"),
+        ] {
+            let res = call("chiasma_session_links_read", args);
+            assert!(res.contains(&format!(r#""code":"{code}""#)), "{args}: {res}");
+        }
+        // Omitting session_id acts on the caller itself; an unknown caller is refused outright.
+        let implicit = call("chiasma_session_links_read", r#"{}"#);
+        assert!(implicit.contains(r#""session_id":"quick-1""#), "{implicit}");
+        for (tool, args) in [
+            ("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#),
+            ("chiasma_session_link_add", r#"{"session_id":"quick-1","kind":"pr","number":3}"#),
+            ("chiasma_session_link_remove", r#"{"session_id":"quick-1","kind":"pr","number":5}"#),
+        ] {
+            let res = call_raw(tool, args);
+            assert!(res.contains(r#""code":"caller_unknown""#), "{tool}: {res}");
+        }
+        // A caller that is another real session cannot touch quick-1, nor can an unmapped caller.
+        for (tool, args) in [
+            ("chiasma_session_link_add", r#"{"session_id":"quick-1","kind":"pr","number":3}"#),
+            ("chiasma_session_link_remove", r#"{"session_id":"quick-1","kind":"pr","number":5}"#),
+            ("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#),
+        ] {
+            let res = call_as("sub-1", tool, args);
+            assert!(res.contains(r#""code":"session_forbidden""#), "{tool}: {res}");
+            let res = call_as("ghost", tool, args);
+            assert!(res.contains(r#""code":"session_not_found""#), "{tool}: {res}");
+        }
+        let still = call("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#);
+        assert!(still.contains(r#""number":5"#), "{still}");
+        let bad_kind = call(
+            "chiasma_session_link_add",
+            r#"{"session_id":"quick-1","kind":"commit","number":3}"#,
+        );
+        assert!(bad_kind.contains("invalid_arguments"), "{bad_kind}");
+        let bad_number = call(
+            "chiasma_session_link_add",
+            r#"{"session_id":"quick-1","kind":"pr","number":0}"#,
+        );
+        assert!(bad_number.contains("invalid_arguments"), "{bad_number}");
+        let foreign = call(
+            "chiasma_session_link_add",
+            r#"{"session_id":"ghost","kind":"pr","number":3}"#,
+        );
+        assert!(foreign.contains("session_not_found"), "{foreign}");
+
+        let removed = call_as(
+            "orch-1796107996-1-quick-1-orch-plan",
+            "chiasma_session_link_remove",
+            r#"{"session_id":"orch-1796107996-1-quick-1-orch-plan","kind":"pr","number":5}"#,
+        );
+        assert!(removed.contains(r#""removed":true"#), "{removed}");
+        let muts = server::LocalBridgeServer::route_request(&state, "GET", "/api/board/mutations?since_rev=0", "");
+        assert!(muts.contains(r#""kind":"session_link""#), "{muts}");
+        assert!(muts.contains(r#""sessionId":"quick-1""#), "{muts}");
+        let after = call("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#);
+        assert!(!after.contains(r#""number":5"#), "{after}");
+        let persisted = fs::read_to_string(DesktopAppState::state_file_path_for_repo(dir.to_str().unwrap())).unwrap();
+        assert!(persisted.contains("suppressedAutoPrNumbers"), "{persisted}");
+        let again = call("chiasma_session_link_remove", r#"{"session_id":"quick-1","kind":"pr","number":5}"#);
+        assert!(again.contains(r#""removed":false"#), "{again}");
+
+        state.tool_registry.lock().unwrap().set_enabled("kanban_mcp", false);
+        let blocked = call("chiasma_session_links_read", r#"{"session_id":"quick-1"}"#);
+        assert!(blocked.contains("opted out"), "{blocked}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

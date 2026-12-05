@@ -207,6 +207,7 @@ fn build_board_mutations_json(state: &DesktopAppState, since_rev: u64) -> String
                     .str("branch", branch)
                     .str("worktreePath", worktree_path)
                     .build(),
+                crate::McpBoardMutationKind::SessionLink(change) => change.to_mutation_json(m.rev),
             })
             .collect();
         (guard.0, list)
@@ -216,6 +217,34 @@ fn build_board_mutations_json(state: &DesktopAppState, since_rev: u64) -> String
         .num_u64("rev", current_rev)
         .val("mutations", JsonValue::Array(items))
         .build_string()
+}
+
+/// Links a PR created through `gh_pr_create` to the calling session and reports the outcome in
+/// the tool result. The PR creation result is returned unchanged when there is nothing to link.
+fn attach_pr_session_link(state: &DesktopAppState, args: &JsonValue, result_json: String) -> String {
+    let Ok(mut parsed) = JsonValue::parse(&result_json) else {
+        return result_json;
+    };
+    let number = parsed.get("number").and_then(JsonValue::as_u64).filter(|n| *n > 0);
+    let session_id = args
+        .get("session_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (true, Some(number), Some(session_id)) = (
+        parsed.get("status").and_then(JsonValue::as_str) == Some("ok"),
+        number,
+        session_id,
+    ) else {
+        return result_json;
+    };
+    let url = parsed.get("url").and_then(JsonValue::as_str).unwrap_or_default().to_string();
+    let title = args.get("title").and_then(JsonValue::as_str).unwrap_or_default();
+    let outcome = state.auto_link_created_pr(session_id, number, &url, title);
+    if let Some(map) = parsed.as_object_mut() {
+        map.insert("sessionLink".to_string(), JsonValue::Str(outcome));
+    }
+    parsed.to_json_string()
 }
 
 fn record_kanban_mcp_mutation(
@@ -334,6 +363,20 @@ impl LocalBridgeServer {
                         };
                         let payload = inject_epic_id_into_args(&args, &epic_id);
                         Self::route_request(state, "POST", "/api/epic/board/upsert", &payload)
+                    }
+                    "chiasma_session_links_read"
+                    | "chiasma_session_link_add"
+                    | "chiasma_session_link_remove" => {
+                        if !is_tool_enabled("kanban_mcp") {
+                            return Some(
+                                JsonObjectBuilder::new()
+                                    .str("status", "error")
+                                    .str("error", "capability 'kanban_mcp' is opted out")
+                                    .str("tool", tool)
+                                    .build_string(),
+                            );
+                        }
+                        state.call_session_link_tool(tool, &args)
                     }
                     "chiasma_context_brief" => {
                         if !is_tool_enabled("kanban_mcp") {
@@ -495,7 +538,8 @@ impl LocalBridgeServer {
                         if !is_tool_enabled("github_workflow") {
                             return Some(r#"{"status":"error","error":"capability 'github_workflow' is opted out","tool":"gh_pr_create"}"#.to_string());
                         }
-                        Self::route_request(state, "POST", "/api/worktree/create-pr", &args.to_json_string())
+                        let res = Self::route_request(state, "POST", "/api/worktree/create-pr", &args.to_json_string());
+                        attach_pr_session_link(state, &args, res)
                     }
                     "harness_verify_worktree" => {
                         if !is_tool_enabled("harness_verifier") {

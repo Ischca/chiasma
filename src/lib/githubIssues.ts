@@ -1,4 +1,5 @@
 import type {
+  LinkedIssueInfo,
   AgentKind,
   EpicGroup,
   EpicSubItem,
@@ -15,6 +16,13 @@ import type {
   ReasoningEffort,
   WorkStage,
 } from "../types/kanban";
+import {
+  getPrimaryIssueNumber,
+  resolveLinkedIssues,
+  withLinkedIssue,
+  withoutLinkedIssue,
+  type SessionLinkFields,
+} from "./sessionLinks";
 import { asNumber, asString, isJsonRecord } from "./workspaceGuards";
 
 const MAX_ISSUE_BODY_CHARS = 8000;
@@ -170,7 +178,7 @@ function extractIssueFromCardId(id?: string): number | undefined {
 }
 
 function findSessionIssueNumber(
-  list: Array<{ id: string; worktreeBranch: string; issueNumber?: number | undefined }>,
+  list: Array<{ id: string; worktreeBranch: string } & SessionLinkFields>,
   sessionId?: string,
   branch?: string
 ): number | undefined {
@@ -178,8 +186,7 @@ function findSessionIssueNumber(
     (item) => (sessionId && item.id === sessionId) || (branch && item.worktreeBranch === branch)
   );
   if (!matched) return undefined;
-  if (matched.issueNumber && matched.issueNumber > 0) return matched.issueNumber;
-  return extractIssueFromCardId(matched.id);
+  return getPrimaryIssueNumber(matched) ?? extractIssueFromCardId(matched.id);
 }
 
 export function resolveLinkedIssueNumberForPr(opts: {
@@ -251,6 +258,26 @@ export function buildNewSessionIssueFields(
   };
 }
 
+/** Issue から開始する新規セッションに持たせる紐付けフィールド（主の Issue として残す）。 */
+export function buildIssueStartLinkFields(
+  fields: Pick<NewSessionIssueFields, "issueNumber" | "issueBody" | "issueUrl" | "issueLabels"> & {
+    issueState?: string | undefined;
+  }
+): SessionLinkFields {
+  if (!fields.issueNumber || fields.issueNumber <= 0) return {};
+  return withLinkedIssue(
+    {},
+    {
+      number: fields.issueNumber,
+      url: fields.issueUrl ?? "",
+      state: fields.issueState ?? "OPEN",
+      ...(fields.issueBody !== undefined ? { body: fields.issueBody } : {}),
+      ...(fields.issueLabels ? { labels: fields.issueLabels } : {}),
+    },
+    "issue_start"
+  );
+}
+
 export function resolveSessionFirstTurnIssue(
   session:
     | {
@@ -307,13 +334,23 @@ function findExistingIssueInEpics(
   for (const ep of epics) {
     const existing = ep.items.find(
       (it) =>
-        it.issueNumber === issueNumber ||
+        resolveLinkedIssues(it).some((i) => i.number === issueNumber) ||
         it.id === issueId ||
         it.prOrIssueCode === issueCode
     );
     if (existing) return { epicId: ep.id, item: existing };
   }
   return null;
+}
+
+function toLinkedIssueInfo(issue: LinkedGitHubIssue): LinkedIssueInfo {
+  return {
+    number: issue.number,
+    url: issue.url,
+    state: issue.state ?? "OPEN",
+    body: issue.body,
+    labels: issue.labels,
+  };
 }
 
 function buildAssignedIssueSubItem(
@@ -327,11 +364,7 @@ function buildAssignedIssueSubItem(
   return {
     id: issueId,
     prOrIssueCode: issueCode,
-    issueNumber: issue.number,
-    issueBody: issue.body,
-    issueUrl: issue.url,
-    issueLabels: issue.labels,
-    ...(issue.state ? { issueState: issue.state } : {}),
+    ...withLinkedIssue({}, toLinkedIssueInfo(issue), "issue_start"),
     title,
     repo: opts?.repoName || "workspace",
     stage: opts?.targetStage ?? "todo",
@@ -391,12 +424,14 @@ export function collectLinkedIssueNumbers(
   const numbers = new Set<number>();
   for (const ep of epics) {
     for (const it of ep.items) {
-      const n = it.issueNumber ?? extractIssueFromCardId(it.id);
+      for (const linked of resolveLinkedIssues(it)) numbers.add(linked.number);
+      const n = extractIssueFromCardId(it.id);
       if (n && n > 0) numbers.add(n);
     }
   }
   for (const qs of quickSessions) {
-    const n = qs.issueNumber ?? extractIssueFromCardId(qs.id);
+    for (const linked of resolveLinkedIssues(qs)) numbers.add(linked.number);
+    const n = extractIssueFromCardId(qs.id);
     if (n && n > 0) numbers.add(n);
   }
   return [...numbers];
@@ -615,8 +650,15 @@ export function formatClosedIssueStateLabel(state?: string, stateReason?: string
 }
 
 export interface LinkedIssueLocations {
-  epicMatches: Array<{ epicId: string; epicName: string; itemId: string; itemTitle: string }>;
-  quickMatches: Array<{ quickId: string; title: string }>;
+  /** `linked` は Issue / PR の番号で実際に紐付いているもの。false はブランチやコードの一致だけ。 */
+  epicMatches: Array<{
+    epicId: string;
+    epicName: string;
+    itemId: string;
+    itemTitle: string;
+    linked: boolean;
+  }>;
+  quickMatches: Array<{ quickId: string; title: string; linked: boolean }>;
 }
 
 export function findLinkedIssueLocations(
@@ -629,23 +671,31 @@ export function findLinkedIssueLocations(
   }
   const targetId = `gh-issue-${issueNumber}`;
   const targetCode = `#${issueNumber}`;
-  const epicMatches: LinkedIssueLocations["epicMatches"] = [];
-  for (const ep of epics) {
-    const matched = ep.items.find(
-      (it) => it.issueNumber === issueNumber || it.id === targetId || it.prOrIssueCode === targetCode
-    );
-    if (matched) {
-      epicMatches.push({
+  const epicMatches: LinkedIssueLocations["epicMatches"] = epics.flatMap((ep) =>
+    ep.items
+      .filter(
+        (it) =>
+          resolveLinkedIssues(it).some((i) => i.number === issueNumber) ||
+          it.id === targetId ||
+          it.prOrIssueCode === targetCode
+      )
+      .map((it) => ({
         epicId: ep.id,
         epicName: ep.name,
-        itemId: matched.id,
-        itemTitle: matched.title,
-      });
-    }
-  }
+        itemId: it.id,
+        itemTitle: it.title,
+        linked: resolveLinkedIssues(it).some((i) => i.number === issueNumber),
+      }))
+  );
   const quickMatches = quickSessions
-    .filter((qs) => qs.issueNumber === issueNumber || qs.id === targetId)
-    .map((qs) => ({ quickId: qs.id, title: qs.title }));
+    .filter(
+      (qs) => resolveLinkedIssues(qs).some((i) => i.number === issueNumber) || qs.id === targetId
+    )
+    .map((qs) => ({
+      quickId: qs.id,
+      title: qs.title,
+      linked: resolveLinkedIssues(qs).some((i) => i.number === issueNumber),
+    }));
   return { epicMatches, quickMatches };
 }
 
@@ -675,15 +725,13 @@ function hasOtherSessionUsingIssue(
   return otherEpic || otherQuick;
 }
 
-function buildIssueFieldsPatch(issue: LinkedGitHubIssue) {
-  return {
-    issueNumber: issue.number,
-    issueBody: issue.body,
-    issueUrl: issue.url,
-    issueLabels: issue.labels,
-    ...(issue.state ? { issueState: issue.state } : {}),
-    prOrIssueCode: issue.code || `#${issue.number}`,
-  };
+function applyIssueLink<T extends SessionLinkFields & { prOrIssueCode?: string | undefined }>(
+  session: T,
+  issue: LinkedGitHubIssue
+): T {
+  const hadIssue = resolveLinkedIssues(session).length > 0;
+  const linked = withLinkedIssue(session, toLinkedIssueInfo(issue));
+  return hadIssue ? linked : { ...linked, prOrIssueCode: issue.code || `#${issue.number}` };
 }
 
 export function linkIssueToSession(
@@ -693,7 +741,6 @@ export function linkIssueToSession(
   issue: LinkedGitHubIssue
 ): LinkIssueToSessionResult {
   const duplicate = hasOtherSessionUsingIssue(epics, quickSessions, target, issue.number);
-  const patch = buildIssueFieldsPatch(issue);
   const nextEpics =
     target.kind === "epic_sub_item"
       ? epics.map((ep) =>
@@ -702,14 +749,14 @@ export function linkIssueToSession(
             : {
                 ...ep,
                 items: ep.items.map((it) =>
-                  it.id === target.itemId ? { ...it, ...patch } : it
+                  it.id === target.itemId ? applyIssueLink(it, issue) : it
                 ),
               }
         )
       : epics;
   const nextQuicks =
     target.kind === "quick"
-      ? quickSessions.map((qs) => (qs.id === target.quickId ? { ...qs, ...patch } : qs))
+      ? quickSessions.map((qs) => (qs.id === target.quickId ? applyIssueLink(qs, issue) : qs))
       : quickSessions;
   return {
     epics: nextEpics,
@@ -723,15 +770,9 @@ export function linkIssueToSession(
 export function unlinkIssueFromSession(
   epics: EpicGroup[],
   quickSessions: QuickStandaloneSession[],
-  target: SessionLinkTarget
+  target: SessionLinkTarget,
+  issueNumber?: number
 ): { epics: EpicGroup[]; quickSessions: QuickStandaloneSession[] } {
-  const clearPatch = {
-    issueNumber: undefined,
-    issueBody: undefined,
-    issueUrl: undefined,
-    issueLabels: undefined,
-    issueState: undefined,
-  };
   const nextEpics =
     target.kind === "epic_sub_item"
       ? epics.map((ep) =>
@@ -740,7 +781,7 @@ export function unlinkIssueFromSession(
             : {
                 ...ep,
                 items: ep.items.map((it) =>
-                  it.id === target.itemId ? { ...it, ...clearPatch } : it
+                  it.id === target.itemId ? withoutLinkedIssue(it, issueNumber) : it
                 ),
               }
         )
@@ -748,7 +789,7 @@ export function unlinkIssueFromSession(
   const nextQuicks =
     target.kind === "quick"
       ? quickSessions.map((qs) =>
-          qs.id === target.quickId ? { ...qs, ...clearPatch } : qs
+          qs.id === target.quickId ? withoutLinkedIssue(qs, issueNumber) : qs
         )
       : quickSessions;
   return { epics: nextEpics, quickSessions: nextQuicks };

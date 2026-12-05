@@ -9,6 +9,11 @@ import {
   parseBackendBoardEntries,
   resolveBundleTargetUi,
 } from "../lib/epicBoardHelpers";
+import {
+  applySessionLinkMutationsToEpics,
+  applySessionLinkMutationsToQuickSessions,
+  extractSessionLinkMutations,
+} from "../lib/sessionLinkMutations";
 import { computeEpicStageFromItems, resolveSubItemStage } from "../lib/sessionStatus";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import { asString, isJsonRecord, readJsonRecord } from "../lib/workspaceGuards";
@@ -189,13 +194,20 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
         setEpics((prev) =>
           applyMcpBoardMutations(prev, mutations, activeEpicId, workspaceInfo.repoName)
         );
+        const linkMutations = extractSessionLinkMutations(mutations);
+        if (linkMutations.length > 0) {
+          setEpics((prev) => applySessionLinkMutationsToEpics(prev, linkMutations));
+          setQuickSessions((prev) =>
+            applySessionLinkMutationsToQuickSessions(prev, linkMutations)
+          );
+        }
       } catch {
         // Ignore transient polling failures
       }
     };
     const timer = window.setInterval(() => void pollMutations(), 2500);
     return () => window.clearInterval(timer);
-  }, [stateLoaded, activeEpicId, workspaceInfo.repoName, setEpics, isSwitchingRepoRef]);
+  }, [stateLoaded, activeEpicId, workspaceInfo.repoName, setEpics, setQuickSessions, isSwitchingRepoRef]);
 
   const syncEpicBoardEntryToBackend = (opts: {
     epicId: string;
