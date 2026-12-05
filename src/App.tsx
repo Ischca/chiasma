@@ -150,6 +150,9 @@ import {
   type SessionApprovalMode,
 } from "./lib/sessionComposerSettings";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ReplyPolishConsentDialog } from "./components/ReplyPolishConsentDialog";
+import { ReplyPolishProvider } from "./lib/replyHooks/ReplyPolishContext";
+import { DEFAULT_REPLY_POLISH_SETTINGS, type ReplyPolishSettings } from "./lib/replyHooks/settings";
 import {
   ModelEffortPopover,
   type ExecutionRoleTarget,
@@ -444,6 +447,10 @@ export function App() {
     useState<ReasoningEffort>("low");
   const [autoLightweightSummarize, setAutoLightweightSummarize] =
     useState<boolean>(true);
+  // Display-only reply polishing (static hooks + optional lightweight-model rewrite)
+  const [replyPolishSettings, setReplyPolishSettings] =
+    useState<ReplyPolishSettings>(DEFAULT_REPLY_POLISH_SETTINGS);
+  const [replyPolishConsentOpen, setReplyPolishConsentOpen] = useState<boolean>(false);
   const [autoResumeEnabled, setAutoResumeEnabled] = useState<boolean>(false);
   const [autoResumePaused, setAutoResumePaused] = useState<boolean>(false);
 
@@ -2234,6 +2241,9 @@ export function App() {
     if (typeof data.autoLightweightSummarize === "boolean") {
       setAutoLightweightSummarize(data.autoLightweightSummarize);
     }
+    if (data.replyPolish) {
+      setReplyPolishSettings(data.replyPolish);
+    }
     if (typeof data.autoResumeEnabled === "boolean") {
       setAutoResumeEnabled(data.autoResumeEnabled);
     }
@@ -3246,6 +3256,7 @@ export function App() {
       computerAutoVerifyShot,
       browserHistoryItems,
       browserSitePermissions,
+      replyPolish: replyPolishSettings,
       composerState: {
         executionConfig: globalConfig,
         executionConfigVersion: globalExecutionSettings.executionConfigVersion,
@@ -3324,6 +3335,7 @@ export function App() {
     computerAutoVerifyShot,
     browserHistoryItems,
     browserSitePermissions,
+    replyPolishSettings,
     globalExecutionSettings,
     defaultApprovalMode,
     draftSessionConfig.worktreeMode,
@@ -7416,6 +7428,9 @@ export function App() {
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   const submitComposerMessage = async () => {
     if (composerSessionId && stopRequestedSessionsRef.current.has(composerSessionId)) return;
+    if (centerMode === "new_session" && stateLoaded && !replyPolishSettings.consentAsked) {
+      setReplyPolishConsentOpen(true);
+    }
     const trimmedInput = promptInput.trim();
     let submittedImages = [...pastedImages];
     const submittedContext = [...attachedContextItems];
@@ -9316,6 +9331,15 @@ export function App() {
     timelineHandlersRef.current.setToastMessage("クリップボードにコピーしました");
   }, []);
 
+  const handleReplyPolishConsentAccept = useCallback(() => {
+    setReplyPolishSettings((prev) => ({ ...prev, llmEnabled: true, consentAsked: true }));
+    setReplyPolishConsentOpen(false);
+  }, []);
+  const handleReplyPolishConsentDecline = useCallback(() => {
+    setReplyPolishSettings((prev) => ({ ...prev, llmEnabled: false, consentAsked: true }));
+    setReplyPolishConsentOpen(false);
+  }, []);
+
   const handleTimelineA2UIAction = useCallback((formattedMessage: string) => {
     const h = timelineHandlersRef.current;
     const qs = h.activeQuickSession;
@@ -9649,6 +9673,7 @@ export function App() {
   );
 
   return (
+    <ReplyPolishProvider settings={replyPolishSettings} modelId={lightweightModelId} effort={lightweightEffort}>
     <div
       className="claude-desktop-layout"
       style={
@@ -10592,6 +10617,8 @@ export function App() {
         lightweightModelId={lightweightModelId}
         setLightweightModelId={setLightweightModelId}
         lightweightEffort={lightweightEffort}
+        replyPolishSettings={replyPolishSettings}
+        setReplyPolishSettings={setReplyPolishSettings}
         setLightweightEffort={setLightweightEffort}
         sideChatModelId={sideChatModelId}
         setSideChatModelId={setSideChatModelId}
@@ -10790,6 +10817,12 @@ export function App() {
         onOpenCreateProject={() => setProjectCreateOpen(true)}
       />
 
+      <ReplyPolishConsentDialog
+        open={replyPolishConsentOpen}
+        lightweightModelId={lightweightModelId}
+        onAccept={handleReplyPolishConsentAccept}
+        onDecline={handleReplyPolishConsentDecline}
+      />
       <ConfirmDialog
         open={Boolean(confirmDialogState?.open)}
         title={confirmDialogState?.title || "確認"}
@@ -10807,5 +10840,6 @@ export function App() {
         />
       )}
     </div>
+    </ReplyPolishProvider>
   );
 }

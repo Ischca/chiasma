@@ -3,6 +3,7 @@ import { isAssistantReplyEntry } from "../lib/sessionStream";
 import type { SubagentAttempt, SubagentTask, SubagentTaskSource } from "../lib/subagentTasks";
 import type { SessionLogEntry } from "../types/kanban";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { PolishedMarkdown } from "./PolishedMarkdown";
 import { subagentStatusLabel } from "./SubagentActivityCard";
 import { orchestratorRoleLabel } from "./OrchestratorPanel";
 
@@ -55,7 +56,7 @@ export function SubagentPane({ groups, selected, onSelect, runControls, renderLo
   const { attempts, assignee } = selected;
   const model = [assignee.agent, assignee.model].filter(Boolean).join(" · ");
 
-  const renderAttempt = ({ logs, result, status }: SubagentAttempt) => {
+  const renderAttempt = ({ id, logs, result, status }: SubagentAttempt) => {
     const active = ["running", "awaiting_approval"].includes(status);
     const reply = active ? undefined : logs.filter(isAssistantReplyEntry).at(-1);
     const workLogs = logs.filter((entry) => entry !== reply && entry.eventKind !== "turn_completed");
@@ -68,7 +69,7 @@ export function SubagentPane({ groups, selected, onSelect, runControls, renderLo
         {outcome && (
           <div className="subagent-pane-result">
             <h4>結果</h4>
-            <MarkdownMessage text={outcome} />
+            <PolishedMarkdown text={outcome} live={active} batchKey={`subagent:${id}`} />
           </div>
         )}
       </>

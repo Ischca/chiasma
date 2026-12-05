@@ -7,6 +7,7 @@ import type {
   ReasoningEffort,
   WorktreeDepStrategy,
 } from "../types/kanban";
+import { parseReplyPolishSettings, type ReplyPolishSettings } from "./replyHooks/settings";
 
 export const LOCAL_STORAGE_GLOBAL_SETTINGS_KEY = "chiasma-global-settings-v1";
 export const GLOBAL_SETTINGS_SCHEMA_VERSION = 1;
@@ -74,6 +75,7 @@ export interface GlobalSettingsPayload {
   computerAutoVerifyShot?: boolean | undefined;
   browserHistoryItems?: BrowserHistoryEntry[] | undefined;
   browserSitePermissions?: BrowserSitePermissionEntry[] | undefined;
+  replyPolish?: ReplyPolishSettings | undefined;
   composerState?: ComposerGlobalState | undefined;
   layoutState?: LayoutGlobalState | undefined;
 }
@@ -113,6 +115,7 @@ const TOP_LEVEL_SCALAR_GLOBAL_KEYS = [
   "computerAutoVerifyShot",
   "browserHistoryItems",
   "browserSitePermissions",
+  "replyPolish",
 ] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -311,6 +314,7 @@ function pickTopLevelGlobalSettings(source: Record<string, unknown>): GlobalSett
   assignIfDefined(out, "computerAutoVerifyShot", asBoolean(source["computerAutoVerifyShot"]));
   assignIfDefined(out, "browserHistoryItems", asBrowserHistoryItems(source["browserHistoryItems"]));
   assignIfDefined(out, "browserSitePermissions", asBrowserSitePermissions(source["browserSitePermissions"]));
+  assignIfDefined(out, "replyPolish", parseReplyPolishSettings(source["replyPolish"]));
   return out;
 }
 

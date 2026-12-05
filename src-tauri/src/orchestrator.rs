@@ -4287,8 +4287,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         let total_bytes: usize = prompt_sizes.iter().sum();
         let output_sizes = sizes("reply");
         eprintln!("{planner}, selective={selective}, lose_resident={lose_resident}: {} calls, input {prompt_sizes:?} / {total_bytes}, output {output_sizes:?} / {}", calls.len(), output_sizes.iter().sum::<usize>());
-        // Plan(codex時) + Worker 3回分に NativeFirst のシステム追記 (~2,146B × 最大4回) が含まれるため上限を更新
-        assert!(report_overlap || total_bytes < 14_500);
+        // Plan(codex時) + Worker 3回分に NativeFirst のシステム追記 (~2,320B × 最大4回) が含まれるため上限を更新
+        // （応答の言語をユーザーにそろえる1文 ~170B × 4回 を含む）
+        assert!(report_overlap || total_bytes < 15_000);
         let worker_prompt = text(&calls[1], "prompt");
         assert!(worker_prompt.contains("[Chiasma Response Format]"));
         assert!(worker_prompt.contains("[Chiasma A2UI Protocol]"));
