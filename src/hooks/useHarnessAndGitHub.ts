@@ -1,8 +1,9 @@
-import { useState, type Dispatch, type MouseEvent, type MutableRefObject, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type MouseEvent, type MutableRefObject, type SetStateAction } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import { computeEpicStageFromItems, resolveRunStartStage, resolveSubItemStage } from "../lib/sessionStatus";
 import {
   assignIssueToEpic,
+  buildIssueStartLinkFields,
   buildNewSessionIssueFields,
   collectLinkedIssueNumbers,
   linkIssueToSession,
@@ -10,11 +11,15 @@ import {
   type SessionLinkTarget,
 } from "../lib/githubIssues";
 import {
+  applyLiveWorktreesToEpics,
+  applyLiveWorktreesToQuickSessions,
   applyPrSyncToEpic,
   applyPrSyncToQuickSession,
+  buildPrSyncContext,
   collectSessionBranches,
+  collectSessionWorktreePaths,
+  createCoalescedAsyncRunner,
   linkPrToSession,
-  parsePrsByBranchResponse,
   unlinkPrFromSession,
 } from "../lib/githubPullRequests";
 import {
@@ -146,11 +151,7 @@ function buildQuickSessionRecordFromIssue(
   const session: QuickStandaloneSession = {
     id: newQuickId,
     prOrIssueCode: issueFields.prOrIssueCode,
-    issueNumber: issueFields.issueNumber,
-    issueBody: issueFields.issueBody,
-    issueUrl: issueFields.issueUrl,
-    issueLabels: issueFields.issueLabels,
-    issueState: issue.state,
+    ...buildIssueStartLinkFields({ ...issueFields, issueState: issue.state }),
     title: issueFields.title,
     agent: opts.agent,
     modelId: opts.modelId,
@@ -287,56 +288,71 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     }
   };
 
+  const applySyncedGitHubData = (data: Record<string, unknown>) => {
+    const syncedPrs = filterArray(data["prs"], isSyncedPrItem);
+    const syncedIssues = filterArray(data["issues"], isSyncedIssueItem);
+    const prSync = buildPrSyncContext(data);
+    const prsByBranch = prSync.prsByBranch;
+    const syncedIssuesByNumber = new Map(
+      syncedIssues
+        .filter((iss): iss is typeof iss & { number: number } => typeof iss.number === "number")
+        .map((iss) => [iss.number, iss])
+    );
+    const hasBranchLinks =
+      Object.keys(prsByBranch).length > 0 || Object.keys(prSync.prsByBranchAll).length > 0;
+    if (syncedPrs.length > 0 || syncedIssues.length > 0 || hasBranchLinks) {
+      setEpics((prev) => {
+        const targetId = activeEpic?.id || prev[0]?.id;
+        return prev.map((ep) => {
+          const withItems = mergeGitHubItemsIntoEpic(ep, {
+            syncedPrs: ep.id === targetId ? syncedPrs : [],
+            syncedIssues,
+            repoName: workspaceInfo.repoName,
+            defaultWorkerAgent,
+            defaultWorkerModelId,
+            defaultWorkerEffort,
+          });
+          return applyPrSyncToEpic(withItems, prSync, syncedIssuesByNumber);
+        });
+      });
+    }
+    if (syncedIssues.length > 0 || hasBranchLinks) {
+      setQuickSessions((prev) =>
+        syncLinkedIssuesInQuickSessions(prev, syncedIssues).map((qs) =>
+          applyPrSyncToQuickSession(qs, prSync, syncedIssuesByNumber)
+        )
+      );
+    }
+    return { syncedPrs, syncedIssues, prsByBranch };
+  };
+
   const handleSyncGitHubIssuesAndPrs = async (
-    silentToast?: boolean
+    silentToast?: boolean,
+    snapshotOverride?: {
+      epicsSnapshot?: EpicGroup[] | undefined;
+      quickSessionsSnapshot?: QuickStandaloneSession[] | undefined;
+    }
   ): Promise<{ prCount: number; issueCount: number; ghAvailable: boolean }> => {
+    const syncEpoch = repoEpochRef.current;
     try {
-      const issueNumbers = collectLinkedIssueNumbers(epics, quickSessions);
-      const branches = collectSessionBranches(epics, quickSessions);
+      const sourceEpics = snapshotOverride?.epicsSnapshot ?? epics;
+      const sourceQuicks = snapshotOverride?.quickSessionsSnapshot ?? quickSessions;
+      const issueNumbers = collectLinkedIssueNumbers(sourceEpics, sourceQuicks);
+      const branches = collectSessionBranches(sourceEpics, sourceQuicks);
+      const worktreePaths = collectSessionWorktreePaths(sourceEpics, sourceQuicks);
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/github/sync`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ issueNumbers, branches }),
+        body: JSON.stringify({ issueNumbers, branches, worktreePaths }),
       });
+      if (repoEpochRef.current !== syncEpoch) {
+        return { prCount: 0, issueCount: 0, ghAvailable: false };
+      }
       const data = await readJsonRecord(res);
       if (!data || data["status"] !== "ok") {
         return { prCount: 0, issueCount: 0, ghAvailable: false };
       }
-      const syncedPrs = filterArray(data["prs"], isSyncedPrItem);
-      const syncedIssues = filterArray(data["issues"], isSyncedIssueItem);
-      const prsByBranch = parsePrsByBranchResponse(data["prsByBranch"]);
-      const syncedIssuesByNumber = new Map(
-        syncedIssues
-          .filter((iss): iss is typeof iss & { number: number } => typeof iss.number === "number")
-          .map((iss) => [iss.number, iss])
-      );
-      if (
-        syncedPrs.length > 0 ||
-        syncedIssues.length > 0 ||
-        Object.keys(prsByBranch).length > 0
-      ) {
-        setEpics((prev) => {
-          const targetId = activeEpic?.id || prev[0]?.id;
-          return prev.map((ep) => {
-            const withItems = mergeGitHubItemsIntoEpic(ep, {
-              syncedPrs: ep.id === targetId ? syncedPrs : [],
-              syncedIssues,
-              repoName: workspaceInfo.repoName,
-              defaultWorkerAgent,
-              defaultWorkerModelId,
-              defaultWorkerEffort,
-            });
-            return applyPrSyncToEpic(withItems, prsByBranch, syncedIssuesByNumber);
-          });
-        });
-      }
-      if (syncedIssues.length > 0 || Object.keys(prsByBranch).length > 0) {
-        setQuickSessions((prev) =>
-          syncLinkedIssuesInQuickSessions(prev, syncedIssues).map((qs) =>
-            applyPrSyncToQuickSession(qs, prsByBranch, syncedIssuesByNumber)
-          )
-        );
-      }
+      const { syncedPrs, syncedIssues, prsByBranch } = applySyncedGitHubData(data);
       if (!silentToast) {
         const modeLabel = data["ghAvailable"] ? "gh CLI Connected" : "Local Git Bridge";
         setToastMessage(
@@ -362,9 +378,10 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     return null;
   };
 
-  const handleLinkIssueToCurrentSession = (issue: LinkedGitHubIssue) => {
-    const target = resolveCurrentSessionLinkTarget();
-    if (!target) return;
+  const handleLinkIssueToSession = (
+    target: SessionLinkTarget,
+    issue: LinkedGitHubIssue
+  ) => {
     const res = linkIssueToSession(epics, quickSessions, target, issue);
     setEpics(res.epics);
     setQuickSessions(res.quickSessions);
@@ -375,10 +392,16 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     );
   };
 
-  const handleUnlinkIssueFromCurrentSession = () => {
+  const handleLinkIssueToCurrentSession = (issue: LinkedGitHubIssue) => {
     const target = resolveCurrentSessionLinkTarget();
     if (!target) return;
-    const res = unlinkIssueFromSession(epics, quickSessions, target);
+    handleLinkIssueToSession(target, issue);
+  };
+
+  const handleUnlinkIssueFromCurrentSession = (issueNumber?: number) => {
+    const target = resolveCurrentSessionLinkTarget();
+    if (!target) return;
+    const res = unlinkIssueFromSession(epics, quickSessions, target, issueNumber);
     setEpics(res.epics);
     setQuickSessions(res.quickSessions);
     setToastMessage("Issue の紐づけを解除しました");
@@ -400,8 +423,15 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     setToastMessage(`PR #${pr.number} をセッションに紐づけました`);
   };
 
-  const handleUnlinkPrFromSession = (target: SessionLinkTarget) => {
-    const res = unlinkPrFromSession(epics, quickSessions, target);
+  const handleUnlinkIssueFromSession = (target: SessionLinkTarget, issueNumber?: number) => {
+    const res = unlinkIssueFromSession(epics, quickSessions, target, issueNumber);
+    setEpics(res.epics);
+    setQuickSessions(res.quickSessions);
+    setToastMessage("Issue の紐づけを解除しました");
+  };
+
+  const handleUnlinkPrFromSession = (target: SessionLinkTarget, prNumber?: number) => {
+    const res = unlinkPrFromSession(epics, quickSessions, target, prNumber);
     setEpics(res.epics);
     setQuickSessions(res.quickSessions);
     setToastMessage("PR の紐づけを解除しました");
@@ -419,10 +449,10 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     handleLinkPrToSession(target, pr);
   };
 
-  const handleUnlinkPrFromCurrentSession = () => {
+  const handleUnlinkPrFromCurrentSession = (prNumber?: number) => {
     const target = resolveCurrentSessionLinkTarget();
     if (!target) return;
-    handleUnlinkPrFromSession(target);
+    handleUnlinkPrFromSession(target, prNumber);
   };
 
   const handleAssignIssueToEpicLane = (
@@ -607,26 +637,18 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
         worktrees: liveWorktrees,
       }));
       const autoHealTargets = collectAutoHealTargets(epics, liveWorktrees, autoSelfHealEnabled);
-      setQuickSessions((prev) =>
-        prev.map((qs) => {
-          const wt = liveWorktrees.find((w) => w.branch === qs.worktreeBranch || (qs.worktreePath && w.path === qs.worktreePath));
-          return wt
-            ? { ...qs, worktreePath: wt.path, additions: wt.additions, deletions: wt.deletions, modifiedFiles: wt.modified_files, fileStats: wt.file_stats ?? qs.fileStats }
-            : qs;
-        })
-      );
+      const nextQuicks = applyLiveWorktreesToQuickSessions(quickSessions, liveWorktrees);
+      const nextEpics = applyLiveWorktreesToEpics(epics, liveWorktrees, {
+        updateConflictHealth: true,
+      });
+      setQuickSessions((prev) => applyLiveWorktreesToQuickSessions(prev, liveWorktrees));
       setEpics((prev) =>
-        prev.map((ep) => ({
-          ...ep,
-          items: ep.items.map((it) => {
-            const wt = liveWorktrees.find((w) => w.branch === it.worktreeBranch || (it.worktreePath && w.path === it.worktreePath));
-            return wt
-              ? { ...it, worktreePath: wt.path, additions: wt.additions, deletions: wt.deletions, modifiedFiles: wt.modified_files, fileStats: wt.file_stats ?? it.fileStats, health: wt.has_conflicts ? "draft_conflict" : it.health }
-              : it;
-          }),
-        }))
+        applyLiveWorktreesToEpics(prev, liveWorktrees, { updateConflictHealth: true })
       );
-      await handleSyncGitHubIssuesAndPrs(true);
+      await handleSyncGitHubIssuesAndPrs(true, {
+        epicsSnapshot: nextEpics,
+        quickSessionsSnapshot: nextQuicks,
+      });
       if (repoEpochRef.current !== syncEpoch) return;
       for (const t of autoHealTargets) {
         void handleSelfHealPrOrItem({ ...t, hasConflict: true, ciFailed: false });
@@ -637,6 +659,66 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     } finally {
       setSyncingWorktrees(false);
     }
+  };
+
+  const epicsRef = useRef(epics);
+  epicsRef.current = epics;
+  const quickSessionsRef = useRef(quickSessions);
+  quickSessionsRef.current = quickSessions;
+  const syncGitHubRef = useRef(handleSyncGitHubIssuesAndPrs);
+  syncGitHubRef.current = handleSyncGitHubIssuesAndPrs;
+
+  const syncSessionPrAndIssueLinksOnce = async () => {
+    if (!stateLoaded || isSwitchingRepoRef.current) return;
+    const syncEpoch = repoEpochRef.current;
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await readJsonRecord(res);
+      if (repoEpochRef.current !== syncEpoch || data?.["status"] !== "ok") return;
+      const liveWorktrees = filterArray(data["worktrees"], isLiveWorktreeEntry);
+      setWorkspaceInfo((prev) => ({
+        ...prev,
+        repoName: asString(data["repoName"], prev.repoName),
+        currentBranch: asString(data["currentBranch"], prev.currentBranch),
+        worktrees: liveWorktrees,
+      }));
+      const nextQuicks = applyLiveWorktreesToQuickSessions(
+        quickSessionsRef.current,
+        liveWorktrees
+      );
+      const nextEpics = applyLiveWorktreesToEpics(epicsRef.current, liveWorktrees);
+      setQuickSessions((prev) => applyLiveWorktreesToQuickSessions(prev, liveWorktrees));
+      setEpics((prev) => applyLiveWorktreesToEpics(prev, liveWorktrees));
+      await syncGitHubRef.current(true, {
+        epicsSnapshot: nextEpics,
+        quickSessionsSnapshot: nextQuicks,
+      });
+    } catch {
+      // ignore background link sync errors
+    }
+  };
+
+  const syncLinksOnceRef = useRef(syncSessionPrAndIssueLinksOnce);
+  syncLinksOnceRef.current = syncSessionPrAndIssueLinksOnce;
+  const syncLinksRunnerRef = useRef<ReturnType<typeof createCoalescedAsyncRunner> | null>(null);
+  useEffect(() => {
+    const runner = createCoalescedAsyncRunner(() => syncLinksOnceRef.current(), 120);
+    syncLinksRunnerRef.current = runner;
+    return () => {
+      runner.dispose();
+      if (syncLinksRunnerRef.current === runner) {
+        syncLinksRunnerRef.current = null;
+      }
+    };
+  }, []);
+
+  const syncSessionPrAndIssueLinks = () => {
+    if (!stateLoaded || isSwitchingRepoRef.current) return Promise.resolve();
+    return syncLinksRunnerRef.current ? syncLinksRunnerRef.current.trigger() : Promise.resolve();
   };
 
   const applyVerifyResultToState = (
@@ -808,13 +890,16 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     handleAssignIssueToEpicLane,
     handleStartQuickSessionFromIssue,
     handleStartIssueSubSession,
+    handleLinkIssueToSession,
     handleLinkIssueToCurrentSession,
     handleUnlinkIssueFromCurrentSession,
+    handleUnlinkIssueFromSession,
     handleLinkPrToSession,
     handleUnlinkPrFromSession,
     handleLinkPrToCurrentSession,
     handleUnlinkPrFromCurrentSession,
     handleSyncAllWorktreesAndPrs,
+    syncSessionPrAndIssueLinks,
     handleVerifyWorktreeWithHarness,
     handleSyncHarnessComponentToBackend,
     handleSelfHealPrOrItem,

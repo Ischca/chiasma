@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { postGitHubAction } from "../lib/githubActions";
-import { findLinkedIssueLocations, formatClosedIssueStateLabel } from "../lib/githubIssues";
+import {
+  findLinkedIssueLocations,
+  formatClosedIssueStateLabel,
+  type SessionLinkTarget,
+} from "../lib/githubIssues";
 import type {
   EpicGroup,
   GitHubIssueDetail,
@@ -11,6 +15,7 @@ import type {
 import {
   GitHubMoreActionsMenu,
   GitHubUnifiedCommentPanel,
+  SessionLinkPopover,
   type ActiveActionPanel,
   type MoreMenuItem,
 } from "./GitHubActionPanels";
@@ -33,6 +38,8 @@ export interface GitHubIssueDetailPaneProps {
   quickSessions: QuickStandaloneSession[];
   onStartQuickSession: (issue: LinkedGitHubIssue) => void;
   onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
+  onLinkIssueToSession?: ((target: SessionLinkTarget, issue: LinkedGitHubIssue) => void) | undefined;
+  onUnlinkIssueFromSession?: ((target: SessionLinkTarget, issueNumber: number) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
 }
@@ -89,29 +96,58 @@ const IssueDetailLinkedBar: React.FC<{
   locations: ReturnType<typeof findLinkedIssueLocations>;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
-}> = ({ locations, onNavigateToEpicItem, onNavigateToQuickSession }) => {
+  onUnlinkIssueFromSession?: ((target: SessionLinkTarget) => void) | undefined;
+}> = ({ locations, onNavigateToEpicItem, onNavigateToQuickSession, onUnlinkIssueFromSession }) => {
   if (locations.epicMatches.length === 0 && locations.quickMatches.length === 0) return null;
   return (
-    <div className="gh-issue-linked-bar">
+    <div className="gh-issue-linked-bar" data-testid="gh-issue-linked-sessions">
       {locations.epicMatches.map((m) => (
-        <button
-          key={`${m.epicId}:${m.itemId}`}
-          type="button"
-          className="gh-issue-linked-chip"
-          onClick={() => onNavigateToEpicItem(m.epicId, m.itemId)}
-        >
-          <span>紐づき中: {m.epicName} へ移動</span>
-        </button>
+        <span className="gh-linked-session-group" key={`${m.epicId}:${m.itemId}`}>
+          <button
+            type="button"
+            className="gh-issue-linked-chip"
+            title={`${m.epicName} / ${m.itemTitle} へ移動`}
+            onClick={() => onNavigateToEpicItem(m.epicId, m.itemId)}
+          >
+            <span>
+              {m.linked ? "紐づき中" : "関連"}: {m.itemTitle}
+            </span>
+          </button>
+          {m.linked && onUnlinkIssueFromSession && (
+            <button
+              type="button"
+              className="gh-action-btn"
+              onClick={() =>
+                onUnlinkIssueFromSession({ kind: "epic_sub_item", epicId: m.epicId, itemId: m.itemId })
+              }
+            >
+              外す
+            </button>
+          )}
+        </span>
       ))}
       {locations.quickMatches.map((q) => (
-        <button
-          key={q.quickId}
-          type="button"
-          className="gh-issue-linked-chip"
-          onClick={() => onNavigateToQuickSession(q.quickId)}
-        >
-          <span>Quickセッション「{q.title}」へ移動</span>
-        </button>
+        <span className="gh-linked-session-group" key={q.quickId}>
+          <button
+            type="button"
+            className="gh-issue-linked-chip"
+            title={`Quick / ${q.title} へ移動`}
+            onClick={() => onNavigateToQuickSession(q.quickId)}
+          >
+            <span>
+              {q.linked ? "紐づき中" : "関連"}: {q.title}
+            </span>
+          </button>
+          {q.linked && onUnlinkIssueFromSession && (
+            <button
+              type="button"
+              className="gh-action-btn"
+              onClick={() => onUnlinkIssueFromSession({ kind: "quick", quickId: q.quickId })}
+            >
+              外す
+            </button>
+          )}
+        </span>
       ))}
     </div>
   );
@@ -149,9 +185,12 @@ const IssueUnifiedControls: React.FC<{
   repoPath: string;
   metadata: GitHubMetadataPayload | null;
   epics: EpicGroup[];
+  quickSessions: QuickStandaloneSession[];
+  hasLinked: boolean;
   linkedEpicIds: Set<string>;
   onStartQuickSession: (issue: LinkedGitHubIssue) => void;
   onAssignToEpic: (epicId: string, issue: LinkedGitHubIssue) => void;
+  onLinkIssueToSession?: ((target: SessionLinkTarget, issue: LinkedGitHubIssue) => void) | undefined;
   onRefreshDetail: () => void;
   onRefreshAll: () => void | Promise<void>;
   onScrollToComments: () => void;
@@ -252,6 +291,15 @@ const IssueUnifiedControls: React.FC<{
         >
           編集
         </button>
+        {props.onLinkIssueToSession && (
+          <SessionLinkPopover
+            epics={props.epics}
+            quickSessions={props.quickSessions}
+            issueNumber={detail.number}
+            label="セッションに紐付け"
+            onSelect={(target) => props.onLinkIssueToSession?.(target, linkedIssue)}
+          />
+        )}
         <GitHubMoreActionsMenu
           disabled={busy}
           items={moreItems}
@@ -290,63 +338,94 @@ const IssueUnifiedControls: React.FC<{
         </div>
       )}
 
-      {activePanel === "close_confirm" && (
-        <div className="gh-inline-confirm-bar">
-          <span>
-            {pendingCloseReason === "completed" ? "完了" : "対象外"}として #{detail.number}{" "}
-            を閉じますか？
-          </span>
-          <button
-            type="button"
-            className="gh-action-btn danger"
-            disabled={busy}
-            onClick={() => void runStateChange("close", pendingCloseReason)}
-          >
-            {busy ? "処理中..." : "閉じるを実行"}
-          </button>
-          <button
-            type="button"
-            className="gh-action-btn"
-            disabled={busy}
-            onClick={() => setActivePanel("none")}
-          >
-            キャンセル
-          </button>
-        </div>
-      )}
-
-      {activePanel === "comment" && (
-        <GitHubUnifiedCommentPanel
-          kind="issue"
-          number={detail.number}
+      {activePanel !== "none" && (
+        <IssueActivePanelBody
+          activePanel={activePanel}
+          detail={detail}
           repoPath={props.repoPath}
-          draft={commentDraft}
-          onChangeDraft={setCommentDraft}
-          onSubmitted={async () => {
+          busy={busy}
+          pendingCloseReason={pendingCloseReason}
+          commentDraft={commentDraft}
+          onChangeCommentDraft={setCommentDraft}
+          onCloseConfirm={() => void runStateChange("close", pendingCloseReason)}
+          onClose={() => setActivePanel("none")}
+          onCommentSubmitted={async () => {
             setActivePanel("none");
             setPostNotice("コメントを投稿しました");
             await props.onRefreshAll();
           }}
-          onClose={() => setActivePanel("none")}
-        />
-      )}
-
-      {activePanel === "edit" && (
-        <GitHubTitleBodyEditor
-          kind="issue"
-          number={detail.number}
-          repoPath={props.repoPath}
-          initialTitle={detail.title}
-          initialBody={detail.body}
-          onSaved={async () => {
+          onEditSaved={async () => {
             setActivePanel("none");
             await props.onRefreshAll();
           }}
-          onCancel={() => setActivePanel("none")}
         />
       )}
     </div>
   );
+};
+
+const IssueActivePanelBody: React.FC<{
+  activePanel: ActiveActionPanel;
+  detail: GitHubIssueDetail;
+  repoPath: string;
+  busy: boolean;
+  pendingCloseReason: "completed" | "not_planned";
+  commentDraft: string;
+  onChangeCommentDraft: (val: string) => void;
+  onCloseConfirm: () => void;
+  onClose: () => void;
+  onCommentSubmitted: () => Promise<void>;
+  onEditSaved: () => Promise<void>;
+}> = (props) => {
+  const { activePanel, detail, busy, pendingCloseReason } = props;
+  if (activePanel === "close_confirm") {
+    return (
+      <div className="gh-inline-confirm-bar">
+        <span>
+          {pendingCloseReason === "completed" ? "完了" : "対象外"}として #{detail.number}{" "}
+          を閉じますか？
+        </span>
+        <button
+          type="button"
+          className="gh-action-btn danger"
+          disabled={busy}
+          onClick={props.onCloseConfirm}
+        >
+          {busy ? "処理中..." : "閉じるを実行"}
+        </button>
+        <button type="button" className="gh-action-btn" disabled={busy} onClick={props.onClose}>
+          キャンセル
+        </button>
+      </div>
+    );
+  }
+  if (activePanel === "comment") {
+    return (
+      <GitHubUnifiedCommentPanel
+        kind="issue"
+        number={detail.number}
+        repoPath={props.repoPath}
+        draft={props.commentDraft}
+        onChangeDraft={props.onChangeCommentDraft}
+        onSubmitted={props.onCommentSubmitted}
+        onClose={props.onClose}
+      />
+    );
+  }
+  if (activePanel === "edit") {
+    return (
+      <GitHubTitleBodyEditor
+        kind="issue"
+        number={detail.number}
+        repoPath={props.repoPath}
+        initialTitle={detail.title}
+        initialBody={detail.body}
+        onSaved={props.onEditSaved}
+        onCancel={props.onClose}
+      />
+    );
+  }
+  return null;
 };
 
 export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (props) => {
@@ -396,6 +475,11 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
           locations={locations}
           onNavigateToEpicItem={props.onNavigateToEpicItem}
           onNavigateToQuickSession={props.onNavigateToQuickSession}
+          onUnlinkIssueFromSession={
+            props.onUnlinkIssueFromSession
+              ? (target) => props.onUnlinkIssueFromSession?.(target, detail.number)
+              : undefined
+          }
         />
       </header>
 
@@ -404,9 +488,12 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
         repoPath={props.repoPath}
         metadata={props.metadata}
         epics={epics}
+        quickSessions={quickSessions}
+        hasLinked={locations.epicMatches.length > 0 || locations.quickMatches.length > 0}
         linkedEpicIds={linkedEpicIds}
         onStartQuickSession={props.onStartQuickSession}
         onAssignToEpic={props.onAssignToEpic}
+        onLinkIssueToSession={props.onLinkIssueToSession}
         onRefreshDetail={props.onRefreshDetail}
         onRefreshAll={props.onRefreshAll}
         onScrollToComments={() => commentsRef.current?.scrollIntoView({ behavior: "smooth" })}

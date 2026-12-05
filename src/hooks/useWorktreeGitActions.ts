@@ -2,6 +2,7 @@ import type { Dispatch, SetStateAction } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import type { ExternalEditorApp } from "../lib/externalEditors";
 import { resolveLinkedIssueNumberForPr } from "../lib/githubIssues";
+import { withLinkedPr, type SessionLinkFields } from "../lib/sessionLinks";
 import { asNumber, asString, readJsonRecord } from "../lib/workspaceGuards";
 import type {
   AgentKind,
@@ -128,6 +129,10 @@ function normalizeCreatePrArgs(
   };
 }
 
+function attachCreatedPr<T extends SessionLinkFields>(session: T, linkedPr?: LinkedPrInfo): T {
+  return linkedPr ? withLinkedPr(session, linkedPr, "auto") : session;
+}
+
 function applyCreatedPrToEpicsList(
   prev: EpicGroup[],
   targetEpicId: string,
@@ -141,13 +146,15 @@ function applyCreatedPrToEpicsList(
           ...ep,
           items: ep.items.map((it) =>
             it.id === opts.sessionId || it.worktreeBranch === opts.branch
-              ? {
-                  ...it,
-                  stage: "in_review",
-                  health: "ready_for_review",
-                  stateSummary: "PR作成・レビュー準備完了",
-                  ...(linkedPr ? { linkedPr } : {}),
-                }
+              ? attachCreatedPr(
+                  {
+                    ...it,
+                    stage: "in_review",
+                    health: "ready_for_review",
+                    stateSummary: "PR作成・レビュー準備完了",
+                  },
+                  linkedPr
+                )
               : it
           ),
           changes: [newChange, ...ep.changes.filter((c) => c.id !== newChange.id)],
@@ -364,7 +371,7 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
         setQuickSessions((prev) =>
           prev.map((qs) =>
             qs.id === opts.sessionId || qs.worktreeBranch === opts.branch
-              ? { ...qs, linkedPr, stage: "in_review" }
+              ? withLinkedPr({ ...qs, stage: "in_review" }, linkedPr, "auto")
               : qs
           )
         );

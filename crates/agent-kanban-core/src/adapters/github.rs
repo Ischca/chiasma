@@ -501,7 +501,7 @@ impl GitHubIssuesAdapter {
             args.push(a.to_string());
         }
         args.push("--json".into());
-        args.push("number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences".into());
+        args.push("number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,isCrossRepository,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences".into());
         args
     }
 
@@ -681,7 +681,7 @@ impl GitHubIssuesAdapter {
             "view".into(),
             branch.into(),
             "--json".into(),
-            "number,title,state,headRefName,isDraft,reviewDecision,url,closingIssuesReferences".into(),
+            "number,title,state,headRefName,isDraft,isCrossRepository,reviewDecision,url,closingIssuesReferences".into(),
         ]
     }
 
@@ -836,6 +836,10 @@ impl GitHubIssuesAdapter {
         if branch.is_empty() {
             return None;
         }
+        // フォークからのPRは同名ブランチでも別物なので、同じリポジトリのPRだけを対象にする
+        if item.get("isCrossRepository").and_then(JsonValue::as_bool).unwrap_or(false) {
+            return None;
+        }
         let title = item.get("title").and_then(JsonValue::as_str).unwrap_or("");
         let url = item.get("url").and_then(JsonValue::as_str).unwrap_or("");
         let state = item.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
@@ -904,6 +908,23 @@ impl GitHubIssuesAdapter {
         let root = JsonValue::parse(raw_json)?;
         let items = root.as_array().ok_or("expected JSON array of pull requests")?;
         Ok(items.iter().filter_map(Self::build_pr_list_entry_json).collect())
+    }
+
+    /// Returns true if `candidate` should replace `existing` for the same head branch:
+    /// OPEN PRs take priority over non-OPEN PRs; ties break by higher PR number.
+    pub fn should_replace_pr_branch_entry(existing: &JsonValue, candidate: &JsonValue) -> bool {
+        let is_open = |v: &JsonValue| {
+            v.get("state")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .eq_ignore_ascii_case("OPEN")
+        };
+        let num = |v: &JsonValue| v.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
+        match (is_open(candidate), is_open(existing)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => num(candidate) > num(existing),
+        }
     }
 
     /// Parses `gh pr list --json` output into `(headRefName, JsonValue)` pairs for `prsByBranch`.
@@ -1612,7 +1633,7 @@ mod tests {
                 "--author",
                 "alice",
                 "--json",
-                "number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences",
+                "number,title,state,headRefName,baseRefName,author,assignees,labels,isDraft,isCrossRepository,reviewDecision,updatedAt,url,additions,deletions,closingIssuesReferences",
             ]
         );
         assert_eq!(
@@ -1667,6 +1688,32 @@ mod tests {
         assert_eq!(by_branch.len(), 1);
         assert_eq!(by_branch[0].0, "feat/issue-15");
         assert_eq!(by_branch[0].1.get("number").and_then(JsonValue::as_u64), Some(15));
+    }
+
+    #[test]
+    fn test_prs_by_branch_skips_cross_repository_prs() {
+        let sample = r#"[
+            {"number": 1, "headRefName": "feat/a", "state": "OPEN", "isCrossRepository": true},
+            {"number": 2, "headRefName": "feat/a", "state": "OPEN", "isCrossRepository": false}
+        ]"#;
+        let by_branch = GitHubIssuesAdapter::parse_prs_by_branch_map(sample).expect("by branch");
+        assert_eq!(by_branch.len(), 1);
+        assert_eq!(by_branch[0].1.get("number").and_then(JsonValue::as_u64), Some(2));
+    }
+
+    #[test]
+    fn test_should_replace_pr_branch_entry_prefers_open_then_latest() {
+        let merged_new = JsonValue::parse(r#"{"number":25,"state":"MERGED"}"#).expect("json");
+        let open_old = JsonValue::parse(r#"{"number":12,"state":"OPEN"}"#).expect("json");
+        let open_new = JsonValue::parse(r#"{"number":30,"state":"OPEN"}"#).expect("json");
+        let closed_old = JsonValue::parse(r#"{"number":10,"state":"CLOSED"}"#).expect("json");
+
+        assert!(GitHubIssuesAdapter::should_replace_pr_branch_entry(&merged_new, &open_old));
+        assert!(!GitHubIssuesAdapter::should_replace_pr_branch_entry(&open_old, &merged_new));
+        assert!(GitHubIssuesAdapter::should_replace_pr_branch_entry(&open_old, &open_new));
+        assert!(!GitHubIssuesAdapter::should_replace_pr_branch_entry(&open_new, &open_old));
+        assert!(GitHubIssuesAdapter::should_replace_pr_branch_entry(&closed_old, &merged_new));
+        assert!(!GitHubIssuesAdapter::should_replace_pr_branch_entry(&merged_new, &closed_old));
     }
 
     #[test]

@@ -10,8 +10,10 @@ import type {
   GitHubPrFile,
   GitHubPrReview,
   GitHubPrSummaryItem,
+  LinkedIssueInfo,
   LinkedPrInfo,
   QuickStandaloneSession,
+  WorktreeMode,
 } from "../types/kanban";
 import {
   parseGitHubMilestone,
@@ -21,6 +23,16 @@ import {
   type SessionLinkTarget,
 } from "./githubIssues";
 import type { SyncedIssueItem } from "./harnessHelpers";
+import {
+  resolveLinkedIssues,
+  resolveLinkedPrs,
+  withAutoLinkedIssue,
+  withAutoLinkedPr,
+  withLinkedPr,
+  withoutLinkedPr,
+  type SessionLinkFields,
+} from "./sessionLinks";
+import { settleEpicItemOnLinkedWork, settleQuickOnLinkedWork } from "./sessionStatus";
 import { asNumber, asString, isJsonRecord } from "./workspaceGuards";
 
 export interface SyncedPrByBranchEntry {
@@ -31,6 +43,13 @@ export interface SyncedPrByBranchEntry {
   isDraft: boolean;
   reviewDecision: string;
   closingIssues: number[];
+}
+
+export function resolveSessionCurrentBranch(session: {
+  liveBranch?: string | undefined;
+  worktreeBranch: string;
+}): string {
+  return (session.liveBranch ?? "").trim() || session.worktreeBranch.trim();
 }
 
 export function collectSessionBranches(
@@ -45,9 +64,9 @@ export function collectSessionBranches(
     }
   };
   for (const ep of epics) {
-    for (const it of ep.items) addBranch(it.worktreeBranch);
+    for (const it of ep.items) addBranch(resolveSessionCurrentBranch(it));
   }
-  for (const qs of quickSessions) addBranch(qs.worktreeBranch);
+  for (const qs of quickSessions) addBranch(resolveSessionCurrentBranch(qs));
   return [...branches];
 }
 
@@ -56,24 +75,29 @@ function parseClosingIssuesArray(raw: unknown): number[] {
   return raw.filter((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0);
 }
 
+function parsePrByBranchEntry(val: unknown): SyncedPrByBranchEntry | undefined {
+  if (!isJsonRecord(val)) return undefined;
+  const num = asNumber(val["number"], 0);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return {
+    number: num,
+    title: asString(val["title"], ""),
+    url: asString(val["url"], ""),
+    state: asString(val["state"], "OPEN"),
+    isDraft: val["isDraft"] === true,
+    reviewDecision: asString(val["reviewDecision"], ""),
+    closingIssues: parseClosingIssuesArray(val["closingIssues"]),
+  };
+}
+
 export function parsePrsByBranchResponse(
   raw: unknown
 ): Record<string, SyncedPrByBranchEntry> {
   if (!isJsonRecord(raw)) return {};
   const out: Record<string, SyncedPrByBranchEntry> = {};
   for (const [branch, val] of Object.entries(raw)) {
-    if (!isJsonRecord(val)) continue;
-    const num = asNumber(val["number"], 0);
-    if (!Number.isFinite(num) || num <= 0) continue;
-    out[branch] = {
-      number: num,
-      title: asString(val["title"], ""),
-      url: asString(val["url"], ""),
-      state: asString(val["state"], "OPEN"),
-      isDraft: val["isDraft"] === true,
-      reviewDecision: asString(val["reviewDecision"], ""),
-      closingIssues: parseClosingIssuesArray(val["closingIssues"]),
-    };
+    const entry = parsePrByBranchEntry(val);
+    if (entry) out[branch] = entry;
   }
   return out;
 }
@@ -88,76 +112,176 @@ function toLinkedPrInfo(entry: SyncedPrByBranchEntry): LinkedPrInfo {
   };
 }
 
-function resolveClosingIssuePatch(
-  existingIssueNumber: number | undefined,
-  pr: SyncedPrByBranchEntry,
-  syncedIssuesByNumber: Map<number, SyncedIssueItem>
-): {
-  issueNumber?: number | undefined;
-  issueBody?: string | undefined;
-  issueUrl?: string | undefined;
-  issueLabels?: string[] | undefined;
-  issueState?: string | undefined;
-} {
-  if (existingIssueNumber && existingIssueNumber > 0) return {};
-  const firstNum = pr.closingIssues[0];
-  if (!firstNum) return {};
-  const synced = syncedIssuesByNumber.get(firstNum);
+/** 同期で得た PR 情報。ブランチごとの代表 PR、全 PR、worktree が過去に乗っていたブランチ。 */
+export interface PrSyncContext {
+  kind: "pr-sync-context";
+  prsByBranch: Record<string, SyncedPrByBranchEntry>;
+  prsByBranchAll: Record<string, SyncedPrByBranchEntry[]>;
+  worktreeBranchHistory: Record<string, string[]>;
+}
+
+export type PrSyncInput = PrSyncContext | Record<string, SyncedPrByBranchEntry>;
+
+export function parsePrsByBranchAllResponse(
+  raw: unknown
+): Record<string, SyncedPrByBranchEntry[]> {
+  if (!isJsonRecord(raw)) return {};
+  const out: Record<string, SyncedPrByBranchEntry[]> = {};
+  for (const [branch, list] of Object.entries(raw)) {
+    if (!Array.isArray(list)) continue;
+    const entries = list.flatMap((v) => parsePrByBranchEntry(v) ?? []);
+    if (entries.length > 0) out[branch] = entries;
+  }
+  return out;
+}
+
+export function parseWorktreeBranchHistory(raw: unknown): Record<string, string[]> {
+  if (!isJsonRecord(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [path, list] of Object.entries(raw)) {
+    if (!Array.isArray(list)) continue;
+    const branches = list.filter((b): b is string => typeof b === "string" && b.trim() !== "");
+    if (branches.length > 0) out[path] = branches;
+  }
+  return out;
+}
+
+export function buildPrSyncContext(data: Record<string, unknown>): PrSyncContext {
   return {
-    issueNumber: firstNum,
-    ...(synced?.body !== undefined ? { issueBody: synced.body } : {}),
-    ...(synced?.url ? { issueUrl: synced.url } : {}),
-    ...(synced?.labels ? { issueLabels: synced.labels } : {}),
-    ...(synced?.state ? { issueState: synced.state } : {}),
+    kind: "pr-sync-context",
+    prsByBranch: parsePrsByBranchResponse(data["prsByBranch"]),
+    prsByBranchAll: parsePrsByBranchAllResponse(data["prsByBranchAll"]),
+    worktreeBranchHistory: parseWorktreeBranchHistory(data["worktreeBranchHistory"]),
   };
+}
+
+function isPrSyncContext(input: PrSyncInput): input is PrSyncContext {
+  return "kind" in input && input.kind === "pr-sync-context";
+}
+
+export function toPrSyncContext(input: PrSyncInput): PrSyncContext {
+  if (isPrSyncContext(input)) return input;
+  return { kind: "pr-sync-context", prsByBranch: input, prsByBranchAll: {}, worktreeBranchHistory: {} };
+}
+
+type SyncableSession = SessionLinkFields & {
+  liveBranch?: string | undefined;
+  worktreeBranch: string;
+  worktreePath?: string | undefined;
+  worktreeMode?: WorktreeMode | undefined;
+};
+
+const DEFAULT_BRANCHES = new Set(["main", "master"]);
+
+function usesDedicatedWorktree(session: SyncableSession): boolean {
+  return Boolean(session.worktreePath) && session.worktreeMode !== "current_branch";
+}
+
+/** 今のブランチと、専用 worktree が過去に乗っていたブランチ（既定のブランチは除く）。 */
+export function resolveSessionSyncBranches(
+  session: SyncableSession,
+  worktreeBranchHistory: Record<string, string[]> = {}
+): string[] {
+  const out: string[] = [];
+  const add = (b: string | undefined) => {
+    const trimmed = (b ?? "").trim();
+    if (trimmed && !DEFAULT_BRANCHES.has(trimmed) && !out.includes(trimmed)) out.push(trimmed);
+  };
+  add(resolveSessionCurrentBranch(session));
+  if (usesDedicatedWorktree(session) && session.worktreePath) {
+    for (const b of worktreeBranchHistory[session.worktreePath] ?? []) add(b);
+  }
+  return out;
+}
+
+export function collectSessionWorktreePaths(
+  epics: EpicGroup[],
+  quickSessions: QuickStandaloneSession[]
+): string[] {
+  const paths = new Set<string>();
+  const add = (s: SyncableSession) => {
+    if (usesDedicatedWorktree(s) && s.worktreePath) paths.add(s.worktreePath);
+  };
+  for (const ep of epics) for (const it of ep.items) add(it);
+  for (const qs of quickSessions) add(qs);
+  return [...paths];
+}
+
+function resolveSessionSyncedPrs(
+  session: SyncableSession,
+  ctx: PrSyncContext
+): SyncedPrByBranchEntry[] {
+  const byNumber = new Map<number, SyncedPrByBranchEntry>();
+  for (const branch of resolveSessionSyncBranches(session, ctx.worktreeBranchHistory)) {
+    const all = ctx.prsByBranchAll[branch] ?? [];
+    const single = ctx.prsByBranch[branch];
+    const entries = all.length > 0 ? all : single ? [single] : [];
+    for (const e of entries) byNumber.set(e.number, e);
+  }
+  return [...byNumber.values()];
+}
+
+function closingIssueUrl(prUrl: string, issueNumber: number): string {
+  return prUrl.replace(/\/pull\/\d+.*$/, `/issues/${issueNumber}`);
+}
+
+function toClosingLinkedIssue(
+  prUrl: string,
+  issueNumber: number,
+  synced: SyncedIssueItem | undefined
+): LinkedIssueInfo {
+  return {
+    number: issueNumber,
+    url: synced?.url || closingIssueUrl(prUrl, issueNumber),
+    state: synced?.state ?? "OPEN",
+    ...(synced?.body !== undefined ? { body: synced.body } : {}),
+    ...(synced?.labels ? { labels: synced.labels } : {}),
+  };
+}
+
+/** 付け足すだけで、自動では外さない。抑止リストの番号は加えない。紐付け済みの PR は状態を更新する。 */
+function applyAutoLinksToSession<T extends SyncableSession>(
+  session: T,
+  ctx: PrSyncContext,
+  syncedIssuesByNumber: Map<number, SyncedIssueItem>
+): T {
+  let next = session;
+  for (const entry of resolveSessionSyncedPrs(session, ctx)) {
+    const before = next;
+    next = withAutoLinkedPr(next, toLinkedPrInfo(entry));
+    if (next === before) continue;
+    for (const issueNumber of entry.closingIssues) {
+      next = withAutoLinkedIssue(
+        next,
+        toClosingLinkedIssue(entry.url, issueNumber, syncedIssuesByNumber.get(issueNumber))
+      );
+    }
+  }
+  return next;
+}
+
+function hasPrLinkChanged(a: SessionLinkFields, b: SessionLinkFields): boolean {
+  return a !== b;
 }
 
 export function applyPrSyncToSubItem(
   item: EpicSubItem,
-  prsByBranch: Record<string, SyncedPrByBranchEntry>,
+  prSync: PrSyncInput,
   syncedIssuesByNumber: Map<number, SyncedIssueItem>
 ): EpicSubItem {
-  const pr = item.worktreeBranch ? prsByBranch[item.worktreeBranch] : undefined;
-  if (!pr) return item;
-  if (item.suppressedAutoPrNumbers?.includes(pr.number)) return item;
-  if (item.linkedPr && item.linkedPr.number !== pr.number) return item;
-  const isMerged = pr.state.toUpperCase() === "MERGED";
-  const issuePatch = resolveClosingIssuePatch(item.issueNumber, pr, syncedIssuesByNumber);
-  return {
-    ...item,
-    linkedPr: toLinkedPrInfo(pr),
-    ...issuePatch,
-    ...(isMerged
-      ? {
-          stage: "done" as const,
-          health: "merged_unreleased" as const,
-        }
-      : {}),
-  };
+  const patched = applyAutoLinksToSession(item, toPrSyncContext(prSync), syncedIssuesByNumber);
+  if (!hasPrLinkChanged(item, patched)) return item;
+  return settleEpicItemOnLinkedWork(patched);
 }
 
 export function applyPrSyncToQuickSession(
   qs: QuickStandaloneSession,
-  prsByBranch: Record<string, SyncedPrByBranchEntry>,
+  prSync: PrSyncInput,
   syncedIssuesByNumber: Map<number, SyncedIssueItem>
 ): QuickStandaloneSession {
-  const pr = qs.worktreeBranch ? prsByBranch[qs.worktreeBranch] : undefined;
-  if (!pr) return qs;
-  if (qs.suppressedAutoPrNumbers?.includes(pr.number)) return qs;
-  if (qs.linkedPr && qs.linkedPr.number !== pr.number) return qs;
-  const isMerged = pr.state.toUpperCase() === "MERGED";
-  const issuePatch = resolveClosingIssuePatch(qs.issueNumber, pr, syncedIssuesByNumber);
-  return {
-    ...qs,
-    linkedPr: toLinkedPrInfo(pr),
-    ...issuePatch,
-    ...(isMerged
-      ? {
-          stage: "done" as const,
-          status: qs.status === "running" ? qs.status : ("done" as const),
-        }
-      : {}),
-  };
+  const patched = applyAutoLinksToSession(qs, toPrSyncContext(prSync), syncedIssuesByNumber);
+  if (!hasPrLinkChanged(qs, patched)) return qs;
+  return settleQuickOnLinkedWork(patched);
 }
 
 function matchChangePrEntry(
@@ -167,8 +291,9 @@ function matchChangePrEntry(
 ): SyncedPrByBranchEntry | undefined {
   if (chg.sessionId) {
     const linked = items.find((it) => it.id === chg.sessionId);
-    if (linked?.worktreeBranch && prsByBranch[linked.worktreeBranch]) {
-      return prsByBranch[linked.worktreeBranch];
+    const branch = linked ? resolveSessionCurrentBranch(linked) : "";
+    if (branch && prsByBranch[branch]) {
+      return prsByBranch[branch];
     }
   }
   for (const [branch, entry] of Object.entries(prsByBranch)) {
@@ -181,11 +306,15 @@ function matchChangePrEntry(
 
 export function applyPrSyncToEpic(
   ep: EpicGroup,
-  prsByBranch: Record<string, SyncedPrByBranchEntry>,
+  prSync: PrSyncInput,
   syncedIssuesByNumber: Map<number, SyncedIssueItem>
 ): EpicGroup {
-  if (Object.keys(prsByBranch).length === 0) return ep;
-  const items = ep.items.map((it) => applyPrSyncToSubItem(it, prsByBranch, syncedIssuesByNumber));
+  const ctx = toPrSyncContext(prSync);
+  const prsByBranch = ctx.prsByBranch;
+  if (Object.keys(prsByBranch).length === 0 && Object.keys(ctx.prsByBranchAll).length === 0) {
+    return ep;
+  }
+  const items = ep.items.map((it) => applyPrSyncToSubItem(it, ctx, syncedIssuesByNumber));
   const changes = ep.changes.map((chg) => {
     const matched = matchChangePrEntry(chg, items, prsByBranch);
     if (!matched) return chg;
@@ -223,18 +352,24 @@ export function summarizeEpicGitHubLinks(epic: EpicGroup): EpicGitHubSummary {
     prMergedCount: 0,
     prClosedCount: 0,
   };
+  const seenIssues = new Set<number>();
+  const seenPrs = new Set<number>();
   for (const item of epic.items) {
-    if (item.issueNumber && item.issueNumber > 0) {
+    for (const issue of resolveLinkedIssues(item)) {
+      if (seenIssues.has(issue.number)) continue;
+      seenIssues.add(issue.number);
       summary.issueCount += 1;
-      if (item.issueState?.toUpperCase() === "CLOSED") {
+      if (issue.state.toUpperCase() === "CLOSED") {
         summary.issueClosedCount += 1;
       } else {
         summary.issueOpenCount += 1;
       }
     }
-    if (item.linkedPr) {
+    for (const pr of resolveLinkedPrs(item)) {
+      if (seenPrs.has(pr.number)) continue;
+      seenPrs.add(pr.number);
       summary.prCount += 1;
-      const st = item.linkedPr.state.toUpperCase();
+      const st = pr.state.toUpperCase();
       if (st === "MERGED") {
         summary.prMergedCount += 1;
       } else if (st === "CLOSED") {
@@ -505,29 +640,34 @@ export function findLinkedPrLocations(
   prNumber: number,
   headRefName?: string
 ): LinkedIssueLocations {
-  const epicMatches: LinkedIssueLocations["epicMatches"] = [];
-  for (const ep of epics) {
-    const matched = ep.items.find(
-      (it) =>
-        it.linkedPr?.number === prNumber ||
-        (headRefName && it.worktreeBranch === headRefName)
-    );
-    if (matched) {
-      epicMatches.push({
+  const epicMatches: LinkedIssueLocations["epicMatches"] = epics.flatMap((ep) =>
+    ep.items
+      .filter(
+        (it) =>
+          resolveLinkedPrs(it).some((p) => p.number === prNumber) ||
+          (headRefName &&
+            (resolveSessionCurrentBranch(it) === headRefName || it.worktreeBranch === headRefName))
+      )
+      .map((it) => ({
         epicId: ep.id,
         epicName: ep.name,
-        itemId: matched.id,
-        itemTitle: matched.title,
-      });
-    }
-  }
+        itemId: it.id,
+        itemTitle: it.title,
+        linked: resolveLinkedPrs(it).some((p) => p.number === prNumber),
+      }))
+  );
   const quickMatches = quickSessions
     .filter(
       (qs) =>
-        qs.linkedPr?.number === prNumber ||
-        (headRefName && qs.worktreeBranch === headRefName)
+        resolveLinkedPrs(qs).some((p) => p.number === prNumber) ||
+        (headRefName &&
+          (resolveSessionCurrentBranch(qs) === headRefName || qs.worktreeBranch === headRefName))
     )
-    .map((qs) => ({ quickId: qs.id, title: qs.title }));
+    .map((qs) => ({
+      quickId: qs.id,
+      title: qs.title,
+      linked: resolveLinkedPrs(qs).some((p) => p.number === prNumber),
+    }));
   return { epicMatches, quickMatches };
 }
 
@@ -536,6 +676,62 @@ export interface SessionPrLinkCandidate {
   label: string;
   branch: string;
   branchMatches: boolean;
+  /** すでにこの Issue / PR が紐付いている。追加の対象にはしない。 */
+  alreadyLinked: boolean;
+}
+
+export function collectSessionLinkCandidates(
+  epics: EpicGroup[],
+  quickSessions: QuickStandaloneSession[],
+  opts?: {
+    headRefName?: string | undefined;
+    issueNumber?: number | undefined;
+    prNumber?: number | undefined;
+  }
+): SessionPrLinkCandidate[] {
+  const headRefName = opts?.headRefName;
+  const issueNumber = opts?.issueNumber;
+  const prNumber = opts?.prNumber;
+  const isLinked = (s: SessionLinkFields): boolean =>
+    Boolean(
+      (issueNumber && resolveLinkedIssues(s).some((i) => i.number === issueNumber)) ||
+        (prNumber && resolveLinkedPrs(s).some((p) => p.number === prNumber))
+    );
+  const isMatch = (branch: string, s: SessionLinkFields): boolean => {
+    if (headRefName && branch === headRefName) return true;
+    if (
+      issueNumber &&
+      (resolveLinkedIssues(s).some((i) => i.number === issueNumber) ||
+        branch === `feat/issue-${issueNumber}`)
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const list: SessionPrLinkCandidate[] = [];
+  for (const ep of epics) {
+    for (const it of ep.items) {
+      const branch = resolveSessionCurrentBranch(it);
+      list.push({
+        target: { kind: "epic_sub_item", epicId: ep.id, itemId: it.id },
+        label: `${ep.name} / ${it.title}`,
+        branch,
+        branchMatches: isMatch(branch, it),
+        alreadyLinked: isLinked(it),
+      });
+    }
+  }
+  for (const qs of quickSessions) {
+    const branch = resolveSessionCurrentBranch(qs);
+    list.push({
+      target: { kind: "quick", quickId: qs.id },
+      label: `Quick / ${qs.title}`,
+      branch,
+      branchMatches: isMatch(branch, qs),
+      alreadyLinked: isLinked(qs),
+    });
+  }
+  return list.sort((a, b) => Number(b.branchMatches) - Number(a.branchMatches));
 }
 
 export function collectPrLinkCandidates(
@@ -543,45 +739,7 @@ export function collectPrLinkCandidates(
   quickSessions: QuickStandaloneSession[],
   headRefName: string
 ): SessionPrLinkCandidate[] {
-  const list: SessionPrLinkCandidate[] = [];
-  for (const ep of epics) {
-    for (const it of ep.items) {
-      list.push({
-        target: { kind: "epic_sub_item", epicId: ep.id, itemId: it.id },
-        label: `${ep.name} / ${it.title}`,
-        branch: it.worktreeBranch,
-        branchMatches: Boolean(headRefName && it.worktreeBranch === headRefName),
-      });
-    }
-  }
-  for (const qs of quickSessions) {
-    list.push({
-      target: { kind: "quick", quickId: qs.id },
-      label: `Quick / ${qs.title}`,
-      branch: qs.worktreeBranch,
-      branchMatches: Boolean(headRefName && qs.worktreeBranch === headRefName),
-    });
-  }
-  return list.sort((a, b) => Number(b.branchMatches) - Number(a.branchMatches));
-}
-
-function addSuppressedPrNumber(
-  existing: number[] | undefined,
-  prNumber: number | undefined
-): number[] | undefined {
-  if (!prNumber || prNumber <= 0) return existing;
-  const set = new Set(existing ?? []);
-  set.add(prNumber);
-  return [...set];
-}
-
-function removeSuppressedPrNumber(
-  existing: number[] | undefined,
-  prNumber: number
-): number[] | undefined {
-  if (!existing || existing.length === 0) return undefined;
-  const next = existing.filter((n) => n !== prNumber);
-  return next.length > 0 ? next : undefined;
+  return collectSessionLinkCandidates(epics, quickSessions, { headRefName });
 }
 
 export function linkPrToSession(
@@ -597,90 +755,195 @@ export function linkPrToSession(
     isDraft: pr.isDraft,
     ...(pr.reviewDecision ? { reviewDecision: pr.reviewDecision } : {}),
   };
-  const isMerged = pr.state.toUpperCase() === "MERGED";
-  const nextEpics =
-    target.kind === "epic_sub_item"
-      ? epics.map((ep) =>
-          ep.id !== target.epicId
-            ? ep
-            : {
-                ...ep,
-                items: ep.items.map((it) =>
-                  it.id === target.itemId
-                    ? {
-                        ...it,
-                        linkedPr,
-                        suppressedAutoPrNumbers: removeSuppressedPrNumber(
-                          it.suppressedAutoPrNumbers,
-                          pr.number
-                        ),
-                        ...(isMerged ? { stage: "done" as const, health: "merged_unreleased" as const } : {}),
-                      }
-                    : it
-                ),
-              }
-        )
-      : epics;
-  const nextQuicks =
-    target.kind === "quick"
-      ? quickSessions.map((qs) =>
-          qs.id === target.quickId
-            ? {
-                ...qs,
-                linkedPr,
-                suppressedAutoPrNumbers: removeSuppressedPrNumber(
-                  qs.suppressedAutoPrNumbers,
-                  pr.number
-                ),
-                ...(isMerged ? { stage: "done" as const } : {}),
-              }
-            : qs
-        )
-      : quickSessions;
-  return { epics: nextEpics, quickSessions: nextQuicks };
+  return mapTargetSession(epics, quickSessions, target, {
+    epicItem: (it) => settleEpicItemOnLinkedWork(withLinkedPr(it, linkedPr, "manual")),
+    quick: (qs) => settleQuickOnLinkedWork(withLinkedPr(qs, linkedPr, "manual")),
+  });
 }
 
+/** 手で外す。番号を省略すると主の PR を外す。外した番号は自動紐付けの抑止リストに残る。 */
 export function unlinkPrFromSession(
   epics: EpicGroup[],
   quickSessions: QuickStandaloneSession[],
-  target: SessionLinkTarget
+  target: SessionLinkTarget,
+  prNumber?: number
+): { epics: EpicGroup[]; quickSessions: QuickStandaloneSession[] } {
+  return mapTargetSession(epics, quickSessions, target, {
+    epicItem: (it) => withoutLinkedPr(it, prNumber),
+    quick: (qs) => withoutLinkedPr(qs, prNumber),
+  });
+}
+
+function mapTargetSession(
+  epics: EpicGroup[],
+  quickSessions: QuickStandaloneSession[],
+  target: SessionLinkTarget,
+  fn: {
+    epicItem: (it: EpicSubItem) => EpicSubItem;
+    quick: (qs: QuickStandaloneSession) => QuickStandaloneSession;
+  }
 ): { epics: EpicGroup[]; quickSessions: QuickStandaloneSession[] } {
   const nextEpics =
     target.kind === "epic_sub_item"
       ? epics.map((ep) =>
           ep.id !== target.epicId
             ? ep
-            : {
-                ...ep,
-                items: ep.items.map((it) =>
-                  it.id === target.itemId
-                    ? {
-                        ...it,
-                        linkedPr: undefined,
-                        suppressedAutoPrNumbers: addSuppressedPrNumber(
-                          it.suppressedAutoPrNumbers,
-                          it.linkedPr?.number
-                        ),
-                      }
-                    : it
-                ),
-              }
+            : { ...ep, items: ep.items.map((it) => (it.id === target.itemId ? fn.epicItem(it) : it)) }
         )
       : epics;
   const nextQuicks =
     target.kind === "quick"
-      ? quickSessions.map((qs) =>
-          qs.id === target.quickId
-            ? {
-                ...qs,
-                linkedPr: undefined,
-                suppressedAutoPrNumbers: addSuppressedPrNumber(
-                  qs.suppressedAutoPrNumbers,
-                  qs.linkedPr?.number
-                ),
-              }
-            : qs
-        )
+      ? quickSessions.map((qs) => (qs.id === target.quickId ? fn.quick(qs) : qs))
       : quickSessions;
   return { epics: nextEpics, quickSessions: nextQuicks };
+}
+
+export interface LiveWorktreeEntryLike {
+  branch: string;
+  path: string;
+  additions: number;
+  deletions: number;
+  modified_files: string[];
+  file_stats?: EpicSubItem["fileStats"] | undefined;
+  has_conflicts?: boolean | undefined;
+}
+
+function findMatchingLiveWorktree<T extends LiveWorktreeEntryLike>(
+  liveWorktrees: T[],
+  session: { worktreePath?: string | undefined; liveBranch?: string | undefined; worktreeBranch: string }
+): T | undefined {
+  if (session.worktreePath) {
+    const byPath = liveWorktrees.find((w) => w.path === session.worktreePath);
+    if (byPath) return byPath;
+  }
+  const branch = resolveSessionCurrentBranch(session);
+  return branch ? liveWorktrees.find((w) => w.branch === branch) : undefined;
+}
+
+export function applyLiveWorktreesToQuickSessions(
+  quickSessions: QuickStandaloneSession[],
+  liveWorktrees: LiveWorktreeEntryLike[]
+): QuickStandaloneSession[] {
+  return quickSessions.map((qs) => {
+    const wt = findMatchingLiveWorktree(liveWorktrees, qs);
+    if (!wt) return qs;
+    return {
+      ...qs,
+      liveBranch: wt.branch,
+      worktreePath: wt.path,
+      additions: wt.additions,
+      deletions: wt.deletions,
+      modifiedFiles: wt.modified_files,
+      fileStats: wt.file_stats ?? qs.fileStats,
+    };
+  });
+}
+
+export function applyLiveWorktreesToEpics(
+  epics: EpicGroup[],
+  liveWorktrees: LiveWorktreeEntryLike[],
+  opts?: { updateConflictHealth?: boolean | undefined }
+): EpicGroup[] {
+  return epics.map((ep) => ({
+    ...ep,
+    items: ep.items.map((it) => {
+      const wt = findMatchingLiveWorktree(liveWorktrees, it);
+      if (!wt) return it;
+      return {
+        ...it,
+        liveBranch: wt.branch,
+        worktreePath: wt.path,
+        additions: wt.additions,
+        deletions: wt.deletions,
+        modifiedFiles: wt.modified_files,
+        fileStats: wt.file_stats ?? it.fileStats,
+        ...(opts?.updateConflictHealth && wt.has_conflicts
+          ? { health: "draft_conflict" as const }
+          : {}),
+      };
+    }),
+  }));
+}
+
+export interface CoalescedAsyncRunner {
+  trigger: () => Promise<void>;
+  dispose: () => void;
+}
+
+export function createCoalescedAsyncRunner(
+  fn: () => Promise<void>,
+  debounceMs = 120
+): CoalescedAsyncRunner {
+  const runnerState: {
+    timer: ReturnType<typeof setTimeout> | undefined;
+    inFlight: Promise<void> | undefined;
+    rerunRequested: boolean;
+    disposed: boolean;
+    pendingWaiters: Array<() => void>;
+  } = {
+    timer: undefined,
+    inFlight: undefined,
+    rerunRequested: false,
+    disposed: false,
+    pendingWaiters: [],
+  };
+
+  const isDisposed = () => runnerState.disposed;
+  const shouldRerun = () => runnerState.rerunRequested && !runnerState.disposed;
+
+  const flushWaiters = () => {
+    const waiters = runnerState.pendingWaiters;
+    runnerState.pendingWaiters = [];
+    for (const resolve of waiters) resolve();
+  };
+
+  const execute = async () => {
+    if (isDisposed()) {
+      flushWaiters();
+      return;
+    }
+    do {
+      runnerState.rerunRequested = false;
+      try {
+        await fn();
+      } catch {
+        // Callers handle errors inside fn
+      }
+    } while (shouldRerun());
+    runnerState.inFlight = undefined;
+    flushWaiters();
+  };
+
+  const trigger = () => {
+    if (isDisposed()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      runnerState.pendingWaiters.push(resolve);
+      if (runnerState.inFlight) {
+        runnerState.rerunRequested = true;
+        return;
+      }
+      if (runnerState.timer !== undefined) {
+        clearTimeout(runnerState.timer);
+      }
+      runnerState.timer = setTimeout(() => {
+        runnerState.timer = undefined;
+        if (isDisposed()) {
+          flushWaiters();
+          return;
+        }
+        runnerState.inFlight = execute();
+      }, debounceMs);
+    });
+  };
+
+  const dispose = () => {
+    runnerState.disposed = true;
+    if (runnerState.timer !== undefined) {
+      clearTimeout(runnerState.timer);
+      runnerState.timer = undefined;
+    }
+    flushWaiters();
+  };
+
+  return { trigger, dispose };
 }

@@ -359,12 +359,25 @@ export interface LinkedGitHubIssue {
   commentsCount?: number | undefined;
 }
 
+/** 紐付けの出どころ。issue_start は Issue から開始したセッションの主 Issue。 */
+export type SessionLinkSource = "manual" | "auto" | "issue_start";
+
 export interface LinkedPrInfo {
   number: number;
   url: string;
   state: string;
   isDraft?: boolean | undefined;
   reviewDecision?: string | undefined;
+  linkSource?: SessionLinkSource | undefined;
+}
+
+export interface LinkedIssueInfo {
+  number: number;
+  url: string;
+  state: string;
+  body?: string | undefined;
+  labels?: string[] | undefined;
+  linkSource?: SessionLinkSource | undefined;
 }
 
 export interface AutoResumeState {
@@ -385,8 +398,12 @@ export interface EpicSubItem {
   issueUrl?: string | undefined;
   issueLabels?: string[] | undefined;
   issueState?: string | undefined;
+  /** 紐付け済み Issue / PR の正データ。issueNumber 等の単一フィールドは主の Issue/PR のミラー。 */
+  linkedIssues?: LinkedIssueInfo[] | undefined;
+  linkedPrs?: LinkedPrInfo[] | undefined;
   linkedPr?: LinkedPrInfo | undefined;
   suppressedAutoPrNumbers?: number[] | undefined;
+  suppressedAutoIssueNumbers?: number[] | undefined;
   title: string;
   repo: string;
   stage?: WorkStage | undefined; // 左→右へ一方向に進む工程（未着手 / 実装中 / PR・検証中 / 完了）
@@ -394,6 +411,7 @@ export interface EpicSubItem {
   nextActionText: string;
   health: ItemHealth;
   worktreeBranch: string;
+  liveBranch?: string | undefined;
   additions: number;
   deletions: number;
   modifiedFiles?: string[] | undefined;
@@ -482,8 +500,12 @@ export interface QuickStandaloneSession {
   issueUrl?: string | undefined;
   issueLabels?: string[] | undefined;
   issueState?: string | undefined;
+  /** 紐付け済み Issue / PR の正データ。issueNumber 等の単一フィールドは主の Issue/PR のミラー。 */
+  linkedIssues?: LinkedIssueInfo[] | undefined;
+  linkedPrs?: LinkedPrInfo[] | undefined;
   linkedPr?: LinkedPrInfo | undefined;
   suppressedAutoPrNumbers?: number[] | undefined;
+  suppressedAutoIssueNumbers?: number[] | undefined;
   title: string;
   agent: AgentKind;
   modelId?: string | undefined;
@@ -492,6 +514,7 @@ export interface QuickStandaloneSession {
   stage?: WorkStage | undefined;
   status: "idle" | "running" | "needs_decision" | "done";
   worktreeBranch: string;
+  liveBranch?: string | undefined;
   worktreePath?: string | undefined;
   repo?: string | undefined;
   repoPath?: string | undefined;

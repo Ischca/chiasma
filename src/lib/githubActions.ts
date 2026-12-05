@@ -1,11 +1,18 @@
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
 import { parseGitHubActionResponse, type BranchDeleteStatus } from "./githubIssues";
+import {
+  resolveLinkedIssues,
+  resolveLinkedPrs,
+  withRefreshedLinkedIssue,
+  withRefreshedLinkedPr,
+  type SessionLinkFields,
+} from "./sessionLinks";
+import { settleEpicItemOnLinkedWork, settleQuickOnLinkedWork } from "./sessionStatus";
 import { readJsonRecord } from "./workspaceGuards";
 import type {
   EpicGroup,
   GitHubIssueDetail,
   GitHubPrDetail,
-  LinkedPrInfo,
   QuickStandaloneSession,
 } from "../types/kanban";
 
@@ -152,49 +159,33 @@ export function applyIssueDetailToSessions(
   quickSessions: QuickStandaloneSession[],
   detail: GitHubIssueDetail
 ): { epics: EpicGroup[]; quickSessions: QuickStandaloneSession[]; changed: boolean } {
-  const hasEpicMatch = epics.some((ep) =>
-    ep.items.some((it) => it.issueNumber === detail.number)
-  );
-  const hasQuickMatch = quickSessions.some((qs) => qs.issueNumber === detail.number);
-  if (!hasEpicMatch && !hasQuickMatch) {
+  const isLinked = (s: SessionLinkFields) =>
+    resolveLinkedIssues(s).some((i) => i.number === detail.number);
+  if (!epics.some((ep) => ep.items.some(isLinked)) && !quickSessions.some(isLinked)) {
     return { epics, quickSessions, changed: false };
   }
-
-  const labels = detail.labels.map((l) => l.name);
-  const nextEpics = !hasEpicMatch
-    ? epics
-    : epics.map((ep) =>
-        !ep.items.some((it) => it.issueNumber === detail.number)
-          ? ep
-          : {
-              ...ep,
-              items: ep.items.map((it) =>
-                it.issueNumber !== detail.number
-                  ? it
-                  : {
-                      ...it,
-                      issueState: detail.state,
-                      issueBody: detail.body,
-                      issueLabels: labels,
-                    }
-              ),
-            }
-      );
-
-  const nextQuicks = !hasQuickMatch
-    ? quickSessions
-    : quickSessions.map((qs) =>
-        qs.issueNumber !== detail.number
-          ? qs
-          : {
-              ...qs,
-              issueState: detail.state,
-              issueBody: detail.body,
-              issueLabels: labels,
-            }
-      );
-
-  return { epics: nextEpics, quickSessions: nextQuicks, changed: true };
+  const latest = {
+    number: detail.number,
+    state: detail.state,
+    body: detail.body,
+    labels: detail.labels.map((l) => l.name),
+  };
+  return {
+    epics: epics.map((ep) =>
+      ep.items.some(isLinked)
+        ? {
+            ...ep,
+            items: ep.items.map((it) =>
+              isLinked(it) ? settleEpicItemOnLinkedWork(withRefreshedLinkedIssue(it, latest)) : it
+            ),
+          }
+        : ep
+    ),
+    quickSessions: quickSessions.map((qs) =>
+      isLinked(qs) ? settleQuickOnLinkedWork(withRefreshedLinkedIssue(qs, latest)) : qs
+    ),
+    changed: true,
+  };
 }
 
 export function applyPrDetailToSessions(
@@ -202,60 +193,32 @@ export function applyPrDetailToSessions(
   quickSessions: QuickStandaloneSession[],
   detail: GitHubPrDetail
 ): { epics: EpicGroup[]; quickSessions: QuickStandaloneSession[]; changed: boolean } {
-  const hasEpicMatch = epics.some((ep) =>
-    ep.items.some((it) => it.linkedPr?.number === detail.number)
-  );
-  const hasQuickMatch = quickSessions.some((qs) => qs.linkedPr?.number === detail.number);
-  if (!hasEpicMatch && !hasQuickMatch) {
+  const isLinked = (s: SessionLinkFields) =>
+    resolveLinkedPrs(s).some((p) => p.number === detail.number);
+  if (!epics.some((ep) => ep.items.some(isLinked)) && !quickSessions.some(isLinked)) {
     return { epics, quickSessions, changed: false };
   }
-
-  const isMerged = detail.state.toUpperCase() === "MERGED";
-  const nextLinkedPr: LinkedPrInfo = {
+  const latest = {
     number: detail.number,
     url: detail.url,
     state: detail.state,
     isDraft: detail.isDraft,
     reviewDecision: detail.reviewDecision,
   };
-
-  const nextEpics = !hasEpicMatch
-    ? epics
-    : epics.map((ep) =>
-        !ep.items.some((it) => it.linkedPr?.number === detail.number)
-          ? ep
-          : {
-              ...ep,
-              items: ep.items.map((it) =>
-                it.linkedPr?.number !== detail.number
-                  ? it
-                  : {
-                      ...it,
-                      linkedPr: nextLinkedPr,
-                      ...(isMerged
-                        ? { stage: "done" as const, health: "merged_unreleased" as const }
-                        : {}),
-                    }
-              ),
-            }
-      );
-
-  const nextQuicks = !hasQuickMatch
-    ? quickSessions
-    : quickSessions.map((qs) =>
-        qs.linkedPr?.number !== detail.number
-          ? qs
-          : {
-              ...qs,
-              linkedPr: nextLinkedPr,
-              ...(isMerged
-                ? {
-                    stage: "done" as const,
-                    status: qs.status === "running" ? qs.status : ("done" as const),
-                  }
-                : {}),
-            }
-      );
-
-  return { epics: nextEpics, quickSessions: nextQuicks, changed: true };
+  return {
+    epics: epics.map((ep) =>
+      ep.items.some(isLinked)
+        ? {
+            ...ep,
+            items: ep.items.map((it) =>
+              isLinked(it) ? settleEpicItemOnLinkedWork(withRefreshedLinkedPr(it, latest)) : it
+            ),
+          }
+        : ep
+    ),
+    quickSessions: quickSessions.map((qs) =>
+      isLinked(qs) ? settleQuickOnLinkedWork(withRefreshedLinkedPr(qs, latest)) : qs
+    ),
+    changed: true,
+  };
 }

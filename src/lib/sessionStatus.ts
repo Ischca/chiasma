@@ -1,9 +1,16 @@
 import { describeExecutionError } from "./executionError";
+import {
+  areAllIssuesClosed,
+  isPrLinkCompletion,
+  resolveLinkedPrs,
+  type SessionLinkFields,
+} from "./sessionLinks";
 import { isAssistantReplyEntry } from "./sessionStream";
 import type {
   EpicGroup,
   EpicSubItem,
   ItemHealth,
+  LinkedIssueInfo,
   LinkedPrInfo,
   PendingApprovalItem,
   QuickStandaloneSession,
@@ -46,6 +53,8 @@ export interface SessionStatusInput {
   modifiedFiles?: string[] | undefined;
   fileStats?: WorktreeFileStat[] | undefined;
   linkedPr?: LinkedPrInfo | undefined;
+  linkedPrs?: LinkedPrInfo[] | undefined;
+  linkedIssues?: LinkedIssueInfo[] | undefined;
   issueState?: string | undefined;
   managedStatus?: string | undefined;
   needsHuman?: boolean | undefined;
@@ -119,12 +128,46 @@ export function hasSessionDiff(input: {
   );
 }
 
-export function isPrMerged(linkedPr?: LinkedPrInfo): boolean {
-  return linkedPr?.state.toUpperCase() === "MERGED";
-}
-
 export function isIssueClosed(issueState?: string): boolean {
   return issueState?.toLowerCase() === "closed";
+}
+
+type LinkedWorkInput = Pick<SessionLinkFields, "linkedPr" | "linkedPrs" | "linkedIssues" | "issueState">;
+
+function hasLinkedPr(input: LinkedWorkInput): boolean {
+  return resolveLinkedPrs(input).length > 0;
+}
+
+/**
+ * 完了の判定。PR が紐付いていれば PR だけで決める（すべてマージか Close で、1 件以上マージ）。
+ * PR がなければ、紐付いた Issue がすべて Close のとき完了。紐付けが 1 件だけの旧データは
+ * 単一フィールドで同じ判定になる。
+ */
+export function isLinkedWorkCompleted(input: LinkedWorkInput): boolean {
+  const prs = resolveLinkedPrs(input);
+  if (prs.length > 0) return isPrLinkCompletion(prs);
+  return input.linkedIssues && input.linkedIssues.length > 0
+    ? areAllIssuesClosed(input.linkedIssues)
+    : isIssueClosed(input.issueState);
+}
+
+/** 紐付けの更新後に呼ぶ。完了なら stage / status を直接ではなく状態判定を通して反映する。 */
+export function settleEpicItemOnLinkedWork(item: EpicSubItem): EpicSubItem {
+  if (!isLinkedWorkCompleted(item)) return item;
+  return {
+    ...item,
+    stage: resolveSubItemStage(item),
+    ...(isPrLinkCompletion(resolveLinkedPrs(item)) ? { health: "merged_unreleased" as const } : {}),
+  };
+}
+
+export function settleQuickOnLinkedWork(qs: QuickStandaloneSession): QuickStandaloneSession {
+  if (!isLinkedWorkCompleted(qs)) return qs;
+  return {
+    ...qs,
+    stage: resolveQuickSessionStage(qs),
+    status: qs.status === "running" ? qs.status : "done",
+  };
 }
 
 export function advanceStageForward(current: WorkStage, candidate: WorkStage): WorkStage {
@@ -207,7 +250,7 @@ function canAdvanceStoredInProgressToReview(input: SessionStatusInput): boolean 
   const ready = input.health === "ready_for_review" || input.status === "idle";
   if (!ready) return false;
   if (resolveStopReason(input) !== "none") return false;
-  return hasSessionDiff(input) || Boolean(input.linkedPr);
+  return hasSessionDiff(input) || hasLinkedPr(input);
 }
 
 function resolveStoredOrInferredStage(
@@ -224,7 +267,7 @@ function resolveStoredOrInferredStage(
   }
   if (doneOverride) return "done";
   if (inProgress) return "in_progress";
-  if (input.linkedPr || hasSessionTurnHistory(input.sessionLogs) || hasSessionDiff(input)) {
+  if (hasLinkedPr(input) || hasSessionTurnHistory(input.sessionLogs) || hasSessionDiff(input)) {
     return "in_review";
   }
   return "todo";
@@ -242,13 +285,15 @@ export function resolveSubItemStage(
     | "modifiedFiles"
     | "fileStats"
     | "linkedPr"
+    | "linkedPrs"
+    | "linkedIssues"
     | "issueState"
   > &
     Partial<
       Pick<EpicSubItem, "streamPid" | "needsHuman" | "needsHumanAt" | "lastAgentEventAt" | "stateSummary">
     >
 ): WorkStage {
-  if (isPrMerged(item.linkedPr) || isIssueClosed(item.issueState)) return "done";
+  if (isLinkedWorkCompleted(item)) return "done";
   const inProgress =
     item.health === "running_in_worktree" ||
     item.health === "needs_decision" ||
@@ -273,13 +318,15 @@ export function resolveQuickSessionStage(
     | "modifiedFiles"
     | "fileStats"
     | "linkedPr"
+    | "linkedPrs"
+    | "linkedIssues"
     | "issueState"
   > &
     Partial<
       Pick<QuickStandaloneSession, "streamPid" | "needsHuman" | "needsHumanAt" | "lastAgentEventAt" | "summary">
     >
 ): WorkStage {
-  if (isPrMerged(qs.linkedPr) || isIssueClosed(qs.issueState)) return "done";
+  if (isLinkedWorkCompleted(qs)) return "done";
   const inProgress =
     qs.status === "running" ||
     qs.status === "needs_decision" ||
@@ -367,8 +414,7 @@ function isSessionDone(input: SessionStatusInput): boolean {
     input.stage === "done" ||
     input.health === "merged_unreleased" ||
     input.status === "done" ||
-    isPrMerged(input.linkedPr) ||
-    isIssueClosed(input.issueState)
+    isLinkedWorkCompleted(input)
   );
 }
 
@@ -503,7 +549,7 @@ export function resolvePostTurnTransition(
   }
   const stopReason = resolveStopReason(input);
   const hasDiff = hasSessionDiff(input);
-  const hasPr = Boolean(input.linkedPr);
+  const hasPr = hasLinkedPr(input);
   const nextStage = computePostTurnStage(current, input.finalStatus, stopReason, hasDiff, hasPr);
 
   if (stopReason !== "none") return buildBlockedTransition(nextStage, stopReason);
@@ -529,6 +575,8 @@ export function resolveManagedRunIndicator(input: {
   fileStats?: WorktreeFileStat[] | undefined;
   pendingApproval?: PendingApprovalItem | undefined;
   linkedPr?: LinkedPrInfo | undefined;
+  linkedPrs?: LinkedPrInfo[] | undefined;
+  linkedIssues?: LinkedIssueInfo[] | undefined;
   issueState?: string | undefined;
   needsHuman?: boolean | undefined;
   sessionLogs?: SessionLogEntry[] | undefined;
@@ -555,7 +603,7 @@ export function resolveManagedRunIndicator(input: {
   }
   const canAdvance =
     (managedStatus === "complete" || managedStatus === "completed") &&
-    (hasSessionDiff(input) || Boolean(input.linkedPr));
+    (hasSessionDiff(input) || hasLinkedPr(input));
   return {
     shouldUpdate: true,
     nextStage: canAdvance ? advanceStageForward(current, "in_review") : current,
@@ -707,6 +755,8 @@ function computeSummaryTransition(
     fileStats: session.fileStats,
     pendingApproval: session.pendingApproval,
     linkedPr: session.linkedPr,
+    linkedPrs: session.linkedPrs,
+    linkedIssues: session.linkedIssues,
     issueState: session.issueState,
     needsHuman: summary.needsHuman,
     needsHumanAt: summary.needsHuman === undefined ? undefined : appliedAt,
@@ -815,7 +865,7 @@ function resolveInProgressPlacement(
   if (badge.isAttention || badge.stopReason !== "none" || input.health === "needs_decision") {
     return { lane: "attention", stage: "in_progress", badge };
   }
-  if (hasExecutedBefore(input) && !hasSessionDiff(input) && !input.linkedPr) {
+  if (hasExecutedBefore(input) && !hasSessionDiff(input) && !hasLinkedPr(input)) {
     return { lane: "attention", stage: "in_progress", badge: badgeForStopReason("no_diff") };
   }
   return { lane: "in_progress", stage: "in_progress", badge: AWAITING_INSTRUCTION_BADGE };

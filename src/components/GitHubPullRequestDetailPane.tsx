@@ -5,10 +5,7 @@ import {
   type BranchDeleteNotice,
 } from "../lib/githubActions";
 import type { SessionLinkTarget } from "../lib/githubIssues";
-import {
-  collectPrLinkCandidates,
-  findLinkedPrLocations,
-} from "../lib/githubPullRequests";
+import { findLinkedPrLocations } from "../lib/githubPullRequests";
 import type {
   EpicGroup,
   GitHubMetadataPayload,
@@ -20,6 +17,7 @@ import {
   GitHubUnifiedCommentPanel,
   GitHubUnifiedMergePanel,
   GitHubUnifiedReviewPanel,
+  SessionLinkPopover,
   type ActiveActionPanel,
   type MoreMenuItem,
 } from "./GitHubActionPanels";
@@ -29,7 +27,7 @@ import {
   type PrDetailTabId,
 } from "./GitHubPullRequestDetailTabs";
 import { GitHubTitleBodyEditor } from "./GitHubTitleBodyEditor";
-import { IconBranch, IconChevronDown, IconExternalIde } from "./Icons";
+import { IconBranch, IconExternalIde } from "./Icons";
 
 export interface GitHubPullRequestDetailPaneProps {
   selectedNumber: number | null;
@@ -45,7 +43,7 @@ export interface GitHubPullRequestDetailPaneProps {
   quickSessions: QuickStandaloneSession[];
   onOpenClosingIssue: (issueNumber: number) => void;
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
-  onUnlinkPrFromSession?: ((target: SessionLinkTarget) => void) | undefined;
+  onUnlinkPrFromSession?: ((target: SessionLinkTarget, prNumber: number) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
 }
@@ -64,61 +62,6 @@ function formatPrStateClass(state: string, isDraft: boolean): string {
   return isDraft ? "draft" : "open";
 }
 
-const LinkPrSessionPopover: React.FC<{
-  epics: EpicGroup[];
-  quickSessions: QuickStandaloneSession[];
-  headRefName: string;
-  label: string;
-  onSelect: (target: SessionLinkTarget) => void;
-}> = ({ epics, quickSessions, headRefName, label, onSelect }) => {
-  const [open, setOpen] = useState(false);
-  const candidates = useMemo(
-    () => collectPrLinkCandidates(epics, quickSessions, headRefName),
-    [epics, quickSessions, headRefName]
-  );
-
-  return (
-    <div className="codex-inline-popover-anchor">
-      <button type="button" className="gh-action-btn" onClick={() => setOpen((prev) => !prev)}>
-        <IconBranch />
-        <span>{label}</span>
-        <IconChevronDown />
-      </button>
-      {open && (
-        <>
-          <div className="popover-click-backdrop" onClick={() => setOpen(false)} />
-          <div
-            className="codex-inline-popover drop-down align-right gh-issue-epic-popover"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="codex-popover-section-label">紐付けるセッションを選択</div>
-            {candidates.length === 0 ? (
-              <div className="codex-issue-empty">選択できるセッションがありません</div>
-            ) : (
-              candidates.slice(0, 20).map((c, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className={`codex-popover-option ${c.branchMatches ? "active" : ""}`}
-                  onClick={() => {
-                    onSelect(c.target);
-                    setOpen(false);
-                  }}
-                >
-                  <span>
-                    {c.branchMatches ? "★ " : ""}
-                    {c.label}
-                  </span>
-                </button>
-              ))
-            )}
-          </div>
-        </>
-      )}
-    </div>
-  );
-};
-
 const PrLinkedSessionChips: React.FC<{
   locations: ReturnType<typeof findLinkedPrLocations>;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
@@ -132,15 +75,18 @@ const PrLinkedSessionChips: React.FC<{
 }) => (
   <>
     {locations.epicMatches.map((m) => (
-      <React.Fragment key={`${m.epicId}:${m.itemId}`}>
+      <span className="gh-linked-session-group" key={`${m.epicId}:${m.itemId}`}>
         <button
           type="button"
           className="gh-issue-linked-chip"
+          title={`${m.epicName} / ${m.itemTitle} へ移動`}
           onClick={() => onNavigateToEpicItem(m.epicId, m.itemId)}
         >
-          <span>紐づき中: {m.epicName} へ移動</span>
+          <span>
+            {m.linked ? "紐づき中" : "ブランチ一致"}: {m.itemTitle}
+          </span>
         </button>
-        {onUnlinkPrFromSession && (
+        {m.linked && onUnlinkPrFromSession && (
           <button
             type="button"
             className="gh-action-btn"
@@ -148,30 +94,33 @@ const PrLinkedSessionChips: React.FC<{
               onUnlinkPrFromSession({ kind: "epic_sub_item", epicId: m.epicId, itemId: m.itemId })
             }
           >
-            解除
+            外す
           </button>
         )}
-      </React.Fragment>
+      </span>
     ))}
     {locations.quickMatches.map((q) => (
-      <React.Fragment key={q.quickId}>
+      <span className="gh-linked-session-group" key={q.quickId}>
         <button
           type="button"
           className="gh-issue-linked-chip"
+          title={`Quick / ${q.title} へ移動`}
           onClick={() => onNavigateToQuickSession(q.quickId)}
         >
-          <span>Quickセッション「{q.title}」へ移動</span>
+          <span>
+            {q.linked ? "紐づき中" : "ブランチ一致"}: {q.title}
+          </span>
         </button>
-        {onUnlinkPrFromSession && (
+        {q.linked && onUnlinkPrFromSession && (
           <button
             type="button"
             className="gh-action-btn"
             onClick={() => onUnlinkPrFromSession({ kind: "quick", quickId: q.quickId })}
           >
-            解除
+            外す
           </button>
         )}
-      </React.Fragment>
+      </span>
     ))}
   </>
 );
@@ -445,11 +394,12 @@ const PrUnifiedControls: React.FC<{
         >
           編集
         </button>
-        <LinkPrSessionPopover
+        <SessionLinkPopover
           epics={props.epics}
           quickSessions={props.quickSessions}
           headRefName={detail.headRefName}
-          label={props.hasLinked ? "紐付け変更" : "セッションに紐付け"}
+          prNumber={detail.number}
+          label="セッションに紐付け"
           onSelect={(target) => props.onLinkPrToSession(target, detail)}
         />
         {moreItems.length > 0 && <GitHubMoreActionsMenu disabled={busy} items={moreItems} />}
@@ -597,7 +547,11 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
               locations={locations}
               onNavigateToEpicItem={props.onNavigateToEpicItem}
               onNavigateToQuickSession={props.onNavigateToQuickSession}
-              onUnlinkPrFromSession={props.onUnlinkPrFromSession}
+              onUnlinkPrFromSession={
+                props.onUnlinkPrFromSession
+                  ? (target) => props.onUnlinkPrFromSession?.(target, detail.number)
+                  : undefined
+              }
             />
           </div>
         )}
