@@ -610,6 +610,14 @@ impl DesktopAppState {
     }
 
     pub fn new(repo_path: &str) -> Self {
+        let explicit_workspace_override =
+            agent_kanban_core::env_config::read_env_non_empty("CHIASMA_WORKSPACE_ROOT").is_some();
+        Self::with_workspace_override(repo_path, explicit_workspace_override)
+    }
+
+    /// `explicit_workspace_override` が真なら、起動リポジトリを有効なプロジェクトにする。
+    /// Chiasma のセッションは `CHIASMA_WORKSPACE_ROOT` を継承するので、テストはこの値を明示して環境に左右されないようにする。
+    pub(crate) fn with_workspace_override(repo_path: &str, explicit_workspace_override: bool) -> Self {
         let resolved_boot = projects::resolve_project_repo_root(repo_path);
         let boot_repo = if resolved_boot.is_empty() {
             repo_path.to_string()
@@ -622,8 +630,6 @@ impl DesktopAppState {
         let chiasma_home = projects::resolve_chiasma_home_dir(&boot_repo, &boot_repo);
         let mut project_registry =
             projects::ProjectRegistryStore::load_or_bootstrap(&chiasma_home, &boot_repo);
-        let explicit_workspace_override =
-            agent_kanban_core::env_config::read_env_non_empty("CHIASMA_WORKSPACE_ROOT").is_some();
         if explicit_workspace_override
             && !projects::is_non_project_boot_path(&boot_repo)
             && Path::new(&boot_repo).is_dir()
@@ -4356,7 +4362,8 @@ mod tests {
         store.save(&chiasma_home).unwrap();
 
         // 1. Booting DesktopAppState on repo_a must preserve saved activeProjectId (id_b) & space ("personal")
-        let state = DesktopAppState::new(repo_a.to_str().unwrap());
+        // Pass the workspace override explicitly: Chiasma sessions may inherit CHIASMA_WORKSPACE_ROOT (#38).
+        let state = DesktopAppState::with_workspace_override(repo_a.to_str().unwrap(), false);
         let repo_b_canon = fs::canonicalize(&repo_b)
             .unwrap()
             .to_string_lossy()
@@ -4384,7 +4391,8 @@ mod tests {
         };
         fs::remove_dir_all(&repo_deleted).unwrap();
 
-        let state_after_delete = DesktopAppState::new(repo_a.to_str().unwrap());
+        let state_after_delete =
+            DesktopAppState::with_workspace_override(repo_a.to_str().unwrap(), false);
         assert!(
             !repo_deleted.exists(),
             "startup fallback must not recreate deleted directory"
@@ -4395,6 +4403,26 @@ mod tests {
             let active = reg.active_project().unwrap();
             assert!(active.repo_path_exists());
         }
+
+        // 3. An explicit workspace override (CHIASMA_WORKSPACE_ROOT) makes the boot repo the active project
+        // even when another project was saved as active.
+        {
+            let mut reg = lock_or_recover(&state_after_delete.project_registry);
+            reg.active_project_id = id_b.clone();
+            reg.save(&chiasma_home).unwrap();
+        }
+        let state_with_override =
+            DesktopAppState::with_workspace_override(repo_a.to_str().unwrap(), true);
+        let repo_a_canon = fs::canonicalize(&repo_a)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            fs::canonicalize(state_with_override.current_repo_path())
+                .unwrap()
+                .to_string_lossy(),
+            repo_a_canon
+        );
 
         let _ = fs::remove_dir_all(&tmp_base);
     }
