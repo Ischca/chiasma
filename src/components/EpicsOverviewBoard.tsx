@@ -5,6 +5,7 @@ import {
   countEpicPlacements,
   resolveEpicAggregateBadge,
   resolveEpicStage,
+  resolvePlacementDotClass,
   resolveQuickSessionPlacement,
   resolveSubItemPlacement,
 } from "../lib/sessionStatus";
@@ -765,11 +766,9 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                                       title="クリックで詳細 / ドラッグして別Epicタイルへ移動"
                                     >
                                       <span
-                                        className={`mini-health-dot ${
-                                          sub.stage === "todo"
-                                            ? "todo"
-                                            : sub.health
-                                        }`}
+                                        className={`mini-health-dot ${resolvePlacementDotClass(
+                                          resolveSubItemPlacement(sub)
+                                        )}`}
                                       />
                                       <span className="sub-bullet-title">
                                         {sub.title}
@@ -839,7 +838,11 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                             <span className="quick-drag-grip" aria-hidden="true">
                               <IconGripVertical />
                             </span>
-                            <span className={`mini-status-dot ${qs.status}`} />
+                            <span
+                              className={`mini-health-dot ${resolvePlacementDotClass(
+                                resolveQuickSessionPlacement(qs)
+                              )}`}
+                            />
                             <span className="quick-bullet-title">
                               {qs.title}
                             </span>

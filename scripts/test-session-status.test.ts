@@ -12,6 +12,7 @@ import {
   resolveEpicOverviewGroup,
   resolveEpicStage,
   resolveManagedRunIndicator,
+  resolvePlacementDotClass,
   resolvePostTurnTransition,
   resolveQuickOverviewGroup,
   resolveQuickSessionPlacement,
@@ -878,5 +879,36 @@ describe("sessionStatus unified stage, transition, and badge resolution", () => 
     const quickNoDiffPlacement = resolveQuickSessionPlacement(demotedQuicks[1]);
     expect(quickNoDiffPlacement.lane).toBe("attention");
     expect(quickNoDiffPlacement.badge.badgeText).toBe("確認待ち");
+  });
+});
+
+describe("resolvePlacementDotClass", () => {
+  it("colors an approval-waiting sub-item as needing attention even when raw health looks reviewable", () => {
+    const sub = makeSubItem({
+      stage: "in_progress",
+      health: "ready_for_review",
+      additions: 10,
+      modifiedFiles: ["db/m.sql"],
+      pendingApproval: { requestId: "r1", commandOrTool: "Bash: migrate", reason: "DB 変更" },
+    });
+    const placement = resolveSubItemPlacement(sub);
+    expect(placement.lane).toBe("attention");
+    expect(resolvePlacementDotClass(placement)).toBe("needs_decision");
+  });
+
+  it("uses the todo color for the todo lane and the done color after merge", () => {
+    expect(resolvePlacementDotClass(resolveSubItemPlacement(makeSubItem({ stage: "todo" })))).toBe("todo");
+    expect(
+      resolvePlacementDotClass(resolveSubItemPlacement(makeSubItem({ stage: "done", health: "merged_unreleased" })))
+    ).toBe("merged_unreleased");
+  });
+
+  it("colors a quick session from its placement instead of the raw status field", () => {
+    const qs = makeQuickSession({
+      stage: "in_progress",
+      status: "idle",
+      pendingApproval: { requestId: "r2", commandOrTool: "Bash: rm", reason: "削除" },
+    });
+    expect(resolvePlacementDotClass(resolveQuickSessionPlacement(qs))).toBe("needs_decision");
   });
 });
