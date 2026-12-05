@@ -38,3 +38,8 @@ When creating or modifying any UI in this repository (`src/App.tsx`, `src/styles
 
 ## 3. Mandatory Pre-Delivery Visual Check
 - Never claim a UI change is complete without bundling, rendering the app in headless Chromium (Playwright), taking a screenshot, and inspecting the rendered image with `view_file` to verify button backgrounds, typography contrast, and spacing.
+- **Isolate every headless bridge from real workspaces**: start the bridge for Playwright/QA only via `bun run qa:bridge` (`scripts/isolated-ui-bridge.cjs`), or replicate all of its isolation in automated scripts:
+  - Use a fresh temp Git repository as the bridge's cwd. Never launch `--server-only` from this repository or any `.worktrees/*` checkout: the bridge resolves its active repository from cwd, and a linked worktree resolves back to the main checkout, so test sessions (`pw-*`, `qa-*`) leak into the real `.chiasma/workspace-state.json`.
+  - Point `CHIASMA_HOME_DIR` (and `HOME`) at a fresh temp directory. A reused home's project registry can switch the active project back to a real repository.
+  - Drop every inherited `CHIASMA_*` variable before setting your own. Agent sessions inherit `CHIASMA_WORKSPACE_ROOT`, `CHIASMA_BRIDGE_URL/TOKEN`, `CHIASMA_SESSION_ID`, and the installed app's `CHIASMA_DIST_DIR`, which point at the parent Chiasma.
+  - Do not use `scripts/dev-preview.sh` for headless QA; it targets the real repository by default.
