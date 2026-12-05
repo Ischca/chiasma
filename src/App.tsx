@@ -131,6 +131,24 @@ import {
   getComposerDraftKey,
   useComposerDrafts,
 } from "./lib/useComposerDrafts";
+import { useSessionComposerSettings } from "./hooks/useSessionComposerSettings";
+import { useSessionUiState } from "./hooks/useSessionUiState";
+import {
+  findDockSessionId,
+  resolveDockWorkspace,
+  toSessionUiKey,
+  DEFAULT_SIDE_CHAT_EFFORT,
+  DEFAULT_SIDE_CHAT_MODEL_ID,
+  type SessionUiSnapshot,
+} from "./lib/sessionUiState";
+import {
+  findSessionModelSnapshot,
+  resolveSessionComposerSettings,
+  toSessionSettingsKey,
+  withStandardSelection,
+  type ComposerDefaults,
+  type SessionApprovalMode,
+} from "./lib/sessionComposerSettings";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import {
   ModelEffortPopover,
@@ -204,7 +222,6 @@ import {
   filterArray,
   findLastUserEntry,
   isAgentCapabilityItem,
-  isAgentKind,
   isCompressedSessionCapsuleItem,
   isConnectivityReport,
   isEpicGroup,
@@ -431,14 +448,6 @@ export function App() {
 
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
 
-  // Per-row agent & model/effort override maps (falls back to defaultWorker* if not explicitly overridden)
-  const [rowAgentOverrides, setRowAgentOverrides] = useState<
-    Record<string, AgentKind>
-  >({});
-  const [rowModelOverrides, setRowModelOverrides] = useState<
-    Record<string, { modelId: string; effort: ReasoningEffort }>
-  >({});
-
   // Strict Single-Context Focus: either 1 Epic Room OR 1 Quick Standalone Session
   const [activeEpicId, setActiveEpicId] = useState<string>("");
   const [selectedQuickId, setSelectedQuickId] = useState<string | null>(null);
@@ -483,9 +492,9 @@ export function App() {
   // Stream recovery waits until restored "running" sessions are checked against the backend.
   const [runningReconcilePending, setRunningReconcilePending] = useState(false);
   const runningReconcileGenerationRef = useRef(0);
-  const [approvalMode, setApprovalMode] = useState<
-    "auto_approve" | "ask_permission" | "plan_only"
-  >("auto_approve");
+  // Global default for new sessions; the displayed value is derived per session below.
+  const [defaultApprovalMode, setDefaultApprovalMode] =
+    useState<SessionApprovalMode>("auto_approve");
   const [repoFiles, setRepoFiles] = useState<string[]>([]);
   const composerDraftScopeKey = useMemo(() => {
     if (selectedQuickId) {
@@ -978,7 +987,8 @@ export function App() {
   const [rightChangesDiff, setRightChangesDiff] = useState<RightChangesDiffState | null>(null);
 
   // Unified Execution Config (Standard & Orchestrator)
-  const [executionSettings, setExecutionSettings] = useState<ComposerExecutionSettings>(() => ({
+  // Global settings: the default for new sessions (and the composer when no session is shown).
+  const [globalExecutionSettings, setGlobalExecutionSettings] = useState<ComposerExecutionSettings>(() => ({
     executionConfig: createDefaultExecutionConfig({
       standard: {
         agent: defaultWorkerAgent,
@@ -989,7 +999,121 @@ export function App() {
     executionConfigVersion: 0,
     goalMode: false,
   }));
+  const globalExecutionSettingsRef = useRef(globalExecutionSettings);
+  const sessionComposer = useSessionComposerSettings();
+  const globalDefaults = useMemo<ComposerDefaults>(
+    () => ({
+      executionConfig: globalExecutionSettings.executionConfig,
+      goalMode: globalExecutionSettings.goalMode,
+      approvalMode: defaultApprovalMode,
+    }),
+    [globalExecutionSettings, defaultApprovalMode]
+  );
+  const globalDefaultsRef = useRef(globalDefaults);
+  globalDefaultsRef.current = globalDefaults;
+  // Session shown in the composer (same selection rules as composerSession below).
+  const composerTarget = useMemo(() => {
+    if (!stateLoaded) return null;
+    const quick = selectedQuickId ? quickSessions.find((q) => q.id === selectedQuickId) : undefined;
+    if (quick) return { id: quick.id, snapshot: findSessionModelSnapshot(quickSessions, epics, quick.id) };
+    if (centerMode !== "focus_card") return null;
+    const epic = epics.find((e) => e.id === activeEpicId) ?? epics[0];
+    const item = epic?.items.find((i) => i.id === selectedSubItemId) ?? epic?.items[0];
+    return item ? { id: item.id, snapshot: findSessionModelSnapshot(quickSessions, epics, item.id) } : null;
+  }, [stateLoaded, selectedQuickId, quickSessions, epics, centerMode, activeEpicId, selectedSubItemId]);
+  // Right dock / file pane / side chat state follows the session whose worktree the dock uses.
+  const dockSessionId = useMemo(
+    () => (stateLoaded ? findDockSessionId(quickSessions, epics, activeEpicId, selectedQuickId, selectedSubItemId) : null),
+    [stateLoaded, quickSessions, epics, activeEpicId, selectedQuickId, selectedSubItemId]
+  );
+  const sessionUi = useSessionUiState({
+    enabled: stateLoaded,
+    slot: toSessionUiKey(dockSessionId),
+    live: {
+      dock: { isRightSideOpen, isSessionMenuOpen, tabs: rightTabs, activeTabId: activeRightTabId },
+      panes: {
+        selectedRightFile,
+        selectedRightFileContent,
+        rightFileDirty,
+        rightFileTruncated,
+        rightFileEditMode,
+        rightFileLoading,
+        rightFileFilter,
+        rightFileSearchMode,
+        rightChangesSelectedFile,
+        rightChangesFilter,
+        rightCommitMessage,
+        sideChatMessages,
+        sideChatInput,
+        sideChatModelId,
+        sideChatEffort,
+        sideChatLoading,
+      },
+    },
+    apply: (snapshot: SessionUiSnapshot) => {
+      const { dock, panes } = snapshot;
+      setIsRightSideOpen(dock.isRightSideOpen);
+      setIsSessionMenuOpen(dock.isSessionMenuOpen);
+      setRightTabs(dock.tabs);
+      setActiveRightTabId(dock.activeTabId);
+      const browserTab = dock.tabs.find((t) => t.id === dock.activeTabId && t.kind === "browser");
+      if (browserTab?.url) {
+        setBrowserActiveUrl(browserTab.url);
+        setRightNavInput(browserTab.url);
+      }
+      setSelectedRightFile(panes.selectedRightFile);
+      setSelectedRightFileContent(panes.selectedRightFileContent);
+      setRightFileDirty(panes.rightFileDirty);
+      setRightFileTruncated(panes.rightFileTruncated);
+      setRightFileEditMode(panes.rightFileEditMode);
+      setRightFileLoading(panes.rightFileLoading);
+      setRightFileFilter(panes.rightFileFilter);
+      setRightFileSearchMode(panes.rightFileSearchMode);
+      setRightChangesSelectedFile(panes.rightChangesSelectedFile);
+      setRightChangesFilter(panes.rightChangesFilter);
+      setRightCommitMessage(panes.rightCommitMessage);
+      setSideChatMessages(panes.sideChatMessages);
+      setSideChatInput(panes.sideChatInput);
+      setSideChatModelId(panes.sideChatModelId);
+      setSideChatEffort(panes.sideChatEffort);
+      setSideChatLoading(panes.sideChatLoading);
+      setSideChatMenuOpen(null);
+      setHighlightedRightFileLine(null);
+      setRightGrepMatches([]);
+      setRightGrepLoading(false);
+      setRightChangesDiff(null);
+      setPrDetailsOpen(false);
+      setPrDetailsState(null);
+    },
+    setSideChatMessages,
+    setSideChatLoading,
+    setRightCommitMessage,
+  });
+  const resolvedComposer = useMemo<ComposerDefaults>(
+    () =>
+      composerTarget
+        ? resolveSessionComposerSettings(
+            sessionComposer.settings[toSessionSettingsKey(composerTarget.id)],
+            composerTarget.snapshot,
+            globalDefaults
+          )
+        : globalDefaults,
+    [composerTarget, sessionComposer.settings, globalDefaults]
+  );
+  const executionSettings = useMemo<ComposerExecutionSettings>(
+    () => ({
+      executionConfig: resolvedComposer.executionConfig,
+      goalMode: resolvedComposer.goalMode,
+      executionConfigVersion: globalExecutionSettings.executionConfigVersion,
+    }),
+    [resolvedComposer, globalExecutionSettings.executionConfigVersion]
+  );
+  const approvalMode = resolvedComposer.approvalMode;
+  // Mirrors the latest displayed values synchronously so back-to-back updates compose.
   const executionSettingsRef = useRef(executionSettings);
+  executionSettingsRef.current = executionSettings;
+  const composerTargetIdRef = useRef<string | null>(null);
+  composerTargetIdRef.current = composerTarget?.id ?? null;
   const executionRepositoryRef = useRef("");
   const workspaceSaveVersionRef = useRef(0);
   const pendingLocalBackupFailedRef = useRef<"unversioned" | "versioned" | null>(null);
@@ -999,23 +1123,80 @@ export function App() {
     () => normalizeExecutionConfig(executionSettings.executionConfig),
     [executionSettings.executionConfig, modelCatalogSyncVersion]
   );
-  const applyExecutionSettings = (settings: ComposerExecutionSettings) => {
-    executionSettingsRef.current = settings;
-    setExecutionSettings(settings);
+  const applyGlobalExecutionSettings = (settings: ComposerExecutionSettings) => {
+    globalExecutionSettingsRef.current = settings;
+    setGlobalExecutionSettings(settings);
   };
+  // Writes the new-session default only (settings screen, or composer with no session shown).
+  const updateGlobalExecutionSettings = (
+    config: ExecutionConfig,
+    nextGoalMode = globalExecutionSettingsRef.current.goalMode
+  ) => {
+    if (!stateLoaded || isSwitchingRepoRef.current) return;
+    const current = globalExecutionSettingsRef.current;
+    if (config === current.executionConfig && nextGoalMode === current.goalMode) return;
+    applyGlobalExecutionSettings({
+      executionConfig: config,
+      executionConfigVersion: Math.max(Date.now(), current.executionConfigVersion + 1),
+      goalMode: nextGoalMode,
+    });
+  };
+  // Writes to the shown session's entry, or to the global default when none is shown.
   const updateExecutionSettings = (
     config: ExecutionConfig,
     nextGoalMode = executionSettingsRef.current.goalMode
   ) => {
+    const targetId = composerTargetIdRef.current;
+    if (!targetId) {
+      updateGlobalExecutionSettings(config, nextGoalMode);
+      return;
+    }
     if (!stateLoaded || isSwitchingRepoRef.current) return;
     const current = executionSettingsRef.current;
     if (config === current.executionConfig && nextGoalMode === current.goalMode) return;
-    const settings = {
+    executionSettingsRef.current = { ...current, executionConfig: config, goalMode: nextGoalMode };
+    sessionComposer.writeSession(targetId, {
       executionConfig: config,
-      executionConfigVersion: Math.max(Date.now(), current.executionConfigVersion + 1),
       goalMode: nextGoalMode,
-    };
-    applyExecutionSettings(settings);
+      approvalMode: sessionComposer.getEntry(targetId)?.approvalMode ?? approvalModeRef.current,
+    });
+  };
+  const approvalModeRef = useRef<SessionApprovalMode>(approvalMode);
+  approvalModeRef.current = approvalMode;
+  const updateApprovalMode = (mode: SessionApprovalMode) => {
+    const targetId = composerTargetIdRef.current;
+    if (!targetId) {
+      setDefaultApprovalMode(mode);
+      return;
+    }
+    approvalModeRef.current = mode;
+    sessionComposer.writeSession(targetId, {
+      executionConfig: executionSettingsRef.current.executionConfig,
+      goalMode: executionSettingsRef.current.goalMode,
+      approvalMode: mode,
+    });
+  };
+  // Stores the standard model for a specific session (not necessarily the shown one).
+  const setSessionStandardModel = (sessionId: string, modelId: string, effort: ReasoningEffort) => {
+    const entry = sessionComposer.getEntry(sessionId);
+    const base = resolveSessionComposerSettings(
+      entry,
+      findSessionModelSnapshot(quickSessions, epics, sessionId),
+      globalDefaultsRef.current
+    );
+    const next = withStandardSelection(base, normalizeModelSelection({ modelId, effort }, base.executionConfig.standard));
+    sessionComposer.writeSession(sessionId, next);
+    if (sessionId === composerTargetIdRef.current) {
+      executionSettingsRef.current = {
+        ...executionSettingsRef.current,
+        executionConfig: next.executionConfig,
+        goalMode: next.goalMode,
+      };
+    }
+  };
+  // New sessions start from the current new-session default.
+  const seedSessionComposerSettings = (sessionId: string) => {
+    sessionComposer.writeSession(sessionId, globalDefaultsRef.current);
   };
   const orchestratorMode = executionConfig.mode === "orchestrator";
   const subagent = executionConfig.subagent;
@@ -1337,9 +1518,16 @@ export function App() {
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   ) => {
     const spec = getModelSpecById(nextModelId, nextAgent);
-    const effort = normalizeEffortForSpec(spec, executionConfig.standard.effort);
+    const effort = normalizeEffortForSpec(
+      spec,
+      resolveSessionComposerSettings(
+        sessionComposer.getEntry(sessionId),
+        findSessionModelSnapshot(quickSessions, epics, sessionId),
+        globalDefaultsRef.current
+      ).executionConfig.standard.effort
+    );
 
-    updateStandardSelection(spec.id, effort);
+    setSessionStandardModel(sessionId, spec.id, effort);
 
     const goalStatus = managedRunStates[`goal:${sessionId}`];
     if (goalStatus && goalStatus !== "completed" && goalStatus !== "cancelled") {
@@ -1436,6 +1624,7 @@ export function App() {
     if (limitedItems.length === 0) return Promise.resolve();
     const spec = getModelSpecById(nextModelId, nextAgent);
     const effort = normalizeEffortForSpec(spec, executionConfig.standard.effort);
+    for (const item of limitedItems) setSessionStandardModel(item.id, spec.id, effort);
 
     setEpics((prev) =>
       prev.map((ep) =>
@@ -1580,6 +1769,7 @@ export function App() {
       index: 0,
     });
 
+    sessionUi.reset();
     setRightTabs([{ id: "rtab-changes", kind: "changes", title: "変更" }]);
     setActiveRightTabId("rtab-changes");
     setRightChangesDiff(null);
@@ -1600,6 +1790,10 @@ export function App() {
     setSideChatMessages([]);
     setSideChatInput("");
     setSideChatLoading(false);
+    setSideChatModelId(DEFAULT_SIDE_CHAT_MODEL_ID);
+    setSideChatEffort(DEFAULT_SIDE_CHAT_EFFORT);
+    setRightFileSearchMode("files");
+    setRightFileLoading(false);
     setConfirmDialogState(null);
   };
 
@@ -1939,7 +2133,7 @@ export function App() {
         : 0;
     if (
       executionRepositoryRef.current !== repoPath ||
-      executionSettingsRef.current.executionConfigVersion <= executionConfigVersion
+      globalExecutionSettingsRef.current.executionConfigVersion <= executionConfigVersion
     ) {
       const dataRecord: Record<string, unknown> = { ...data };
       const resolvedExecutionConfig = resolveExecutionConfigFromWorkspaceState(
@@ -1947,7 +2141,7 @@ export function App() {
         composer
       );
       executionRepositoryRef.current = repoPath;
-      applyExecutionSettings({
+      applyGlobalExecutionSettings({
         executionConfig: resolvedExecutionConfig,
         executionConfigVersion,
         goalMode:
@@ -2116,7 +2310,7 @@ export function App() {
         composer["approvalMode"] === "ask_permission" ||
         composer["approvalMode"] === "plan_only"
       ) {
-        setApprovalMode(composer["approvalMode"]);
+        setDefaultApprovalMode(composer["approvalMode"]);
       }
       if (
         composer["draftWorktreeMode"] === "isolated_worktree" ||
@@ -2330,26 +2524,19 @@ export function App() {
       });
     }
 
-    if (isJsonRecord(data["rowAgentOverrides"])) {
-      const overrides: Record<string, AgentKind> = {};
-      for (const [k, v] of Object.entries(data["rowAgentOverrides"])) {
-        if (isAgentKind(v)) overrides[k] = v;
+    sessionComposer.hydrate(
+      isJsonRecord(data["uiSessionState"]) ? data["uiSessionState"]["sessionComposerSettings"] : undefined,
+      {
+        rowAgents: data["rowAgentOverrides"],
+        rowModels: data["rowModelOverrides"],
+        defaults: globalDefaultsRef.current,
       }
-      setRowAgentOverrides(overrides);
-    } else {
-      setRowAgentOverrides({});
-    }
-    if (isJsonRecord(data["rowModelOverrides"])) {
-      const overrides: Record<string, { modelId: string; effort: ReasoningEffort }> = {};
-      for (const [k, v] of Object.entries(data["rowModelOverrides"])) {
-        if (isJsonRecord(v) && typeof v["modelId"] === "string" && isReasoningEffort(v["effort"])) {
-          overrides[k] = { modelId: v["modelId"], effort: v["effort"] };
-        }
-      }
-      setRowModelOverrides(overrides);
-    } else {
-      setRowModelOverrides({});
-    }
+    );
+
+    sessionUi.hydrate(
+      isJsonRecord(data["uiSessionState"]) ? data["uiSessionState"]["sessionUiState"] : undefined,
+      { isRightSideOpen: true, isSessionMenuOpen: false }
+    );
 
     if (isJsonRecord(data["uiSessionState"])) {
       const ui = data["uiSessionState"];
@@ -2801,8 +2988,6 @@ export function App() {
       harnessLessons,
       harnessMode,
       toolRegistry,
-      rowAgentOverrides,
-      rowModelOverrides,
       settings: {
         autoArchiveIdleHours,
       },
@@ -2813,8 +2998,14 @@ export function App() {
         centerMode,
         isSettingsOpen,
         settingsTab,
-        executionConfigVersion: executionSettingsRef.current.executionConfigVersion,
+        executionConfigVersion: globalExecutionSettingsRef.current.executionConfigVersion,
         sessionDrafts: serializeComposerDrafts(),
+        sessionComposerSettings: sessionComposer.serialize(
+          new Set([...quickSessions.map((q) => q.id), ...epics.flatMap((e) => e.items.map((i) => i.id))])
+        ),
+        sessionUiState: sessionUi.serialize(
+          new Set([...quickSessions.map((q) => q.id), ...epics.flatMap((e) => e.items.map((i) => i.id))])
+        ),
       },
     });
     let savedLocally = false;
@@ -2934,8 +3125,8 @@ export function App() {
     harnessLessons,
     harnessMode,
     toolRegistry,
-    rowAgentOverrides,
-    rowModelOverrides,
+    sessionComposer.settings,
+    sessionUi.persistToken,
     autoArchiveIdleHours,
   ]);
 
@@ -2957,8 +3148,8 @@ export function App() {
     harnessLessons,
     harnessMode,
     toolRegistry,
-    rowAgentOverrides,
-    rowModelOverrides,
+    sessionComposer.settings,
+    sessionUi.persistToken,
     autoArchiveIdleHours,
     activeEpicId,
     selectedQuickId,
@@ -3004,8 +3195,8 @@ export function App() {
     harnessLessons,
     harnessMode,
     toolRegistry,
-    rowAgentOverrides,
-    rowModelOverrides,
+    sessionComposer.settings,
+    sessionUi.persistToken,
     autoArchiveIdleHours,
     activeEpicId,
     selectedQuickId,
@@ -3025,10 +3216,9 @@ export function App() {
   // Auto-persist Tier 1 global user/machine settings to ~/.chiasma/config.json (/api/settings/global)
   useEffect(() => {
     if (!stateLoaded || isSwitchingRepoRef.current) return;
+    const globalConfig = globalExecutionSettings.executionConfig;
     const activeSelection =
-      executionSettings.executionConfig.mode === "orchestrator"
-        ? executionSettings.executionConfig.orchestrator.planner
-        : executionSettings.executionConfig.standard;
+      globalConfig.mode === "orchestrator" ? globalConfig.orchestrator.planner : globalConfig.standard;
     const globalSettingsObj: GlobalSettingsPayload = {
       schemaVersion: GLOBAL_SETTINGS_SCHEMA_VERSION,
       displayName,
@@ -3065,21 +3255,21 @@ export function App() {
       browserHistoryItems,
       browserSitePermissions,
       composerState: {
-        executionConfig: executionSettings.executionConfig,
-        executionConfigVersion: executionSettings.executionConfigVersion,
+        executionConfig: globalConfig,
+        executionConfigVersion: globalExecutionSettings.executionConfigVersion,
         selectedAgent: activeSelection.agent,
         selectedModelId: activeSelection.modelId,
         selectedEffort: activeSelection.effort,
-        orchestratorMode: executionSettings.executionConfig.mode === "orchestrator",
-        orchestratorSubagentModelId: executionSettings.executionConfig.subagent.modelId,
-        orchestratorSubagentEffort: executionSettings.executionConfig.subagent.effort,
-        goalMode: executionSettings.goalMode,
-        approvalMode,
+        orchestratorMode: globalConfig.mode === "orchestrator",
+        orchestratorSubagentModelId: globalConfig.subagent.modelId,
+        orchestratorSubagentEffort: globalConfig.subagent.effort,
+        goalMode: globalExecutionSettings.goalMode,
+        approvalMode: defaultApprovalMode,
         draftWorktreeMode: draftSessionConfig.worktreeMode,
       },
       layoutState: {
-        isRightSideOpen,
-        isSessionMenuOpen,
+        isRightSideOpen: sessionUi.commonLayout.isRightSideOpen,
+        isSessionMenuOpen: sessionUi.commonLayout.isSessionMenuOpen,
         isLeftSidebarCollapsed,
       },
     };
@@ -3142,11 +3332,11 @@ export function App() {
     computerAutoVerifyShot,
     browserHistoryItems,
     browserSitePermissions,
-    executionSettings,
-    approvalMode,
+    globalExecutionSettings,
+    defaultApprovalMode,
     draftSessionConfig.worktreeMode,
-    isRightSideOpen,
-    isSessionMenuOpen,
+    sessionUi.commonLayout.isRightSideOpen,
+    sessionUi.commonLayout.isSessionMenuOpen,
     isLeftSidebarCollapsed,
   ]);
 
@@ -3304,14 +3494,14 @@ export function App() {
     .filter(Boolean).join(" · ");
 
   const getEffectiveAgentForItem = (item: EpicSubItem): AgentKind => {
-    return rowAgentOverrides[item.id] ?? item.assignedAgent;
+    return sessionComposer.getEntry(item.id)?.executionConfig.standard.agent ?? item.assignedAgent;
   };
 
   const getEffectiveModelForItem = (
     item: EpicSubItem
   ): { modelId: string; effort: ReasoningEffort } => {
-    const override = rowModelOverrides[item.id];
-    if (override) return override;
+    const stored = sessionComposer.getEntry(item.id)?.executionConfig.standard;
+    if (stored) return { modelId: stored.modelId, effort: stored.effort };
     if (item.stage === "in_review") {
       return {
         modelId: item.modelId || defaultReviewerModelId,
@@ -3333,6 +3523,14 @@ export function App() {
     (selectedSubItemId && focusedSubItem?.worktreeBranch) ||
     workspaceInfo.currentBranch;
 
+  const dockWorkspace = resolveDockWorkspace(
+    sessionUi.slot,
+    quickSessions,
+    epics,
+    workspaceInfo.repoPath,
+    workspaceInfo.currentBranch
+  );
+
   const {
     handleLoadRightChangesDiff,
     refreshWorkspaceFiles,
@@ -3346,8 +3544,8 @@ export function App() {
   } = useRightWorkspaceDock({
     stateLoaded,
     isSwitchingRepoRef,
-    currentWorktreePath,
-    currentWorktreeBranch,
+    currentWorktreePath: dockWorkspace.path,
+    currentWorktreeBranch: dockWorkspace.branch,
     workspaceInfo,
     setRightChangesDiff,
     setRepoFiles,
@@ -3381,7 +3579,16 @@ export function App() {
     setActiveRightTabId,
     setConfirmDialogState,
     setToastMessage,
+    getSessionSlot: sessionUi.getSlot,
+    updateSessionPanes: sessionUi.updatePanes,
   });
+
+  // The diff belongs to a worktree: reload it after switching to a session that shows it.
+  useEffect(() => {
+    if (sessionUi.swapCount === 0) return;
+    const kind = rightTabs.find((t) => t.id === activeRightTabId)?.kind;
+    if (kind === "changes" || kind === "files") void handleLoadRightChangesDiff();
+  }, [sessionUi.swapCount]);
 
   const appendImageFiles = (files: File[]) => {
     const allowed = files
@@ -4552,26 +4759,6 @@ export function App() {
     [openLink]
   );
 
-  // Sync Composer's displayed standard model/agent when switching to an existing Quick Session or Epic SubItem
-  useEffect(() => {
-    if (!composerSession) return;
-    if (executionSettingsRef.current.executionConfig.mode !== "standard") return;
-    const sessionAgent =
-      "agent" in composerSession
-        ? composerSession.agent
-        : composerSession.assignedAgent;
-    const targetModelId =
-      composerSession.modelId || getModelSpecById(undefined, sessionAgent).id;
-    const targetEffort = composerSession.effort;
-    const current = executionSettingsRef.current.executionConfig.standard;
-    if (
-      targetModelId !== current.modelId ||
-      (targetEffort && targetEffort !== current.effort)
-    ) {
-      updateStandardSelection(targetModelId, targetEffort);
-    }
-  }, [composerSessionId]);
-
   // Return real persisted and streamed session logs (zero fake/mock logs)
   const getLogsForSession = (
     _sessionId: string,
@@ -4892,6 +5079,38 @@ export function App() {
       current
     );
     updateExecutionSettings(
+      role === "subagent"
+        ? { ...prev, subagent: selection }
+        : { ...prev, orchestrator: { planner: selection } }
+    );
+  };
+
+  // Settings screen: updates only the new-session default, never a session's own entry.
+  const updateDefaultStandardSelection = (modelId: string, effort?: ReasoningEffort) => {
+    const prev = globalExecutionSettingsRef.current.executionConfig;
+    updateGlobalExecutionSettings({
+      ...prev,
+      standard: normalizeModelSelection(
+        { modelId, effort: effort ?? prev.standard.effort },
+        prev.standard
+      ),
+    });
+  };
+
+  const updateDefaultRoleSelection = (
+    role: ExecutionRoleTarget,
+    modelId?: string,
+    effort?: ReasoningEffort
+  ) => {
+    const prev = globalExecutionSettingsRef.current.executionConfig;
+    const current = role === "subagent" ? prev.subagent : prev.orchestrator.planner;
+    const selection = normalizeModelSelection(
+      modelId !== undefined
+        ? { modelId, effort: effort ?? current.effort }
+        : { effort: effort ?? current.effort },
+      current
+    );
+    updateGlobalExecutionSettings(
       role === "subagent"
         ? { ...prev, subagent: selection }
         : { ...prev, orchestrator: { planner: selection } }
@@ -5351,14 +5570,21 @@ export function App() {
         image.savedPath ? [image.savedPath] : []
       );
 
-      const override = modelOverride ?? rowModelOverrides[sessionId];
+      // Without an explicit model, use the target session's own settings, not the shown composer's.
+      const targetSettings = resolveSessionComposerSettings(
+        sessionComposer.getEntry(sessionId),
+        findSessionModelSnapshot(quickSessions, epics, sessionId),
+        globalDefaultsRef.current
+      );
+      const targetConfig = normalizeExecutionConfig(targetSettings.executionConfig);
+      const override = modelOverride;
       const standardSpec = getModelSpecById(
-        executionConfig.standard.modelId,
-        executionConfig.standard.agent
+        targetConfig.standard.modelId,
+        targetConfig.standard.agent
       );
       const standardEffort = normalizeEffortForSpec(
         standardSpec,
-        executionConfig.standard.effort
+        targetConfig.standard.effort
       );
       const resolvedSpec = override
         ? getModelSpecById(override.modelId, agent)
@@ -5405,9 +5631,11 @@ export function App() {
           model_id: effectiveModelId,
           effort: effectiveEffort,
           model_variant: modelVariant,
-          subagent_agent: queued?.subagent.agent ?? subagent.agent,
-          subagent_model: queued ? `${queued.subagent.modelId}@${queued.subagent.effort}` : subagentModel,
-          approval_mode: queued?.approval ?? approvalMode,
+          subagent_agent: queued?.subagent.agent ?? targetConfig.subagent.agent,
+          subagent_model: queued
+            ? `${queued.subagent.modelId}@${queued.subagent.effort}`
+            : `${targetConfig.subagent.modelId}@${targetConfig.subagent.effort}`,
+          approval_mode: queued?.approval ?? targetSettings.approvalMode,
           worktree_mode: normalizedWorktreeMode,
           worktree_path: existingSession?.worktreePath || undefined,
           harness_mode: harnessMode,
@@ -7624,6 +7852,7 @@ export function App() {
             ? "in_progress"
             : draftSessionConfig.targetStage;
 
+        seedSessionComposerSettings(newSubId);
         const newSubItem: EpicSubItem = {
           id: newSubId,
           prOrIssueCode: issueFields.prOrIssueCode,
@@ -7798,6 +8027,7 @@ export function App() {
           ],
         };
 
+        seedSessionComposerSettings(newId);
         setQuickSessions((prev) => [newQuick, ...prev]);
         setSelectedQuickId(newId);
         setSelectedSubItemId(null);
@@ -8024,6 +8254,7 @@ export function App() {
       // Create a new sub-session in "in_progress" for this prompt and start it on a real worktree
       const currentBoard = getEffectiveEpicBoard(activeEpic);
       const newSubId = `session-${Date.now()}`;
+      seedSessionComposerSettings(newSubId);
       const subTitle = rawText.slice(0, 32);
       const branchSlug = `feat/task-${Date.now().toString().slice(-4)}`;
       const newSubItem: EpicSubItem = {
@@ -8428,7 +8659,7 @@ export function App() {
     autoSmartArchiveEnabled,
     setDiffModalState,
     setToastMessage,
-    setRightCommitMessage,
+    setRightCommitMessage: sessionUi.bound.setRightCommitMessage,
     appendSessionTurn,
     handleSyncAllWorktreesAndPrs,
     handleCompressSubItem,
@@ -8837,7 +9068,7 @@ export function App() {
     overviewStatusFilter,
     overviewAgentFilter,
     overviewSortBy,
-    rowAgentOverrides,
+    sessionComposer.settings,
     defaultWorkerAgent,
   ]);
 
@@ -9875,7 +10106,7 @@ export function App() {
                 );
               }}
               approvalMode={approvalMode}
-              onChangeApprovalMode={setApprovalMode}
+              onChangeApprovalMode={updateApprovalMode}
               onCreateNewQuickSession={handleCreateNewQuickSession}
               onNotifyToast={setToastMessage}
               statusLabel={composerStatusLabel}
@@ -10130,8 +10361,8 @@ export function App() {
           focusedSubItem={focusedSubItem}
           selectedSubItemId={selectedSubItemId}
           centerMode={centerMode}
-          currentWorktreeBranch={currentWorktreeBranch}
-          currentWorktreePath={currentWorktreePath}
+          currentWorktreeBranch={dockWorkspace.branch}
+          currentWorktreePath={dockWorkspace.path}
           preferredExternalEditor={preferredExternalEditor}
           handleOpenInExternalApp={handleOpenInExternalApp}
           setSubagentPaneHost={setSubagentPaneHost}
@@ -10211,11 +10442,11 @@ export function App() {
           sideChatEffort={sideChatEffort}
           setSideChatEffort={setSideChatEffort}
           sideChatMessages={sideChatMessages}
-          setSideChatMessages={setSideChatMessages}
+          setSideChatMessages={sessionUi.bound.setSideChatMessages}
           sideChatInput={sideChatInput}
           setSideChatInput={setSideChatInput}
           sideChatLoading={sideChatLoading}
-          setSideChatLoading={setSideChatLoading}
+          setSideChatLoading={sessionUi.bound.setSideChatLoading}
           sideChatMenuOpen={sideChatMenuOpen}
           setSideChatMenuOpen={setSideChatMenuOpen}
           renderCodexModelEffortPopover={renderCodexModelEffortPopover}
@@ -10225,7 +10456,7 @@ export function App() {
           rightChangesSelectedFile={rightChangesSelectedFile}
           setRightChangesSelectedFile={setRightChangesSelectedFile}
           rightCommitMessage={rightCommitMessage}
-          setRightCommitMessage={setRightCommitMessage}
+          setRightCommitMessage={sessionUi.bound.setRightCommitMessage}
           prDetailsOpen={prDetailsOpen}
           setPrDetailsOpen={setPrDetailsOpen}
           prDetailsState={prDetailsState}
@@ -10341,8 +10572,8 @@ export function App() {
         setSideChatModelId={setSideChatModelId}
         sideChatEffort={sideChatEffort}
         setSideChatEffort={setSideChatEffort}
-        updateStandardSelection={updateStandardSelection}
-        updateExecutionRoleSelection={updateExecutionRoleSelection}
+        updateStandardSelection={updateDefaultStandardSelection}
+        updateExecutionRoleSelection={updateDefaultRoleSelection}
         openSettingsPopover={openSettingsPopover}
         setOpenSettingsPopover={setOpenSettingsPopover}
         harnessComponents={harnessComponents}

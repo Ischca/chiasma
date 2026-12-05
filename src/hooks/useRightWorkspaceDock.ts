@@ -10,6 +10,7 @@ import {
   readJsonRecord,
 } from "../lib/workspaceGuards";
 import type { ConfirmDialogOptions } from "./useProjectsAndSpaces";
+import type { SessionPaneState } from "../lib/sessionUiState";
 import type {
   PrDetailsState,
   RightChangesDiffState,
@@ -55,6 +56,10 @@ export interface UseRightWorkspaceDockParams {
   setActiveRightTabId: (val: string) => void;
   setConfirmDialogState: (val: ConfirmDialogOptions | null) => void;
   setToastMessage: (msg: string | null) => void;
+  /** Slot of the session currently shown in the dock (null before the workspace is loaded). */
+  getSessionSlot: () => string | null;
+  /** Writes pane state of a session that is no longer shown (async work that finished late). */
+  updateSessionPanes: (slot: string, update: (panes: SessionPaneState) => Partial<SessionPaneState>) => void;
 }
 
 function buildLoadingChangesDiff(
@@ -155,12 +160,40 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
     setActiveRightTabId,
     setConfirmDialogState,
     setToastMessage,
+    getSessionSlot,
+    updateSessionPanes,
   } = params;
+
+  type FilePanePatch = Partial<
+    Pick<
+      SessionPaneState,
+      | "selectedRightFile"
+      | "selectedRightFileContent"
+      | "rightFileDirty"
+      | "rightFileTruncated"
+      | "rightFileEditMode"
+      | "rightFileLoading"
+    >
+  >;
+  // Async file work must land in the session that started it, not in whichever is shown now.
+  const commitFilePane = (slot: string | null, patch: FilePanePatch) => {
+    if (slot !== null && getSessionSlot() !== slot) {
+      updateSessionPanes(slot, () => patch);
+      return;
+    }
+    if (patch.selectedRightFile !== undefined) setSelectedRightFile(patch.selectedRightFile);
+    if (patch.selectedRightFileContent !== undefined) setSelectedRightFileContent(patch.selectedRightFileContent);
+    if (patch.rightFileDirty !== undefined) setRightFileDirty(patch.rightFileDirty);
+    if (patch.rightFileTruncated !== undefined) setRightFileTruncated(patch.rightFileTruncated);
+    if (patch.rightFileEditMode !== undefined) setRightFileEditMode(patch.rightFileEditMode);
+    if (patch.rightFileLoading !== undefined) setRightFileLoading(patch.rightFileLoading);
+  };
 
   const handleLoadRightChangesDiff = async (
     worktreePath = currentWorktreePath,
     branch = currentWorktreeBranch
   ) => {
+    const slot = getSessionSlot();
     setRightChangesDiff((prev) =>
       buildLoadingChangesDiff(prev, branch, worktreePath, workspaceInfo.repoPath)
     );
@@ -171,10 +204,12 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
         body: JSON.stringify({ worktree_path: worktreePath || undefined, branch: branch || undefined }),
       });
       const data = await readJsonRecord(res);
+      if (getSessionSlot() !== slot) return;
       setRightChangesDiff(
         parseChangesDiffResponse(data, branch, worktreePath, workspaceInfo.repoPath)
       );
     } catch {
+      if (getSessionSlot() !== slot) return;
       setRightChangesDiff({
         loading: false,
         branch: branch || "main",
@@ -190,12 +225,14 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
   };
 
   const refreshWorkspaceFiles = async (targetPath = currentWorktreePath) => {
+    const slot = getSessionSlot();
     try {
       const filesUrl = targetPath
         ? `${BRIDGE_BASE_URL}/api/workspace/files?worktree_path=${encodeURIComponent(targetPath)}`
         : `${BRIDGE_BASE_URL}/api/workspace/files`;
       const res = await apiFetch(filesUrl);
       const fData = await readJsonRecord(res);
+      if (getSessionSlot() !== slot) return;
       if (fData && Array.isArray(fData["files"])) {
         setRepoFiles(fData["files"].filter((f): f is string => typeof f === "string"));
       }
@@ -210,6 +247,8 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
   }, [stateLoaded, currentWorktreePath]);
 
   const loadRightFileImmediate = async (filePath: string, highlightLine?: number | null) => {
+    const slot = getSessionSlot();
+    const worktreePath = currentWorktreePath;
     setSelectedRightFile(filePath);
     setHighlightedRightFileLine(typeof highlightLine === "number" && highlightLine > 0 ? highlightLine : null);
     setRightFileLoading(true);
@@ -219,17 +258,21 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/workspace/file-read`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ worktree_path: currentWorktreePath || undefined, file_path: filePath }),
+        body: JSON.stringify({ worktree_path: worktreePath || undefined, file_path: filePath }),
       });
       const data = await readJsonRecord(res);
       const isTrunc = Boolean(data?.["truncated"]);
-      setRightFileTruncated(isTrunc);
-      if (isTrunc) setRightFileEditMode(false);
-      setSelectedRightFileContent(typeof data?.["content"] === "string" ? data["content"] : "");
+      commitFilePane(slot, {
+        rightFileTruncated: isTrunc,
+        selectedRightFileContent: typeof data?.["content"] === "string" ? data["content"] : "",
+        rightFileLoading: false,
+        ...(isTrunc ? { rightFileEditMode: false } : {}),
+      });
     } catch {
-      setSelectedRightFileContent("// ファイルの読み込みに失敗しました");
-    } finally {
-      setRightFileLoading(false);
+      commitFilePane(slot, {
+        selectedRightFileContent: "// ファイルの読み込みに失敗しました",
+        rightFileLoading: false,
+      });
     }
   };
 
@@ -306,6 +349,7 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
       setToastMessage("ファイルサイズ上限により読み取り専用のため保存できません");
       return;
     }
+    const slot = getSessionSlot();
     try {
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/workspace/file-write`, {
         method: "POST",
@@ -318,7 +362,7 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
       });
       const data = await readJsonRecord(res);
       if (isFileWriteSuccess(data) && data) {
-        setRightFileDirty(false);
+        commitFilePane(slot, { rightFileDirty: false });
         const bytes = asNumber(data["bytes_written"] ?? data["byteSize"], 0);
         setToastMessage(`✓ 保存完了: ${selectedRightFile} (${bytes} bytes)`);
       } else {
@@ -332,6 +376,7 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
   const handleCreateNewRightFile = async (filePath: string): Promise<boolean> => {
     const clean = filePath.trim();
     if (!clean) return false;
+    const slot = getSessionSlot();
     try {
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/workspace/file-write`, {
         method: "POST",
@@ -344,8 +389,12 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
         return false;
       }
       await refreshWorkspaceFiles();
+      if (getSessionSlot() !== slot) {
+        setToastMessage(`✓ ファイルを作成しました: ${clean}`);
+        return true;
+      }
       await loadRightFileImmediate(clean);
-      setRightFileEditMode(true);
+      commitFilePane(slot, { rightFileEditMode: true });
       setToastMessage(`✓ ファイルを作成しました: ${clean}`);
       return true;
     } catch {
@@ -357,6 +406,7 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
   const handleDeleteSelectedRightFile = () => {
     if (!selectedRightFile) return;
     const target = selectedRightFile;
+    const slot = getSessionSlot();
     setConfirmDialogState({
       open: true,
       title: "ファイルを削除しますか？",
@@ -377,10 +427,12 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
               setToastMessage(`削除失敗: ${asString(data?.["error"], "エラー")}`);
               return;
             }
-            setSelectedRightFile("");
-            setSelectedRightFileContent("");
-            setRightFileDirty(false);
-            setRightFileEditMode(false);
+            commitFilePane(slot, {
+              selectedRightFile: "",
+              selectedRightFileContent: "",
+              rightFileDirty: false,
+              rightFileEditMode: false,
+            });
             await refreshWorkspaceFiles();
             setToastMessage(`✓ 削除しました: ${target}`);
           } catch {
@@ -393,6 +445,7 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
 
   const handleDiscardActiveDiffFile = (filePath: string, worktreePath: string, branch: string) => {
     if (!filePath) return;
+    const slot = getSessionSlot();
     setConfirmDialogState({
       open: true,
       title: "変更を破棄しますか？",
@@ -413,7 +466,7 @@ export function useRightWorkspaceDock(params: UseRightWorkspaceDockParams) {
               setToastMessage(`変更破棄失敗: ${asString(data?.["error"], "エラー")}`);
               return;
             }
-            if (rightChangesSelectedFile === filePath) {
+            if (getSessionSlot() === slot && rightChangesSelectedFile === filePath) {
               const remaining = Array.isArray(data["modified_files"])
                 ? data["modified_files"].filter((f): f is string => typeof f === "string")
                 : [];
