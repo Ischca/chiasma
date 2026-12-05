@@ -11,8 +11,8 @@ const CJK_CONTEXT = "[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}ー
 const INNER_SPACE_MIN_OCCURRENCES = 3;
 
 const LABELS = {
-  ja: { innerSpace: "和文の文字間の余計な空白を詰める", punctuation: "和文中の , と . を 、 と 。 にする" },
-  zh: { innerSpace: "中国語の文字間の余計な空白を詰める", punctuation: "中国語の文中の , と . を ， と 。 にする" },
+  ja: { innerSpace: "和文の文字間の余計な空白を詰める", punctuation: "和文中の「,」「.」を「、」「。」にする" },
+  zh: { innerSpace: "中国語の文字間の余計な空白を詰める", punctuation: "中国語の文中の「,」「.」を「，」「。」にする" },
 } as const;
 
 /**

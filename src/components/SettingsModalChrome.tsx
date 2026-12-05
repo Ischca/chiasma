@@ -20,6 +20,7 @@ export const SettingsLeftRail = React.memo<SettingsLeftRailProps>(
   }) => {
     const navItems = [
       { id: "general", label: "一般・ショートカット" },
+      { id: "reply_display", label: "応答の表示" },
       { id: "agents", label: "エージェント & CLI" },
       { id: "browser", label: "ブラウザ" },
       { id: "computer_use", label: "コンピューターの使用" },
@@ -81,6 +82,7 @@ export interface SettingsPaneHeaderProps {
 
 const TAB_SUBTITLES: Record<Exclude<SettingsTabId, "browser">, string> = {
   general: "ワークスペースの基本挙動・通知ポリシー・キーボードショートカット",
+  reply_display: "エージェントの応答を、読みやすい形と言語にそろえて表示します",
   agents: "役割別のデフォルト担当エージェントとローカルCLIバイナリの検出状態",
   computer_use:
     "エージェントによる macOS デスクトップ・ネイティブアプリの常時利用ツール (Computer Use / cua-driver) 設定",
@@ -92,6 +94,7 @@ const TAB_SUBTITLES: Record<Exclude<SettingsTabId, "browser">, string> = {
 
 const TAB_TITLES: Record<Exclude<SettingsTabId, "browser">, string> = {
   general: "一般・ショートカット",
+  reply_display: "応答の表示",
   agents: "エージェント & CLI ツールチェーン",
   computer_use: "コンピューターの使用",
   worktree_pr: "Git Worktree & Self-Healing PR",

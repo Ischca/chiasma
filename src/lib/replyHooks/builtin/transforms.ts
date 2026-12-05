@@ -37,7 +37,7 @@ const normalizeBulletsHook: BlockTransformHook = {
   point: "transform",
   scope: "block",
   id: "normalize-bullets",
-  label: "行頭の ・ や • を箇条書きにそろえる",
+  label: "行頭の「・」「•」を箇条書きの記号にそろえる",
   order: 20,
   phases: BOTH_PHASES,
   kinds: ["paragraph", "list"],
