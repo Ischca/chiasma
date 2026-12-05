@@ -5,6 +5,8 @@ import { countMarkers, withoutMarkers } from "./mask";
 
 export type ValidationCode =
   | "empty"
+  | "format"
+  | "meta_commentary"
   | "marker_missing"
   | "marker_duplicated"
   | "marker_unknown"
@@ -136,6 +138,28 @@ function languageIssues(output: string, target: LanguageCode): ValidationIssue[]
 }
 
 /**
+ * Words a model adds when it talks to the reader instead of editing the reply:
+ * greetings, thanks, "yes", or a description of its own task.
+ */
+const META_PATTERNS: readonly RegExp[] = [
+  /ありがとうございます|こんにちは|やあ|お疲れさま|お疲れ様/g,
+  /^(?:はい|ええ|了解(?:しました)?|承知(?:しました)?)[、。！!]/gm,
+  /(?:翻訳|書き直|整形|整え)(?:した|し|て|る)?(?:結果|文章|もの)?(?:です|ます|になります)|指示に(?:は)?従|ツール(?:は|も)使/g,
+  /\b(?:thanks?|thank you|hello|hi|hey)\b|^(?:sure|okay|yes)[,!.]/gim,
+  /\b(?:here is|here's|i will|i'll|i have)\s+(?:the |your |a )?(?:translat|rewrit|edit|polish)/gi,
+];
+
+function metaCount(text: string): number {
+  const prose = withoutMarkers(text);
+  return META_PATTERNS.reduce((sum, pattern) => sum + (prose.match(pattern)?.length ?? 0), 0);
+}
+
+function metaIssues(source: string, output: string): ValidationIssue[] {
+  if (metaCount(output) <= metaCount(source)) return [];
+  return [{ code: "meta_commentary", detail: "the output adds greetings, thanks or notes about the editing that the reply does not have" }];
+}
+
+/**
  * Checks that the model kept everything it must keep. Any issue rejects the
  * output, and the reader sees the statically polished text instead.
  */
@@ -143,6 +167,7 @@ export function validateEnhancement(input: ValidationInput): ValidationIssue[] {
   if (!input.output.trim()) return [{ code: "empty", detail: "output is empty" }];
   return [
     ...markerIssues(input.output, input.markers),
+    ...metaIssues(input.source, input.output),
     ...numberIssues(input.source, input.output),
     ...numberingIssues(input.source, input.output),
     ...lengthIssues(input.source, input.output, input.mode),

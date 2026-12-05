@@ -21,18 +21,17 @@ export function cleanLlmOutput(raw: string): string {
   return text.trim();
 }
 
-const SECTION_HEADER_RE = /^[ \t]*[⟦[]{1,2}\s*§\s*(\d+)\s*[⟧\]]{1,2}[ \t]*$/gm;
-
-/** Splits batched output on ⟦§n⟧ headers; undefined unless exactly sections 1..count appear in order. */
-export function splitSections(text: string, count: number): string[] | undefined {
-  const headers = [...text.matchAll(SECTION_HEADER_RE)];
-  if (headers.length !== count) return undefined;
-  const sections: string[] = [];
-  for (const [index, header] of headers.entries()) {
-    if (Number(header[1]) !== index + 1) return undefined;
-    const start = header.index + header[0].length;
-    const end = headers[index + 1]?.index ?? text.length;
-    sections.push(text.slice(start, end).trim());
+/**
+ * Takes the text inside <edited id="1"> … <edited id="count">. Anything the
+ * model wrote outside the tags (a preface, an explanation) is discarded.
+ * Undefined unless every id is present.
+ */
+export function extractEditedReplies(raw: string, count: number): string[] | undefined {
+  const replies: string[] = [];
+  for (let id = 1; id <= count; id++) {
+    const match = new RegExp(`<edited\\s+id=["']?${id}["']?\\s*>([\\s\\S]*?)</edited>`, "i").exec(raw);
+    if (match?.[1] === undefined) return undefined;
+    replies.push(cleanLlmOutput(match[1]));
   }
-  return sections;
+  return replies;
 }

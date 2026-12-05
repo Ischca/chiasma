@@ -1,7 +1,7 @@
 import { getLanguageProfile } from "../languages";
 import type { EnhanceFailure, EnhanceJob, EnhanceMode, EnhanceOutcome, LanguageCode, ReplyEnhancerHook } from "../types";
 import { maskForLlm, repairMarkers, unmask } from "./mask";
-import { cleanLlmOutput, splitSections } from "./parse";
+import { extractEditedReplies } from "./parse";
 import { buildEnhanceSystemPrompt, buildEnhanceUserPrompt } from "./prompt";
 import { validateEnhancement, type ValidationIssue } from "./validate";
 
@@ -74,10 +74,9 @@ async function attemptGroup(group: EnhanceGroup, transport: LlmTransport, retryH
     prompt: buildEnhanceUserPrompt(masked.map((m) => m.text)),
   });
   if (!response.ok) return { outcomes: group.jobs.map((job) => failed(job, response.error)), rejected: [] };
-  const cleaned = cleanLlmOutput(response.text);
-  const sections = group.jobs.length === 1 ? [cleaned] : splitSections(cleaned, group.jobs.length);
+  const sections = extractEditedReplies(response.text, group.jobs.length);
   if (!sections) {
-    const issue: ValidationIssue = { code: "marker_missing", detail: "section headers were not kept" };
+    const issue: ValidationIssue = { code: "format", detail: "each edited reply must be inside its own <edited id=\"N\"> tags" };
     return { outcomes: [], rejected: group.jobs.map((job) => ({ job, issues: [issue] })) };
   }
   const attempt: Attempt = { outcomes: [], rejected: [] };

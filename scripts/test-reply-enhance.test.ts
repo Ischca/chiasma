@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { createLlmEnhancer, groupEnhanceJobs, runEnhanceJobs, type LlmRequest, type LlmTransport } from "../src/lib/replyHooks/enhance/llmEnhancer";
 import { maskForLlm, repairMarkers, unmask } from "../src/lib/replyHooks/enhance/mask";
-import { cleanLlmOutput, splitSections } from "../src/lib/replyHooks/enhance/parse";
+import { cleanLlmOutput, extractEditedReplies } from "../src/lib/replyHooks/enhance/parse";
 import { enhanceCacheKey, planEnhanceJob } from "../src/lib/replyHooks/enhance/plan";
-import { buildEnhanceSystemPrompt } from "../src/lib/replyHooks/enhance/prompt";
+import { buildEnhanceSystemPrompt, buildEnhanceUserPrompt } from "../src/lib/replyHooks/enhance/prompt";
 import { ReplyEnhanceStore, type CachedEnhancement, type EnhanceBackend } from "../src/lib/replyHooks/enhance/store";
 import { validateEnhancement } from "../src/lib/replyHooks/enhance/validate";
 import { JA_PROFILE } from "../src/lib/replyHooks/languages/ja";
@@ -93,22 +93,47 @@ describe("output parsing", () => {
     expect(cleanLlmOutput("```ts\nconst a = 1;\n```")).toBe("```ts\nconst a = 1;\n```");
   });
 
-  it("splits batched sections only when every header is present in order", () => {
-    expect(splitSections("⟦§1⟧\n一つ目\n\n⟦§2⟧\n二つ目", 2)).toEqual(["一つ目", "二つ目"]);
-    expect(splitSections("[§1]\n一つ目\n[§2]\n二つ目", 2)).toEqual(["一つ目", "二つ目"]);
-    expect(splitSections("⟦§2⟧\n二つ目\n⟦§1⟧\n一つ目", 2)).toBeUndefined();
-    expect(splitSections("⟦§1⟧\n一つ目", 2)).toBeUndefined();
+  it("takes only what is inside the <edited> tags, for every id", () => {
+    expect(extractEditedReplies('<edited id="1">\n一つ目\n</edited>\n<edited id="2">二つ目</edited>', 2)).toEqual(["一つ目", "二つ目"]);
+    expect(extractEditedReplies('ご意見ありがとうございます。以下が翻訳結果です。\n<edited id="1">本文です。</edited>\n以上です。', 1)).toEqual(["本文です。"]);
+    expect(extractEditedReplies('<edited id="2">二つ目</edited>', 2)).toBeUndefined();
+    expect(extractEditedReplies("本文だけ", 1)).toBeUndefined();
   });
 });
 
 describe("prompt", () => {
-  it("carries the language profile and the batch format", () => {
+  it("carries the language profile and the tag format", () => {
     const prompt = buildEnhanceSystemPrompt("rewrite", JA_PROFILE, 3, "⟦C1⟧ is missing");
     expect(prompt).toContain("です・ます");
-    expect(prompt).toContain("⟦§1⟧");
+    expect(prompt).toContain("3 independent replies");
+    expect(prompt).toContain('<edited id="N">');
     expect(prompt).toContain("Put the conclusion or result first");
     expect(prompt).toContain("⟦C1⟧ is missing");
-    expect(buildEnhanceSystemPrompt("translate", JA_PROFILE, 1)).not.toContain("⟦§1⟧");
+    expect(replyIds(buildEnhanceUserPrompt(["a", "b"]))).toEqual(["1", "2"]);
+  });
+});
+
+function replyIds(prompt: string): string[] {
+  return [...prompt.matchAll(/<reply id="(\d+)">/g)].map((m) => m[1] ?? "");
+}
+
+describe("meta commentary", () => {
+  const base = { markers: [], mode: "translate" as const, target: "ja" as const };
+  it("rejects greetings, thanks and notes the reply does not have", () => {
+    const source = "Let me check how the timeline reacts to height changes.";
+    for (const output of [
+      "ご意見ありがとうございます。タイムラインが高さの変化にどう反応するか確認します。",
+      "はい、タイムラインが高さの変化にどう反応するか確認します。",
+      "以下は翻訳した文章です。タイムラインが高さの変化にどう反応するか確認します。",
+    ]) {
+      expect(validateEnhancement({ ...base, source, output }).map((i) => i.code)).toContain("meta_commentary");
+    }
+  });
+
+  it("keeps thanks that the reply already had", () => {
+    const source = "Thanks for the report. I fixed the timeline scroll.";
+    const output = "報告ありがとうございます。タイムラインのスクロールを直しました。";
+    expect(validateEnhancement({ ...base, source, output }).map((i) => i.code)).not.toContain("meta_commentary");
   });
 });
 
@@ -130,7 +155,7 @@ describe("LLM enhancer", () => {
     const { transport, calls } = fakeTransport([
       (request) => {
         const marker = /⟦C\d+⟧/.exec(request.prompt)?.[0] ?? "";
-        return `⟦§1⟧\nまず ${marker} を確認します。\n\n⟦§2⟧\n完了しました。3件のテストがすべて通りました。`;
+        return `<edited id="1">\nまず ${marker} を確認します。\n</edited>\n<edited id="2">\n完了しました。3件のテストがすべて通りました。\n</edited>`;
       },
     ]);
     const outcomes = await runEnhanceJobs(jobs, transport);
@@ -144,15 +169,15 @@ describe("LLM enhancer", () => {
   it("retries a rejected reply once with the reason, then gives up", async () => {
     const english = "The build passed after I updated 2 files and reran the 14 integration tests on the CI runner.";
     const { transport, calls } = fakeTransport([
-      () => "ビルドが通りました。",
-      () => "2つのファイルを更新し、CI で14件の結合テストを再実行したところ、ビルドが通りました。",
+      () => '<edited id="1">ビルドが通りました。</edited>',
+      () => '<edited id="1">2つのファイルを更新し、CI で14件の結合テストを再実行したところ、ビルドが通りました。</edited>',
     ]);
     const outcomes = await runEnhanceJobs([job("k", english)], transport);
     expect(calls).toHaveLength(2);
     expect(calls[1]?.systemPrompt).toContain("numbers missing");
     expect(outcomes[0]?.status).toBe("done");
 
-    const stubborn = fakeTransport([() => "ビルドが通りました。", () => "ビルドが通りました。"]);
+    const stubborn = fakeTransport([() => '<edited id="1">ビルドが通りました。</edited>', () => "ビルドが通りました。"]);
     const failed = await runEnhanceJobs([job("k", english)], stubborn.transport);
     expect(failed[0]).toMatchObject({ status: "failed", key: "k" });
   });
