@@ -12,6 +12,8 @@ import type {
 } from "../types/kanban";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import { ChatTimeline } from "./ChatTimeline";
+import { SessionProposalCards } from "./SessionProposalCards";
+import type { SessionProposalHandlers } from "../hooks/useSessionProposals";
 import {
   IconApproval,
   IconCheck,
@@ -277,6 +279,7 @@ export interface QuickSessionStageProps {
     modelOverride?: { modelId: string; effort: ReasoningEffort },
     opts?: { worktreeMode?: "current_branch" | "isolated_worktree"; turnId?: string }
   ) => Promise<void>;
+  proposalHandlers: SessionProposalHandlers;
 }
 
 function handleQuickDecisionClick(
@@ -416,6 +419,11 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           onCopyText={props.handleTimelineCopyText}
           onFeedback={props.handleQuickFeedback}
           onA2UIAction={props.handleTimelineA2UIAction}
+        />
+        <SessionProposalCards
+          ownerSessionId={session.id}
+          proposals={session.sessionProposals}
+          handlers={props.proposalHandlers}
         />
         {session.pulseDigest.options.length > 0 && (
           <div className="codex-inline-options">

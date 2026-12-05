@@ -54,11 +54,14 @@ fn forward_mcp_to_live_bridge(
 fn is_session_link_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "chiasma_session_links_read" | "chiasma_session_link_add" | "chiasma_session_link_remove"
+        "chiasma_session_links_read"
+            | "chiasma_session_link_add"
+            | "chiasma_session_link_remove"
+            | "chiasma_session_propose"
     )
 }
 
-/// The session-link tools may only touch the calling agent's own session. The caller comes from
+/// The session-link and session-propose tools may only touch the calling agent's own session. The caller comes from
 /// the launch environment, never from tool arguments, so any agent-supplied value is replaced.
 fn pin_caller_session(
     map: &mut std::collections::BTreeMap<String, agent_kanban_core::json::JsonValue>,
@@ -104,6 +107,7 @@ fn enrich_mcp_tool_args(tool_name: &str, tool_args: &agent_kanban_core::json::Js
                 | "chiasma_session_links_read"
                 | "chiasma_session_link_add"
                 | "chiasma_session_link_remove"
+                | "chiasma_session_propose"
                 | "gh_pr_create"
                 | "kanban_get_task"
                 | "kanban_toggle_subtask"
@@ -161,6 +165,7 @@ fn call_local_mcp_fallback(
             | "chiasma_session_links_read"
             | "chiasma_session_link_add"
             | "chiasma_session_link_remove"
+            | "chiasma_session_propose"
             | "chiasma_read_turn_context"
             | "chiasma_project_read"
             | "chiasma_project_knowledge_upsert"
@@ -392,7 +397,12 @@ mod tests {
         let closed_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         std::env::set_var("CHIASMA_BRIDGE_URL", format!("http://127.0.0.1:{}", closed_port));
         std::env::set_var("CHIASMA_SESSION_ID", "quick-env");
-        for tool in ["chiasma_session_links_read", "chiasma_session_link_add", "chiasma_session_link_remove"] {
+        for tool in [
+            "chiasma_session_links_read",
+            "chiasma_session_link_add",
+            "chiasma_session_link_remove",
+            "chiasma_session_propose",
+        ] {
             let mut lazy_state = None;
             let line = format!(
                 r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{tool}","arguments":{{"kind":"pr","number":3}}}}}}"#
@@ -424,6 +434,7 @@ mod tests {
         pin_caller_session(map, None);
         assert!(!map.contains_key("caller_session_id"));
         assert!(is_session_link_tool("chiasma_session_link_add"));
+        assert!(is_session_link_tool("chiasma_session_propose"));
         assert!(!is_session_link_tool("chiasma_epic_read"));
     }
 

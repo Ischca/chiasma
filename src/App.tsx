@@ -122,6 +122,8 @@ import { useProjectsAndSpaces } from "./hooks/useProjectsAndSpaces";
 import { useSmartArchive } from "./hooks/useSmartArchive";
 import { useWorktreeGitActions } from "./hooks/useWorktreeGitActions";
 import { useEpicSharedBoardAndKanban } from "./hooks/useEpicSharedBoardAndKanban";
+import { useSessionProposals } from "./hooks/useSessionProposals";
+import { parseSessionProposals } from "./lib/sessionProposals";
 import { useHarnessAndGitHub } from "./hooks/useHarnessAndGitHub";
 import { useRightWorkspaceDock } from "./hooks/useRightWorkspaceDock";
 import { useBrowserVaultActions } from "./hooks/useBrowserVaultActions";
@@ -2450,6 +2452,7 @@ export function App() {
                   ? item.prOrIssueCode
                   : "",
               ...parseSessionLinkFields(item),
+              sessionProposals: parseSessionProposals(item.sessionProposals),
               pulseDigest: {
                 conclusionLines: Array.isArray(item.pulseDigest.conclusionLines)
                   ? item.pulseDigest.conclusionLines
@@ -2481,6 +2484,7 @@ export function App() {
           ...q,
           prOrIssueCode: typeof q.prOrIssueCode === "string" ? q.prOrIssueCode : undefined,
           ...parseSessionLinkFields(q),
+          sessionProposals: parseSessionProposals(q.sessionProposals),
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
           liveBranch: typeof q.liveBranch === "string" ? q.liveBranch : undefined,
@@ -8802,6 +8806,25 @@ export function App() {
   });
   createPrFromWorktreeRef.current = handleCreatePrFromWorktree;
 
+
+  const { ingestBoardMutations, proposalHandlers } = useSessionProposals({
+    quickSessions,
+    epics,
+    setQuickSessions,
+    setEpics,
+    workspaceInfo,
+    newSessionModel: () => normalizeExecutionConfig(globalDefaultsRef.current.executionConfig).standard,
+    seedSessionComposerSettings,
+    appendSessionTurn,
+    standardTurnConfig,
+    runAgentSessionOnBackend,
+    setSelectedQuickId,
+    setSelectedSubItemId,
+    setActiveEpicId,
+    setCenterMode,
+    setToastMessage,
+    showToastWithAction,
+  });
   const {
     fetchAndMergeEpicBoardFromBackend,
     handleGraduateEpicBoardEntry,
@@ -8815,6 +8838,7 @@ export function App() {
     handleMarkPrReady,
   } = useEpicSharedBoardAndKanban({
     stateLoaded,
+    onBoardMutations: ingestBoardMutations,
     epics,
     setEpics,
     activeEpicId,
@@ -9953,6 +9977,7 @@ export function App() {
           {!stateLoaded ? (isLeftSidebarCollapsed ? workspaceRestoreNotice : null) : activeQuickSession ? (
             <QuickSessionStage
               session={activeQuickSession}
+              proposalHandlers={proposalHandlers}
               workspaceInfo={workspaceInfo}
               digestCollapsedMap={digestCollapsedMap}
               setDigestCollapsedMap={setDigestCollapsedMap}
@@ -10199,6 +10224,7 @@ export function App() {
             focusedSubItem && (
               <FocusedSubSessionStage
                 focusedSubItem={focusedSubItem}
+                proposalHandlers={proposalHandlers}
                 digestCollapsedMap={digestCollapsedMap}
                 setDigestCollapsedMap={setDigestCollapsedMap}
                 latestDeltaNotice={latestDeltaNotice}
