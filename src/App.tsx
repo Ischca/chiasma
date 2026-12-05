@@ -15,6 +15,7 @@ import {
   type DisconnectedProbeOutcome,
 } from "./lib/sessionSupervisor";
 import {
+  MANAGED_DECISION_STATUSES,
   applyTurnSummaryToSession,
   computeEpicStageFromItems,
   getEpicStatusCategoryUnified,
@@ -25,10 +26,19 @@ import {
   resolveQuickSessionPlacement,
   resolveQuickSessionStage,
   resolveRunStartStage,
+  resolveSessionStopReasonFor,
   resolveSubItemPlacement,
   resolveSubItemStage,
   type SessionStopReason,
 } from "./lib/sessionStatus";
+import {
+  AUTH_REQUIRED_MANAGED_STATUS,
+  isAuthRequiredSummary,
+  resolveManagedRunStatus,
+} from "./lib/providerAuth";
+import { queueTerminalInitialInput } from "./lib/terminalInitialInput";
+import { useProviderLoginFlow } from "./hooks/useProviderLoginFlow";
+import { ProviderAuthContext } from "./components/ProviderAuthContext";
 import type {
   AgentCapabilityItem,
   AgentKind,
@@ -232,6 +242,7 @@ import {
   demoteGhostEpicItems,
   demoteGhostQuickSessions,
   findGhostRunningSessionIds,
+  MANAGED_ACTIVE_STATUSES,
 } from "./lib/workspaceSessionReconcile";
 import {
   type JsonRecord,
@@ -1495,6 +1506,26 @@ export function App() {
       setProviderRefreshing(false);
     }
   };
+
+  const openLoginTerminalTab = (command: string, title: string) => {
+    const tabId = `rtab-login-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    queueTerminalInitialInput(tabId, command);
+    setIsSettingsOpen(false);
+    setIsRightSideOpen(true);
+    setRightTabs((prev) => [...prev, { id: tabId, kind: "terminal", title }]);
+    setActiveRightTabId(tabId);
+  };
+
+  const providerAuthActions = useProviderLoginFlow({
+    providerStatuses,
+    refreshProviderStatuses,
+    openLoginTerminal: openLoginTerminalTab,
+    openAgentSettings: () => {
+      setSettingsTab("agents");
+      setIsSettingsOpen(true);
+    },
+    notify: (message) => setToastMessage(message),
+  });
 
   const refreshConnectivityReport = async () => {
     try {
@@ -3505,7 +3536,7 @@ export function App() {
   const composerSummary = activeQuickSession?.summary || (centerMode === "focus_card" ? focusedSubItem?.stateSummary : "");
   const managedNeedsDecision = ["orchestrator", "goal"].some((kind) => {
     const status = managedRunStates[`${kind}:${composerSessionId}`];
-    return !!status && ["needs_input", "approval_wait"].includes(status);
+    return !!status && MANAGED_DECISION_STATUSES.has(status);
   });
   const managedPlanQueued = managedRunStates[`orchestrator:${composerSessionId}`] === "queued";
   const composerNeedsDecision = activeQuickSession?.status === "needs_decision" ||
@@ -3531,12 +3562,15 @@ export function App() {
     isSessionRunning: composerRunning,
   }), [composerQueuedTurnId, composerSessionId, turnDispatchBySession, composerRunning, composerManagedRunning, managedRunStates, composerStopping, composerPendingApproval]);
   const composerDeliveryPhase = resolveTurnDeliveryPhase({ ...composerDeliveryInput, now: Date.now() });
+  const composerAuthRequired = !!composerSession && !composerRunning &&
+    resolveSessionStopReasonFor(composerSession, managedRunStates) === "auth_required";
   const composerActivityInput = {
     stopping: composerStopping,
     running: composerRunning,
     summary: composerSummary,
     phase: composerDeliveryPhase,
     needsDecision: composerNeedsDecision,
+    authRequired: composerAuthRequired,
     managedPlanQueued,
     pendingTurnCount,
     hasLogs: !!composerSession?.sessionLogs?.length,
@@ -6951,17 +6985,23 @@ export function App() {
   };
 
   const syncManagedSessionIndicator = (sid: string, status: string) => {
-    const isDecision = status === "needs_input" || status === "approval_wait";
+    const isDecision = MANAGED_DECISION_STATUSES.has(status);
     const isInactive = ["paused", "complete", "completed", "stopped", "cancelled", "failed"].includes(status);
     if (!isDecision && !isInactive) return;
-    const shouldUpdateQuick = (qsStatus: string) =>
-      qsStatus === "running" || (isInactive && qsStatus === "needs_decision");
-    const shouldUpdateEpic = (health: string) =>
-      health === "running_in_worktree" || (isInactive && health === "needs_decision");
+    // 認証待ちは、先に「判断待ち」になっていたセッションにも要約を書き込んで区別する
+    const refreshesWaiting = isInactive || status === AUTH_REQUIRED_MANAGED_STATUS;
+    // 認証以外の状態に変わったら、残っている認証待ちの要約も消す
+    const clearsStaleAuth = (summary: string | undefined) =>
+      status !== AUTH_REQUIRED_MANAGED_STATUS && isAuthRequiredSummary(summary);
+    const shouldUpdateQuick = (qs: QuickStandaloneSession) =>
+      qs.status === "running" || (refreshesWaiting && qs.status === "needs_decision") || clearsStaleAuth(qs.summary);
+    const shouldUpdateEpic = (it: EpicSubItem) =>
+      it.health === "running_in_worktree" || (refreshesWaiting && it.health === "needs_decision") ||
+      clearsStaleAuth(it.stateSummary);
     setQuickSessions((prev) =>
-      prev.some((qs) => qs.id === sid && shouldUpdateQuick(qs.status))
+      prev.some((qs) => qs.id === sid && shouldUpdateQuick(qs))
         ? prev.map((qs) => {
-            if (qs.id !== sid || !shouldUpdateQuick(qs.status)) return qs;
+            if (qs.id !== sid || !shouldUpdateQuick(qs)) return qs;
             const ind = resolveManagedRunIndicator({
               managedStatus: status,
               currentStage: resolveQuickSessionStage(qs),
@@ -6981,17 +7021,18 @@ export function App() {
                   ...qs,
                   stage: ind.nextStage ?? qs.stage,
                   status: ind.nextQuickStatus ?? qs.status,
+                  summary: ind.nextSummary ?? (isAuthRequiredSummary(qs.summary) ? "" : qs.summary),
                 }
               : qs;
           })
         : prev
     );
     setEpics((prev) =>
-      prev.some((ep) => ep.items.some((it) => it.id === sid && shouldUpdateEpic(it.health)))
+      prev.some((ep) => ep.items.some((it) => it.id === sid && shouldUpdateEpic(it)))
         ? prev.map((ep) => {
-            if (!ep.items.some((it) => it.id === sid && shouldUpdateEpic(it.health))) return ep;
+            if (!ep.items.some((it) => it.id === sid && shouldUpdateEpic(it))) return ep;
             const nextItems = ep.items.map((it) => {
-              if (it.id !== sid || !shouldUpdateEpic(it.health)) return it;
+              if (it.id !== sid || !shouldUpdateEpic(it)) return it;
               const ind = resolveManagedRunIndicator({
                 managedStatus: status,
                 currentStage: resolveSubItemStage(it),
@@ -7011,6 +7052,7 @@ export function App() {
                     ...it,
                     stage: ind.nextStage ?? it.stage,
                     health: ind.nextHealth ?? it.health,
+                    stateSummary: ind.nextSummary ?? (isAuthRequiredSummary(it.stateSummary) ? "" : it.stateSummary),
                   }
                 : it;
             });
@@ -7060,7 +7102,15 @@ export function App() {
 
   const handleManagedRunState = (
     kind: "goal" | "orchestrator",
-    run: { id: string; session_id: string; status: string } | undefined,
+    run:
+      | {
+          id: string;
+          session_id: string;
+          status: string;
+          last_error?: string | undefined;
+          resume_requires_answer?: boolean | undefined;
+        }
+      | undefined,
     fallbackSessionId?: string  
   ) => {
     const sid = run?.session_id ?? fallbackSessionId;
@@ -7088,9 +7138,10 @@ export function App() {
       "finishing",
       "retrying",
     ].includes(otherStatus);
-    setManagedRunStates((previous) => previous[key] === run.status ? previous : { ...previous, [key]: run.status });
+    const status = resolveManagedRunStatus(run);
+    setManagedRunStates((previous) => previous[key] === status ? previous : { ...previous, [key]: status });
     if (!directTurnsInFlight.current.has(sid) && !otherActive) {
-      syncManagedSessionIndicator(sid, run.status);
+      syncManagedSessionIndicator(sid, status);
     }
     if (run.status !== "paused") {
       clearStoppedSessionSummary(sid);
@@ -7366,11 +7417,7 @@ export function App() {
     }
   };
 
-  const managedBlockingStatuses = [
-    "planning", "planning_active", "planning_review", "ready_subtask", "executing_subtask",
-    "ready_review", "reviewing", "ready_work", "working", "ready_check", "checking",
-    "finishing", "retrying", "queued", "needs_input", "approval_wait",
-  ];
+  const managedBlockingStatuses = MANAGED_ACTIVE_STATUSES;
 
   const isSessionManagedActive = (sessionId: string): boolean => {
     const orchStatus = managedRunStates[`orchestrator:${sessionId}`];
@@ -7614,11 +7661,7 @@ export function App() {
       const existing = existingQuick || existingItem;
       const isOrch = orchestratorMode;
       if (existing) {
-        const blockingStatuses = [
-          "planning", "planning_active", "planning_review", "ready_subtask", "executing_subtask",
-          "ready_review", "reviewing", "ready_work", "working", "ready_check", "checking",
-          "finishing", "retrying", "queued", "needs_input", "approval_wait",
-        ];
+        const blockingStatuses = MANAGED_ACTIVE_STATUSES;
         const otherKind = isOrch ? "goal" : "orchestrator";
         const otherStatus = managedRunStates[`${otherKind}:${existing.id}`];
         if (otherStatus && blockingStatuses.includes(otherStatus)) {
@@ -9801,6 +9844,7 @@ export function App() {
   );
 
   return (
+    <ProviderAuthContext.Provider value={providerAuthActions}>
     <ReplyPolishProvider settings={replyPolishSettings} modelId={lightweightModelId} effort={lightweightEffort}>
     <div
       className="claude-desktop-layout"
@@ -10975,5 +11019,6 @@ export function App() {
       )}
     </div>
     </ReplyPolishProvider>
+    </ProviderAuthContext.Provider>
   );
 }

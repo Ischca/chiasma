@@ -1,10 +1,11 @@
+import { AUTH_REQUIRED_MANAGED_STATUS } from "./providerAuth";
 import type { EpicGroup, EpicSubItem, QuickStandaloneSession } from "../types/kanban";
 
 /** Orchestrator / Goal statuses that mean the backend still owns the session. */
 export const MANAGED_ACTIVE_STATUSES: readonly string[] = [
   "planning", "planning_active", "planning_review", "ready_subtask", "executing_subtask",
   "ready_review", "reviewing", "ready_work", "working", "ready_check", "checking",
-  "finishing", "retrying", "queued", "needs_input", "approval_wait",
+  "finishing", "retrying", "queued", "needs_input", "approval_wait", AUTH_REQUIRED_MANAGED_STATUS,
 ];
 
 export const GHOST_RUNNING_SUMMARY = "前回の実行は終了しています";

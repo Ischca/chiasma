@@ -5,6 +5,7 @@ export interface EpicStatusCounts {
   total: number;
   running: number;
   needsInput: number;
+  authRequired: number;
   approvalWait: number;
   errorOrBlocked: number;
   inReview: number;
@@ -82,6 +83,7 @@ function countEpicStatuses(
     total: epic.items.length,
     running: 0,
     needsInput: 0,
+    authRequired: 0,
     approvalWait: 0,
     errorOrBlocked: 0,
     inReview: 0,
@@ -104,6 +106,7 @@ function countEpicStatuses(
       if (badge.isRunning) counts.running += 1;
       else if (badge.stopReason === "approval_wait") counts.approvalWait += 1;
       else if (badge.stopReason === "needs_input") counts.needsInput += 1;
+      else if (badge.stopReason === "auth_required") counts.authRequired += 1;
       else if (badge.isAttention) counts.errorOrBlocked += 1;
       else counts.inReview += 1;
     }
@@ -131,6 +134,7 @@ export function summarizeEpicStatuses(
   const attentionParts = [
     counts.approvalWait > 0 ? `承認待ち ${counts.approvalWait}件` : "",
     counts.needsInput > 0 ? `返答待ち ${counts.needsInput}件` : "",
+    counts.authRequired > 0 ? `認証待ち ${counts.authRequired}件` : "",
     counts.errorOrBlocked > 0 ? `エラー・停止 ${counts.errorOrBlocked}件` : "",
   ].filter(Boolean);
   if (attentionParts.length > 0) lines.push(`要対応: ${attentionParts.join(" · ")}`);

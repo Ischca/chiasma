@@ -3,6 +3,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import { apiFetch, subscribePtyStream } from "../lib/api";
+import { takeTerminalInitialInput } from "../lib/terminalInitialInput";
 import { IconClose, IconRefresh, IconStop, IconTerminal } from "./Icons";
 
 interface TerminalPaneProps {
@@ -103,6 +104,8 @@ function parsePtyPollPayload(raw: unknown): {
     pid: typeof raw["pid"] === "number" ? raw["pid"] : undefined,
   };
 }
+
+const INITIAL_INPUT_DELAY_MS = 400;
 
 const RESERVED_META_KEYS = new Set(["b", "j", "p", "k", ",", "n", "d"]);
 
@@ -239,6 +242,16 @@ const SingleTerminalSplitPane = React.memo<SingleTerminalSplitPaneProps>(({
     }
   }, []);
 
+  const sendInitialInput = useCallback(
+    (targetPtyId: string) => {
+      const input = takeTerminalInitialInput(paneSessionKey);
+      if (!input) return;
+      // シェルの起動処理が終わってから入力しないと、先行入力を捨てるシェル設定がある
+      window.setTimeout(() => sendRaw(targetPtyId, `${input}\r`), INITIAL_INPUT_DELAY_MS);
+    },
+    [paneSessionKey, sendRaw]
+  );
+
   const createPty = useCallback(async (lifecycle: { cancelled: boolean }) => {
     setErrorMsg(null);
     offsetRef.current = 0;
@@ -266,6 +279,7 @@ const SingleTerminalSplitPane = React.memo<SingleTerminalSplitPaneProps>(({
         setPtyId(parsed.ptyId);
         setActiveCwd(parsed.cwd);
         setAlive(true);
+        sendInitialInput(parsed.ptyId);
       } else {
         setErrorMsg(parsed.error ?? "PTY セッションの起動に失敗しました");
         setAlive(false);
@@ -274,7 +288,7 @@ const SingleTerminalSplitPane = React.memo<SingleTerminalSplitPaneProps>(({
       setErrorMsg(e instanceof Error ? e.message : "PTY 接続エラー");
       setAlive(false);
     }
-  }, [cwd, branch, paneSessionKey, closePty]);
+  }, [cwd, branch, paneSessionKey, closePty, sendInitialInput]);
 
   useEffect(() => {
     const container = containerRef.current;

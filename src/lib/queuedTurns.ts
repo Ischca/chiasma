@@ -1,4 +1,5 @@
 import type { AgentKind, SessionLogEntry } from "../types/kanban";
+import { AUTH_REQUIRED_MANAGED_STATUS } from "./providerAuth";
 import { MANAGED_ACTIVE_STATUSES } from "./workspaceSessionReconcile";
 
 /** 「開始中…」を「開始が遅れています」に切り替える経過時間。 */
@@ -8,7 +9,12 @@ export const TURN_START_STALL_MS = 25_000;
 /** 実行中に「N秒間更新なし」を出す無更新時間。 */
 export const RUN_QUIET_NOTICE_MS = 30_000;
 
-const MANAGED_WAITING_STATUSES: readonly string[] = ["needs_input", "approval_wait", "queued"];
+const MANAGED_WAITING_STATUSES: readonly string[] = [
+  "needs_input",
+  "approval_wait",
+  AUTH_REQUIRED_MANAGED_STATUS,
+  "queued",
+];
 
 export type QueuedTurnBlocker =
   | "running"
@@ -258,6 +264,8 @@ export interface ComposerActivityInput {
   summary?: string | undefined;
   phase: TurnDeliveryPhase;
   needsDecision: boolean;
+  /** 認証切れで止まっている。人間の判断待ち（確認待ち）と区別して表示する。 */
+  authRequired?: boolean | undefined;
   managedPlanQueued: boolean;
   pendingTurnCount: number;
   hasLogs: boolean;
@@ -274,6 +282,7 @@ export function resolveComposerActivityLabel(input: ComposerActivityInput): stri
 }
 
 function resolveIdleActivityLabel(input: ComposerActivityInput): string {
+  if (input.authRequired) return "認証待ち";
   if (input.needsDecision) return "確認待ち";
   if (input.managedPlanQueued) return "計画の順番待ち";
   if (input.summary?.startsWith("実行停止")) return "停止済み";

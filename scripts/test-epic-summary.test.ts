@@ -120,6 +120,7 @@ describe("epicSummary helpers", () => {
       total: 7,
       running: 1,
       needsInput: 1,
+      authRequired: 0,
       approvalWait: 1,
       errorOrBlocked: 1,
       inReview: 1,

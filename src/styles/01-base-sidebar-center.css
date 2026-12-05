@@ -279,6 +279,25 @@ body {
   background: var(--accent-amber);
 }
 
+/* 認証待ち: 人間の判断待ち（amber）と区別するため violet で示す */
+.mini-health-dot.auth_required {
+  background: #a78bfa;
+}
+
+.attention-dot.auth {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 5px;
+  background: rgba(167, 139, 250, 0.18);
+  color: #c4b5fd;
+}
+
+.attention-dot.auth svg {
+  width: 10px;
+  height: 10px;
+}
+
 .mini-health-dot.running_in_worktree,
 .mini-status-dot.running {
   background: var(--accent-blue);
@@ -796,6 +815,12 @@ body {
   background: rgba(245, 158, 11, 0.14);
   color: #fde68a;
   border: 1px solid rgba(245, 158, 11, 0.34);
+}
+
+.mc-status-badge.badge-auth_required {
+  background: rgba(167, 139, 250, 0.14);
+  color: #ddd6fe;
+  border: 1px solid rgba(167, 139, 250, 0.36);
 }
 
 .mc-status-badge.badge-running_in_worktree {

@@ -8,6 +8,7 @@ import {
 } from "../lib/modelCatalog";
 import { IconRefresh, IconSparkles } from "./Icons";
 import { SettingsAgentCapabilitiesCard } from "./SettingsAgentCapabilitiesCard";
+import { SettingsProviderStatusCard } from "./SettingsProviderStatusCard";
 
 export type SettingsAgentsTabProps = Pick<
   SettingsModalProps,
@@ -80,16 +81,6 @@ export type SettingsAgentsTabProps = Pick<
   | "setSettingsTab"
 >;
 
-function formatProviderResetTime(epoch: number | null | undefined): string | null {
-  if (typeof epoch !== "number" || epoch <= 0) return null;
-  return new Date(epoch * 1000).toLocaleString("ja-JP", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
 export const SettingsAgentsTab = React.memo<SettingsAgentsTabProps>((props) => {
   const {
     toolchains,
@@ -130,119 +121,11 @@ export const SettingsAgentsTab = React.memo<SettingsAgentsTabProps>((props) => {
   return (
     <>
                   <>
-                    <div className="settings-section-card provider-quota-card">
-                      <div className="settings-section-heading">
-                        <span>各プロバイダーのログイン状態と利用量・クォータ残量</span>
-                        <button
-                          type="button"
-                          className="settings-action-outline-btn"
-                          disabled={providerRefreshing}
-                          onClick={() => void refreshProviderStatuses(true)}
-                        >
-                          {providerRefreshing ? "確認中…" : "ログイン・残量を更新"}
-                        </button>
-                      </div>
-                      {(providerStatuses.length > 0
-                        ? providerStatuses
-                        : [
-                            {
-                              id: "codex" as const,
-                              display_name: "OpenAI Codex",
-                              available: false,
-                              logged_in: false,
-                              auth_method: "none",
-                              usage_summary: "取得中…",
-                              login_command_hint: "codex login",
-                            },
-                            {
-                              id: "claude_code" as const,
-                              display_name: "Anthropic Claude Code",
-                              available: false,
-                              logged_in: false,
-                              auth_method: "none",
-                              usage_summary: "取得中…",
-                              login_command_hint: "claude auth login",
-                            },
-                            {
-                              id: "antigravity" as const,
-                              display_name: "Google Antigravity",
-                              available: false,
-                              logged_in: false,
-                              auth_method: "none",
-                              usage_summary: "取得中…",
-                              login_command_hint: "agy",
-                            },
-                          ]
-                      ).map((p) => {
-                        const resetStr = formatProviderResetTime(p.resets_at_epoch);
-                        return (
-                          <div key={p.id} className="provider-status-row">
-                            <div className="provider-status-main">
-                              <div className="provider-status-title-row">
-                                <span
-                                  className={`provider-status-indicator ${
-                                    p.logged_in ? "ok" : "warn"
-                                  }`}
-                                />
-                                <span className="settings-row-label">
-                                  {p.display_name}
-                                </span>
-                                {p.plan_label && (
-                                  <span className="provider-plan-chip">
-                                    {p.plan_label}
-                                  </span>
-                                )}
-                                <span
-                                  className={`settings-scope-tag ${
-                                    p.logged_in
-                                      ? "provider-tag-ok"
-                                      : "provider-tag-warn"
-                                  }`}
-                                >
-                                  {!p.available
-                                    ? "CLI未検出"
-                                    : p.logged_in
-                                    ? "ログイン済"
-                                    : "未ログイン"}
-                                </span>
-                              </div>
-                              <div className="provider-status-sub">
-                                {p.account_email && (
-                                  <span className="provider-account-email">
-                                    {p.account_email} ·{" "}
-                                  </span>
-                                )}
-                                <span>{p.usage_summary}</span>
-                                {resetStr && (
-                                  <span> · リセット {resetStr}</span>
-                                )}
-                                {!p.logged_in && p.available && (
-                                  <span>
-                                    {" "}
-                                    · ターミナルで <code>{p.login_command_hint}</code>
-                                  </span>
-                                )}
-                              </div>
-                              {typeof p.remaining_percent === "number" && (
-                                <div className="provider-quota-bar-wrap">
-                                  <div className="provider-quota-bar-track">
-                                    <div
-                                      className="provider-quota-bar-fill"
-                                      style={{
-                                        width: `${p.remaining_percent}%`,
-                                      }}
-                                    />
-                                  </div>
-                                  <span className="provider-quota-pct">
-                                    残り {p.remaining_percent}%
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <SettingsProviderStatusCard
+                      providerStatuses={providerStatuses}
+                      providerRefreshing={providerRefreshing}
+                      refreshProviderStatuses={refreshProviderStatuses}
+                    />
 
                     <div className="settings-section-card">
                       <div className="settings-section-heading">

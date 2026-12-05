@@ -1,7 +1,16 @@
-import { describeExecutionError } from "../lib/executionError";
-import { UNIFIED_MODEL_CATALOG } from "../lib/modelCatalog";
+import { describeExecutionError, type ExecutionErrorKind } from "../lib/executionError";
+import {
+  allowsAgentFailover,
+  planExecutionErrorActions,
+  type ExecutionErrorActionPlan,
+  type FailoverTarget,
+} from "../lib/executionErrorActions";
+import { PROVIDER_LOGIN_LABELS } from "../lib/providerAuth";
 import type { AgentKind, ProviderAuthQuotaStatus } from "../types/kanban";
-import { IconAlertTriangle, IconClock, IconRefresh } from "./Icons";
+import { IconAlertTriangle, IconClock, IconKey, IconRefresh, IconSettings, IconTerminal } from "./Icons";
+import { useProviderAuthActions, type ProviderAuthActions } from "./ProviderAuthContext";
+
+export { inferProviderFromErrorText } from "../lib/executionErrorActions";
 
 export interface ExecutionErrorProps {
   error: string;
@@ -15,118 +24,115 @@ export interface ExecutionErrorProps {
   onSwitchModelAndRetry?: ((agent: AgentKind, modelId: string) => void) | undefined;
 }
 
-export function inferProviderFromErrorText(
-  error: string,
-  diagnostic?: string
-): AgentKind | null {
-  const combined = diagnostic ? `${error}\n${diagnostic}` : error;
-  if (/\b(claude|anthropic|sonnet|opus|haiku|fable)\b/i.test(combined)) {
-    return "claude_code";
-  }
-  if (/\b(openai|chatgpt|codex|gpt-\d|astra)\b/i.test(combined)) {
-    return "codex";
-  }
-  if (/\b(gemini|antigravity|vertex|neon|argon|carbon)\b/i.test(combined)) {
-    return "antigravity";
-  }
-  return null;
-}
-
 function formatResetClock(epoch: number): string {
   const date = new Date(epoch * 1000);
   if (Number.isNaN(date.getTime())) return "";
   return date.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
 }
 
-function isProviderInCooldown(p: ProviderAuthQuotaStatus, nowSec: number): boolean {
-  if (p.status_level === "cooldown") return true;
-  if (typeof p.cooldown_until_epoch === "number" && p.cooldown_until_epoch > nowSec) {
-    return true;
-  }
-  return p.remaining_percent === 0;
-}
-
-function isLimitOrModelKind(kind: string): boolean {
-  return (
-    kind === "rate_limit" ||
-    kind === "quota" ||
-    kind === "overloaded" ||
-    kind === "model"
-  );
-}
-
-function computeFailoverTargets(params: {
-  isLimitOrModelError: boolean;
-  providerStatuses: ProviderAuthQuotaStatus[] | undefined;
-  error: string;
-  diagnostic: string | undefined;
-  currentAgent: AgentKind | undefined;
-  currentModelId: string | undefined;
-  failedAgent: AgentKind | undefined;
-  hasSwitchHandler: boolean;
-}) {
-  const {
-    isLimitOrModelError,
-    providerStatuses,
-    error,
-    diagnostic,
-    currentAgent,
-    currentModelId,
-    failedAgent,
-    hasSwitchHandler,
-  } = params;
-  if (!isLimitOrModelError || !hasSwitchHandler || !providerStatuses?.length) {
-    return [];
-  }
-  const nowSec = Math.floor(Date.now() / 1000);
-  const inferredAgent = inferProviderFromErrorText(error, diagnostic);
-  const excludedAgents = new Set<AgentKind>();
-  if (failedAgent) excludedAgents.add(failedAgent);
-  if (inferredAgent) excludedAgents.add(inferredAgent);
-  if (currentAgent) excludedAgents.add(currentAgent);
-  const allowUnauthenticatedFallback = providerStatuses.every((p) => !p.logged_in);
-
-  return providerStatuses
-    .filter(
-      (p) =>
-        p.available &&
-        (allowUnauthenticatedFallback || p.logged_in) &&
-        !excludedAgents.has(p.id) &&
-        !isProviderInCooldown(p, nowSec)
-    )
-    .map((p) => {
-      const spec =
-        UNIFIED_MODEL_CATALOG.find(
-          (m) => m.agent === p.id && !m.isOrchestrator && m.tier === "flagship"
-        ) ?? UNIFIED_MODEL_CATALOG.find((m) => m.agent === p.id);
-      return spec && spec.id !== currentModelId ? { provider: p, spec } : null;
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== null);
+function resolveResetTimeText(
+  description: { kind: ExecutionErrorKind; resetsAtEpoch?: number | undefined },
+  isAuth: boolean
+): string {
+  if (isAuth || !allowsAgentFailover(description.kind) || !description.resetsAtEpoch) return "";
+  return formatResetClock(description.resetsAtEpoch);
 }
 
 function ExecutionErrorActions({
-  showChooseModel,
-  showRetry,
+  plan,
   onChooseModel,
   onRetry,
+  onOpenSettings,
 }: {
-  showChooseModel: boolean;
-  showRetry: boolean;
+  plan: ExecutionErrorActionPlan;
   onChooseModel: (() => void) | undefined;
   onRetry: (() => void) | undefined;
+  onOpenSettings: (() => void) | undefined;
 }) {
-  if (!showChooseModel && !showRetry) return null;
+  const showChooseModel = plan.showChooseModel && onChooseModel;
+  const showRetry = plan.showRetry && onRetry;
+  const showSettings = plan.showOpenSettings && onOpenSettings;
+  if (!showChooseModel && !showRetry && !showSettings) return null;
   return (
     <div className="chat-error-actions">
-      {showChooseModel && onChooseModel && (
-        <button type="button" className="btn-secondary-sm" onClick={onChooseModel}>
-          モデルを選び直す
+      {showSettings && (
+        <button type="button" className="btn-secondary-sm" onClick={onOpenSettings}>
+          <IconSettings /> 設定（エージェント & CLI）を開く
         </button>
       )}
-      {showRetry && onRetry && (
+      {showChooseModel && (
+        <button type="button" className="btn-secondary-sm" onClick={onChooseModel}>
+          {plan.chooseModelLabel}
+        </button>
+      )}
+      {showRetry && (
         <button type="button" className="btn-secondary-sm" onClick={onRetry}>
           <IconRefresh /> 再実行
         </button>
+      )}
+    </div>
+  );
+}
+
+function FailoverRow({
+  targets,
+  labelSuffix,
+  isAuth,
+  onSwitch,
+}: {
+  targets: FailoverTarget[];
+  labelSuffix: string;
+  isAuth: boolean;
+  onSwitch: ((agent: AgentKind, modelId: string) => void) | undefined;
+}) {
+  if (targets.length === 0) return null;
+  return (
+    <div
+      className="chat-error-failover-row"
+      role="group"
+      aria-label={isAuth ? "別エージェントへ切り替えて再実行" : "別モデルで続行"}
+    >
+      {isAuth && <span className="chat-error-row-label">別エージェントへ切り替えて再実行</span>}
+      {targets.map(({ provider, spec }) => (
+        <button
+          key={provider.id}
+          type="button"
+          className="chat-error-failover-pill"
+          onClick={() => onSwitch?.(provider.id, spec.id)}
+        >
+          {spec.shortLabel || spec.label} {labelSuffix}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function LoginRow({ agent, auth }: { agent: AgentKind; auth: ProviderAuthActions }) {
+  const label = PROVIDER_LOGIN_LABELS[agent];
+  const watching = auth.loginWatch?.agent === agent;
+  return (
+    <div className="chat-error-login-row" role="group" aria-label={`${label} に再ログイン`}>
+      <span className="chat-error-row-label">
+        <IconKey /> {label} に再ログイン
+      </span>
+      <button
+        type="button"
+        className="chat-error-failover-pill"
+        onClick={() => auth.launchLogin(agent, "internal")}
+      >
+        <IconTerminal /> 内蔵ターミナルでログイン
+      </button>
+      <button
+        type="button"
+        className="chat-error-failover-pill"
+        onClick={() => auth.launchLogin(agent, "external")}
+      >
+        外部ターミナルで開く
+      </button>
+      {watching && (
+        <span className="chat-error-login-watch" role="status">
+          ログインの完了を確認しています…
+        </span>
       )}
     </div>
   );
@@ -143,33 +149,31 @@ export function ExecutionError({
   failedAgent,
   onSwitchModelAndRetry,
 }: ExecutionErrorProps) {
+  const auth = useProviderAuthActions();
   const description = describeExecutionError(error, diagnostic);
   const hasDetails = !!description.source && description.source !== description.message;
-  const isLimitOrModelError = isLimitOrModelKind(description.kind);
-  const failoverTargets = computeFailoverTargets({
-    isLimitOrModelError,
-    providerStatuses,
+  const plan = planExecutionErrorActions({
+    description,
     error,
     diagnostic,
+    providerStatuses,
     currentAgent,
     currentModelId,
     failedAgent,
     hasSwitchHandler: Boolean(onSwitchModelAndRetry),
+    hasChooseModelHandler: Boolean(onChooseModel),
+    hasRetryHandler: Boolean(onRetry),
+    hasOpenSettingsHandler: Boolean(auth),
+    hasLoginHandler: Boolean(auth),
   });
-  const resetTimeText =
-    isLimitOrModelError && description.resetsAtEpoch
-      ? formatResetClock(description.resetsAtEpoch)
-      : "";
-  const showChooseModel =
-    (description.action === "model" || description.action === "switch_model") &&
-    Boolean(onChooseModel);
-  const showRetry = description.action !== "model" && Boolean(onRetry);
+  const resetTimeText = resolveResetTimeText(description, plan.isAuth);
 
   return (
-    <div className="chat-error-card">
+    <div className={`chat-error-card${plan.isAuth ? " is-auth" : ""}`}>
       <div className="chat-error-title">
-        <IconAlertTriangle />
+        {plan.isAuth ? <IconKey /> : <IconAlertTriangle />}
         <span>{description.title}</span>
+        {plan.isAuth && <span className="chat-error-auth-badge">認証待ち</span>}
         {resetTimeText && (
           <span className="chat-error-reset-badge">
             <IconClock />
@@ -184,25 +188,18 @@ export function ExecutionError({
           <pre className="chat-error-body">{description.source}</pre>
         </details>
       )}
-      {failoverTargets.length > 0 && (
-        <div className="chat-error-failover-row" role="group" aria-label="別モデルで続行">
-          {failoverTargets.map(({ provider, spec }) => (
-            <button
-              key={provider.id}
-              type="button"
-              className="chat-error-failover-pill"
-              onClick={() => onSwitchModelAndRetry?.(provider.id, spec.id)}
-            >
-              {spec.shortLabel || spec.label} でそのまま続行
-            </button>
-          ))}
-        </div>
-      )}
+      {plan.loginAgent && auth && <LoginRow agent={plan.loginAgent} auth={auth} />}
+      <FailoverRow
+        targets={plan.failoverTargets}
+        labelSuffix={plan.failoverLabelSuffix}
+        isAuth={plan.isAuth}
+        onSwitch={onSwitchModelAndRetry}
+      />
       <ExecutionErrorActions
-        showChooseModel={showChooseModel}
-        showRetry={showRetry}
+        plan={plan}
         onChooseModel={onChooseModel}
         onRetry={onRetry}
+        onOpenSettings={auth?.openAgentSettings}
       />
     </div>
   );

@@ -1,3 +1,4 @@
+import { AUTH_REQUIRED_MANAGED_STATUS } from "./providerAuth";
 import {
   resolveManagedStatusForSession,
   resolveQuickSessionPlacement,
@@ -22,6 +23,7 @@ export type SupervisorStopReason =
   | "disconnected"
   | "rate_limit"
   | "cli_error"
+  | "auth_required"
   | "no_diff_confirm"
   | "needs_input"
   | "approval_wait"
@@ -72,6 +74,7 @@ const MANAGED_NON_ACTIVE_STATUSES = new Set([
   "cancelled",
   "needs_input",
   "approval_wait",
+  AUTH_REQUIRED_MANAGED_STATUS,
   "failed",
   "paused",
 ]);
@@ -104,19 +107,25 @@ function hasQueuedTurnPending(logs?: SessionLogEntry[]): boolean {
   return Boolean(logs?.some((l) => Boolean(l.queuedTurn) && !l.cancelledBeforeStart));
 }
 
+const DIRECT_STOP_REASON_MAP: Partial<Record<SessionStopReason, SupervisorStopReason>> = {
+  disconnected: "disconnected",
+  rate_limit: "rate_limit",
+  quota: "rate_limit",
+  overloaded: "rate_limit",
+  approval_wait: "approval_wait",
+  auth_required: "auth_required",
+  needs_input: "needs_input",
+  error: "cli_error",
+};
+
 function mapBaseStopReason(
-  baseReason: ReturnType<typeof resolveQuickSessionPlacement>["badge"]["stopReason"],
+  baseReason: SessionStopReason,
   stage: WorkStage,
   isNeedsDecisionFlag: boolean,
   managedStatus?: string
 ): SupervisorStopReason {
-  if (baseReason === "disconnected") return "disconnected";
-  if (baseReason === "rate_limit" || baseReason === "quota" || baseReason === "overloaded") {
-    return "rate_limit";
-  }
-  if (baseReason === "approval_wait") return "approval_wait";
-  if (baseReason === "needs_input") return "needs_input";
-  if (baseReason === "error") return "cli_error";
+  const direct = DIRECT_STOP_REASON_MAP[baseReason];
+  if (direct) return direct;
   if (managedStatus === "paused" || baseReason === "no_diff") return "no_diff_confirm";
   if (stage === "in_progress" && isNeedsDecisionFlag) return "no_diff_confirm";
   return "none";
@@ -186,6 +195,7 @@ const STOP_REASON_LABELS: Record<Exclude<SupervisorStopReason, "none">, string> 
   disconnected: "接続切れ",
   rate_limit: "レート制限・クォータ",
   cli_error: "CLIエラー",
+  auth_required: "認証待ち（再ログインが必要）",
   no_diff_confirm: "確認待ち",
   needs_input: "返答待ち",
   approval_wait: "承認待ち",

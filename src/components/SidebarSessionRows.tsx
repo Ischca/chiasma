@@ -18,6 +18,7 @@ import {
   IconCodeSession,
   IconEdit,
   IconEpic,
+  IconKey,
   IconPin,
   IconSubTree,
 } from "./Icons";
@@ -136,6 +137,7 @@ const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => 
           )}
           <span
             className={`mini-health-dot ${resolvePlacementDotClass(subPlacement)}`}
+            title={subPlacement.badge.stopReason === "auth_required" ? subPlacement.badge.badgeText : undefined}
           />
         </div>
       );
@@ -480,6 +482,13 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
       )}
       {(() => {
         const qPlacement = resolveQuickSessionPlacement(qs);
+        if (qPlacement.badge.stopReason === "auth_required") {
+          return (
+            <span className="attention-dot auth" title={qPlacement.badge.badgeText} aria-label={qPlacement.badge.badgeText}>
+              <IconKey />
+            </span>
+          );
+        }
         if (qPlacement.lane === "attention" || qPlacement.badge.isAttention) {
           return <span className="attention-dot" title={qPlacement.badge.badgeText}>!</span>;
         }

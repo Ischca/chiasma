@@ -1,6 +1,7 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import { extractRecentTurnLogs } from "../lib/epicSummary";
+import { resolveQuickSessionPlacement } from "../lib/sessionStatus";
 import type {
   AgentKind,
   ProviderAuthQuotaStatus,
@@ -44,21 +45,24 @@ interface QuickDigestCardProps {
 
 const QuickSessionDigestCard = React.memo<QuickDigestCardProps>((props) => {
   const { session } = props;
-  const badgeCls =
-    session.status === "needs_decision"
+  const isAuth = resolveQuickSessionPlacement(session).badge.stopReason === "auth_required";
+  const badgeCls = isAuth
+    ? "badge-auth_required"
+    : session.status === "needs_decision"
       ? "badge-needs_decision"
       : session.status === "running"
       ? "badge-running_in_worktree"
       : "badge-ready_for_review";
-  const statusText =
-    session.status === "needs_decision"
+  const statusText = isAuth
+    ? "認証待ち"
+    : session.status === "needs_decision"
       ? "判断待ち"
       : session.status === "running"
       ? "自走中"
       : "完了";
 
   return (
-    <section className={`session-digest-card digest-${session.status}`}>
+    <section className={`session-digest-card digest-${isAuth ? "auth_required" : session.status}`}>
       <div
         className="session-digest-header"
         role="button"

@@ -1,4 +1,9 @@
-import { describeExecutionError } from "./executionError";
+import { describeExecutionError, findFailureDiagnostic } from "./executionError";
+import {
+  AUTH_REQUIRED_MANAGED_STATUS,
+  AUTH_REQUIRED_SUMMARY,
+  isAuthRequiredSummary,
+} from "./providerAuth";
 import {
   areAllIssuesClosed,
   isPrLinkCompletion,
@@ -24,6 +29,7 @@ export type SessionStopReason =
   | "conflict"
   | "ci_failed"
   | "approval_wait"
+  | "auth_required"
   | "rate_limit"
   | "quota"
   | "overloaded"
@@ -82,12 +88,18 @@ const MANAGED_WORKING_STATUSES = new Set([
   "working", "ready_check", "checking", "finishing", "retrying", "queued",
 ]);
 
-const MANAGED_DECISION_STATUSES = new Set(["needs_input", "approval_wait"]);
+/** 人間の対応を待って止まっている Orchestrator / Goal の状態。`auth_required` は認証エラーの読み替え。 */
+export const MANAGED_DECISION_STATUSES: ReadonlySet<string> = new Set([
+  "needs_input",
+  "approval_wait",
+  AUTH_REQUIRED_MANAGED_STATUS,
+]);
 
 const STOP_REASON_LABELS: Record<Exclude<SessionStopReason, "none">, string> = {
   conflict: "コンフリクト",
   ci_failed: "CI失敗",
   approval_wait: "承認待ち",
+  auth_required: "認証待ち",
   rate_limit: "制限待ち",
   quota: "制限待ち",
   overloaded: "制限待ち",
@@ -101,6 +113,7 @@ const STOP_REASON_SUMMARIES: Record<Exclude<SessionStopReason, "none">, string> 
   conflict: "マージ競合の解消待ち",
   ci_failed: "CI失敗の修正待ち",
   approval_wait: "コマンド承認待ち",
+  auth_required: AUTH_REQUIRED_SUMMARY,
   rate_limit: "レート制限の解除待ち",
   quota: "利用上限（クォータ）到達",
   overloaded: "モデル過負荷のため一時停止",
@@ -355,7 +368,9 @@ export function resolveEpicStage(epic: Pick<EpicGroup, "stage" | "items">): Work
 function resolveErrorStopReason(logs?: SessionLogEntry[]): SessionStopReason | undefined {
   const errEntry = findLatestErrorSinceLastUser(logs);
   if (!errEntry) return undefined;
-  const desc = describeExecutionError(errEntry.content);
+  const diagnostic = findFailureDiagnostic(logs ?? [], errEntry);
+  const desc = describeExecutionError(errEntry.content, diagnostic?.content);
+  if (desc.kind === "auth") return "auth_required";
   if (desc.kind === "rate_limit") return "rate_limit";
   if (desc.kind === "quota") return "quota";
   if (desc.kind === "overloaded") return "overloaded";
@@ -368,6 +383,15 @@ function hasPendingApproval(input: SessionStatusInput): boolean {
     input.managedStatus === "approval_wait" ||
     input.finalStatus === "awaiting_approval"
   );
+}
+
+/**
+ * Orchestrator / Goal の状態が分かるときはそれだけで決める。要約は、状態を受け取らない
+ * 左の一覧やボードのための保存値なので、古い要約が現在の判断待ちを上書きしないようにする。
+ */
+function isAuthRequiredStatus(input: SessionStatusInput): boolean {
+  if (input.managedStatus !== undefined) return input.managedStatus === AUTH_REQUIRED_MANAGED_STATUS;
+  return isAuthRequiredSummary(input.stateSummary);
 }
 
 function isDisconnectedStatus(input: SessionStatusInput): boolean {
@@ -391,6 +415,7 @@ export function resolveStopReason(input: SessionStatusInput): SessionStopReason 
   if (input.health === "draft_ci_failed") return "ci_failed";
   if (hasPendingApproval(input)) return "approval_wait";
   if (isDisconnectedStatus(input)) return "disconnected";
+  if (isAuthRequiredStatus(input)) return "auth_required";
   const errReason = resolveErrorStopReason(input.sessionLogs);
   if (errReason) return errReason;
   if (input.finalStatus === "failed" || input.managedStatus === "failed") return "error";
@@ -436,7 +461,7 @@ function badgeForStopReason(stopReason: Exclude<SessionStopReason, "none">): Ses
   return {
     health,
     stopReason,
-    badgeClass: `badge-${health}`,
+    badgeClass: stopReason === "auth_required" ? "badge-auth_required" : `badge-${health}`,
     badgeText: STOP_REASON_LABELS[stopReason],
     isAttention: true,
     isRunning: false,
@@ -585,6 +610,8 @@ export function resolveManagedRunIndicator(input: {
   nextStage?: WorkStage;
   nextHealth?: ItemHealth;
   nextQuickStatus?: QuickStandaloneSession["status"];
+  /** 認証待ちを左の一覧やボードにも残すため、セッションの要約に書き込む値。 */
+  nextSummary?: string;
 } {
   const { managedStatus } = input;
   const isDecision = MANAGED_DECISION_STATUSES.has(managedStatus);
@@ -599,6 +626,7 @@ export function resolveManagedRunIndicator(input: {
       nextStage: current,
       nextHealth: "needs_decision",
       nextQuickStatus: "needs_decision",
+      ...(managedStatus === AUTH_REQUIRED_MANAGED_STATUS ? { nextSummary: AUTH_REQUIRED_SUMMARY } : {}),
     };
   }
   const canAdvance =
@@ -905,9 +933,25 @@ export function resolveQuickSessionPlacement(
   return resolveBoardPlacement({ ...qs, stage, stateSummary: qs.summary, managedStatus });
 }
 
-/** `mini-health-dot` の色クラス。生の health / status ではなく配置結果から決め、レーンやバッジと色をそろえる。 */
-export function resolvePlacementDotClass(placement: BoardPlacementResult): ItemHealth | "todo" {
-  return placement.lane === "todo" ? "todo" : placement.badge.health;
+/** 1 つのセッションの停止理由。コンポーザーの状態表示もボードと同じ判定を使う。 */
+export function resolveSessionStopReasonFor(
+  session: EpicSubItem | QuickStandaloneSession,
+  managedRunStates?: Record<string, string>
+): SessionStopReason {
+  const managedStatus = resolveManagedStatusForSession(session.id, managedRunStates);
+  const placement = "health" in session
+    ? resolveSubItemPlacement(session, managedStatus)
+    : resolveQuickSessionPlacement(session, managedStatus);
+  return placement.badge.stopReason;
+}
+
+/**
+ * `mini-health-dot` の色クラス。生の health / status ではなく配置結果から決め、レーンやバッジと色をそろえる。
+ * 認証待ちは人間の判断待ちと色を分ける。
+ */
+export function resolvePlacementDotClass(placement: BoardPlacementResult): ItemHealth | "todo" | "auth_required" {
+  if (placement.lane === "todo") return "todo";
+  return placement.badge.stopReason === "auth_required" ? "auth_required" : placement.badge.health;
 }
 
 export interface EpicLaneCounts {
