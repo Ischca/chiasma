@@ -917,12 +917,6 @@ export function resolveBoardPlacement(input: SessionStatusInput): BoardPlacement
   return { lane: "in_review", stage, badge };
 }
 
-/** 左の一覧の状態ドットの class。認証待ちは人間の判断待ちと色を分ける。 */
-export function resolveHealthDotClass(placement: BoardPlacementResult): string {
-  if (placement.lane === "todo") return "todo";
-  return placement.badge.stopReason === "auth_required" ? "auth_required" : placement.badge.health;
-}
-
 export function resolveSubItemPlacement(
   item: EpicSubItem,
   managedStatus?: string
@@ -949,6 +943,15 @@ export function resolveSessionStopReasonFor(
     ? resolveSubItemPlacement(session, managedStatus)
     : resolveQuickSessionPlacement(session, managedStatus);
   return placement.badge.stopReason;
+}
+
+/**
+ * `mini-health-dot` の色クラス。生の health / status ではなく配置結果から決め、レーンやバッジと色をそろえる。
+ * 認証待ちは人間の判断待ちと色を分ける。
+ */
+export function resolvePlacementDotClass(placement: BoardPlacementResult): ItemHealth | "todo" | "auth_required" {
+  if (placement.lane === "todo") return "todo";
+  return placement.badge.stopReason === "auth_required" ? "auth_required" : placement.badge.health;
 }
 
 export interface EpicLaneCounts {

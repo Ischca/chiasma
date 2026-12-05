@@ -26,6 +26,10 @@ import {
 } from "./Icons";
 import { GoalPanel, type ContinuousGoal, type GoalSessionConfig } from "./GoalPanel";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ReplyPolishBadge } from "./ReplyPolishBadge";
+import { useReplyPolish } from "../hooks/useReplyPolish";
+import { ReplyTurnProvider } from "../lib/replyHooks/ReplyPolishContext";
+import { markReplyBatchLive } from "../lib/replyHooks/runtime";
 import { A2UISurfaceRenderer, type A2UIActionHandler } from "./A2UISurfaceRenderer";
 import { SubagentActivityCard, SubagentExecutionObserver, withSubagentExecution } from "./SubagentActivityCard";
 import { SubagentPane, type SubagentPaneGroup } from "./SubagentPane";
@@ -72,7 +76,12 @@ interface TimelineGroup {
   entries: SessionLogEntry[];
   mergedAssistantText?: string | undefined;
   author?: string | undefined;
+  /** Orchestrator/Goal phase the reply belongs to; Direct replies use their turn. */
+  batchKey?: string | undefined;
 }
+
+/** Run states after which run-level replies (summaries, reviews) no longer change. */
+const SETTLED_RUN_STATUSES = new Set(["complete", "paused", "needs_input", "failed", "cancelled", "stopped"]);
 
 interface ChatTurn {
   key: string;
@@ -257,6 +266,8 @@ interface ResponseGroupRowProps {
   onCopyText: (text: string) => void;
   onFeedback?: ((rating: "up" | "down") => void) | undefined;
   onA2UIAction?: A2UIActionHandler | undefined;
+  /** The turn or phase that produced this reply is still running. */
+  replyLive?: boolean | undefined;
 }
 
 function extractEmittedA2UISurfaceJson(rawContent: string): string | undefined {
@@ -281,12 +292,16 @@ const ResponseGroupAssistantRow: React.FC<{
   onFeedback?: ((rating: "up" | "down") => void) | undefined;
   onA2UIAction?: A2UIActionHandler | undefined;
   isRunning: boolean;
-}> = ({ fullText, author, onCopyText, onFeedback, onA2UIAction, isRunning }) => (
+  live: boolean;
+  batchKey?: string | undefined;
+}> = ({ fullText, author, onCopyText, onFeedback, onA2UIAction, isRunning, live, batchKey }) => {
+  const reply = useReplyPolish({ text: fullText, live, batchKey });
+  return (
   <div className="chat-msg-row assistant">
     {author && <div className="chat-assistant-meta"><span>{author}</span></div>}
     <div className="chat-assistant-body">
       <MarkdownMessage
-        text={fullText}
+        text={reply.displayText}
         onA2UIAction={onA2UIAction}
         isActionDisabled={isRunning}
       />
@@ -295,7 +310,7 @@ const ResponseGroupAssistantRow: React.FC<{
       <button
         type="button"
         className="chat-action-icon-btn"
-        onClick={() => onCopyText(fullText)}
+        onClick={() => onCopyText(reply.displayText)}
         title="コピー"
         aria-label="応答をコピー"
       >
@@ -323,9 +338,11 @@ const ResponseGroupAssistantRow: React.FC<{
           </button>
         </>
       )}
+      <ReplyPolishBadge view={reply} />
     </div>
   </div>
-);
+  );
+};
 
 const ResponseGroupRow = React.memo<ResponseGroupRowProps>(({
   grp,
@@ -338,6 +355,7 @@ const ResponseGroupRow = React.memo<ResponseGroupRowProps>(({
   onCopyText,
   onFeedback,
   onA2UIAction,
+  replyLive,
 // eslint-disable-next-line complexity -- ツール/思考/差分/エラー等の多態ログ描画のため許容
 }) => {
   if (grp.mergedAssistantText !== undefined) {
@@ -349,6 +367,8 @@ const ResponseGroupRow = React.memo<ResponseGroupRowProps>(({
         onFeedback={onFeedback}
         onA2UIAction={onA2UIAction}
         isRunning={active}
+        live={replyLive ?? false}
+        batchKey={grp.batchKey}
       />
     );
   }
@@ -555,7 +575,9 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
   onResendCancelled,
   onSendQueuedNow,
   onPreviewImage,
-}) => (
+}) => {
+  if (isActiveTurn) markReplyBatchLive(turn.key);
+  return (
   <section className="chat-turn" data-turn-id={turn.key}>
     {turn.user && (
       <div className="chat-msg-row user">
@@ -596,10 +618,12 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
       </div>
     )}
 
-    {goalSlot}
-    {renderTurnResponses(groups, isActiveTurn, isLastTurn, turnChildren)}
-    {orchestratorRows}
-    {goalActivityRows}
+    <ReplyTurnProvider turnKey={turn.key} userText={turn.user?.content}>
+      {goalSlot}
+      {renderTurnResponses(groups, isActiveTurn, isLastTurn, turnChildren)}
+      {orchestratorRows}
+      {goalActivityRows}
+    </ReplyTurnProvider>
     {isActiveTurn && (groups.length === 0 || groups.at(-1)?.mergedAssistantText !== undefined) && (
       <div className="chat-running-indicator">
         <span className="mini-status-dot running" />
@@ -607,8 +631,9 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
       </div>
     )}
   </section>
+  );
 // eslint-disable-next-line complexity -- React.memoの多項目浅比較コンパレータのため許容
-), (prev, next) => (
+}, (prev, next) => (
   prev.turn.key === next.turn.key &&
   prev.turn.user === next.turn.user &&
   groupsEqual(prev.groups, next.groups) &&
@@ -943,6 +968,22 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
     );
   };
 
+  const renderAssistantGroup = (grp: TimelineGroup, author: string | null, live: boolean) => (
+    <ResponseGroupRow
+      key={grp.key}
+      grp={grp}
+      author={author}
+      active={false}
+      isExpanded={false}
+      onToggleTool={handleToggleTool}
+      onToggleThought={handleToggleThought}
+      onCopyText={handleCopyText}
+      onFeedback={handleFeedback}
+      onA2UIAction={handleA2UIAction}
+      replyLive={live}
+    />
+  );
+
   const renderOrderedResponses = (
     groups: TimelineGroup[],
     active = false,
@@ -1031,7 +1072,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
         rows.push(<React.Fragment key={group.key}>{renderFailure?.()}</React.Fragment>);
       } else if (group.mergedAssistantText !== undefined) {
         flush();
-        rows.push(inSubagentPane ? renderResponseGroup(group, null) : renderResponseGroup(group));
+        rows.push(renderAssistantGroup(group, inSubagentPane ? null : group.author ?? agentLabel, active));
       } else {
         folded.push(group);
       }
@@ -1040,8 +1081,8 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
     return rows;
   };
 
-  function replyGroup(key: string, text: string, author: string): TimelineGroup {
-    return { key, entries: [], mergedAssistantText: text, author };
+  function replyGroup(key: string, text: string, author: string, batchKey: string): TimelineGroup {
+    return { key, entries: [], mergedAssistantText: text, author, batchKey };
   }
 
   const renderPhase = (
@@ -1058,13 +1099,14 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
   ) => {
     const groups: TimelineGroup[] = [];
     const isLive = item.status === "running" || item.status === "awaiting_approval";
+    if (isLive) markReplyBatchLive(key);
     const failure = entries.filter((entry) => entry.eventKind === "turn_failed").at(-1);
     let hasSummary = false;
     let lastReply = "";
     const addReply = (id: string, text?: string) => {
       const reply = text?.trim();
       if (!reply) return;
-      groups.push(replyGroup(id, reply, author));
+      groups.push(replyGroup(id, reply, author, key));
       lastReply = reply;
     };
     for (const entry of entries) {
@@ -1144,9 +1186,11 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       );
     }
     let conversation = originalRows;
+    const runLive = !SETTLED_RUN_STATUSES.has(run.status);
+    if (runLive) markReplyBatchLive(run.id);
 
     const addReply = (key: string, text: string, author: string) => {
-      if (text.trim()) conversation.push(renderResponseGroup(replyGroup(key, text.trim(), author)));
+      if (text.trim()) conversation.push(renderAssistantGroup(replyGroup(key, text.trim(), author, run.id), author, runLive));
     };
     const renderLegacyReplies = () => {
       let hasLegacyReplies = false;

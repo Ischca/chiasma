@@ -1,10 +1,12 @@
 pub mod browser;
+mod cli_llm;
 pub mod connectivity;
 pub mod context_spine_store;
 pub mod goals;
 mod harness_sync;
 pub mod orchestrator;
 pub mod projects;
+pub mod reply_polish_cache;
 pub mod providers;
 pub mod pty;
 pub mod server;
@@ -610,6 +612,14 @@ impl DesktopAppState {
     }
 
     pub fn new(repo_path: &str) -> Self {
+        let explicit_workspace_override =
+            agent_kanban_core::env_config::read_env_non_empty("CHIASMA_WORKSPACE_ROOT").is_some();
+        Self::with_workspace_override(repo_path, explicit_workspace_override)
+    }
+
+    /// `explicit_workspace_override` が真なら、起動リポジトリを有効なプロジェクトにする。
+    /// Chiasma のセッションは `CHIASMA_WORKSPACE_ROOT` を継承するので、テストはこの値を明示して環境に左右されないようにする。
+    pub(crate) fn with_workspace_override(repo_path: &str, explicit_workspace_override: bool) -> Self {
         let resolved_boot = projects::resolve_project_repo_root(repo_path);
         let boot_repo = if resolved_boot.is_empty() {
             repo_path.to_string()
@@ -622,8 +632,6 @@ impl DesktopAppState {
         let chiasma_home = projects::resolve_chiasma_home_dir(&boot_repo, &boot_repo);
         let mut project_registry =
             projects::ProjectRegistryStore::load_or_bootstrap(&chiasma_home, &boot_repo);
-        let explicit_workspace_override =
-            agent_kanban_core::env_config::read_env_non_empty("CHIASMA_WORKSPACE_ROOT").is_some();
         if explicit_workspace_override
             && !projects::is_non_project_boot_path(&boot_repo)
             && Path::new(&boot_repo).is_dir()
@@ -2313,7 +2321,7 @@ impl DesktopAppState {
         (job, spawned)
     }
 
-    fn oneshot_toolchain_id(model_id: &str) -> &'static str {
+    pub(crate) fn oneshot_toolchain_id(model_id: &str) -> &'static str {
         let is_agy = model_id.starts_with("gemini-")
             || model_id.eq_ignore_ascii_case("agy")
             || model_id.eq_ignore_ascii_case("antigravity");
@@ -2330,170 +2338,6 @@ impl DesktopAppState {
             "codex"
         } else {
             "claude_code"
-        }
-    }
-
-    /// Invokes a lightweight one-shot CLI inference (`claude -p`, `codex exec`, or `agy -p`) with a 30s timeout.
-    #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
-    pub fn invoke_cli_llm_oneshot(
-        &self,
-        model_id: &str,
-        effort: &str,
-        prompt: &str,
-        cwd: &str,
-    ) -> Option<String> {
-        let active_repo = self.current_repo_path();
-        let effective_cwd = if Path::new(cwd).exists() {
-            cwd.to_string()
-        } else {
-            active_repo
-        };
-        if !Path::new(&effective_cwd).exists() {
-            return None;
-        }
-
-        let (raw_model, inline_effort) = model_id
-            .trim()
-            .split_once('@')
-            .map(|(m, e)| (m.trim(), e.trim()))
-            .unwrap_or((model_id.trim(), ""));
-        let effective_effort = if effort.trim().is_empty() {
-            inline_effort
-        } else {
-            effort.trim()
-        };
-        let tc_id = Self::oneshot_toolchain_id(raw_model);
-        let normalized_model = subagents::normalize_model_spec(self, tc_id, raw_model)
-            .unwrap_or_else(|| raw_model.to_string());
-        let is_codex = tc_id == "codex";
-        let is_agy = tc_id == "antigravity";
-        let bin_path = {
-            let tcs = lock_or_recover(&self.toolchains);
-            tcs.iter()
-                .find(|t| t.id == tc_id && t.available)
-                .and_then(|t| t.binary_path.clone())?
-        };
-
-        let mut cmd = std::process::Command::new(&bin_path);
-        cmd.current_dir(&effective_cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        WorktreeManager::apply_shared_cargo_target_dir(&mut cmd, Path::new(&effective_cwd));
-        agent_kanban_core::apply_claude_config_dir_if_needed(&mut cmd, &bin_path);
-        let trimmed_effort = effective_effort;
-        if is_codex {
-            let mut codex_args = vec![
-                "exec".to_string(),
-                "--skip-git-repo-check".to_string(),
-                "-m".to_string(),
-                normalized_model.clone(),
-            ];
-            if !trimmed_effort.is_empty() {
-                codex_args.push("-c".to_string());
-                codex_args.push(format!("model_reasoning_effort=\"{}\"", trimmed_effort));
-            }
-            codex_args.push("--".to_string());
-            codex_args.push(prompt.to_string());
-            cmd.args(&codex_args);
-        } else if is_agy {
-            let spec = if trimmed_effort.is_empty() {
-                normalized_model.clone()
-            } else {
-                format!("{}@{}", normalized_model, trimmed_effort)
-            };
-            let (resolved_model, resolved_effort) =
-                AntigravityAdapter::resolve_cli_model_and_effort(&spec);
-            let mut agy_args = vec!["--output-format".to_string(), "text".to_string()];
-            if let Some(m) = resolved_model {
-                agy_args.push("--model".to_string());
-                agy_args.push(m);
-            }
-            if let Some(e) = resolved_effort {
-                agy_args.push("--effort".to_string());
-                agy_args.push(e.to_string());
-            }
-            agy_args.push("--mode".to_string());
-            agy_args.push("plan".to_string());
-            agy_args.push(format!("-p={}", prompt));
-            cmd.args(&agy_args);
-        } else {
-            let mut claude_args = vec![
-                "-p".to_string(),
-                "--model".to_string(),
-                normalized_model,
-            ];
-            if !trimmed_effort.is_empty() {
-                claude_args.push("--effort".to_string());
-                claude_args.push(trimmed_effort.to_string());
-            }
-            claude_args.push("--".to_string());
-            claude_args.push(prompt.to_string());
-            cmd.args(&claude_args);
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = cmd.spawn().ok()?;
-        let stdout_handle = child.stdout.take().map(|mut s| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = s.read_to_end(&mut buf);
-                buf
-            })
-        });
-        let stderr_handle = child.stderr.take().map(|mut s| {
-            std::thread::spawn(move || {
-                let mut sink = [0u8; 4096];
-                while let Ok(n) = s.read(&mut sink) {
-                    if n == 0 {
-                        break;
-                    }
-                }
-            })
-        });
-        let timeout = Duration::from_secs(30);
-        let start = Instant::now();
-        let mut timed_out = false;
-        let success = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        timed_out = true;
-                        kill_child_process_group(&mut child);
-                        break false;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(_) => {
-                    kill_child_process_group(&mut child);
-                    break false;
-                }
-            }
-        };
-        if timed_out {
-            drop(stdout_handle);
-            drop(stderr_handle);
-            return None;
-        }
-        let stdout_bytes = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        if let Some(h) = stderr_handle {
-            let _ = h.join();
-        }
-        if !success {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
         }
     }
 
@@ -4356,7 +4200,8 @@ mod tests {
         store.save(&chiasma_home).unwrap();
 
         // 1. Booting DesktopAppState on repo_a must preserve saved activeProjectId (id_b) & space ("personal")
-        let state = DesktopAppState::new(repo_a.to_str().unwrap());
+        // Pass the workspace override explicitly: Chiasma sessions may inherit CHIASMA_WORKSPACE_ROOT (#38).
+        let state = DesktopAppState::with_workspace_override(repo_a.to_str().unwrap(), false);
         let repo_b_canon = fs::canonicalize(&repo_b)
             .unwrap()
             .to_string_lossy()
@@ -4384,7 +4229,8 @@ mod tests {
         };
         fs::remove_dir_all(&repo_deleted).unwrap();
 
-        let state_after_delete = DesktopAppState::new(repo_a.to_str().unwrap());
+        let state_after_delete =
+            DesktopAppState::with_workspace_override(repo_a.to_str().unwrap(), false);
         assert!(
             !repo_deleted.exists(),
             "startup fallback must not recreate deleted directory"
@@ -4395,6 +4241,26 @@ mod tests {
             let active = reg.active_project().unwrap();
             assert!(active.repo_path_exists());
         }
+
+        // 3. An explicit workspace override (CHIASMA_WORKSPACE_ROOT) makes the boot repo the active project
+        // even when another project was saved as active.
+        {
+            let mut reg = lock_or_recover(&state_after_delete.project_registry);
+            reg.active_project_id = id_b.clone();
+            reg.save(&chiasma_home).unwrap();
+        }
+        let state_with_override =
+            DesktopAppState::with_workspace_override(repo_a.to_str().unwrap(), true);
+        let repo_a_canon = fs::canonicalize(&repo_a)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            fs::canonicalize(state_with_override.current_repo_path())
+                .unwrap()
+                .to_string_lossy(),
+            repo_a_canon
+        );
 
         let _ = fs::remove_dir_all(&tmp_base);
     }

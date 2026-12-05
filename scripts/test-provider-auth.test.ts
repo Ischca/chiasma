@@ -12,7 +12,7 @@ import {
   resolveManagedRunStatus,
 } from "../src/lib/providerAuth";
 import {
-  resolveHealthDotClass,
+  resolvePlacementDotClass,
   resolveManagedRunIndicator,
   resolveQuickSessionPlacement,
   resolveSessionBadge,
@@ -172,8 +172,8 @@ describe("auth_required status and badges", () => {
     expect(quickPlacement.badge.stopReason).toBe("auth_required");
 
     const subPlacement = resolveSubItemPlacement(makeSubItem({ stateSummary: AUTH_REQUIRED_SUMMARY }));
-    expect(resolveHealthDotClass(subPlacement)).toBe("auth_required");
-    expect(resolveHealthDotClass(resolveSubItemPlacement(makeSubItem()))).toBe("needs_decision");
+    expect(resolvePlacementDotClass(subPlacement)).toBe("auth_required");
+    expect(resolvePlacementDotClass(resolveSubItemPlacement(makeSubItem()))).toBe("needs_decision");
   });
 
   it("lets the live managed status override a stale auth summary", () => {

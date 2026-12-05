@@ -3,6 +3,7 @@ import { apiJson } from "../lib/api";
 import { isAssistantReplyEntry, processIncomingStreamEvents, type DelegatedSubagent, type StreamRawEvent } from "../lib/sessionStream";
 import type { SubagentExecution } from "../lib/subagentTasks";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { PolishedMarkdown } from "./PolishedMarkdown";
 
 const statusLabels: Record<string, string> = {
   pending: "未着手",
@@ -90,6 +91,15 @@ export function withSubagentExecution<Child extends DelegatedSubagent>(child: Ch
   };
 }
 
+const ACTIVE_SUBAGENT_STATUSES = new Set(["pending", "pending_init", "launched", "running", "awaiting_approval"]);
+
+function replyPolishProps(child: DelegatedSubagent): { live: boolean; batchKey: string } {
+  return {
+    live: ACTIVE_SUBAGENT_STATUSES.has(child.status),
+    batchKey: `subagent:${child.executionId ?? child.id ?? child.title}`,
+  };
+}
+
 export function SubagentActivityCard({
   child, onOpenDetails, showResult = false,
 }: {
@@ -97,6 +107,7 @@ export function SubagentActivityCard({
   onOpenDetails?: (() => void) | undefined;
   showResult?: boolean | undefined;
 }) {
+  const { live, batchKey } = replyPolishProps(child);
   return (
     <div className="chat-subagent" data-subagent-id={child.id}>
       <details className="chat-turn-history-fold">
@@ -115,7 +126,7 @@ export function SubagentActivityCard({
               ))}
             </ol>
           )}
-          {!showResult && child.result && <MarkdownMessage text={child.result} />}
+          {!showResult && child.result && <PolishedMarkdown text={child.result} live={live} batchKey={batchKey} />}
         </div>
       </details>
       {onOpenDetails && (
@@ -124,7 +135,9 @@ export function SubagentActivityCard({
           個別ログを開く
         </button>
       )}
-      {showResult && child.result && <MarkdownMessage className="chat-subagent-result" text={child.result} />}
+      {showResult && child.result && (
+        <PolishedMarkdown className="chat-subagent-result" text={child.result} live={live} batchKey={batchKey} />
+      )}
     </div>
   );
 }

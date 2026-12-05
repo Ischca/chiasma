@@ -1,0 +1,102 @@
+/* Reply polish: quiet status next to a reply's actions (translated / rewritten / original). */
+.reply-polish-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+  min-width: 0;
+  font-size: 11px;
+  color: #8e8e96;
+}
+
+.reply-polish-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reply-polish-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: #8e8e96;
+  animation: reply-polish-pulse 1.2s ease-in-out infinite;
+}
+
+.reply-polish-action {
+  flex: none;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #a9a9b3;
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+  outline: none;
+}
+
+.reply-polish-action:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: #ececef;
+}
+
+.reply-polish-footer {
+  display: flex;
+  align-items: center;
+  margin-top: 4px;
+}
+
+.reply-polish-footer .reply-polish-meta {
+  margin-left: 0;
+}
+
+@keyframes reply-polish-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Settings: hook rules grouped by language */
+.reply-hook-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.reply-hook-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #8e8e96;
+  margin-bottom: 2px;
+}
+
+.reply-hook-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 5px 0;
+  font-size: 12.5px;
+  color: #e4e4e7;
+}
+
+.reply-hook-row + .reply-hook-row {
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.reply-hook-off {
+  color: #787882;
+}
+
+/* One-time consent dialog body */
+.reply-polish-consent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
