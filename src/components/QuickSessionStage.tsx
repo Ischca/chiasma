@@ -242,6 +242,8 @@ export interface QuickSessionStageProps {
   quickOrchestratorSession: React.ComponentProps<typeof ChatTimeline>["orchestratorSession"];
   quickGoalSession: React.ComponentProps<typeof ChatTimeline>["goalSession"];
   composerRunning: boolean;
+  turnDelivery: React.ComponentProps<typeof ChatTimeline>["turnDelivery"];
+  runClock: React.ComponentProps<typeof ChatTimeline>["runClock"];
   providerStatuses: ProviderAuthQuotaStatus[];
   handleQuickSwitchModelAndRetry: (nextAgent: AgentKind, nextModelId: string) => void;
   handleQuickResendCancelled: (id: string) => void;
@@ -397,6 +399,8 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           orchestratorSession={props.quickOrchestratorSession}
           goalSession={props.quickGoalSession}
           isRunning={props.composerRunning}
+          turnDelivery={props.turnDelivery}
+          runClock={props.runClock}
           sessionTitle={session.title}
           agentLabel={AGENT_LABELS[session.agent].short || session.agent}
           currentAgent={session.agent}

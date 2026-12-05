@@ -239,6 +239,8 @@ export interface FocusedSubSessionStageProps {
   focusedOrchestratorSession: React.ComponentProps<typeof ChatTimeline>["orchestratorSession"];
   focusedGoalSession: React.ComponentProps<typeof ChatTimeline>["goalSession"];
   composerRunning: boolean;
+  turnDelivery: React.ComponentProps<typeof ChatTimeline>["turnDelivery"];
+  runClock: React.ComponentProps<typeof ChatTimeline>["runClock"];
   providerStatuses: ProviderAuthQuotaStatus[];
   handleFocusedSwitchModelAndRetry: (nextAgent: AgentKind, nextModelId: string) => void;
   handleFocusedResendCancelled: (id: string) => void;
@@ -353,6 +355,8 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
           orchestratorSession={props.focusedOrchestratorSession}
           goalSession={props.focusedGoalSession}
           isRunning={props.composerRunning}
+          turnDelivery={props.turnDelivery}
+          runClock={props.runClock}
           sessionTitle={focusedSubItem.title}
           agentLabel={AGENT_LABELS[effectiveAgent].short || effectiveAgent}
           currentAgent={effectiveAgent}
