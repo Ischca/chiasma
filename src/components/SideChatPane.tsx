@@ -18,7 +18,8 @@ import {
   IconFile,
   IconPlus,
 } from "./Icons";
-import { MarkdownMessage } from "./MarkdownMessage";
+import { PolishedMarkdown } from "./PolishedMarkdown";
+import { markReplyBatchLive } from "../lib/replyHooks/runtime";
 
 export interface SideChatMessage {
   id: string;
@@ -77,6 +78,35 @@ function parseSideChatResponse(
   return { replyText: answer, modelBadge };
 }
 
+function questionBefore(messages: readonly SideChatMessage[], index: number): string | undefined {
+  for (let i = index - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role === "user") return message.text;
+  }
+  return undefined;
+}
+
+const SideChatAnswer: React.FC<{
+  message: SideChatMessage;
+  question: string | undefined;
+  fresh: boolean;
+  onA2UIAction: (formatted: string) => void;
+  isActionDisabled: boolean;
+}> = ({ message, question, fresh, onA2UIAction, isActionDisabled }) => {
+  const batchKey = `sidechat:${message.id}`;
+  if (fresh) markReplyBatchLive(batchKey);
+  return (
+    <PolishedMarkdown
+      text={message.text}
+      live={false}
+      batchKey={batchKey}
+      userText={question}
+      onA2UIAction={onA2UIAction}
+      isActionDisabled={isActionDisabled}
+    />
+  );
+};
+
 export const SideChatPane: React.FC<SideChatPaneProps> = ({
   userName,
   selectedAgent,
@@ -98,6 +128,10 @@ export const SideChatPane: React.FC<SideChatPaneProps> = ({
   renderModelEffortPopover,
 // eslint-disable-next-line complexity -- サイドチャットペインのコンテキスト表示・入力制御のため許容
 }) => {
+  // Answers that arrive while the pane is open may go to the lightweight model; older ones only read the cache.
+  const initialMessageIdsRef = useRef<ReadonlySet<string> | null>(null);
+  initialMessageIdsRef.current ??= new Set(sideChatMessages.map((msg) => msg.id));
+  const initialMessageIds = initialMessageIdsRef.current;
   const [includeActiveFile, setIncludeActiveFile] = useState(true);
   const [includeWorktreeDiff, setIncludeWorktreeDiff] = useState(true);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -244,7 +278,7 @@ function buildSideChatAskBody(params: {
           </div>
         ) : (
           <div className="codex-sidechat-messages">
-            {sideChatMessages.map((msg) => (
+            {sideChatMessages.map((msg, index) => (
               <div
                 key={msg.id}
                 className={`codex-sidechat-bubble ${msg.role}`}
@@ -263,8 +297,10 @@ function buildSideChatAskBody(params: {
                 </div>
                 <div className="codex-sidechat-bubble-text">
                   {msg.role === "agent" ? (
-                    <MarkdownMessage
-                      text={msg.text}
+                    <SideChatAnswer
+                      message={msg}
+                      question={questionBefore(sideChatMessages, index)}
+                      fresh={!initialMessageIds.has(msg.id)}
                       onA2UIAction={(formatted) => void submitQuestion(formatted)}
                       isActionDisabled={sideChatLoading}
                     />
