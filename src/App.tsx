@@ -1,4 +1,4 @@
-import { activeProjectRepoPaths, resolveRunTargetRepoPath } from "./lib/sessionRepoTarget";
+import { resolveRunTargetRepoPath } from "./lib/sessionRepoTarget";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { resolveProjectSessionRepoPath } from "./lib/projectSwitchHelpers";
 import { isImeComposingEvent } from "./lib/ime";
@@ -5778,9 +5778,7 @@ export function App() {
             sessionRepoPath: existingQuick?.repoPath,
             sessionWorktreePath: existingSession?.worktreePath,
             isExistingSession: Boolean(existingSession),
-            selectedRepoPath: selectedSessionRepoPath,
-            projectRepoPaths: activeProjectRepoPaths(projectsPayload).all,
-            primaryRepoPath: activeProjectRepoPaths(projectsPayload).primary,
+            fallbackRepoPath: effectiveSessionRepoPath,
           }),
         }),
       });

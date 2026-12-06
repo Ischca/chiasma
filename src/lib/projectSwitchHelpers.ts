@@ -1,4 +1,3 @@
-import { activeProjectRepoPaths } from "./sessionRepoTarget";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
 import {
@@ -73,7 +72,6 @@ export interface WorkspaceSwitchContext {
   setProjectsPayload: Dispatch<SetStateAction<ProjectsPayload>>;
   setExpandedProjectIds: Dispatch<SetStateAction<Record<string, boolean>>>;
   setWorkspaceInfo: Dispatch<SetStateAction<WorkspaceInfo>>;
-  setSelectedSessionRepoPath: (path: string) => void;
   setSelectedQuickId: (id: string | null) => void;
   setSelectedSubItemId: (id: string | null) => void;
   setCenterMode: Dispatch<SetStateAction<CenterMode>>;
@@ -108,9 +106,6 @@ export function applyInlineSwitchedWorkspace(
   ctx.resetRepoScopedState();
   if (nextProjectsPayload) ctx.setProjectsPayload(nextProjectsPayload);
   if (expandProjectId) ctx.setExpandedProjectIds({ [expandProjectId]: true });
-  ctx.setSelectedSessionRepoPath(
-    (nextProjectsPayload && activeProjectRepoPaths(nextProjectsPayload).primary) || info.repoPath
-  );
   ctx.setWorkspaceInfo({
     userName: info.userName || "Developer",
     repoName: info.repoName || "workspace",

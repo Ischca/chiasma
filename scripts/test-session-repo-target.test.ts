@@ -1,26 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import {
-  activeProjectRepoPaths,
-  repoPathFromWorktreePath,
-  resolveRunTargetRepoPath,
-} from "../src/lib/sessionRepoTarget";
-import { applyInlineSwitchedWorkspace } from "../src/lib/projectSwitchHelpers";
-import type { ProjectsPayload } from "../src/types/kanban";
-
-const payloadFor = (primary: string): ProjectsPayload =>
-  ({
-    activeSpaceId: "s",
-    activeProjectId: "p",
-    spaces: [],
-    projects: [{ id: "p", primaryRepoPath: primary, linkedRepoPaths: ["/repo/linked/"] }],
-  }) as unknown as ProjectsPayload;
+import { repoPathFromWorktreePath, resolveRunTargetRepoPath } from "../src/lib/sessionRepoTarget";
+import { resolveProjectSessionRepoPath } from "../src/lib/projectSwitchHelpers";
 
 describe("resolveRunTargetRepoPath", () => {
-  const base = {
-    selectedRepoPath: "/repo/old",
-    projectRepoPaths: ["/repo/new", "/repo/linked/"],
-    primaryRepoPath: "/repo/new",
-  };
+  const base = { fallbackRepoPath: "/repo/new" };
 
   test("既存セッションは自分のリポジトリ（worktree由来）を使う", () => {
     expect(
@@ -43,69 +26,38 @@ describe("resolveRunTargetRepoPath", () => {
     ).toBe("/repo/rec");
   });
 
-  test("新規セッションは、選択がプロジェクト外ならプライマリへ戻す", () => {
+  test("新規セッションはフォールバック（アクティブプロジェクトの送信先）を使う", () => {
     expect(resolveRunTargetRepoPath({ ...base, isExistingSession: false })).toBe("/repo/new");
-  });
-
-  test("新規セッションで選択がリンク済みリポジトリ（末尾スラッシュ差）なら尊重する", () => {
-    expect(
-      resolveRunTargetRepoPath({
-        ...base,
-        isExistingSession: false,
-        selectedRepoPath: "/repo/linked",
-      })
-    ).toBe("/repo/linked");
   });
 
   test("パスを導けない既存セッションは新規と同じ扱い", () => {
     expect(resolveRunTargetRepoPath({ ...base, isExistingSession: true })).toBe("/repo/new");
   });
+
+  test("フォールバックも空なら undefined", () => {
+    expect(resolveRunTargetRepoPath({ fallbackRepoPath: "", isExistingSession: false })).toBeUndefined();
+  });
 });
 
-describe("repoPathFromWorktreePath / activeProjectRepoPaths", () => {
+describe("repoPathFromWorktreePath", () => {
   test("worktree でなければ undefined", () => {
     expect(repoPathFromWorktreePath("/repo/a")).toBeUndefined();
     expect(repoPathFromWorktreePath(undefined)).toBeUndefined();
   });
-  test("プライマリとリンクを返す", () => {
-    expect(activeProjectRepoPaths(payloadFor("/repo/new"))).toEqual({
-      primary: "/repo/new",
-      all: ["/repo/new", "/repo/linked/"],
-    });
-  });
 });
 
-describe("プロジェクト切り替え", () => {
-  test("その場で差し替えたあと selectedSessionRepoPath が新プロジェクトのプライマリになる", () => {
-    let selected = "/repo/old";
-    const noop = () => undefined;
-    const ref = <T,>(current: T) => ({ current });
-    const ctx = {
-      setProjectsPayload: noop,
-      setExpandedProjectIds: noop,
-      setWorkspaceInfo: noop,
-      setSelectedSessionRepoPath: (p: string) => {
-        selected = p;
-      },
-      setSelectedQuickId: noop,
-      setSelectedSubItemId: noop,
-      setCenterMode: noop,
-      setWorkspaceRestoreStatus: noop,
-      suppressNextDirtyMarkRef: ref(false),
-      restoredHarnessLessonsRef: ref(false),
-      expectedRestoreRepoRef: ref<string | undefined>(undefined),
-      pendingPostSwitchModeRef: ref<"new_session" | "project_hub" | null>(null),
-      resetRepoScopedState: noop,
-      retryWorkspaceRestore: noop,
-      resolvePendingLocalWorkspaceState: () => null,
-      applyWorkspaceStatePayload: noop,
-    };
-    applyInlineSwitchedWorkspace(ctx as never, {
-      info: { userName: "u", repoName: "new", currentBranch: "main", repoPath: "/repo/new" } as never,
-      diskState: {},
-      hasSavedState: true,
-      nextProjectsPayload: payloadFor("/repo/new"),
-    });
-    expect(selected).toBe("/repo/new");
+describe("プロジェクト切り替えと明示的な選択", () => {
+  const a = { primaryRepoPath: "/repo/a", linkedRepoPaths: ["/repo/a-linked"] };
+  const b = { primaryRepoPath: "/repo/b", linkedRepoPaths: [] as string[] };
+
+  test("別プロジェクトに切り替えて戻っても、連携リポジトリの明示的な選択が残る", () => {
+    const selected = "/repo/a-linked";
+    const onB = resolveProjectSessionRepoPath(b, selected);
+    expect(onB).toBe("/repo/b");
+    const backOnA = resolveProjectSessionRepoPath(a, selected);
+    expect(backOnA).toBe("/repo/a-linked");
+    expect(resolveRunTargetRepoPath({ fallbackRepoPath: backOnA, isExistingSession: false })).toBe(
+      "/repo/a-linked"
+    );
   });
 });
