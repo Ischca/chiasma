@@ -1622,7 +1622,7 @@ impl OrchestratorStore {
         });
         let wt = if let Some(existing) = existing {
             existing
-        } else if text(body, "worktree_mode") == "current_branch" {
+        } else if text(body, "worktree_mode") == "current_branch" || !manager.is_git_work_tree() {
             let (_, _, detected_branch) = manager.detect_git_metadata();
             let base_branch = text(body, "base_branch");
             let branch = if !detected_branch.is_empty() && detected_branch != "HEAD" {
@@ -3714,6 +3714,10 @@ mod tests {
     static ORCH_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
     fn fixture() -> (PathBuf, DesktopAppState) {
+        fixture_with_git(true)
+    }
+
+    fn fixture_with_git(init_git: bool) -> (PathBuf, DesktopAppState) {
         use std::os::unix::fs::PermissionsExt;
         let seq = ORCH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
@@ -3738,7 +3742,10 @@ mod tests {
                 "-m",
                 "fixture",
             ],
-        ] {
+        ]
+        .into_iter()
+        .filter(|_| init_git)
+        {
             let out = Command::new("git")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -4182,6 +4189,30 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         direct_turn(sid, "started direct conversation", Some(""));
         direct_turn("sess-new-direct", "started direct conversation", None);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn orchestrator_runs_in_the_project_folder_when_it_is_not_a_git_repository() {
+        for mode in [None, Some("isolated_worktree")] {
+            let (root, state) = fixture_with_git(false);
+            let mut items = vec![
+                ("session_id", s("plain-folder")),
+                ("prompt", s("実装して")),
+                ("orchestrator_agent", s("codex")),
+                ("worker_agent", s("codex")),
+                ("base_branch", s("main")),
+            ];
+            if let Some(mode) = mode {
+                items.push(("worktree_mode", s(mode)));
+            }
+            let created = state.orchestrator.create(&state, &obj(items)).unwrap();
+            assert_eq!(
+                fs::canonicalize(text(&created, "worktree_path")).unwrap(),
+                fs::canonicalize(&root).unwrap()
+            );
+            assert!(!root.join(".worktrees").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
