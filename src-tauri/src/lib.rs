@@ -1569,23 +1569,28 @@ impl DesktopAppState {
     ) -> Result<(String, u32, WorktreeInfo, String, u32), String> {
         let storage_root = self.current_repo_path();
         let active_repo = if let Some(req_repo) = target_repo_path.map(str::trim).filter(|s| !s.is_empty()) {
-            let canon_req = fs::canonicalize(req_repo)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| req_repo.to_string());
-            let allowed = {
+            let canon_req = projects::normalize_repo_root(req_repo);
+            let is_storage_root = canon_req == projects::normalize_repo_root(&storage_root);
+            let allowed = is_storage_root || {
                 let registry = lock_or_recover(&self.project_registry);
                 registry
                     .active_project()
-                    .map(|p| p.all_repos().iter().any(|r| r == &canon_req || r == req_repo))
+                    .map(|p| {
+                        p.all_repos()
+                            .iter()
+                            .any(|r| projects::normalize_repo_root(r) == canon_req)
+                    })
                     .unwrap_or(false)
             };
-            if !allowed && canon_req != storage_root {
-                return Err("指定されたリポジトリは現在のプロジェクトに属していません".to_string());
+            if !allowed {
+                return Err(format!(
+                    "指定されたリポジトリ（{req_repo}）は現在のプロジェクトに属していません"
+                ));
             }
             if !Path::new(&canon_req).is_dir() {
                 return Err(format!("対象リポジトリ '{}' が見つかりません", canon_req));
             }
-            canon_req
+            if is_storage_root { storage_root } else { canon_req }
         } else {
             storage_root
         };
@@ -4179,6 +4184,80 @@ mod tests {
                 .to_string_lossy(),
             main_canon
         );
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn session_run_target_repo_path_is_compared_after_normalization() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp_base = std::env::temp_dir().join(format!(
+            "chiasma-test-target-repo-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_base);
+        let init_repo = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            git_ok(dir, &["init", "-b", "main"]);
+            git_ok(
+                dir,
+                &["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                  "commit", "--allow-empty", "-m", "init"],
+            );
+        };
+        let main_repo = tmp_base.join("main-repo");
+        let other_repo = tmp_base.join("other-repo");
+        let linked_wt = tmp_base.join("linked-wt");
+        init_repo(&main_repo);
+        init_repo(&other_repo);
+        git_ok(
+            &main_repo,
+            &["worktree", "add", "-b", "feat/x", linked_wt.to_str().unwrap()],
+        );
+
+        let state = DesktopAppState::with_workspace_override(main_repo.to_str().unwrap(), true);
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let id = reg.active_project_id.clone();
+            let project = reg.find_by_id_mut(&id).expect("active project");
+            // フォルダ選択ダイアログの出力のまま、末尾 `/` 付きで保存されている状況
+            project.primary_repo_path = Some(format!("{}/", main_repo.to_str().unwrap()));
+        }
+        let script = tmp_base.join("claude.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        {
+            let mut toolchains = lock_or_recover(&state.toolchains);
+            let tool = toolchains.iter_mut().find(|t| t.id == "claude_code").unwrap();
+            tool.available = true;
+            tool.binary_path = Some(script.to_string_lossy().into_owned());
+        }
+
+        let run = |session: &str, target: &Path| {
+            let body = format!(
+                r#"{{"session_id":"{session}","title":"t","prompt":"hi","agent":"claude_code","base_branch":"main","worktree_dep_strategy":"skip","target_repo_path":"{}"}}"#,
+                agent_kanban_core::json::escape_json_str(target.to_str().unwrap())
+            );
+            server::LocalBridgeServer::route_request(&state, "POST", "/api/session/run", &body)
+        };
+
+        let resp = run("sess-trailing-slash", &main_repo);
+        assert!(resp.contains(r#""status":"ok""#), "{resp}");
+        let resp = run("sess-linked-wt", &linked_wt);
+        assert!(resp.contains(r#""status":"ok""#), "{resp}");
+        assert!(
+            !linked_wt.join(".worktrees").exists(),
+            "worktree path must be mapped to the main repo root"
+        );
+        let resp = run("sess-other-project", &other_repo);
+        assert!(!resp.contains(r#""status":"ok""#), "{resp}");
+        assert!(resp.contains("現在のプロジェクトに属していません"), "{resp}");
+        assert!(resp.contains("other-repo"), "{resp}");
 
         let _ = fs::remove_dir_all(&tmp_base);
     }
