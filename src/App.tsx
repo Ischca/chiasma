@@ -1,5 +1,6 @@
 import { activeProjectRepoPaths, resolveRunTargetRepoPath } from "./lib/sessionRepoTarget";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { resolveProjectSessionRepoPath } from "./lib/projectSwitchHelpers";
 import { isImeComposingEvent } from "./lib/ime";
 import { extractSessionSummaryInput, summarizeEpicStatuses } from "./lib/epicSummary";
 import { AttentionQueuePanel } from "./components/AttentionQueuePanel";
@@ -5113,6 +5114,9 @@ export function App() {
     applyWorkspaceStatePayload,
     handleCreateNewQuickSession: () => handleCreateNewQuickSession(),
   });
+
+  // 画面全体で保持する選択値は「明示的に選んだリポジトリ」。送信・表示にはアクティブプロジェクトに属する値だけを使う。
+  const effectiveSessionRepoPath = resolveProjectSessionRepoPath(activeProject, selectedSessionRepoPath);
 
   // Synchronize GitHub Issues & PRs via /api/github/sync and merge into active Epic
   // GitHub sync, Worktree sync, Harness² verify, Self-Heal, and PPC handlers are extracted into src/hooks/useHarnessAndGitHub.ts (mounted below).
@@ -10463,7 +10467,7 @@ export function App() {
                       focusedSubItem={focusedSubItem}
                       activeProject={activeProject}
                       workspaceInfo={workspaceInfo}
-                      selectedSessionRepoPath={selectedSessionRepoPath}
+                      selectedSessionRepoPath={effectiveSessionRepoPath}
                       setSelectedSessionRepoPath={setSelectedSessionRepoPath}
                       customRepoPathInput={customRepoPathInput}
                       setCustomRepoPathInput={setCustomRepoPathInput}
@@ -10493,7 +10497,7 @@ export function App() {
                       centerMode={centerMode}
                       activeQuickSession={activeQuickSession}
                       focusedSubItem={focusedSubItem}
-                      repoPath={selectedSessionRepoPath || workspaceInfo.repoPath}
+                      repoPath={effectiveSessionRepoPath || workspaceInfo.repoPath}
                       draftSessionConfig={draftSessionConfig}
                       setDraftSessionConfig={setDraftSessionConfig}
                       composerMenuOpen={composerMenuOpen}
@@ -10536,7 +10540,7 @@ export function App() {
         </div>
         {stateLoaded && isSessionMenuOpen && (activeQuickSession || (selectedSubItemId && focusedSubItem)) && (
           <SessionGitHubMenuPane
-            repoPath={selectedSessionRepoPath || workspaceInfo.repoPath}
+            repoPath={effectiveSessionRepoPath || workspaceInfo.repoPath}
             worktreeBranch={
               (activeQuickSession?.liveBranch || activeQuickSession?.worktreeBranch) ??
               (focusedSubItem?.liveBranch || focusedSubItem?.worktreeBranch) ??

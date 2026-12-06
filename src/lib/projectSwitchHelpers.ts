@@ -12,6 +12,7 @@ import {
 import type {
   CenterMode,
   ProjectActivityEntry,
+  ProjectRecord,
   ProjectsPayload,
   WorkspaceInfo,
 } from "../types/kanban";
@@ -193,4 +194,23 @@ export async function postProjectMutation(opts: {
     setToastMessage(fallbackError);
     return false;
   }
+}
+
+const trimTrailingSlash = (path: string) => (path.length > 1 ? path.replace(/\/+$/, "") : path);
+
+/**
+ * 送信・表示に使うリポジトリ。ユーザーが選んだ値がアクティブプロジェクトの primary / linked に含まれる場合だけ採用し、
+ * 含まれなければ（プロジェクト切り替え後の古い値など）primary にフォールバックする。アクティブプロジェクトが無いときは空文字。
+ */
+export function resolveProjectSessionRepoPath(
+  project: Pick<ProjectRecord, "primaryRepoPath" | "linkedRepoPaths"> | null,
+  selectedRepoPath: string
+): string {
+  if (!project) return "";
+  const primary = project.primaryRepoPath ?? "";
+  const selected = trimTrailingSlash(selectedRepoPath);
+  const owned = [primary, ...project.linkedRepoPaths].find(
+    (path) => path && trimTrailingSlash(path) === selected
+  );
+  return owned ?? primary;
 }
