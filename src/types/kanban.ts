@@ -721,6 +721,21 @@ export interface HarnessPpcRunResult {
   lesson: HarnessLessonItem;
 }
 
+/** 一覧の行末に出す状態表示の種別。ボードの配置判定から決める。interrupted はアーカイブで止まったセッション。 */
+export type SessionIndicatorTone =
+  | "idle"
+  | "running"
+  | "attention"
+  | "auth"
+  | "review"
+  | "done"
+  | "interrupted";
+
+export interface SessionStatusIndicator {
+  tone: SessionIndicatorTone;
+  label: string;
+}
+
 export interface CompressedSessionCapsuleItem {
   sessionId: string;
   kind?: "session" | "epic" | undefined;
@@ -740,6 +755,8 @@ export interface CompressedSessionCapsuleItem {
   originalSubItem?: EpicSubItem | undefined;
   originalQuickSession?: QuickStandaloneSession | undefined;
   originalEpic?: EpicGroup | undefined;
+  /** アーカイブした時点の状態。以後は更新しない。 */
+  finalStatus?: SessionStatusIndicator | undefined;
 }
 
 export type AutoArchiveIdleHours = 0 | 12 | 24 | 168;

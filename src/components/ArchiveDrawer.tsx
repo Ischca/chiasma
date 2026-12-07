@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from "react";
+import { resolveCapsuleFinalStatus } from "../lib/archiveCapsuleStatus";
 import { useDismissPopover } from "../lib/useDismissPopover";
 import type { CompressedSessionCapsuleItem, ProjectRecord } from "../types/kanban";
+import { SessionStatusMark } from "./SessionStatusMark";
 import {
   IconArchive,
   IconCheck,
@@ -202,6 +204,7 @@ const ArchiveCapsuleItem: React.FC<{
   const isEpic = cap.kind === "epic";
   const relTime = formatRelativeTime(getCapsuleEpochMs(cap));
   const summaryLine = cap.conclusionLines[0] ?? cap.compressionReason;
+  const finalStatus = resolveCapsuleFinalStatus(cap);
   return (
     <div className="archive-drawer-item">
       <div className="archive-drawer-item-head">
@@ -220,6 +223,12 @@ const ArchiveCapsuleItem: React.FC<{
         <span className="archive-drawer-item-title" title={cap.title}>
           {cap.title}
         </span>
+        {finalStatus && (
+          <span className="archive-drawer-item-status">
+            <SessionStatusMark indicator={finalStatus} />
+            <span className="archive-drawer-item-status-label">{finalStatus.label}</span>
+          </span>
+        )}
         {relTime && <span className="archive-drawer-item-time">{relTime}</span>}
       </div>
       <div className="archive-drawer-item-meta">

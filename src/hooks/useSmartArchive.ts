@@ -1,5 +1,10 @@
 import { useEffect, useRef, type Dispatch, type MouseEvent, type MutableRefObject, type SetStateAction } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
+import {
+  buildEpicFinalStatus,
+  buildQuickFinalStatus,
+  buildSubItemFinalStatus,
+} from "../lib/archiveCapsuleStatus";
 import { asString, readJsonRecord } from "../lib/workspaceGuards";
 import type { ConfirmDialogOptions } from "./useProjectsAndSpaces";
 import type {
@@ -104,6 +109,7 @@ function buildQuickCapsule(
     compressedAt: "たった今",
     archivedAtEpoch: Date.now(),
     originalQuickSession: qs,
+    finalStatus: buildQuickFinalStatus(qs),
   };
 }
 
@@ -132,6 +138,7 @@ function buildSubCapsule(
     compressedAt: "たった今",
     archivedAtEpoch: Date.now(),
     originalSubItem: sub,
+    finalStatus: buildSubItemFinalStatus(sub),
   };
 }
 
@@ -197,6 +204,7 @@ function buildEpicCapsule(
     compressedAt: "たった今",
     archivedAtEpoch: Date.now(),
     originalEpic: ep,
+    finalStatus: buildEpicFinalStatus(ep),
   };
 }
 

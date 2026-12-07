@@ -130,6 +130,7 @@ export interface LeftSidebarProps {
   sidebarFilteredEpics: EpicGroup[];
   sidebarFilteredQuicks: QuickStandaloneSession[];
   getEpicStatusCategory: (ep: EpicGroup) => string;
+  getQuickStatusCategory: (qs: QuickStandaloneSession) => string;
   renderSidebarEpicRow: (ep: EpicGroup, nested?: boolean) => React.ReactNode;
   renderSidebarQuickRow: (qs: QuickStandaloneSession, nested?: boolean) => React.ReactNode;
   handleCreateNewQuickSession: () => void;
@@ -221,6 +222,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
     sidebarFilteredEpics,
     sidebarFilteredQuicks,
     getEpicStatusCategory,
+    getQuickStatusCategory,
     renderSidebarEpicRow,
     renderSidebarQuickRow,
     handleCreateNewQuickSession,
@@ -1176,8 +1178,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                                   const todayQuicks =
                                     sidebarFilteredQuicks.filter((q) => !q.pinned);
                                   const hasCompletedToday = todayQuicks.some(
-                                    (q) =>
-                                      q.status === "done" || q.stage === "done"
+                                    (q) => getQuickStatusCategory(q) === "done"
                                   );
                                   return (
                                     <>
@@ -1292,15 +1293,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                                       getEpicStatusCategory(ep) === sGroup.key
                                   );
                                   const gQuicks = sidebarFilteredQuicks.filter(
-                                    (qs) => {
-                                      if (sGroup.key === "attention")
-                                        return qs.status === "needs_decision";
-                                      if (sGroup.key === "running")
-                                        return qs.status === "running";
-                                      if (sGroup.key === "done")
-                                        return qs.status === "done";
-                                      return qs.status === "idle";
-                                    }
+                                    (qs) => getQuickStatusCategory(qs) === sGroup.key
                                   );
                                   if (
                                     gEpics.length === 0 &&

@@ -11,6 +11,11 @@ import {
   type SessionLinkFields,
 } from "./sessionLinks";
 import { isAssistantReplyEntry } from "./sessionStream";
+import {
+  resolveSessionStatusIndicator,
+  resolveToneDotClass,
+  type StatusDotClass,
+} from "./sessionStatusIndicator";
 import type {
   EpicGroup,
   EpicSubItem,
@@ -949,9 +954,11 @@ export function resolveSessionStopReasonFor(
  * `mini-health-dot` の色クラス。生の health / status ではなく配置結果から決め、レーンやバッジと色をそろえる。
  * 認証待ちは人間の判断待ちと色を分ける。
  */
-export function resolvePlacementDotClass(placement: BoardPlacementResult): ItemHealth | "todo" | "auth_required" {
-  if (placement.lane === "todo") return "todo";
-  return placement.badge.stopReason === "auth_required" ? "auth_required" : placement.badge.health;
+export function resolvePlacementDotClass(
+  placement: BoardPlacementResult
+): ItemHealth | StatusDotClass {
+  const { tone } = resolveSessionStatusIndicator(placement);
+  return resolveToneDotClass(tone, placement.badge.health);
 }
 
 export interface EpicLaneCounts {

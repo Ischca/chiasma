@@ -32,6 +32,7 @@ import {
   resolveSubItemStage,
   type SessionStopReason,
 } from "./lib/sessionStatus";
+import { resolveQuickStatusCategory, type QuickStatusCategory } from "./lib/sessionStatusIndicator";
 import {
   AUTH_REQUIRED_MANAGED_STATUS,
   isAuthRequiredSummary,
@@ -9151,6 +9152,12 @@ export function App() {
   ): "attention" | "running" | "review_or_todo" | "done" =>
     getEpicStatusCategoryUnified(ep);
 
+  // 単発セッションの分類もボードと同じ配置判定から決める
+  const getQuickStatusCategory = (qs: QuickStandaloneSession): QuickStatusCategory =>
+    resolveQuickStatusCategory(
+      resolveQuickSessionPlacement(qs, resolveManagedStatusForSession(qs.id, managedRunStates))
+    );
+
   // 1. Left Sidebar Filtered & Sorted Epics and Quick Sessions
   const sidebarFilteredEpics = useMemo(() => {
     const q = leftSearchQuery.trim().toLowerCase();
@@ -9187,10 +9194,10 @@ export function App() {
     const q = leftSearchQuery.trim().toLowerCase();
     const filtered = quickSessions.filter((qs) => {
       if (q && !qs.title.toLowerCase().includes(q)) return false;
-      if (leftShowFilter === "attention")
-        return qs.status === "needs_decision";
-      if (leftShowFilter === "running") return qs.status === "running";
-      if (leftShowFilter === "active_only") return qs.status !== "done";
+      const cat = getQuickStatusCategory(qs);
+      if (leftShowFilter === "attention") return cat === "attention";
+      if (leftShowFilter === "running") return cat === "running";
+      if (leftShowFilter === "active_only") return cat !== "done";
       return true;
     });
 
@@ -9205,7 +9212,7 @@ export function App() {
       }
       return leftSortDir === "desc" ? -cmp : cmp;
     });
-  }, [quickSessions, leftSearchQuery, leftShowFilter, leftSortBy, leftSortDir]);
+  }, [quickSessions, managedRunStates, leftSearchQuery, leftShowFilter, leftSortBy, leftSortDir]);
 
   const isLeftFilterNonDefault =
     leftGroupBy !== "none" ||
@@ -9393,6 +9400,7 @@ export function App() {
       activeEpicId={activeEpicId}
       centerMode={centerMode}
       quickSessions={quickSessions}
+      managedRunStates={managedRunStates}
       selectedQuickId={selectedQuickId}
       selectedSubItemId={selectedSubItemId}
       editingTitleTarget={editingTitleTarget}
@@ -9423,6 +9431,7 @@ export function App() {
     <SidebarQuickRow
       key={qs.id}
       qs={qs}
+      managedRunStates={managedRunStates}
       selectedQuickId={selectedQuickId}
       editingTitleTarget={editingTitleTarget}
       editingTitleDraft={editingTitleDraft}
@@ -9935,6 +9944,7 @@ export function App() {
         sidebarFilteredEpics={sidebarFilteredEpics}
         sidebarFilteredQuicks={sidebarFilteredQuicks}
         getEpicStatusCategory={getEpicStatusCategory}
+        getQuickStatusCategory={getQuickStatusCategory}
         renderSidebarEpicRow={renderSidebarEpicRow}
         renderSidebarQuickRow={renderSidebarQuickRow}
         handleCreateNewQuickSession={handleCreateNewQuickSession}
