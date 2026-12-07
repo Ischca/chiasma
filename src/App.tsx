@@ -1,6 +1,6 @@
 import { resolveRunTargetRepoPath } from "./lib/sessionRepoTarget";
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { resolveProjectSessionRepoPath } from "./lib/projectSwitchHelpers";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isImeComposingEvent } from "./lib/ime";
 import { extractSessionSummaryInput, summarizeEpicStatuses } from "./lib/epicSummary";
 import { AttentionQueuePanel } from "./components/AttentionQueuePanel";
@@ -249,6 +249,7 @@ import {
   findGhostRunningSessionIds,
   MANAGED_ACTIVE_STATUSES,
 } from "./lib/workspaceSessionReconcile";
+import { applyDirectRunLogEntry } from "./lib/directTurnSubmission";
 import {
   type JsonRecord,
   type ReloadComposerState,
@@ -5118,9 +5119,28 @@ export function App() {
     handleCreateNewQuickSession: () => handleCreateNewQuickSession(),
   });
 
-  // 画面全体で保持する選択値は「明示的に選んだリポジトリ」。送信・表示にはアクティブプロジェクトに属する値だけを使う。
+  // #48: an explicitly chosen repo survives project switches; fall back to the project's own repos.
   const effectiveSessionRepoPath = resolveProjectSessionRepoPath(activeProject, selectedSessionRepoPath);
 
+  const activeSessionRepoPath = useMemo(() => {
+    const target =
+      activeQuickSession ??
+      (centerMode === "focus_card" ? focusedSubItem : undefined);
+    return (
+      resolveRunTargetRepoPath({
+        sessionRepoPath: target?.repoPath,
+        sessionWorktreePath: target?.worktreePath,
+        isExistingSession: Boolean(target),
+        fallbackRepoPath: effectiveSessionRepoPath || workspaceInfo.repoPath,
+      }) || workspaceInfo.repoPath
+    );
+  }, [
+    activeQuickSession,
+    centerMode,
+    focusedSubItem,
+    workspaceInfo.repoPath,
+    effectiveSessionRepoPath,
+  ]);
   // Synchronize GitHub Issues & PRs via /api/github/sync and merge into active Epic
   // GitHub sync, Worktree sync, Harness² verify, Self-Heal, and PPC handlers are extracted into src/hooks/useHarnessAndGitHub.ts (mounted below).
 
@@ -5597,6 +5617,7 @@ export function App() {
       freshSession?: boolean | undefined;
       queuedTurn?: SessionLogEntry["queuedTurn"] | undefined;
       issueNumber?: number | undefined;
+      targetRepoPath?: string | undefined;
       /** 即時送信で送信待ちから外した後に busy で断られたら、送信待ちへ戻す。 */
       requeueOnBusy?: boolean | undefined;
     }  
@@ -5604,11 +5625,10 @@ export function App() {
   ) => {
     const turnId = runOptions?.turnId;
     const queued = runOptions?.queuedTurn;
-    // Commit the dequeue together with its first execution (or failure) log.
-    const addRunLog = (logs: SessionLogEntry[] = [], entry: SessionLogEntry) => [
-      ...logs.map((log) => log.queuedTurn && log.id === turnId ? { ...log, queuedTurn: undefined } : log),
-      entry,
-    ];
+    // Commit the dequeue together with its first execution (or failure) log,
+    // replacing any superseded turn_failed entries on the same turn.
+    const addRunLog = (logs: SessionLogEntry[] = [], entry: SessionLogEntry) =>
+      applyDirectRunLogEntry(logs, entry, turnId);
     const appendSessionFailure = (errMsg: string) => {
       const failEntry: SessionLogEntry = {
         id: `${sessionId}-fail-${Date.now()}`,
@@ -5748,6 +5768,14 @@ export function App() {
             userTurnCount > 1
           )
         : prompt;
+      const resolvedTargetRepoPath = runOptions?.targetRepoPath?.trim()
+        ? runOptions.targetRepoPath.trim()
+        : resolveRunTargetRepoPath({
+            sessionRepoPath: existingSession?.repoPath,
+            sessionWorktreePath: existingSession?.worktreePath,
+            isExistingSession: Boolean(existingSession),
+            fallbackRepoPath: effectiveSessionRepoPath || workspaceInfo.repoPath,
+          });
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/session/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -5777,12 +5805,7 @@ export function App() {
           resume_external_session_id: resumeExternalSessionId,
           worktree_dep_strategy: worktreeDepStrategy,
           image_paths: imagePaths?.length ? imagePaths : undefined,
-          target_repo_path: resolveRunTargetRepoPath({
-            sessionRepoPath: existingQuick?.repoPath,
-            sessionWorktreePath: existingSession?.worktreePath,
-            isExistingSession: Boolean(existingSession),
-            fallbackRepoPath: effectiveSessionRepoPath,
-          }),
+          target_repo_path: resolvedTargetRepoPath,
         }),
       });
       const data = await readJsonRecord(res);
@@ -5859,6 +5882,7 @@ export function App() {
                     ...it,
                     worktreeBranch: branchName,
                     worktreePath: wtPath,
+                    ...(resolvedTargetRepoPath ? { repoPath: resolvedTargetRepoPath } : {}),
                     worktreeMode: normalizedWorktreeMode,
                     streamCursor: 0,
                     ...(pid !== undefined ? { streamPid: pid } : {}),
@@ -5891,6 +5915,7 @@ export function App() {
                   ...qs,
                   worktreeBranch: branchName,
                   worktreePath: wtPath,
+                  ...(resolvedTargetRepoPath ? { repoPath: resolvedTargetRepoPath } : {}),
                   worktreeMode: normalizedWorktreeMode,
                   streamCursor: 0,
                   ...(pid !== undefined ? { streamPid: pid } : {}),
@@ -8017,6 +8042,10 @@ export function App() {
       const autoTitle = draftSessionConfig.linkedIssue
         ? issueFields.title
         : rawText.slice(0, 32);
+      const newSessionRepoPath = effectiveSessionRepoPath || workspaceInfo.repoPath;
+      const newSessionRepoName = newSessionRepoPath
+        ? newSessionRepoPath.split("/").pop() || workspaceInfo.repoName || "workspace"
+        : workspaceInfo.repoName || "workspace";
 
       if (targetEpic) {
         const newSubId = `session-${nowRank}`;
@@ -8037,7 +8066,8 @@ export function App() {
           prOrIssueCode: issueFields.prOrIssueCode,
           ...buildIssueStartLinkFields(issueFields),
           title: autoTitle,
-          repo: workspaceInfo.repoName || "workspace",
+          repo: newSessionRepoName,
+          repoPath: newSessionRepoPath || undefined,
           stage: effectiveStage,
           stateSummary: `${formatModelEffortBadge(
             selectedModelId,
@@ -8047,7 +8077,7 @@ export function App() {
           nextActionText: "Worktreeでの実行完了待ち",
           health: "running_in_worktree",
           worktreeBranch: branchSlug,
-          worktreePath: workspaceInfo.repoPath,
+          worktreePath: newSessionRepoPath || workspaceInfo.repoPath,
           additions: 0,
           deletions: 0,
           assignedAgent: selectedAgent,
@@ -8136,6 +8166,7 @@ export function App() {
             imagePaths: uploadedImagePaths,
             turnId: `${newSubId}-u-init`,
             issueNumber: issueFields.issueNumber,
+            targetRepoPath: newSessionRepoPath || undefined,
           }
         );
         setToastMessage(
@@ -8166,7 +8197,9 @@ export function App() {
           stage: "in_progress",
           status: "running",
           worktreeBranch: branchSlug,
-          worktreePath: workspaceInfo.repoPath,
+          worktreePath: newSessionRepoPath || workspaceInfo.repoPath,
+          repo: newSessionRepoName,
+          repoPath: newSessionRepoPath || undefined,
           summary: `${formatModelEffortBadge(
             selectedModelId,
             selectedEffort,
@@ -8233,6 +8266,7 @@ export function App() {
             imagePaths: uploadedImagePaths,
             turnId: `${newId}-u-init`,
             issueNumber: issueFields.issueNumber,
+            targetRepoPath: newSessionRepoPath || undefined,
           }
         );
         setToastMessage(
@@ -8430,11 +8464,16 @@ export function App() {
       seedSessionComposerSettings(newSubId);
       const subTitle = rawText.slice(0, 32);
       const branchSlug = `feat/task-${Date.now().toString().slice(-4)}`;
+      const epicSubRepoPath = activeEpic.repoPath || workspaceInfo.repoPath;
       const newSubItem: EpicSubItem = {
         id: newSubId,
         prOrIssueCode: `#${activeEpic.items.length + 1}`,
         title: subTitle,
-        repo: workspaceInfo.repoName || "workspace",
+        repo:
+          (epicSubRepoPath && epicSubRepoPath.split("/").pop()) ||
+          workspaceInfo.repoName ||
+          "workspace",
+        repoPath: epicSubRepoPath || undefined,
         stage: "in_progress",
         syncedBoardRev: currentBoard.rev,
         stateSummary: `${formatModelEffortBadge(
@@ -8445,6 +8484,7 @@ export function App() {
         nextActionText: "Worktreeでの実行完了待ち",
         health: "running_in_worktree",
         worktreeBranch: branchSlug,
+        worktreePath: epicSubRepoPath || undefined,
         additions: 0,
         deletions: 0,
         assignedAgent: selectedAgent,
@@ -8516,6 +8556,7 @@ export function App() {
           worktreeMode: "worktree",
           imagePaths: uploadedImagePaths,
           turnId: `${newSubId}-u-init`,
+          targetRepoPath: activeEpic.repoPath || undefined,
         }
       );
       setToastMessage(
@@ -9626,7 +9667,7 @@ export function App() {
       quickHasLastPrompt
         ? () => {
             const qs = timelineHandlersRef.current.activeQuickSession;
-            if (!qs) return;
+            if (!qs || directTurnsInFlight.current.has(qs.id)) return;
             const lastPrompt = findLastUserEntry(qs.sessionLogs || []);
             if (!lastPrompt) return;
             const retryModelSpec = qs.modelId
@@ -9745,7 +9786,7 @@ export function App() {
         ? () => {
             const sub = timelineHandlersRef.current.focusedSubItem;
             const epic = timelineHandlersRef.current.activeEpic;
-            if (!sub) return;
+            if (!sub || directTurnsInFlight.current.has(sub.id)) return;
             const lastPrompt = findLastUserEntry(sub.sessionLogs || []);
             if (!lastPrompt) return;
             const effAgent = timelineHandlersRef.current.getEffectiveAgentForItem(sub);
@@ -10507,7 +10548,7 @@ export function App() {
                       centerMode={centerMode}
                       activeQuickSession={activeQuickSession}
                       focusedSubItem={focusedSubItem}
-                      repoPath={effectiveSessionRepoPath || workspaceInfo.repoPath}
+                      repoPath={activeSessionRepoPath}
                       draftSessionConfig={draftSessionConfig}
                       setDraftSessionConfig={setDraftSessionConfig}
                       composerMenuOpen={composerMenuOpen}
@@ -10550,7 +10591,7 @@ export function App() {
         </div>
         {stateLoaded && isSessionMenuOpen && (activeQuickSession || (selectedSubItemId && focusedSubItem)) && (
           <SessionGitHubMenuPane
-            repoPath={effectiveSessionRepoPath || workspaceInfo.repoPath}
+            repoPath={activeSessionRepoPath}
             worktreeBranch={
               (activeQuickSession?.liveBranch || activeQuickSession?.worktreeBranch) ??
               (focusedSubItem?.liveBranch || focusedSubItem?.worktreeBranch) ??

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { resolveRunTargetRepoPath } from "../lib/sessionRepoTarget";
 import { isImeComposingEvent } from "../lib/ime";
 import type {
   CenterMode,
@@ -441,6 +442,21 @@ function resolveEnvironmentLabel(props: ComposerEnvironmentStripProps): string {
 function resolveRepoDisplayLabel(props: ComposerEnvironmentStripProps): string {
   if (props.activeProject && !props.activeProject.primaryRepoPath) {
     return "フォルダ未指定";
+  }
+  const activeSession =
+    props.activeQuickSession ??
+    (props.centerMode === "focus_card" ? props.focusedSubItem : undefined);
+  if (activeSession) {
+    const sessionRepo = resolveRunTargetRepoPath({
+      sessionRepoPath: activeSession.repoPath,
+      sessionWorktreePath: activeSession.worktreePath,
+      isExistingSession: true,
+      fallbackRepoPath: props.selectedSessionRepoPath || props.workspaceInfo.repoPath,
+    });
+    if (sessionRepo) {
+      return sessionRepo.split("/").pop() || props.workspaceInfo.repoName;
+    }
+    return props.workspaceInfo.repoName;
   }
   if (props.selectedSessionRepoPath) {
     return props.selectedSessionRepoPath.split("/").pop() || props.workspaceInfo.repoName;
