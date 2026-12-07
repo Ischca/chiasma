@@ -4548,6 +4548,131 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::cognitive_complexity, reason = "multi-step regression test covering quick and epic unloaded saves")]
+    fn test_unloaded_session_append_preserves_disk_history_and_dedupes_ids() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "chiasma-test-unloaded-append-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_base);
+        let repo_dir = tmp_base.join("repo-unloaded-append");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let state = DesktopAppState::new(repo_dir.to_str().unwrap());
+        let repo = state.current_repo_path();
+        let big_quick = "q".repeat(70 * 1024);
+        let big_sub = "s".repeat(70 * 1024);
+        let initial_payload = format!(
+            r#"{{"workspaceRepository":"{}","workspaceSaveVersion":1,"epics":[{{"id":"ep-1","name":"Epic","items":[{{"id":"sub-heavy","title":"HeavySub","sessionLogs":[{{"id":"sub-old-1","role":"assistant","content":"{}","timestamp":""}}]}}]}}],"quickSessions":[{{"id":"qs-active","title":"Active","sessionLogs":[{{"id":"l1","role":"user","content":"hi","timestamp":""}}]}},{{"id":"qs-heavy","title":"Heavy","sessionLogs":[{{"id":"qs-old-1","role":"assistant","content":"{}","timestamp":""}}]}}],"uiSessionState":{{"selectedQuickId":"qs-active"}}}}"#,
+            escape_json_str(&repo),
+            big_sub,
+            big_quick
+        );
+        assert!(state.save_workspace_state_json(&initial_payload).unwrap());
+
+        // Active read leaves both inactive heavy sessions unloaded
+        let (_, active_view) = state.read_active_workspace_state().unwrap();
+        let active_parsed = JsonValue::parse(active_view.as_deref().unwrap()).unwrap();
+        let qs_heavy = active_parsed
+            .get("quickSessions")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .find(|q| q.get("id").and_then(JsonValue::as_str) == Some("qs-heavy"))
+            .unwrap();
+        assert_eq!(qs_heavy.get("logsLoaded").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(qs_heavy.get("sessionLogs").and_then(JsonValue::as_array).unwrap().len(), 0);
+
+        // Background run / supervisor appends in-memory logs while still unloaded (logsLoaded: false)
+        let first_append_save = format!(
+            r#"{{"workspaceRepository":"{}","workspaceSaveVersion":2,"epics":[{{"id":"ep-1","name":"Epic","items":[{{"id":"sub-heavy","title":"HeavySub","externalizedLogCount":1,"logsLoaded":false,"sessionLogs":[{{"id":"sub-heavy-delta-1-0-0","role":"assistant","content":"partial sub reply","timestamp":""}}]}}]}}],"quickSessions":[{{"id":"qs-active","title":"Active","sessionLogs":[{{"id":"l1","role":"user","content":"hi","timestamp":""}}]}},{{"id":"qs-heavy","title":"Heavy","externalizedLogCount":1,"logsLoaded":false,"sessionLogs":[{{"id":"qs-heavy-delta-1-0-0","role":"assistant","content":"Antigravity partial","timestamp":""}}]}}],"uiSessionState":{{"selectedQuickId":"qs-active"}}}}"#,
+            escape_json_str(&repo)
+        );
+        assert!(state.save_workspace_state_json(&first_append_save).unwrap());
+
+        // Both original history and appended delta must exist on disk
+        let quick_after_first =
+            JsonValue::parse(&state.read_session_logs_json("qs-heavy", None).unwrap()).unwrap();
+        let quick_logs_first = quick_after_first
+            .get("sessionLogs")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(quick_logs_first.len(), 2);
+        assert_eq!(quick_logs_first[0].get("id").and_then(JsonValue::as_str), Some("qs-old-1"));
+        assert_eq!(
+            quick_logs_first[0].get("content").and_then(JsonValue::as_str),
+            Some(big_quick.as_str())
+        );
+        assert_eq!(
+            quick_logs_first[1].get("id").and_then(JsonValue::as_str),
+            Some("qs-heavy-delta-1-0-0")
+        );
+        assert_eq!(
+            quick_logs_first[1].get("content").and_then(JsonValue::as_str),
+            Some("Antigravity partial")
+        );
+
+        let sub_after_first =
+            JsonValue::parse(&state.read_session_logs_json("sub-heavy", None).unwrap()).unwrap();
+        let sub_logs_first = sub_after_first
+            .get("sessionLogs")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(sub_logs_first.len(), 2);
+        assert_eq!(sub_logs_first[0].get("id").and_then(JsonValue::as_str), Some("sub-old-1"));
+        assert_eq!(
+            sub_logs_first[0].get("content").and_then(JsonValue::as_str),
+            Some(big_sub.as_str())
+        );
+
+        // Second autosave before opening the session: delta grew in memory and a new log was appended
+        let second_append_save = format!(
+            r#"{{"workspaceRepository":"{}","workspaceSaveVersion":3,"epics":[{{"id":"ep-1","name":"Epic","items":[{{"id":"sub-heavy","title":"HeavySub","externalizedLogCount":1,"logsLoaded":false,"sessionLogs":[{{"id":"sub-heavy-delta-1-0-0","role":"assistant","content":"partial sub reply complete","timestamp":""}}]}}]}}],"quickSessions":[{{"id":"qs-active","title":"Active","sessionLogs":[{{"id":"l1","role":"user","content":"hi","timestamp":""}}]}},{{"id":"qs-heavy","title":"Heavy","externalizedLogCount":1,"logsLoaded":false,"sessionLogs":[{{"id":"qs-heavy-delta-1-0-0","role":"assistant","content":"Antigravity partial + complete","timestamp":""}},{{"id":"sup-note-2","role":"system","content":"supervisor check ok","timestamp":""}}]}}],"uiSessionState":{{"selectedQuickId":"qs-active"}}}}"#,
+            escape_json_str(&repo)
+        );
+        assert!(state.save_workspace_state_json(&second_append_save).unwrap());
+
+        // Same -delta- id must be replaced by the newer in-memory entry without duplication
+        let quick_after_second =
+            JsonValue::parse(&state.read_session_logs_json("qs-heavy", None).unwrap()).unwrap();
+        let quick_logs_second = quick_after_second
+            .get("sessionLogs")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(quick_logs_second.len(), 3);
+        assert_eq!(quick_logs_second[0].get("id").and_then(JsonValue::as_str), Some("qs-old-1"));
+        assert_eq!(
+            quick_logs_second[1].get("id").and_then(JsonValue::as_str),
+            Some("qs-heavy-delta-1-0-0")
+        );
+        assert_eq!(
+            quick_logs_second[1].get("content").and_then(JsonValue::as_str),
+            Some("Antigravity partial + complete")
+        );
+        assert_eq!(
+            quick_logs_second[2].get("id").and_then(JsonValue::as_str),
+            Some("sup-note-2")
+        );
+
+        let index_on_disk =
+            JsonValue::parse(&fs::read_to_string(DesktopAppState::state_file_path_for_repo(&repo)).unwrap())
+                .unwrap();
+        let persisted_heavy = index_on_disk
+            .get("quickSessions")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .find(|q| q.get("id").and_then(JsonValue::as_str) == Some("qs-heavy"))
+            .unwrap();
+        assert_eq!(
+            persisted_heavy
+                .get("externalizedLogCount")
+                .and_then(JsonValue::as_u64),
+            Some(3)
+        );
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
     #[expect(clippy::cognitive_complexity, reason = "route-level scenario test: one flow over many assertions")]
     fn session_link_tools_map_sessions_and_gate_changes() {
         let dir = workspace_test_dir();
