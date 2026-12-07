@@ -142,9 +142,8 @@ impl WorktreeManager {
         Ok(())
     }
 
-    /// Generates a deterministic, collision-resistant branch and directory name for a Kanban card.
-    pub fn compute_worktree_spec(&self, card_id: &str, title: &str, base_branch: &str) -> WorktreeInfo {
-        let slug = slugify(title);
+    /// Card-specific identifier used as the leading segment of worktree branch/dir names.
+    fn card_clean_id(card_id: &str, slug_is_empty: bool) -> String {
         let short_id = card_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
@@ -155,11 +154,46 @@ impl WorktreeManager {
         } else {
             short_id.trim_matches('-').to_string()
         };
-        let clean_id = if card_id.len() > 14 || slug.is_empty() {
+        if card_id.len() > 14 || slug_is_empty {
             format!("{}-{}", base_clean_id, fnv1a_6hex(card_id))
         } else {
             base_clean_id
+        }
+    }
+
+    /// True when `name` (a branch name or worktree dir name) was generated for exactly this card.
+    /// Matches on the full-id hash segment, never on a bare 14-char prefix shared by sibling cards.
+    #[must_use]
+    pub fn name_belongs_to_card(name: &str, card_id: &str) -> bool {
+        if card_id.trim().is_empty() {
+            return false;
+        }
+        let name = name.rsplit('/').next().unwrap_or(name);
+        let short_id: String = card_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(14)
+            .collect();
+        let has_alnum_prefix = !short_id.trim_matches('-').is_empty();
+        let candidates: &[bool] = if has_alnum_prefix {
+            &[true, false]
+        } else {
+            &[true]
         };
+        candidates.iter().copied().any(|empty| {
+            let id = Self::card_clean_id(card_id, empty);
+            !id.is_empty()
+                && (name == id
+                    || name
+                        .strip_prefix(id.as_str())
+                        .is_some_and(|rest| rest.starts_with('-')))
+        })
+    }
+
+    /// Generates a deterministic, collision-resistant branch and directory name for a Kanban card.
+    pub fn compute_worktree_spec(&self, card_id: &str, title: &str, base_branch: &str) -> WorktreeInfo {
+        let slug = slugify(title);
+        let clean_id = Self::card_clean_id(card_id, slug.is_empty());
         let suffix = if slug.is_empty() {
             clean_id
         } else {
@@ -396,7 +430,7 @@ impl WorktreeManager {
     /// and `git status --porcelain -uall` to update `additions`, `deletions`, `modified_files`, `file_stats`, and `is_clean`.
     pub fn inspect_live_worktree(&self, spec: &mut WorktreeInfo) -> Result<(), WorktreeError> {
         let (_, _, detected_default) = self.detect_git_metadata();
-        self.inspect_live_worktree_with_default(spec, &detected_default)
+        Self::inspect_live_worktree_with_default(spec, &detected_default)
     }
 
     #[expect(
@@ -404,7 +438,6 @@ impl WorktreeManager {
         reason = "レガシー関数：段階的リファクタリング対象"
     )]
     fn inspect_live_worktree_with_default(
-        &self,
         spec: &mut WorktreeInfo,
         detected_default: &str,
     ) -> Result<(), WorktreeError> {
@@ -1026,7 +1059,7 @@ impl WorktreeManager {
                         file_stats: Vec::new(),
                         is_clean: true,
                     };
-                    let _ = self.inspect_live_worktree_with_default(&mut wt, &default_br);
+                    let _ = Self::inspect_live_worktree_with_default(&mut wt, &default_br);
                     list.push(wt);
                 }
                 cur_path = Some(p.trim().to_string());
@@ -1047,7 +1080,7 @@ impl WorktreeManager {
                 file_stats: Vec::new(),
                 is_clean: true,
             };
-            let _ = self.inspect_live_worktree_with_default(&mut wt, &default_br);
+            let _ = Self::inspect_live_worktree_with_default(&mut wt, &default_br);
             list.push(wt);
         }
 
@@ -2124,6 +2157,33 @@ pub fn slugify(input: &str) -> String {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_name_belongs_to_card_distinguishes_siblings_sharing_prefix() {
+        let mgr = WorktreeManager::new("/tmp/repo", "/tmp/repo-wt");
+        let a = "session-1796130000001";
+        let b = "session-1796130000002";
+        let spec_a = mgr.compute_worktree_spec(a, "Fix bug", "main");
+        let spec_b = mgr.compute_worktree_spec(b, "Other task", "main");
+        assert!(WorktreeManager::name_belongs_to_card(&spec_a.branch, a));
+        assert!(!WorktreeManager::name_belongs_to_card(&spec_a.branch, b));
+        assert!(WorktreeManager::name_belongs_to_card(&spec_b.branch, b));
+        assert!(!WorktreeManager::name_belongs_to_card(&spec_b.branch, a));
+
+        let qa = "quick-1796130000001";
+        let qb = "quick-1796130000002";
+        let qspec_a = mgr.compute_worktree_spec(qa, "", "main");
+        let qspec_b = mgr.compute_worktree_spec(qb, "", "main");
+        assert!(WorktreeManager::name_belongs_to_card(&qspec_a.branch, qa));
+        assert!(!WorktreeManager::name_belongs_to_card(&qspec_a.branch, qb));
+        assert!(WorktreeManager::name_belongs_to_card(&qspec_b.branch, qb));
+        assert!(!WorktreeManager::name_belongs_to_card(&qspec_b.branch, qa));
+
+        assert!(!WorktreeManager::name_belongs_to_card(&spec_a.branch, ""));
+        assert!(!WorktreeManager::name_belongs_to_card(&spec_a.branch, "!!!"));
+        assert!(!WorktreeManager::name_belongs_to_card("feat/issue-42-fix", "issue-4"));
+        assert!(WorktreeManager::name_belongs_to_card("feat/issue-42-fix", "issue-42"));
+    }
 
     #[test]
     fn test_parse_reflog_checkout_branches_dedupes_and_skips_defaults() {

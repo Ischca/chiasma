@@ -422,7 +422,12 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
       apiFetch(`${BRIDGE_BASE_URL}/api/worktree/remove`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ worktree_path: mergedPath || undefined, branch: opts.branch, card_id: opts.sessionId }),
+        body: JSON.stringify({
+          worktree_path: mergedPath || undefined,
+          branch: opts.branch,
+          card_id: opts.sessionId,
+          delete_branch: true,
+        }),
       }).catch(() => {});
     }
     if (!autoSmartArchiveEnabled) return;
