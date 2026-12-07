@@ -22,21 +22,152 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const project = path.resolve(__dirname, '..');
 const SANDBOX_PREFIX = 'chiasma-qa-';
+const BUILD_MANIFEST_PREFIX = Buffer.from('CHIASMA_BUILD_MANIFEST_DIR=');
+const MAX_MANIFEST_PATH_BYTES = 4096;
 
-function resolveBinary() {
-  const explicit = process.env.CHIASMA_TEST_BINARY;
-  const candidates = explicit ? [explicit] : [
-    process.env.CARGO_TARGET_DIR && path.resolve(project, process.env.CARGO_TARGET_DIR, 'debug/agent-kanban-desktop'),
-    path.join(project, 'target/debug/agent-kanban-desktop'),
-    project.includes(`${path.sep}.worktrees${path.sep}`) &&
-      path.join(project.split(`${path.sep}.worktrees${path.sep}`)[0], 'target/debug/agent-kanban-desktop'),
-  ].filter(Boolean);
-  const found = candidates.map((candidate) => path.resolve(candidate)).find((candidate) => fs.existsSync(candidate));
-  if (!found) {
-    throw new Error('Bridge binary not found (tried: ' + candidates.join(', ') +
-      '). Build it with `./scripts/build-macos-app.sh --debug --server-only` or set CHIASMA_TEST_BINARY.');
+function canonicalPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
   }
-  return found;
+}
+
+function detectMainCheckoutRoot(projectDir) {
+  const worktreesMarker = `${path.sep}.worktrees${path.sep}`;
+  if (projectDir.includes(worktreesMarker)) {
+    return canonicalPath(projectDir.split(worktreesMarker)[0]);
+  }
+  const dotGit = path.join(projectDir, '.git');
+  try {
+    if (!fs.statSync(dotGit).isFile()) return null;
+    const match = fs.readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+)$/m);
+    if (!match) return null;
+    const gitDir = canonicalPath(path.resolve(projectDir, match[1].trim()));
+    const wtSegment = `${path.sep}.git${path.sep}worktrees${path.sep}`;
+    if (gitDir.includes(wtSegment)) {
+      return canonicalPath(gitDir.split(wtSegment)[0]);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function readBinarySourceRoot(binaryPath) {
+  const bytes = fs.readFileSync(binaryPath);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const start = bytes.indexOf(BUILD_MANIFEST_PREFIX, offset);
+    if (start === -1) return null;
+    const valueStart = start + BUILD_MANIFEST_PREFIX.length;
+    const end = bytes.indexOf(0x0a, valueStart);
+    if (end !== -1 && end > valueStart && end - valueStart <= MAX_MANIFEST_PATH_BYTES) {
+      const manifestDir = bytes.subarray(valueStart, end).toString('utf8');
+      if (path.isAbsolute(manifestDir) && !/[\x00-\x1f\x7f]/.test(manifestDir)) {
+        return canonicalPath(path.dirname(manifestDir));
+      }
+    }
+    offset = valueStart;
+  }
+  return null;
+}
+
+function buildGuidance(isWorktree) {
+  if (isWorktree) {
+    return (
+      'Build a worktree-local binary first:\n' +
+      '  CARGO_TARGET_DIR="$PWD/target" cargo build -p agent-kanban-desktop\n' +
+      'or pass CHIASMA_TEST_BINARY=/path/to/agent-kanban-desktop built from this checkout.'
+    );
+  }
+  return (
+    'Build the debug bridge binary first:\n' +
+    '  cargo build -p agent-kanban-desktop\n' +
+    '(or `./scripts/build-macos-app.sh --debug --server-only`), or set CHIASMA_TEST_BINARY.'
+  );
+}
+
+function resolveBinaryCandidates(projectDir, env) {
+  const currentCheckout = canonicalPath(projectDir);
+  const mainRoot = detectMainCheckoutRoot(projectDir);
+  const isWorktree = Boolean(mainRoot && mainRoot !== currentCheckout);
+  const explicit = env.CHIASMA_TEST_BINARY;
+  if (explicit) {
+    return { candidates: [path.resolve(explicit)], isWorktree, ignoredSharedTarget: null };
+  }
+  const localBinary = path.resolve(projectDir, 'target/debug/agent-kanban-desktop');
+  const cargoTargetDir = env.CARGO_TARGET_DIR ? path.resolve(projectDir, env.CARGO_TARGET_DIR) : null;
+  const cargoTargetBinary = cargoTargetDir
+    ? path.join(cargoTargetDir, 'debug/agent-kanban-desktop')
+    : null;
+  const isMainSharedTarget = Boolean(
+    isWorktree &&
+      cargoTargetDir &&
+      canonicalPath(cargoTargetDir) === canonicalPath(path.join(mainRoot, 'target')),
+  );
+  // Never fall back from a worktree to the main checkout's target/ or reuse an inherited
+  // shared main CARGO_TARGET_DIR, which can hold stale binaries built from another checkout.
+  const ordered = isMainSharedTarget ? [localBinary] : [cargoTargetBinary, localBinary];
+  const seen = new Set();
+  const candidates = ordered.filter((candidate) => {
+    if (!candidate || seen.has(candidate)) return false;
+    seen.add(candidate);
+    return true;
+  });
+  return {
+    candidates,
+    isWorktree,
+    ignoredSharedTarget: isMainSharedTarget ? canonicalPath(cargoTargetDir) : null,
+  };
+}
+
+function resolveBinary(options = {}) {
+  const projectDir = options.projectDir || project;
+  const env = options.env || process.env;
+  const currentCheckout = canonicalPath(projectDir);
+  const { candidates, isWorktree, ignoredSharedTarget } = resolveBinaryCandidates(projectDir, env);
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!found) {
+    const sharedNote = ignoredSharedTarget
+      ? '\nIgnored shared main checkout CARGO_TARGET_DIR (' + ignoredSharedTarget + ') to avoid using another checkout\'s binary.'
+      : '';
+    throw new Error(
+      'Bridge binary not found (tried: ' + candidates.join(', ') + ').' + sharedNote + '\n' + buildGuidance(isWorktree),
+    );
+  }
+  let sourceRoot;
+  try {
+    sourceRoot = readBinarySourceRoot(found);
+  } catch (error) {
+    const code = error && error.code ? error.code : String(error);
+    throw new Error(
+      'Refusing to start bridge binary because its build source could not be read (' + code + '):\n' +
+        '  binary:  ' + found + '\n' +
+        '  current: ' + currentCheckout + '\n' +
+        buildGuidance(isWorktree),
+    );
+  }
+  if (!sourceRoot) {
+    throw new Error(
+      'Refusing to start bridge binary without build source metadata:\n' +
+        '  binary:  ' + found + '\n' +
+        '  current: ' + currentCheckout + '\n' +
+        'Rebuild from this checkout so the build source can be verified.\n' +
+        buildGuidance(isWorktree),
+    );
+  }
+  if (sourceRoot !== currentCheckout) {
+    throw new Error(
+      'Refusing to start bridge binary built from another checkout:\n' +
+        '  binary:   ' + found + '\n' +
+        '  built in: ' + sourceRoot + '\n' +
+        '  current:  ' + currentCheckout + '\n' +
+        buildGuidance(isWorktree),
+    );
+  }
+  return { binary: found, sourceRoot };
 }
 
 async function availablePort() {
@@ -117,7 +248,7 @@ async function waitForBridge(base, bridge, bridgeLog) {
  * @param {{ seedState?: object | string, env?: Record<string, string>, port?: number, keep?: boolean }} [options]
  */
 async function startIsolatedBridge(options = {}) {
-  const binary = resolveBinary();
+  const { binary, sourceRoot: binarySourceRoot } = resolveBinary();
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), SANDBOX_PREFIX)));
   const repo = path.join(root, 'repo');
   const home = path.join(root, 'home');
@@ -160,7 +291,7 @@ async function startIsolatedBridge(options = {}) {
     }
     const base = 'http://127.0.0.1:' + port;
     await waitForBridge(base, bridge, bridgeLog);
-    return { root, repo, home, ui, port, base, stateFile, bridgeLog, bridge, stop };
+    return { root, repo, home, ui, port, base, stateFile, bridgeLog, binary, binarySourceRoot, bridge, stop };
   } catch (error) {
     await stop();
     throw error;
@@ -193,6 +324,8 @@ async function main() {
     return;
   }
   const qa = await startIsolatedBridge(options);
+  console.log('CHIASMA_QA_BINARY=' + qa.binary);
+  console.log('CHIASMA_QA_BINARY_SOURCE=' + qa.binarySourceRoot);
   console.log('CHIASMA_QA_URL=' + qa.base);
   console.log('CHIASMA_QA_ROOT=' + qa.root);
   console.log('CHIASMA_QA_REPO=' + qa.repo);
@@ -216,7 +349,7 @@ async function main() {
   });
 }
 
-module.exports = { startIsolatedBridge, isolatedEnv };
+module.exports = { startIsolatedBridge, isolatedEnv, resolveBinary, readBinarySourceRoot };
 
 if (require.main === module) {
   main().catch((error) => {

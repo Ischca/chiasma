@@ -6,6 +6,12 @@ use agent_kanban_core::env_config::{self, BridgeEnvConfig};
 use agent_kanban_desktop_lib::{server::LocalBridgeServer, DesktopAppState};
 use std::sync::Arc;
 
+const BUILD_MANIFEST_MARKER: &str = concat!(
+    "CHIASMA_BUILD_MANIFEST_DIR=",
+    env!("CARGO_MANIFEST_DIR"),
+    "\n"
+);
+
 pub(crate) fn read_bridge_auth_token(repo_dir: Option<&str>) -> Option<String> {
     let env_cfg = BridgeEnvConfig::from_env();
     if let Some(tok) = env_cfg.preferred_token() {
@@ -191,6 +197,10 @@ fn try_launch_native_desktop(repo_dir: &str) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--build-info") {
+        print!("{BUILD_MANIFEST_MARKER}");
+        return;
+    }
     let raw_dir = std::env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".to_string());
@@ -227,5 +237,27 @@ fn main() {
             }
         }
         Err(err) => eprintln!("Failed to bind Chiasma Bridge server: {}", err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BUILD_MANIFEST_MARKER;
+    use std::path::Path;
+
+    #[test]
+    fn build_manifest_marker_embeds_src_tauri_path() {
+        let stripped = BUILD_MANIFEST_MARKER
+            .strip_prefix("CHIASMA_BUILD_MANIFEST_DIR=")
+            .and_then(|value| value.strip_suffix('\n'));
+        assert!(stripped.is_some());
+        if let Some(manifest_dir) = stripped {
+            let path = Path::new(manifest_dir);
+            assert!(path.is_absolute());
+            assert_eq!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("src-tauri")
+            );
+        }
     }
 }
