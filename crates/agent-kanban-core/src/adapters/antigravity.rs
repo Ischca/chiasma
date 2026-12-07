@@ -44,6 +44,9 @@ impl AntigravityAdapter {
 
     /// Resolves the Antigravity CLI binary (`agy` preferred over GUI app bundle).
     pub fn resolve_binary() -> String {
+        if let Some(bin_dir) = crate::env_config::agent_bin_dir() {
+            return bin_dir.join("agy").to_string_lossy().into_owned();
+        }
         if let Some(home) = crate::env_config::home_dir() {
             let local_agy = format!("{}/.local/bin/agy", home);
             if Path::new(&local_agy).exists() {

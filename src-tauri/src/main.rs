@@ -189,8 +189,25 @@ fn try_launch_native_desktop(repo_dir: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn print_build_info() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let source_root = std::path::Path::new(manifest_dir)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| manifest_dir.to_string());
+    println!(
+        "{{\"manifestDir\":\"{}\",\"sourceRoot\":\"{}\"}}",
+        agent_kanban_core::json::escape_json_str(manifest_dir),
+        agent_kanban_core::json::escape_json_str(&source_root),
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--build-info") {
+        print_build_info();
+        return;
+    }
     let raw_dir = std::env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".to_string());
