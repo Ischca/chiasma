@@ -1119,11 +1119,11 @@ impl LocalBridgeServer {
                     .unwrap_or_default();
                 let keep_branch = parsed
                     .get("keep_branch")
-                    .and_then(|v| v.as_bool())
+                    .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
-                let delete_branch = parsed
+                let mut delete_branch = parsed
                     .get("delete_branch")
-                    .and_then(|v| v.as_bool())
+                    .and_then(JsonValue::as_bool)
                     .unwrap_or(!keep_branch);
 
                 if path.is_empty() && !branch.is_empty() {
@@ -1132,17 +1132,21 @@ impl LocalBridgeServer {
                     }
                 }
                 if path.is_empty() && !card_id.is_empty() {
-                    let short_id: String = card_id
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-                        .take(14)
-                        .collect();
-                    if let Some(found) = mgr
-                        .list_worktrees()
-                        .into_iter()
-                        .find(|w| w.branch.contains(&short_id) || w.path.contains(&short_id))
-                    {
+                    // Exact per-card match only; the branch is kept because it was inferred, not specified.
+                    if let Some(found) = mgr.list_worktrees().into_iter().find(|w| {
+                        agent_kanban_core::worktree::WorktreeManager::name_belongs_to_card(
+                            &w.branch, card_id,
+                        ) || Path::new(&w.path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| {
+                                agent_kanban_core::worktree::WorktreeManager::name_belongs_to_card(
+                                    n, card_id,
+                                )
+                            })
+                    }) {
                         path = found.path;
+                        delete_branch = false;
                     }
                 }
                 if path.is_empty() {

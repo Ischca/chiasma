@@ -2087,6 +2087,81 @@ mod tests {
     }
 
     #[test]
+    fn test_worktree_remove_card_id_fallback_preserves_siblings() {
+        let tmp = std::env::temp_dir().join(format!(
+            "chiasma-wt-rm-sibling-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let run_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(&tmp)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(tmp.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let state = DesktopAppState::new(&tmp.to_string_lossy());
+        let ensure = |card_id: &str, title: &str| -> (String, String) {
+            let body = format!(r#"{{"card_id":"{card_id}","title":"{title}"}}"#);
+            let resp = LocalBridgeServer::route_request(&state, "POST", "/api/worktree/ensure", &body);
+            let parsed = JsonValue::parse(&resp).unwrap();
+            let wt_path = parsed.get("path").and_then(|v| v.as_str()).unwrap().to_string();
+            let branch = parsed.get("branch").and_then(|v| v.as_str()).unwrap().to_string();
+            (wt_path, branch)
+        };
+
+        // Two sessions sharing the same 14-char prefix ("session-179613").
+        let (wt1_path, wt1_branch) = ensure("session-1796130000001", "first task");
+        let (wt2_path, wt2_branch) = ensure("session-1796130000002", "second task");
+
+        // Removing a non-existent sibling sharing the same 14-char prefix must leave both intact.
+        let ghost_resp = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/worktree/remove",
+            r#"{"card_id":"session-1796130000003"}"#,
+        );
+        assert!(ghost_resp.contains(r#""no worktree on disk""#), "{ghost_resp}");
+        assert!(std::path::Path::new(&wt1_path).exists());
+        assert!(std::path::Path::new(&wt2_path).exists());
+        assert!(!run_git(&["branch", "--list", &wt1_branch]).is_empty());
+        assert!(!run_git(&["branch", "--list", &wt2_branch]).is_empty());
+
+        // Removing by card_id alone removes only the matching worktree, keeps its inferred branch,
+        // and leaves the sibling worktree and branch untouched.
+        let rm1_resp = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/worktree/remove",
+            r#"{"card_id":"session-1796130000001"}"#,
+        );
+        assert!(rm1_resp.contains(r#""status":"ok""#), "{rm1_resp}");
+        assert!(!std::path::Path::new(&wt1_path).exists());
+        assert!(!run_git(&["branch", "--list", &wt1_branch]).is_empty());
+        assert!(std::path::Path::new(&wt2_path).exists());
+        assert!(!run_git(&["branch", "--list", &wt2_branch]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     #[expect(clippy::cognitive_complexity, reason = "テストケース：段階的分割対象")]
     fn test_remote_access_companion_api_only_blocks_web_browsers() {
         let tmp = std::env::temp_dir().join(format!(
