@@ -995,6 +995,14 @@ impl WorktreeManager {
         (additions, deletions, files)
     }
 
+    /// True when the repo root is inside a Git work tree. Callers use this to avoid
+    /// `git worktree add` (which creates `.worktrees/` before failing) on plain folders.
+    pub fn is_git_work_tree(&self) -> bool {
+        Self::run_git(&self.repo_root, &["rev-parse", "--is-inside-work-tree"])
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
+            .unwrap_or(false)
+    }
+
     /// Lists all active Git worktrees in the repository via `git worktree list --porcelain`
     /// and inspects their live diff stats.
     pub fn list_worktrees(&self) -> Vec<WorktreeInfo> {
@@ -2150,6 +2158,29 @@ mod tests {
         assert_eq!(add, 63);
         assert_eq!(del, 12);
         assert_eq!(files, vec!["src/auth/pkce.rs", "src/auth/mod.rs"]);
+    }
+
+    #[test]
+    fn test_is_git_work_tree_distinguishes_plain_folder() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("agent-kanban-is-git-{}", nanos));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = WorktreeManager::new(&dir, dir.join(".worktrees"));
+        assert!(!mgr.is_git_work_tree());
+        assert!(Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&dir)
+            .args(["init", "-b", "main"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(mgr.is_git_work_tree());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
