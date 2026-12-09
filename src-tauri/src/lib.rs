@@ -1568,32 +1568,23 @@ impl DesktopAppState {
         requested_worktree_path: Option<&str>,
     ) -> Result<(String, u32, WorktreeInfo, String, u32), String> {
         let storage_root = self.current_repo_path();
-        let active_repo = if let Some(req_repo) = target_repo_path.map(str::trim).filter(|s| !s.is_empty()) {
-            let canon_req = projects::normalize_repo_root(req_repo);
-            let is_storage_root = canon_req == projects::normalize_repo_root(&storage_root);
-            let allowed = is_storage_root || {
-                let registry = lock_or_recover(&self.project_registry);
-                registry
-                    .active_project()
-                    .map(|p| {
-                        p.all_repos()
-                            .iter()
-                            .any(|r| projects::normalize_repo_root(r) == canon_req)
-                    })
-                    .unwrap_or(false)
-            };
-            if !allowed {
-                return Err(format!(
-                    "指定されたリポジトリ（{req_repo}）は現在のプロジェクトに属していません"
-                ));
-            }
-            if !Path::new(&canon_req).is_dir() {
-                return Err(format!("対象リポジトリ '{}' が見つかりません", canon_req));
-            }
-            if is_storage_root { storage_root } else { canon_req }
-        } else {
-            storage_root
+        let (project_name, project_repos) = {
+            let registry = lock_or_recover(&self.project_registry);
+            registry
+                .active_project()
+                .map(|p| (p.name.clone(), p.all_repos()))
+                .unwrap_or_default()
         };
+        let active_repo = projects::resolve_run_repo(
+            &storage_root,
+            &project_name,
+            &project_repos,
+            target_repo_path,
+            requested_worktree_path,
+        )?;
+        if !Path::new(&active_repo).is_dir() {
+            return Err(format!("対象リポジトリ '{}' が見つかりません", active_repo));
+        }
         let mgr = WorktreeManager::new(&active_repo, format!("{}/.worktrees", active_repo));
 
         let live_wt = if worktree_mode == Some("current_branch") {
@@ -4256,7 +4247,7 @@ mod tests {
         );
         let resp = run("sess-other-project", &other_repo);
         assert!(!resp.contains(r#""status":"ok""#), "{resp}");
-        assert!(resp.contains("現在のプロジェクトに属していません"), "{resp}");
+        assert!(resp.contains("に属していません"), "{resp}");
         assert!(resp.contains("other-repo"), "{resp}");
 
         let _ = fs::remove_dir_all(&tmp_base);
@@ -4902,6 +4893,110 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_repo);
+    }
+
+    fn run_status(state: &DesktopAppState, body: &str) -> (String, String) {
+        let resp = server::LocalBridgeServer::route_request(state, "POST", "/api/session/run", body);
+        let json = JsonValue::parse(&resp).unwrap();
+        (
+            json.get("status").and_then(JsonValue::as_str).unwrap_or("").to_string(),
+            resp,
+        )
+    }
+
+    fn wait_session_idle(state: &DesktopAppState, id: &str) {
+        for _ in 0..100 {
+            if !state.runner.session_busy(id) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn test_session_run_uses_worktree_repo_when_target_repo_mismatches() {
+        let tmp_repo = init_temp_git_repo_for_worktree_test("chiasma-wt-target-a");
+        let other_repo = init_temp_git_repo_for_worktree_test("chiasma-wt-target-b");
+        let state = DesktopAppState::new(&tmp_repo.to_string_lossy());
+        enable_mock_claude_toolchain(&state);
+
+        let (status, resp) = run_status(
+            &state,
+            r#"{"session_id":"sess-target-1","title":"First","agent":"claude_code","worktree_mode":"worktree","prompt":"hello"}"#,
+        );
+        assert_eq!(status, "ok", "{}", resp);
+        let wt_path = JsonValue::parse(&resp)
+            .unwrap()
+            .get("worktree_path")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        wait_session_idle(&state, "sess-target-1");
+
+        let body = format!(
+            r#"{{"session_id":"sess-target-1","title":"First","worktree_path":"{}","target_repo_path":"{}","agent":"claude_code","worktree_mode":"worktree","prompt":"follow up"}}"#,
+            escape_json_str(&wt_path),
+            escape_json_str(&other_repo.to_string_lossy())
+        );
+        let (status, resp) = run_status(&state, &body);
+        assert_eq!(status, "ok", "{}", resp);
+        let second_path = JsonValue::parse(&resp)
+            .unwrap()
+            .get("worktree_path")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            fs::canonicalize(&second_path).unwrap(),
+            fs::canonicalize(&wt_path).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&tmp_repo);
+        let _ = fs::remove_dir_all(&other_repo);
+    }
+
+    #[test]
+    fn test_session_run_accepts_project_registered_with_trailing_slash() {
+        let tmp_repo = init_temp_git_repo_for_worktree_test("chiasma-wt-slash");
+        let state = DesktopAppState::new(&tmp_repo.to_string_lossy());
+        enable_mock_claude_toolchain(&state);
+        {
+            let mut registry = lock_or_recover(&state.project_registry);
+            let id = registry.active_project_id.clone();
+            let project = registry.find_by_id_mut(&id).unwrap();
+            project.primary_repo_path = Some(format!("{}/", tmp_repo.to_string_lossy()));
+        }
+
+        let body = format!(
+            r#"{{"session_id":"sess-slash-1","title":"Slash","target_repo_path":"{}","agent":"claude_code","worktree_mode":"worktree","prompt":"hello"}}"#,
+            escape_json_str(&tmp_repo.to_string_lossy())
+        );
+        let (status, resp) = run_status(&state, &body);
+        assert_eq!(status, "ok", "{}", resp);
+
+        let _ = fs::remove_dir_all(&tmp_repo);
+    }
+
+    #[test]
+    fn test_session_run_rejects_foreign_repo_without_worktree_with_guidance() {
+        let tmp_repo = init_temp_git_repo_for_worktree_test("chiasma-wt-foreign-a");
+        let other_repo = init_temp_git_repo_for_worktree_test("chiasma-wt-foreign-b");
+        let state = DesktopAppState::new(&tmp_repo.to_string_lossy());
+        enable_mock_claude_toolchain(&state);
+
+        let other = other_repo.to_string_lossy().to_string();
+        let body = format!(
+            r#"{{"session_id":"sess-foreign-1","title":"Foreign","target_repo_path":"{}","agent":"claude_code","worktree_mode":"worktree","prompt":"hello"}}"#,
+            escape_json_str(&other)
+        );
+        let (status, resp) = run_status(&state, &body);
+        assert_ne!(status, "ok", "{}", resp);
+        assert!(resp.contains("属していません"), "{}", resp);
+        assert!(resp.contains("切り替えてから"), "{}", resp);
+        assert!(resp.contains(&escape_json_str(&other)), "{}", resp);
+
+        let _ = fs::remove_dir_all(&tmp_repo);
+        let _ = fs::remove_dir_all(&other_repo);
     }
 
     #[test]

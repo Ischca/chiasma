@@ -1,3 +1,4 @@
+import { resolveRunTargetRepoPath } from "./lib/sessionRepoTarget";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { resolveProjectSessionRepoPath } from "./lib/projectSwitchHelpers";
 import { isImeComposingEvent } from "./lib/ime";
@@ -5773,7 +5774,12 @@ export function App() {
           resume_external_session_id: resumeExternalSessionId,
           worktree_dep_strategy: worktreeDepStrategy,
           image_paths: imagePaths?.length ? imagePaths : undefined,
-          target_repo_path: effectiveSessionRepoPath || undefined,
+          target_repo_path: resolveRunTargetRepoPath({
+            sessionRepoPath: existingQuick?.repoPath,
+            sessionWorktreePath: existingSession?.worktreePath,
+            isExistingSession: Boolean(existingSession),
+            fallbackRepoPath: effectiveSessionRepoPath,
+          }),
         }),
       });
       const data = await readJsonRecord(res);
