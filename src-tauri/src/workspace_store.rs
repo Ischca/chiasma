@@ -7,6 +7,7 @@ use agent_kanban_core::{
     mcp::AgentToolRegistry,
     worktree::WorktreeManager,
 };
+use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -804,6 +805,38 @@ impl DesktopAppState {
         hash
     }
 
+    pub(crate) fn merge_session_log_entries(
+        existing: Vec<JsonValue>,
+        incoming: Vec<JsonValue>,
+    ) -> Vec<JsonValue> {
+        let mut merged: Vec<JsonValue> = Vec::with_capacity(existing.len() + incoming.len());
+        let mut id_index: HashMap<String, usize> = HashMap::new();
+        for entry in existing.into_iter().chain(incoming) {
+            let entry_id = entry
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(id) = entry_id {
+                if let Some(&idx) = id_index.get(&id) {
+                    merged[idx] = entry;
+                    continue;
+                }
+                id_index.insert(id, merged.len());
+            }
+            merged.push(entry);
+        }
+        merged
+    }
+
+    fn read_externalized_session_logs(log_path: &Path) -> Option<Vec<JsonValue>> {
+        let raw = fs::read_to_string(log_path).ok()?;
+        match JsonValue::parse(&raw).ok()? {
+            JsonValue::Array(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
     pub(crate) fn externalize_session_obj(
         &self,
         repo: &str,
@@ -828,12 +861,13 @@ impl DesktopAppState {
             .map(|a| a.to_vec())
             .unwrap_or_default();
 
-        if logs_loaded == Some(false) && logs_arr.is_empty() && ext_count > 0 {
+        let log_path = Self::session_logs_file_path(repo, &session_id);
+        if logs_loaded == Some(false) && logs_arr.is_empty() && (ext_count > 0 || log_path.is_file())
+        {
             // Unloaded lazy stub: preserve externalized file on disk untouched.
             return false;
         }
 
-        let log_path = Self::session_logs_file_path(repo, &session_id);
         if logs_arr.is_empty() {
             if log_path.is_file() {
                 let _ = fs::remove_file(&log_path);
@@ -845,8 +879,18 @@ impl DesktopAppState {
             return had_meta;
         }
 
-        let log_count = logs_arr.len() as u64;
-        let serialized_logs = JsonValue::Array(logs_arr).to_json_string();
+        let merged_logs = if logs_loaded == Some(false) && log_path.is_file() {
+            let Some(existing_logs) = Self::read_externalized_session_logs(&log_path) else {
+                // Keep disk history untouched if existing externalized logs cannot be read.
+                return false;
+            };
+            Self::merge_session_log_entries(existing_logs, logs_arr)
+        } else {
+            logs_arr
+        };
+
+        let log_count = merged_logs.len() as u64;
+        let serialized_logs = JsonValue::Array(merged_logs).to_json_string();
         if serialized_logs.len() < EXTERNALIZE_MIN_BYTES && !log_path.is_file() {
             return false;
         }

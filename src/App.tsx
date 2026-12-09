@@ -111,6 +111,7 @@ import {
   buildAgentHandoffPrefix,
   isResumeSessionNotFoundText,
   mergeExternalSessionState,
+  mergeHydratedSessionLogs,
   parseLeadingModelMention,
   processIncomingStreamEvents,
   resolveExternalSessionIdForAgent,
@@ -3482,37 +3483,31 @@ export function App() {
         suppressNextDirtyMarkRef.current = true;
         if (targetQuick) {
           setQuickSessions((prev) =>
-            prev.map((q) =>
-              q.id === targetId
-                ? {
-                    ...q,
-                    sessionLogs:
-                      q.sessionLogs && q.sessionLogs.length > 0
-                        ? [...hydratedLogs, ...q.sessionLogs]
-                        : hydratedLogs,
-                    externalizedLogCount: hydratedLogs.length,
-                    logsLoaded: true,
-                  }
-                : q
-            )
+            prev.map((q) => {
+              if (q.id !== targetId) return q;
+              const mergedLogs = mergeHydratedSessionLogs(hydratedLogs, q.sessionLogs);
+              return {
+                ...q,
+                sessionLogs: mergedLogs,
+                externalizedLogCount: mergedLogs.length,
+                logsLoaded: true,
+              };
+            })
           );
         } else if (targetSub) {
           setEpics((prev) =>
             prev.map((ep) => ({
               ...ep,
-              items: ep.items.map((it) =>
-                it.id === targetId
-                  ? {
-                      ...it,
-                      sessionLogs:
-                        it.sessionLogs && it.sessionLogs.length > 0
-                          ? [...hydratedLogs, ...it.sessionLogs]
-                          : hydratedLogs,
-                      externalizedLogCount: hydratedLogs.length,
-                      logsLoaded: true,
-                    }
-                  : it
-              ),
+              items: ep.items.map((it) => {
+                if (it.id !== targetId) return it;
+                const mergedLogs = mergeHydratedSessionLogs(hydratedLogs, it.sessionLogs);
+                return {
+                  ...it,
+                  sessionLogs: mergedLogs,
+                  externalizedLogCount: mergedLogs.length,
+                  logsLoaded: true,
+                };
+              }),
             }))
           );
         }

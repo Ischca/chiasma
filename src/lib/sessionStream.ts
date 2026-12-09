@@ -523,6 +523,34 @@ export function appendStreamLogEntries(
   return merged;
 }
 
+export function mergeHydratedSessionLogs(
+  hydratedLogs: readonly SessionLogEntry[],
+  inMemoryLogs?: readonly SessionLogEntry[]
+): SessionLogEntry[] {
+  const merged: SessionLogEntry[] = [];
+  const idIndex = new Map<string, number>();
+  const appendOrReplace = (entry: SessionLogEntry): void => {
+    if (entry.id) {
+      const existingIdx = idIndex.get(entry.id);
+      if (existingIdx !== undefined) {
+        merged[existingIdx] = entry;
+        return;
+      }
+      idIndex.set(entry.id, merged.length);
+    }
+    merged.push(entry);
+  };
+  for (const entry of hydratedLogs) {
+    appendOrReplace(entry);
+  }
+  if (inMemoryLogs) {
+    for (const entry of inMemoryLogs) {
+      appendOrReplace(entry);
+    }
+  }
+  return merged;
+}
+
 // Callers provide one timeline turn or one managed activity at a time.
 export function matchToolResults(entries: SessionLogEntry[]): Map<SessionLogEntry, SessionLogEntry> {
   const pending = new Map<string, SessionLogEntry>();
