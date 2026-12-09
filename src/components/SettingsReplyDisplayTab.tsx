@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { getModelSpecById } from "../lib/modelCatalog";
+import { findCatalogModelSpec, getModelSpecById, normalizeEffortForSpec, UNIFIED_MODEL_CATALOG } from "../lib/modelCatalog";
+import type { ResolvedReplyPolishModel } from "../lib/replyHooks/model";
 import { clearSavedEnhancements } from "../lib/replyHooks/enhance/httpBackend";
 import { LANGUAGE_PROFILES } from "../lib/replyHooks/languages";
 import type { ReplyHookInfo } from "../lib/replyHooks/registry";
@@ -16,6 +17,7 @@ export interface SettingsReplyDisplayTabProps {
   settings: ReplyPolishSettings;
   setSettings: React.Dispatch<React.SetStateAction<ReplyPolishSettings>>;
   lightweightModelId: string;
+  replyPolishModel: ResolvedReplyPolishModel;
   openSettingsPopover: string | null;
   setOpenSettingsPopover: React.Dispatch<React.SetStateAction<string | null>>;
   setToastMessage: React.Dispatch<React.SetStateAction<string | null>>;
@@ -188,10 +190,65 @@ const DisplaySection: React.FC<SectionProps> = ({ settings, update, openSettings
   </div>
 );
 
+const FOLLOW_LIGHTWEIGHT = "";
+
+const PolishModelRows: React.FC<SectionProps & { lightweightModelId: string; resolved: ResolvedReplyPolishModel }> = ({
+  settings,
+  update,
+  openSettingsPopover,
+  setOpenSettingsPopover,
+  lightweightModelId,
+  resolved,
+}) => {
+  const chosen = settings.modelId ? findCatalogModelSpec(settings.modelId) : undefined;
+  const modelOptions: Array<{ id: string; label: string }> = [
+    { id: FOLLOW_LIGHTWEIGHT, label: `軽量モデルに合わせる（現在: ${modelLabel(lightweightModelId)}）` },
+    ...UNIFIED_MODEL_CATALOG.map((m) => ({ id: m.id, label: m.shortLabel })),
+  ];
+  if (settings.modelId && !chosen) {
+    modelOptions.push({ id: settings.modelId, label: `${settings.modelId}（この環境にありません）` });
+  }
+  const desc = resolved.unavailableModelId
+    ? `選んだ ${resolved.unavailableModelId} が今の環境にないため、代わりに軽量モデルの ${modelLabel(resolved.modelId)} を使っています。応答の本文は使うモデルの提供元に送られます`
+    : "応答の本文は、ここで使うモデルの提供元に送られます。「エージェント & CLI」の軽量モデルとは別に選べます";
+  return (
+    <>
+      <div className="settings-row">
+        <RowText label="使うモデル" desc={desc} />
+        <ChoicePopover
+          id="reply_polish_model"
+          value={settings.modelId}
+          options={modelOptions}
+          openPopover={openSettingsPopover}
+          setOpenPopover={setOpenSettingsPopover}
+          onSelect={(modelId) => {
+            const spec = modelId ? findCatalogModelSpec(modelId) : undefined;
+            update({ modelId, effort: spec ? normalizeEffortForSpec(spec, settings.effort) : "" });
+          }}
+        />
+      </div>
+      {chosen && (
+        <div className="settings-row">
+          <RowText label="考える深さ" desc="浅いほど速く、深いほど丁寧に直します" />
+          <ChoicePopover
+            id="reply_polish_effort"
+            value={normalizeEffortForSpec(chosen, settings.effort)}
+            options={chosen.effortOptions.map((eff) => ({ id: eff.id, label: eff.label }))}
+            openPopover={openSettingsPopover}
+            setOpenPopover={setOpenSettingsPopover}
+            onSelect={(effort) => update({ effort })}
+          />
+        </div>
+      )}
+    </>
+  );
+};
+
 const ModelSection: React.FC<SectionProps & {
   lightweightModelId: string;
+  resolved: ResolvedReplyPolishModel;
   setToastMessage: React.Dispatch<React.SetStateAction<string | null>>;
-}> = ({ settings, update, openSettingsPopover, setOpenSettingsPopover, lightweightModelId, setToastMessage }) => {
+}> = ({ settings, update, openSettingsPopover, setOpenSettingsPopover, lightweightModelId, resolved, setToastMessage }) => {
   const [clearing, setClearing] = useState(false);
   const clearSaved = async () => {
     setClearing(true);
@@ -208,13 +265,13 @@ const ModelSection: React.FC<SectionProps & {
   return (
     <div className="settings-section-card">
       <div className="settings-section-heading">
-        <span>軽量モデルで整える</span>
-        <span className="settings-scope-tag">{modelLabel(lightweightModelId)}</span>
+        <span>モデルで整える</span>
+        <span className="settings-scope-tag">{modelLabel(resolved.modelId)}</span>
       </div>
       <div className="settings-row">
         <RowText
           label="翻訳・書き直しを使う"
-          desc="指定と違う言語の応答や読みにくい応答を、軽量モデルで直して表示します。応答の本文がモデルの提供元に送られます。エージェントには原文が渡ります"
+          desc="指定と違う言語の応答や読みにくい応答を、モデルで直して表示します。エージェントには原文が渡ります"
         />
         <Toggle
           checked={settings.llmEnabled}
@@ -222,6 +279,14 @@ const ModelSection: React.FC<SectionProps & {
           onToggle={() => update({ llmEnabled: !settings.llmEnabled, consentAsked: true })}
         />
       </div>
+      <PolishModelRows
+        settings={settings}
+        update={update}
+        openSettingsPopover={openSettingsPopover}
+        setOpenSettingsPopover={setOpenSettingsPopover}
+        lightweightModelId={lightweightModelId}
+        resolved={resolved}
+      />
       <div className="settings-row">
         <RowText label="直す範囲" desc="構成まで組み直すと、結論を先に置き、長い段落を分け、列挙を箇条書きにします" />
         <ChoicePopover
@@ -247,6 +312,7 @@ export const SettingsReplyDisplayTab: React.FC<SettingsReplyDisplayTabProps> = (
   settings,
   setSettings,
   lightweightModelId,
+  replyPolishModel,
   openSettingsPopover,
   setOpenSettingsPopover,
   setToastMessage,
@@ -263,7 +329,7 @@ export const SettingsReplyDisplayTab: React.FC<SettingsReplyDisplayTabProps> = (
   return (
     <>
       <DisplaySection {...sectionProps} />
-      <ModelSection {...sectionProps} lightweightModelId={lightweightModelId} setToastMessage={setToastMessage} />
+      <ModelSection {...sectionProps} lightweightModelId={lightweightModelId} resolved={replyPolishModel} setToastMessage={setToastMessage} />
       <div className="settings-section-card">
         <div className="settings-section-heading">
           <span>整える規則</span>
@@ -273,7 +339,7 @@ export const SettingsReplyDisplayTab: React.FC<SettingsReplyDisplayTabProps> = (
       </div>
       <div className="settings-section-card">
         <div className="settings-section-heading">
-          <span>軽量モデルに送る条件</span>
+          <span>モデルに送る条件</span>
           <span className="settings-scope-tag">言語ごと</span>
         </div>
         <HookRuleList point="analyze" settings={settings} onToggle={toggleHook} />

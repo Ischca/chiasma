@@ -20,6 +20,7 @@ import { SettingsSystemTabs } from "./SettingsSystemTabs";
 import { SettingsAgentsTab } from "./SettingsAgentsTab";
 import { SettingsBrowserTab } from "./SettingsBrowserTab";
 import { SettingsReplyDisplayTab } from "./SettingsReplyDisplayTab";
+import type { ResolvedReplyPolishModel } from "../lib/replyHooks/model";
 import type { ReplyPolishSettings } from "../lib/replyHooks/settings";
 import { SettingsLeftRail, SettingsPaneHeader } from "./SettingsModalChrome";
 
@@ -103,6 +104,7 @@ export interface SettingsModalProps {
   setLightweightModelId: React.Dispatch<React.SetStateAction<string>>;
   lightweightEffort: ReasoningEffort;
   setLightweightEffort: React.Dispatch<React.SetStateAction<ReasoningEffort>>;
+  replyPolishModel: ResolvedReplyPolishModel;
   replyPolishSettings: ReplyPolishSettings;
   setReplyPolishSettings: React.Dispatch<React.SetStateAction<ReplyPolishSettings>>;
   sideChatModelId: string;
@@ -450,6 +452,7 @@ export const SettingsModal = React.memo<SettingsModalProps>((props) => {
                 settings={props.replyPolishSettings}
                 setSettings={props.setReplyPolishSettings}
                 lightweightModelId={props.lightweightModelId}
+                replyPolishModel={props.replyPolishModel}
                 openSettingsPopover={props.openSettingsPopover}
                 setOpenSettingsPopover={props.setOpenSettingsPopover}
                 setToastMessage={props.setToastMessage}

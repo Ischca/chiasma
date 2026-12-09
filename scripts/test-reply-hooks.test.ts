@@ -7,6 +7,7 @@ import { classifySentence } from "../src/lib/replyHooks/languages/script";
 import { assessReply, runTransformHooks } from "../src/lib/replyHooks/pipeline";
 import { createReplyHookRegistry } from "../src/lib/replyHooks/registry";
 import { DEFAULT_REPLY_POLISH_SETTINGS, parseReplyPolishSettings } from "../src/lib/replyHooks/settings";
+import { resolveReplyPolishModel } from "../src/lib/replyHooks/model";
 import { hasPersistedGlobalSettings, mergeGlobalSettings } from "../src/lib/globalSettings";
 import type { DocumentTransformHook, ReplyHookContext } from "../src/lib/replyHooks/types";
 
@@ -276,6 +277,31 @@ describe("reply polish settings", () => {
       disabledHooks: ["a"],
     });
     expect(parseReplyPolishSettings("nope")).toBeUndefined();
+  });
+
+  it("reads old settings without a model and drops invalid model values", () => {
+    const old = { staticEnabled: true, targetLanguage: "ja", llmEnabled: true, consentAsked: true, strength: "rewrite", disabledHooks: [] };
+    expect(parseReplyPolishSettings(old)).toMatchObject({ modelId: "", effort: "" });
+    expect(parseReplyPolishSettings({ modelId: 5, effort: "turbo" })).toMatchObject({ modelId: "", effort: "" });
+    expect(parseReplyPolishSettings({ modelId: "x".repeat(129) })?.modelId).toBe("");
+    expect(parseReplyPolishSettings({ modelId: "claude-haiku-5-5", effort: "low" })).toMatchObject({ modelId: "claude-haiku-5-5", effort: "low" });
+  });
+
+  it("resolves the polish model against the lightweight model", () => {
+    const base = DEFAULT_REPLY_POLISH_SETTINGS;
+    const follow = resolveReplyPolishModel(base, "claude-haiku-5-5", "low");
+    expect(follow).toEqual({ modelId: "claude-haiku-5-5", effort: "low", followsLightweight: true });
+
+    const chosen = resolveReplyPolishModel({ ...base, modelId: "claude-sonnet-5-5", effort: "low" }, "claude-haiku-5-5", "high");
+    expect(chosen.modelId).toBe("claude-sonnet-5-5");
+    expect(chosen.followsLightweight).toBe(false);
+    expect(chosen.unavailableModelId).toBeUndefined();
+
+    const unsupported = resolveReplyPolishModel({ ...base, modelId: "claude-sonnet-5-5", effort: "dynamic" }, "claude-haiku-5-5", "low");
+    expect(unsupported.effort).not.toBe("dynamic");
+
+    const missing = resolveReplyPolishModel({ ...base, modelId: "no-such-model" }, "claude-haiku-5-5", "low");
+    expect(missing).toEqual({ modelId: "claude-haiku-5-5", effort: "low", followsLightweight: true, unavailableModelId: "no-such-model" });
   });
 
   it("round-trips through the global settings file", () => {
