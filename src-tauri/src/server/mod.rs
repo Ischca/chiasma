@@ -2087,6 +2087,93 @@ mod tests {
     }
 
     #[test]
+    fn test_worktree_remove_card_id_fallback_preserves_siblings_and_inferred_branch() {
+        let tmp = std::env::temp_dir().join(format!("chiasma-wt-card-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(&tmp)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(tmp.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let state = DesktopAppState::new(&tmp.to_string_lossy());
+        let ensure_a = JsonValue::parse(&LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/worktree/ensure",
+            r#"{"card_id":"session-1796130000001","title":"sibling-a"}"#,
+        ))
+        .unwrap();
+        let ensure_b = JsonValue::parse(&LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/worktree/ensure",
+            r#"{"card_id":"session-1796130000002","title":"sibling-b"}"#,
+        ))
+        .unwrap();
+        let path_a = ensure_a.get("path").and_then(|v| v.as_str()).unwrap().to_string();
+        let branch_a = ensure_a.get("branch").and_then(|v| v.as_str()).unwrap().to_string();
+        let path_b = ensure_b.get("path").and_then(|v| v.as_str()).unwrap().to_string();
+        let branch_b = ensure_b.get("branch").and_then(|v| v.as_str()).unwrap().to_string();
+        assert!(std::path::Path::new(&path_a).exists());
+        assert!(std::path::Path::new(&path_b).exists());
+        assert!(branch_a.starts_with("feat/session-179613-"), "{branch_a}");
+        assert!(branch_b.starts_with("feat/session-179613-"), "{branch_b}");
+
+        // Non-existent sibling sharing the 14-char prefix must not remove either worktree or branch.
+        let miss_resp = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/worktree/remove",
+            r#"{"card_id":"session-1796130000003"}"#,
+        );
+        assert!(miss_resp.contains(r#""status":"ok""#), "{miss_resp}");
+        assert!(std::path::Path::new(&path_a).exists(), "sibling A should remain");
+        assert!(std::path::Path::new(&path_b).exists(), "sibling B should remain");
+        assert!(!run_git(&["branch", "--list", &branch_a]).trim().is_empty());
+        assert!(!run_git(&["branch", "--list", &branch_b]).trim().is_empty());
+
+        // Removing card A by card_id alone removes only A's worktree, keeping A's inferred branch and all of B.
+        let rm_a_resp = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/worktree/remove",
+            r#"{"card_id":"session-1796130000001"}"#,
+        );
+        assert!(rm_a_resp.contains(r#""status":"ok""#), "{rm_a_resp}");
+        assert!(!std::path::Path::new(&path_a).exists(), "card A worktree should be removed");
+        assert!(
+            !run_git(&["branch", "--list", &branch_a]).trim().is_empty(),
+            "inferred branch for card A should be kept"
+        );
+        assert!(std::path::Path::new(&path_b).exists(), "sibling B worktree should remain");
+        assert!(
+            !run_git(&["branch", "--list", &branch_b]).trim().is_empty(),
+            "sibling B branch should remain"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     #[expect(clippy::cognitive_complexity, reason = "テストケース：段階的分割対象")]
     fn test_remote_access_companion_api_only_blocks_web_browsers() {
         let tmp = std::env::temp_dir().join(format!(
