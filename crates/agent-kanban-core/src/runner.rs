@@ -104,11 +104,56 @@ impl AgentToolchainProbe {
     }
 
     pub fn detect_all() -> Vec<ToolchainStatus> {
+        let pinned_dir = crate::env_config::agent_bin_dir();
+        Self::detect_all_with_agent_bin_dir(pinned_dir.as_deref())
+    }
+
+    pub fn detect_all_with_agent_bin_dir(agent_bin_dir: Option<&Path>) -> Vec<ToolchainStatus> {
         let home = crate::env_config::home_dir().unwrap_or_default();
         let home_local_claude = format!("{}/.local/bin/claude", home);
         let home_claude_local = format!("{}/.claude/local/claude", home);
         let home_local_agy = format!("{}/.local/bin/agy", home);
         let home_local_cua_driver = format!("{}/.local/bin/cua-driver", home);
+        let (claude_tc, codex_tc, agy_tc) = if let Some(bin_dir) = agent_bin_dir {
+            (
+                Self::probe_pinned_agent_binary(
+                    "claude_code",
+                    "Claude Code CLI",
+                    bin_dir,
+                    "claude",
+                ),
+                Self::probe_pinned_agent_binary("codex", "OpenAI Codex CLI", bin_dir, "codex"),
+                Self::probe_pinned_agent_binary("antigravity", "Antigravity IDE", bin_dir, "agy"),
+            )
+        } else {
+            (
+                Self::probe_binary(
+                    "claude_code",
+                    "Claude Code CLI",
+                    &[
+                        &home_local_claude,
+                        &home_claude_local,
+                        "/opt/homebrew/bin/claude",
+                        "/usr/local/bin/claude",
+                        "claude",
+                    ],
+                    "--version",
+                ),
+                Self::probe_codex(),
+                Self::probe_binary(
+                    "antigravity",
+                    "Antigravity IDE",
+                    &[
+                        &home_local_agy,
+                        "/opt/homebrew/bin/agy",
+                        "/usr/local/bin/agy",
+                        "agy",
+                        "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide",
+                    ],
+                    "--version",
+                ),
+            )
+        };
         vec![
             Self::probe_binary(
                 "git",
@@ -116,31 +161,9 @@ impl AgentToolchainProbe {
                 &["git", "/opt/homebrew/bin/git", "/usr/bin/git"],
                 "--version",
             ),
-            Self::probe_binary(
-                "claude_code",
-                "Claude Code CLI",
-                &[
-                    &home_local_claude,
-                    &home_claude_local,
-                    "/opt/homebrew/bin/claude",
-                    "/usr/local/bin/claude",
-                    "claude",
-                ],
-                "--version",
-            ),
-            Self::probe_codex(),
-            Self::probe_binary(
-                "antigravity",
-                "Antigravity IDE",
-                &[
-                    &home_local_agy,
-                    "/opt/homebrew/bin/agy",
-                    "/usr/local/bin/agy",
-                    "agy",
-                    "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide",
-                ],
-                "--version",
-            ),
+            claude_tc,
+            codex_tc,
+            agy_tc,
             Self::probe_binary(
                 "gh",
                 "GitHub CLI (Issue Sync)",
@@ -160,6 +183,48 @@ impl AgentToolchainProbe {
                 "--version",
             ),
         ]
+    }
+
+    fn probe_pinned_agent_binary(
+        id: &str,
+        display_name: &str,
+        bin_dir: &Path,
+        bin_name: &str,
+    ) -> ToolchainStatus {
+        let candidate = bin_dir.join(bin_name);
+        if candidate.is_file() {
+            let resolved = candidate.to_string_lossy().into_owned();
+            let mut cmd = Command::new(&resolved);
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .arg("--version");
+            if let Some(output) = Self::run_command_with_timeout(cmd, Duration::from_secs(3)) {
+                if output.status.success() || !output.stdout.is_empty() {
+                    let raw_ver = String::from_utf8_lossy(&output.stdout);
+                    let first_line = raw_ver
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("installed")
+                        .to_string();
+                    return ToolchainStatus {
+                        id: id.to_string(),
+                        display_name: display_name.to_string(),
+                        binary_path: Some(resolved),
+                        version: Some(first_line),
+                        available: true,
+                    };
+                }
+            }
+        }
+        ToolchainStatus {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            binary_path: None,
+            version: None,
+            available: false,
+        }
     }
 
     fn codex_version_key(version: &str) -> (u64, u64, u64, bool) {
@@ -1302,6 +1367,7 @@ impl LiveProcessRunner {
         cwd_path: &Path,
         extra_env: &[(String, String)],
     ) -> Result<Child, String> {
+        crate::env_config::ensure_agent_binary_allowed(&launch_cmd.program)?;
         let mut cmd = Command::new(&launch_cmd.program);
         cmd.args(&launch_cmd.args)
             .current_dir(cwd_path)
@@ -2402,6 +2468,7 @@ impl LiveProcessRunner {
         origin: SessionOrigin,
         resident_prompt: Option<(u32, &str)>,
     ) -> Result<(u32, String, bool), String> {
+        crate::env_config::ensure_agent_binary_allowed(&launch_cmd.program)?;
         let cwd_path = Path::new(&config.cwd);
         if !cwd_path.exists() || !cwd_path.is_dir() {
             return Err(format!(
@@ -2926,6 +2993,61 @@ mod tests {
         let git = toolchains.iter().find(|t| t.id == "git").unwrap();
         assert!(git.available);
         assert!(git.binary_path.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pinned_agent_bin_dir_ignores_host_binaries_and_enforces_guard() {
+        use std::os::unix::fs::PermissionsExt;
+        let uniq = format!(
+            "chiasma-pinned-tc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_mock = |name: &str, version: &str| {
+            let file = dir.join(name);
+            std::fs::write(&file, format!("#!/bin/sh\necho \"{}\"\n", version)).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file
+        };
+        // Intentionally low version so version comparison against host ChatGPT.app would lose if leaked.
+        let mock_codex = write_mock("codex", "codex-cli 0.0.1-mock");
+        let mock_claude = write_mock("claude", "0.0.1-mock");
+
+        let toolchains = AgentToolchainProbe::detect_all_with_agent_bin_dir(Some(&dir));
+        let codex = toolchains.iter().find(|t| t.id == "codex").unwrap();
+        let claude = toolchains.iter().find(|t| t.id == "claude_code").unwrap();
+        let agy = toolchains.iter().find(|t| t.id == "antigravity").unwrap();
+
+        assert!(codex.available);
+        assert_eq!(codex.binary_path.as_deref(), Some(mock_codex.to_string_lossy().as_ref()));
+        assert_eq!(codex.version.as_deref(), Some("codex-cli 0.0.1-mock"));
+
+        assert!(claude.available);
+        assert_eq!(claude.binary_path.as_deref(), Some(mock_claude.to_string_lossy().as_ref()));
+
+        // Missing mock must stay unavailable instead of falling back to host /Applications or /opt/homebrew.
+        assert!(!agy.available);
+        assert_eq!(agy.binary_path, None);
+
+        assert!(crate::env_config::ensure_agent_binary_in_dir(
+            mock_codex.to_string_lossy().as_ref(),
+            &dir
+        )
+        .is_ok());
+        assert!(crate::env_config::ensure_agent_binary_in_dir(
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            &dir
+        )
+        .is_err());
+        assert!(crate::env_config::ensure_agent_binary_in_dir("codex", &dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

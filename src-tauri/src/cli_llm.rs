@@ -253,6 +253,9 @@ impl DesktopAppState {
                 .and_then(|t| t.binary_path.clone())
                 .ok_or(CliLlmError::UnavailableToolchain)?
         };
+        if agent_kanban_core::env_config::ensure_agent_binary_allowed(&bin_path).is_err() {
+            return Err(CliLlmError::UnavailableToolchain);
+        }
         let mut cmd = std::process::Command::new(&bin_path);
         cmd.current_dir(&effective_cwd)
             .stdin(std::process::Stdio::null())

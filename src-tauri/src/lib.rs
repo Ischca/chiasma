@@ -1079,8 +1079,18 @@ impl DesktopAppState {
         let parent_agent = match agent {
             AgentKind::ClaudeCode => "claude_code",
             AgentKind::Codex => "codex",
-            _ => "",
+            AgentKind::Antigravity => "antigravity",
+            AgentKind::Custom(_) => "",
         };
+        if !parent_agent.is_empty() {
+            if let Some(bin_path) = lock_or_recover(&self.toolchains)
+                .iter()
+                .find(|t| t.id == parent_agent && t.available)
+                .and_then(|t| t.binary_path.clone())
+            {
+                launch_cmd.program = bin_path;
+            }
+        }
         let overrides = subagents::SubagentOverrides::default();
         let child = self.resolve_subagent(&overrides, parent_agent);
         if let Some(spec) = subagents::native_model(self, parent_agent, &child.agent, &child.model) {
@@ -1886,6 +1896,15 @@ impl DesktopAppState {
         let matched_tc = toolchains_snap.iter().find(|t| t.id == tc_id);
         let is_cli_available = matched_tc.map(|t| t.available).unwrap_or(false);
         let resolved_bin = matched_tc.and_then(|t| t.binary_path.clone());
+        if !is_cli_available {
+            if let Some(bin_dir) = agent_kanban_core::env_config::agent_bin_dir() {
+                return Err(format!(
+                    "隔離モード (CHIASMA_AGENT_BIN_DIR={}) でエージェント CLI ({}) のモックが見つからないため送信を停止しました",
+                    bin_dir.display(),
+                    tc_id
+                ));
+            }
+        }
 
         let normalized_model_variant =
             model_variant.and_then(|spec| subagents::normalize_model_spec(self, tc_id, spec));

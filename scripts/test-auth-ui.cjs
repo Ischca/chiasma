@@ -5,7 +5,7 @@
 // Override paths with CHIASMA_TEST_PLAYWRIGHT, CHIASMA_TEST_CHROMIUM, CHIASMA_TEST_BINARY, or CHIASMA_TEST_ESBUILD.
 // Set CHIASMA_TEST_SCREENSHOT_DIR to keep the screenshots.
 // The bridge runs through isolated-ui-bridge.cjs (temp repo / HOME / CHIASMA_HOME_DIR, no inherited CHIASMA_*),
-// and fake CLIs come first on PATH, so the real claude / codex / agy credentials are never touched.
+// and fake CLIs are pinned via mockBinDir (CHIASMA_AGENT_BIN_DIR), so the real claude / codex / agy CLIs are never touched.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -161,7 +161,8 @@ async function verify() {
   try {
     qa = await startIsolatedBridge({
       seedState: seedState(),
-      env: { PATH: clis.bin + path.delimiter + process.env.PATH, SHELL: '/bin/zsh' },
+      mockBinDir: clis.bin,
+      env: { SHELL: '/bin/zsh' },
       keep: Boolean(process.env.CHIASMA_TEST_KEEP),
     });
     browser = await chromium.launch({ executablePath: process.env.CHIASMA_TEST_CHROMIUM });

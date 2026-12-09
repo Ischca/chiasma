@@ -3,7 +3,7 @@
 //! 本番コード全体で `std::env::var` を散発的に呼ばず、このモジュール経由で
 //! 型付き・検証済みの設定値として参照する。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 指定された環境変数を読み込む（空文字も含め生の値を返す）。
 #[must_use]
@@ -70,6 +70,63 @@ pub fn codex_home_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn chiasma_home_dir() -> Option<String> {
     read_env_non_empty("CHIASMA_HOME_DIR")
+}
+
+/// 隔離モードでエージェント CLI (`claude`, `codex`, `agy`) の探索先を固定するディレクトリを返す。
+#[must_use]
+pub fn agent_bin_dir() -> Option<PathBuf> {
+    read_env_non_empty("CHIASMA_AGENT_BIN_DIR").map(PathBuf::from)
+}
+
+fn canonicalize_preserving_leaf(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(resolved_parent) = std::fs::canonicalize(parent) {
+            return resolved_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// 指定ディレクトリに固定された隔離モードにおいて、`program` の実行が許可されるかを検証する。
+///
+/// # Errors
+///
+/// `program` が相対パスの場合、または `allowed_dir` 配下にない場合にエラーを返す。
+pub fn ensure_agent_binary_in_dir(program: &str, allowed_dir: &Path) -> Result<(), String> {
+    let program_path = Path::new(program);
+    if !program_path.is_absolute() {
+        return Err(format!(
+            "隔離モード (CHIASMA_AGENT_BIN_DIR={}) では相対コマンド '{}' の実行を許可していません",
+            allowed_dir.display(),
+            program
+        ));
+    }
+    let canonical_dir = canonicalize_preserving_leaf(allowed_dir);
+    let canonical_bin = canonicalize_preserving_leaf(program_path);
+    if canonical_bin.starts_with(&canonical_dir) {
+        Ok(())
+    } else {
+        Err(format!(
+            "隔離モード (CHIASMA_AGENT_BIN_DIR={}) の範囲外にあるエージェントバイナリを検出したため実行を停止しました: {}",
+            allowed_dir.display(),
+            program
+        ))
+    }
+}
+
+/// `CHIASMA_AGENT_BIN_DIR` が有効な場合、許可ディレクトリ外のエージェントバイナリ実行を拒否する。
+///
+/// # Errors
+///
+/// `CHIASMA_AGENT_BIN_DIR` が設定されており、`program` がそのディレクトリ配下の絶対パスでない場合にエラーを返す。
+pub fn ensure_agent_binary_allowed(program: &str) -> Result<(), String> {
+    let Some(allowed_dir) = agent_bin_dir() else {
+        return Ok(());
+    };
+    ensure_agent_binary_in_dir(program, &allowed_dir)
 }
 
 /// `CHIASMA_DEV_PREVIEW=1` が有効かどうかを返す。

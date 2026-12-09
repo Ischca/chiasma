@@ -5,13 +5,15 @@
 // main checkout. Starting it from the repo or a worktree (or with the parent session's inherited
 // `CHIASMA_*` env) writes test sessions into the real `.chiasma/workspace-state.json`.
 // This helper always uses a fresh temp repo as cwd, a fresh temp HOME / CHIASMA_HOME_DIR, strips every
-// inherited `CHIASMA_*` variable, and serves a freshly bundled UI from a temp dist dir.
+// inherited `CHIASMA_*` variable, pins agent CLIs to a mock directory via `CHIASMA_AGENT_BIN_DIR`,
+// verifies that the bridge binary was built from this checkout, and serves a freshly bundled UI from a temp dist dir.
 //
-// CLI:  node scripts/isolated-ui-bridge.cjs [--seed-state <file>] [--port <N>] [--keep]
+// CLI:  node scripts/isolated-ui-bridge.cjs [--seed-state <file>] [--mock-bin-dir <dir>] [--port <N>] [--keep]
 //       Prints CHIASMA_QA_* lines, then runs until Ctrl-C / SIGTERM and removes the sandbox.
 // API:  const { startIsolatedBridge } = require('./isolated-ui-bridge.cjs');
-//       const qa = await startIsolatedBridge({ seedState, env }); ... await qa.stop();
-// Overrides: CHIASMA_TEST_BINARY (bridge binary), CHIASMA_TEST_ESBUILD (esbuild binary).
+//       const qa = await startIsolatedBridge({ seedState, mockBinDir, env }); ... await qa.stop();
+// Overrides: CHIASMA_TEST_BINARY (bridge binary), CHIASMA_TEST_ESBUILD (esbuild binary),
+//            CHIASMA_QA_MOCK_BIN_DIR (directory containing mock claude / codex / agy scripts).
 const { execFileSync, spawn } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs');
@@ -22,21 +24,142 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const project = path.resolve(__dirname, '..');
 const SANDBOX_PREFIX = 'chiasma-qa-';
+const AGENT_TOOLCHAIN_IDS = new Set(['claude_code', 'codex', 'antigravity']);
 
-function resolveBinary() {
-  const explicit = process.env.CHIASMA_TEST_BINARY;
-  const candidates = explicit ? [explicit] : [
-    process.env.CARGO_TARGET_DIR && path.resolve(project, process.env.CARGO_TARGET_DIR, 'debug/agent-kanban-desktop'),
-    path.join(project, 'target/debug/agent-kanban-desktop'),
-    project.includes(`${path.sep}.worktrees${path.sep}`) &&
-      path.join(project.split(`${path.sep}.worktrees${path.sep}`)[0], 'target/debug/agent-kanban-desktop'),
-  ].filter(Boolean);
-  const found = candidates.map((candidate) => path.resolve(candidate)).find((candidate) => fs.existsSync(candidate));
-  if (!found) {
-    throw new Error('Bridge binary not found (tried: ' + candidates.join(', ') +
-      '). Build it with `./scripts/build-macos-app.sh --debug --server-only` or set CHIASMA_TEST_BINARY.');
+function realPathOrResolve(targetPath) {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
   }
-  return found;
+}
+
+function isPathInsideDir(targetPath, dirPath) {
+  const resolvedTarget = realPathOrResolve(targetPath);
+  const resolvedDir = realPathOrResolve(dirPath);
+  return resolvedTarget === resolvedDir || resolvedTarget.startsWith(resolvedDir + path.sep);
+}
+
+function buildHintCommand(projectRoot) {
+  if (projectRoot.includes(`${path.sep}.worktrees${path.sep}`)) {
+    return 'CARGO_TARGET_DIR="$PWD/target" cargo build -p agent-kanban-desktop';
+  }
+  return 'cargo build -p agent-kanban-desktop';
+}
+
+function parseBuildInfo(stdout) {
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed.sourceRoot === 'string' && parsed.sourceRoot.length > 0) {
+        return {
+          sourceRoot: parsed.sourceRoot,
+          manifestDir: typeof parsed.manifestDir === 'string' ? parsed.manifestDir : null,
+        };
+      }
+    } catch {
+      // Ignore non-JSON lines emitted by older binaries running --probe.
+    }
+  }
+  return null;
+}
+
+function inspectBinaryOrigin(binary) {
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chiasma-qa-probe-'));
+  try {
+    const inherited = Object.entries(process.env).filter(([key]) => !key.startsWith('CHIASMA_'));
+    const probeEnv = {
+      ...Object.fromEntries(inherited),
+      HOME: probeDir,
+      CFFIXED_USER_HOME: probeDir,
+      CHIASMA_HOME_DIR: path.join(probeDir, '.chiasma'),
+      CHIASMA_AGENT_BIN_DIR: path.join(probeDir, 'empty-bin'),
+    };
+    const stdout = execFileSync(binary, ['--build-info', '--probe'], {
+      cwd: probeDir,
+      env: probeEnv,
+      timeout: 10_000,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const info = parseBuildInfo(stdout);
+    return {
+      sourceRoot: info ? info.sourceRoot : null,
+      manifestDir: info ? info.manifestDir : null,
+      error: null,
+    };
+  } catch (error) {
+    return {
+      sourceRoot: null,
+      manifestDir: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    try {
+      fs.rmSync(probeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Best-effort cleanup for probe temp dir (older binaries may still flush background probes briefly).
+    }
+  }
+}
+
+function resolveBinary(options = {}) {
+  const expectedRoot = realPathOrResolve(options.projectRoot || project);
+  const explicit = options.binary !== undefined ? options.binary : process.env.CHIASMA_TEST_BINARY;
+  const cargoTargetDir = options.cargoTargetDir !== undefined ? options.cargoTargetDir : process.env.CARGO_TARGET_DIR;
+  const rawCandidates = explicit
+    ? [explicit]
+    : [
+        path.join(expectedRoot, 'target/debug/agent-kanban-desktop'),
+        cargoTargetDir && path.resolve(expectedRoot, cargoTargetDir, 'debug/agent-kanban-desktop'),
+      ].filter(Boolean);
+
+  const candidates = [];
+  const seen = new Set();
+  for (const raw of rawCandidates) {
+    const resolved = path.resolve(raw);
+    const dedupKey = realPathOrResolve(resolved);
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    candidates.push(resolved);
+  }
+
+  const existing = candidates.filter((candidate) => fs.existsSync(candidate));
+  if (existing.length === 0) {
+    throw new Error(
+      'Bridge binary not found (tried: ' + candidates.join(', ') +
+      '). Build this checkout with `' + buildHintCommand(expectedRoot) + '` or set CHIASMA_TEST_BINARY.'
+    );
+  }
+
+  const inspect = options.inspectOrigin || inspectBinaryOrigin;
+  const mismatched = [];
+  for (const candidate of existing) {
+    const origin = inspect(candidate);
+    if (origin && origin.sourceRoot && realPathOrResolve(origin.sourceRoot) === expectedRoot) {
+      return candidate;
+    }
+    mismatched.push({
+      candidate,
+      sourceRoot: origin ? origin.sourceRoot : null,
+      error: origin ? origin.error : null,
+    });
+  }
+
+  const details = mismatched.map(({ candidate, sourceRoot, error }) => {
+    if (sourceRoot) return `${candidate} (built from ${sourceRoot})`;
+    if (error) return `${candidate} (build origin check failed: ${error})`;
+    return `${candidate} (missing --build-info metadata; rebuild required)`;
+  }).join('\n    ');
+  throw new Error(
+    `Refusing to start bridge binary built from a different or unverified checkout.\n` +
+    `  expected checkout: ${expectedRoot}\n` +
+    `  found binaries:\n    ${details}\n` +
+    `Build this checkout first:\n  ${buildHintCommand(expectedRoot)}`
+  );
 }
 
 async function availablePort() {
@@ -52,10 +175,28 @@ async function availablePort() {
   }
 }
 
+function resolveMockBinDir(root, options = {}) {
+  const raw = options.mockBinDir || options.env?.CHIASMA_AGENT_BIN_DIR || process.env.CHIASMA_QA_MOCK_BIN_DIR;
+  if (raw) {
+    const resolved = path.resolve(raw);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      throw new Error(`Mock toolchain directory does not exist or is not a directory: ${resolved}`);
+    }
+    return { dir: realPathOrResolve(resolved), explicit: true };
+  }
+  const fallbackDir = path.join(root, 'mock-bin');
+  fs.mkdirSync(fallbackDir, { recursive: true });
+  return { dir: realPathOrResolve(fallbackDir), explicit: false };
+}
+
 /** Environment for the bridge: inherited `CHIASMA_*` are dropped so nothing points at the parent session. */
-function isolatedEnv({ home, repo, ui, port, extra }) {
+function isolatedEnv({ home, repo, ui, port, mockBinDir, extra = {} }) {
   const inherited = Object.entries(process.env).filter(([key]) => !key.startsWith('CHIASMA_'));
-  return {
+  const basePath = extra.PATH !== undefined ? extra.PATH : (process.env.PATH || '');
+  const nextPath = mockBinDir
+    ? (basePath ? mockBinDir + path.delimiter + basePath : mockBinDir)
+    : basePath;
+  const env = {
     ...Object.fromEntries(inherited),
     HOME: home,
     CFFIXED_USER_HOME: home,
@@ -66,7 +207,12 @@ function isolatedEnv({ home, repo, ui, port, extra }) {
     CHIASMA_DIST_DIR: ui,
     CHIASMA_PORT: String(port),
     ...extra,
+    PATH: nextPath,
   };
+  if (mockBinDir) {
+    env.CHIASMA_AGENT_BIN_DIR = mockBinDir;
+  }
+  return env;
 }
 
 function assertInsideSandbox(root, paths) {
@@ -101,7 +247,8 @@ async function waitForBridge(base, bridge, bridgeLog) {
   while (Date.now() < deadline) {
     if (bridge.exitCode !== null) break;
     try {
-      if ((await fetch(base)).ok) return;
+      const response = await fetch(base);
+      if (response.ok) return await response.text();
     } catch {
       // Not listening yet.
     }
@@ -111,10 +258,39 @@ async function waitForBridge(base, bridge, bridgeLog) {
   throw new Error('Isolated bridge did not become ready at ' + base + '\n' + log);
 }
 
+function extractAuthToken(html) {
+  const match = String(html || '').match(/window\.__CHIASMA_AUTH_TOKEN__\s*=\s*"([^"]+)"/);
+  return match ? match[1] : null;
+}
+
+async function assertIsolatedToolchains(base, html, mockBinDir) {
+  const token = extractAuthToken(html);
+  const headers = token ? { 'X-Chiasma-Token': token } : {};
+  const res = await fetch(base + '/api/toolchains', { headers });
+  if (!res.ok) {
+    throw new Error(`Failed to verify isolated toolchains via GET /api/toolchains (HTTP ${res.status})`);
+  }
+  const payload = await res.json();
+  const toolchains = Array.isArray(payload?.toolchains) ? payload.toolchains : [];
+  for (const tc of toolchains) {
+    if (!AGENT_TOOLCHAIN_IDS.has(tc?.id) || !tc.available) continue;
+    const binPath = typeof tc.binary_path === 'string' ? tc.binary_path : '';
+    if (!binPath || !isPathInsideDir(binPath, mockBinDir)) {
+      throw new Error(
+        `Refusing to run isolated bridge with real agent binary: ${tc.id} resolved to ` +
+        `${binPath || '(empty)'} (expected inside ${mockBinDir}). ` +
+        `Rebuild the bridge binary for this checkout or pass --mock-bin-dir <dir>.`
+      );
+    }
+  }
+  return toolchains;
+}
+
 /**
  * Starts an isolated bridge. Every path the bridge can write to (repo, HOME, CHIASMA_HOME_DIR, dist) lives
  * under one `chiasma-qa-*` temp root, which `stop()` removes unless `keep` is set.
- * @param {{ seedState?: object | string, env?: Record<string, string>, port?: number, keep?: boolean }} [options]
+ * Agent CLIs (`claude`, `codex`, `agy`) are pinned to `mockBinDir` (or an empty sandbox `mock-bin/` by default).
+ * @param {{ seedState?: object | string, mockBinDir?: string, env?: Record<string, string>, port?: number, keep?: boolean }} [options]
  */
 async function startIsolatedBridge(options = {}) {
   const binary = resolveBinary();
@@ -137,6 +313,7 @@ async function startIsolatedBridge(options = {}) {
   };
   try {
     fs.mkdirSync(path.join(home, '.chiasma'), { recursive: true });
+    const mockBin = resolveMockBinDir(root, options);
     initRepo(repo);
     if (options.seedState !== undefined) {
       const seed = typeof options.seedState === 'string'
@@ -146,7 +323,7 @@ async function startIsolatedBridge(options = {}) {
     }
     bundleUi(ui);
     const port = options.port || await availablePort();
-    const env = isolatedEnv({ home, repo, ui, port, extra: options.env || {} });
+    const env = isolatedEnv({ home, repo, ui, port, mockBinDir: mockBin.dir, extra: options.env || {} });
     assertInsideSandbox(root, {
       cwd: repo, HOME: env.HOME, CHIASMA_HOME_DIR: env.CHIASMA_HOME_DIR,
       CHIASMA_WORKSPACE_ROOT: env.CHIASMA_WORKSPACE_ROOT, CHIASMA_DIST_DIR: env.CHIASMA_DIST_DIR,
@@ -159,8 +336,12 @@ async function startIsolatedBridge(options = {}) {
       fs.closeSync(log);
     }
     const base = 'http://127.0.0.1:' + port;
-    await waitForBridge(base, bridge, bridgeLog);
-    return { root, repo, home, ui, port, base, stateFile, bridgeLog, bridge, stop };
+    const html = await waitForBridge(base, bridge, bridgeLog);
+    const toolchains = await assertIsolatedToolchains(base, html, mockBin.dir);
+    return {
+      root, repo, home, ui, port, base, binary,
+      mockBinDir: mockBin.dir, toolchains, stateFile, bridgeLog, bridge, stop,
+    };
   } catch (error) {
     await stop();
     throw error;
@@ -178,6 +359,7 @@ function parseArgs(argv) {
       return next;
     };
     if (arg === '--seed-state') options.seedState = path.resolve(value());
+    else if (arg === '--mock-bin-dir') options.mockBinDir = path.resolve(value());
     else if (arg === '--port') options.port = Number(value());
     else if (arg === '--keep') options.keep = true;
     else if (arg === '-h' || arg === '--help') options.help = true;
@@ -189,11 +371,16 @@ function parseArgs(argv) {
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
-    console.log('Usage: node scripts/isolated-ui-bridge.cjs [--seed-state <workspace-state.json>] [--port <N>] [--keep]');
+    console.log(
+      'Usage: node scripts/isolated-ui-bridge.cjs [--seed-state <workspace-state.json>] ' +
+      '[--mock-bin-dir <dir>] [--port <N>] [--keep]'
+    );
     return;
   }
   const qa = await startIsolatedBridge(options);
   console.log('CHIASMA_QA_URL=' + qa.base);
+  console.log('CHIASMA_QA_BINARY=' + qa.binary);
+  console.log('CHIASMA_QA_MOCK_BIN_DIR=' + qa.mockBinDir);
   console.log('CHIASMA_QA_ROOT=' + qa.root);
   console.log('CHIASMA_QA_REPO=' + qa.repo);
   console.log('CHIASMA_QA_STATE=' + qa.stateFile);
@@ -216,7 +403,14 @@ async function main() {
   });
 }
 
-module.exports = { startIsolatedBridge, isolatedEnv };
+module.exports = {
+  startIsolatedBridge,
+  isolatedEnv,
+  resolveBinary,
+  inspectBinaryOrigin,
+  parseBuildInfo,
+  assertIsolatedToolchains,
+};
 
 if (require.main === module) {
   main().catch((error) => {
