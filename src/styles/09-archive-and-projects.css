@@ -253,6 +253,23 @@
   font-weight: 600;
 }
 
+.archive-drawer-item-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  max-width: 96px;
+}
+
+.archive-drawer-item-status-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: #a1a1aa;
+}
+
 .archive-drawer-item-time {
   font-size: 10.5px;
   color: #71717a;

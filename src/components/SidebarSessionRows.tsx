@@ -2,11 +2,16 @@ import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import {
   countEpicAttentionItems,
-  resolveEpicOverviewGroup,
-  resolvePlacementDotClass,
+  resolveEpicAggregateBadge,
+  resolveManagedStatusForSession,
   resolveQuickSessionPlacement,
   resolveSubItemPlacement,
 } from "../lib/sessionStatus";
+import {
+  resolveEpicStatusIndicator,
+  resolveSessionStatusIndicator,
+} from "../lib/sessionStatusIndicator";
+import { SessionStatusMark } from "./SessionStatusMark";
 import type {
   CenterMode,
   EpicGroup,
@@ -18,7 +23,6 @@ import {
   IconCodeSession,
   IconEdit,
   IconEpic,
-  IconKey,
   IconPin,
   IconSubTree,
 } from "./Icons";
@@ -30,6 +34,7 @@ import type { DraggedOverviewPayload } from "./EpicsGroupedList";
 
 export interface SidebarSubSessionTreeProps extends SessionLinkOpenHandlers {
   epic: EpicGroup;
+  managedRunStates?: Record<string, string> | undefined;
   selectedQuickId: string | null;
   selectedSubItemId: string | null;
   editingTitleTarget: EditingTitleTargetType;
@@ -66,7 +71,10 @@ const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => 
         props.editingTitleTarget?.surface === "sidebar" &&
         props.editingTitleTarget.kind === "sub_item" &&
         props.editingTitleTarget.id === sub.id;
-      const subPlacement = resolveSubItemPlacement(sub);
+      const subPlacement = resolveSubItemPlacement(
+        sub,
+        resolveManagedStatusForSession(sub.id, props.managedRunStates)
+      );
       return (
         <div
           key={sub.id}
@@ -135,10 +143,7 @@ const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => 
               </button>
             </div>
           )}
-          <span
-            className={`mini-health-dot ${resolvePlacementDotClass(subPlacement)}`}
-            title={subPlacement.badge.stopReason === "auth_required" ? subPlacement.badge.badgeText : undefined}
-          />
+          <SessionStatusMark indicator={resolveSessionStatusIndicator(subPlacement)} />
         </div>
       );
     })}
@@ -195,12 +200,14 @@ interface SidebarEpicRowBodyProps {
   isEditing: boolean;
   canDrop: boolean | null;
   conflictCount: number;
-  isRunningEpic: boolean;
 }
 
 const SidebarEpicRowBody = React.memo<SidebarEpicRowBodyProps>(
-  ({ props, isSelected, isEditing, canDrop, conflictCount, isRunningEpic }) => {
+  ({ props, isSelected, isEditing, canDrop, conflictCount }) => {
     const { ep } = props;
+    const indicator = resolveEpicStatusIndicator(
+      resolveEpicAggregateBadge(ep, props.managedRunStates)
+    );
     return (
       <div
         className={`session-item-btn conductor-item ${isSelected ? "selected" : ""} ${
@@ -284,11 +291,7 @@ const SidebarEpicRowBody = React.memo<SidebarEpicRowBodyProps>(
             </button>
           </div>
         )}
-        {conflictCount > 0 ? (
-          <span className="attention-dot" title="要判断・コンフリクト">{conflictCount}</span>
-        ) : isRunningEpic ? (
-          <span className="mini-status-dot running" title="自走中" />
-        ) : null}
+        <SessionStatusMark indicator={indicator} attentionCount={conflictCount} />
       </div>
     );
   }
@@ -300,12 +303,6 @@ function canDropToEpic(draggedPayload: DraggedOverviewPayload, epicId: string): 
   return draggedPayload.kind === "epic_sub_item" && draggedPayload.fromEpicId !== epicId;
 }
 
-function isEpicRunningInOverview(ep: EpicGroup, conflictCount: number): boolean {
-  if (conflictCount > 0) return false;
-  if (resolveEpicOverviewGroup(ep) !== "in_progress") return false;
-  return ep.items.some((i) => resolveSubItemPlacement(i).badge.isRunning);
-}
-
 export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
   const { ep } = props;
   const isSelected =
@@ -313,8 +310,7 @@ export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
     props.centerMode === "table" &&
     props.activeEpicId === ep.id &&
     props.selectedSubItemId === null;
-  const conflictCount = countEpicAttentionItems(ep);
-  const isRunningEpic = isEpicRunningInOverview(ep, conflictCount);
+  const conflictCount = countEpicAttentionItems(ep, props.managedRunStates);
   const canDrop = canDropToEpic(props.draggedPayload, ep.id);
   const isEditing =
     props.editingTitleTarget?.surface === "sidebar" &&
@@ -329,7 +325,6 @@ export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
         isEditing={isEditing}
         canDrop={canDrop}
         conflictCount={conflictCount}
-        isRunningEpic={isRunningEpic}
       />
       {!props.selectedQuickId &&
         props.centerMode !== "all_epics" &&
@@ -337,6 +332,7 @@ export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
         props.activeEpicId === ep.id && (
           <SidebarSubSessionTree
             epic={ep}
+            managedRunStates={props.managedRunStates}
             selectedQuickId={props.selectedQuickId}
             selectedSubItemId={props.selectedSubItemId}
             editingTitleTarget={props.editingTitleTarget}
@@ -359,6 +355,7 @@ export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
 
 export interface SidebarQuickRowProps extends SessionLinkOpenHandlers {
   qs: QuickStandaloneSession;
+  managedRunStates?: Record<string, string> | undefined;
   selectedQuickId: string | null;
   editingTitleTarget: EditingTitleTargetType;
   editingTitleDraft: string;
@@ -480,23 +477,11 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
           </button>
         </div>
       )}
-      {(() => {
-        const qPlacement = resolveQuickSessionPlacement(qs);
-        if (qPlacement.badge.stopReason === "auth_required") {
-          return (
-            <span className="attention-dot auth" title={qPlacement.badge.badgeText} aria-label={qPlacement.badge.badgeText}>
-              <IconKey />
-            </span>
-          );
-        }
-        if (qPlacement.lane === "attention" || qPlacement.badge.isAttention) {
-          return <span className="attention-dot" title={qPlacement.badge.badgeText}>!</span>;
-        }
-        if (qPlacement.badge.isRunning) {
-          return <span className="mini-status-dot running" title={qPlacement.badge.badgeText} />;
-        }
-        return null;
-      })()}
+      <SessionStatusMark
+        indicator={resolveSessionStatusIndicator(
+          resolveQuickSessionPlacement(qs, resolveManagedStatusForSession(qs.id, props.managedRunStates))
+        )}
+      />
     </div>
   );
 });

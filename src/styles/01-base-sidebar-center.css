@@ -318,10 +318,15 @@ body {
   }
 }
 
-.mini-health-dot.merged_unreleased,
 .mini-health-dot.ready_for_review,
 .mini-status-dot.done {
   background: var(--accent-green);
+}
+
+/* 完了は塗りの点（レビュー可）と形で見分けられるよう、輪で示す */
+.mini-health-dot.merged_unreleased {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--accent-green);
 }
 
 .mini-health-dot.todo,
