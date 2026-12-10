@@ -17,6 +17,7 @@ import type {
   SessionLogEntry,
   WorkStage,
 } from "../types/kanban";
+import { getPrAutopilotEscalationReason, shouldHoldCiConflictAttention } from "./prAutopilotGuards";
 
 export type SupervisorStopReason =
   | "none"
@@ -424,6 +425,21 @@ function buildAttentionFields(
   };
 }
 
+/** PR 自動対応が直している間は、CI 失敗・コンフリクトを人に回さない（エスカレーション後に出す）。 */
+function isHeldByPrAutopilot(stopReason: SupervisorStopReason, session: EpicSubItem | QuickStandaloneSession): boolean {
+  return stopReason === "ci_or_conflict" && shouldHoldCiConflictAttention(session);
+}
+
+/** PR 自動対応がエスカレーションした CI 失敗・コンフリクトには、その理由を添える。 */
+function withAutopilotReason(
+  label: string,
+  stopReason: SupervisorStopReason,
+  session: EpicSubItem | QuickStandaloneSession
+): string {
+  const reason = stopReason === "ci_or_conflict" ? getPrAutopilotEscalationReason(session) : undefined;
+  return reason ? `${label}（PR 自動対応: ${reason}）` : label;
+}
+
 function toAttentionItem(params: {
   session: EpicSubItem | QuickStandaloneSession;
   isEpicItem: boolean;
@@ -442,13 +458,17 @@ function toAttentionItem(params: {
     managedRunStates: params.managedRunStates,
     nowMs,
   });
-  if (stopReason === "none") return null;
+  if (stopReason === "none" || isHeldByPrAutopilot(stopReason, session)) return null;
 
   const plan = planAutoResumeAction({ ...params, nowMs });
   const supervisorDisabled = !params.autoResumeEnabled || params.autoResumePaused;
   if (plan.action !== "escalate_human" && !supervisorDisabled) return null;
 
-  const reasonLabel = plan.action === "escalate_human" ? plan.reasonLabel : STOP_REASON_LABELS[stopReason];
+  const reasonLabel = withAutopilotReason(
+    plan.action === "escalate_human" ? plan.reasonLabel : STOP_REASON_LABELS[stopReason],
+    stopReason,
+    session
+  );
   const fields = buildAttentionFields(session, epic, reasonLabel, nowMs);
 
   return {

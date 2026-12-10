@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod browser_routes;
 mod harness_routes;
+mod pr_watch_routes;
 mod project_routes;
 mod reply_routes;
 mod serializers;
@@ -1138,6 +1139,7 @@ impl LocalBridgeServer {
             .or_else(|| Self::route_worktree(state, method, path, raw_target, body))
             .or_else(|| Self::route_harness(state, method, path, raw_target, body))
             .or_else(|| Self::route_browser(state, method, path, raw_target, body))
+            .or_else(|| Self::route_pr_watch(state, method, path, raw_target, body))
             .or_else(|| Self::route_session(state, method, path, raw_target, body))
             .or_else(|| Self::route_reply(state, method, path, raw_target, body))
             .unwrap_or_else(|| r#"{"error":"not_found"}"#.to_string())

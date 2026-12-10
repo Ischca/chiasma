@@ -60,6 +60,30 @@ fn normalize_renamed_path(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Result of a successful `WorktreeManager::push_branch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    Pushed,
+    UpToDate,
+}
+
+/// Failure of `WorktreeManager::push_branch`; `NonFastForward` means the remote has commits we lack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushError {
+    NonFastForward(String),
+    Failed(String),
+}
+
+impl fmt::Display for PushError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFastForward(msg) | Self::Failed(msg) => {
+                write!(f, "git push に失敗しました: {}", msg)
+            }
+        }
+    }
+}
+
 /// Manages isolated Git worktrees per Kanban card so multiple agents (Claude, Codex, Antigravity)
 /// can work in parallel on separate tasks without branch or file collisions.
 pub struct WorktreeManager {
@@ -73,6 +97,11 @@ impl WorktreeManager {
             repo_root: repo_root.into(),
             worktrees_base_dir: worktrees_base_dir.into(),
         }
+    }
+
+    /// Runs `git` bounded (30s, 8MB) with prompts disabled; used by PR-watch bridge routes.
+    pub fn run_git_bounded(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+        Self::run_git(dir, args).map_err(|e| e.to_string())
     }
 
     fn run_git(dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
@@ -2035,6 +2064,40 @@ impl WorktreeManager {
         }
     }
 
+    /// Pushes `branch` to `origin` (never forced). With `set_upstream` it also sets the tracking branch.
+    pub fn push_branch(
+        dir: &Path,
+        branch: &str,
+        set_upstream: bool,
+    ) -> Result<PushOutcome, PushError> {
+        if branch.trim().is_empty() || branch.starts_with('-') {
+            return Err(PushError::Failed("ブランチ名が不正です".to_string()));
+        }
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        let mut args = vec!["push"];
+        if set_upstream {
+            args.push("-u");
+        }
+        args.extend(["origin", &refspec]);
+        let out = Self::run_git(dir, &args)
+            .map_err(|e| PushError::Failed(format!("git push 起動失敗: {}", e)))?;
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if out.status.success() {
+            return Ok(if stderr.contains("Everything up-to-date") {
+                PushOutcome::UpToDate
+            } else {
+                PushOutcome::Pushed
+            });
+        }
+        if stderr.contains("non-fast-forward")
+            || stderr.contains("fetch first")
+            || stderr.contains("[rejected]")
+        {
+            return Err(PushError::NonFastForward(stderr));
+        }
+        Err(PushError::Failed(stderr))
+    }
+
     /// Pushes `branch` to `origin` and creates a GitHub Pull Request via `gh pr create`.
     pub fn create_pull_request(
         &self,
@@ -2051,12 +2114,7 @@ impl WorktreeManager {
             &self.repo_root
         };
 
-        let push_out = Self::run_git(dir, &["push", "-u", "origin", branch])
-            .map_err(|e| format!("git push 起動失敗: {}", e))?;
-        if !push_out.status.success() {
-            let stderr = String::from_utf8_lossy(&push_out.stderr).trim().to_string();
-            return Err(format!("git push に失敗しました: {}", stderr));
-        }
+        Self::push_branch(dir, branch, true).map_err(|e| e.to_string())?;
 
         let pr_body = if body.trim().is_empty() {
             format!("Worktree PR for `{}` -> `{}`", branch, base_branch)

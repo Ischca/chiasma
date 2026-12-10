@@ -3,6 +3,7 @@ pub mod claude;
 pub mod codex;
 pub mod github;
 pub mod github_actions;
+pub mod github_pr_watch;
 
 use crate::models::{
     AgentKind, ColumnId, ExternalIssueLink, HarnessMode, SessionMode, StructuredSessionEvent,

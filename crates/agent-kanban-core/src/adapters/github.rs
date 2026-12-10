@@ -1039,7 +1039,7 @@ impl GitHubIssuesAdapter {
         ]
     }
 
-    fn derive_ci_state(item: &JsonValue, has_conflict: bool) -> String {
+    pub(crate) fn derive_ci_state(item: &JsonValue, has_conflict: bool) -> String {
         if has_conflict {
             return "conflict".to_string();
         }

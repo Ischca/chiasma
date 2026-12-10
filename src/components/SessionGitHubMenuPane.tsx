@@ -4,6 +4,7 @@ import { IconClose, IconEpic } from "./Icons";
 import {
   SessionIssueLinkSection,
   SessionPrLinkSection,
+  type SessionPrAutopilotProps,
   type SessionPrLinkInput,
 } from "./SessionGitHubLinkLists";
 
@@ -12,6 +13,7 @@ export interface SessionGitHubMenuPaneProps {
   worktreeBranch: string;
   linkedIssues: readonly LinkedIssueInfo[];
   linkedPrs: readonly LinkedPrInfo[];
+  prAutopilot?: SessionPrAutopilotProps | undefined;
   activeEpic?: { id: string; name: string } | undefined;
   onClose: () => void;
   onLinkIssue: (issue: LinkedGitHubIssue) => void;
@@ -51,6 +53,7 @@ export const SessionGitHubMenuPane: React.FC<SessionGitHubMenuPaneProps> = (prop
         repoPath={props.repoPath}
         worktreeBranch={props.worktreeBranch}
         linkedPrs={props.linkedPrs}
+        autopilot={props.prAutopilot}
         onLinkPr={props.onLinkPr}
         onUnlinkPr={props.onUnlinkPr}
         onOpenPrInView={props.onOpenPrInView}

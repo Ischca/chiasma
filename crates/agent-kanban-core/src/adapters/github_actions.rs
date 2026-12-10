@@ -407,21 +407,41 @@ pub fn build_pr_state_args(number: u64, action: &str) -> Result<Vec<String>, Str
 }
 
 /// Builds REST `gh api` arguments for merging a PR without modifying local branches.
-pub fn build_pr_merge_api_args(number: u64, method: &str) -> Result<Vec<String>, String> {
+///
+/// When `expected_head_sha` is set, GitHub rejects the merge if the PR head moved since it was observed.
+pub fn build_pr_merge_api_args(
+    number: u64,
+    method: &str,
+    expected_head_sha: Option<&str>,
+) -> Result<Vec<String>, String> {
     let normalized = match method.trim() {
         "squash" => "squash",
         "merge" => "merge",
         "rebase" => "rebase",
         _ => return Err("method は squash / merge / rebase のいずれかを指定してください".into()),
     };
-    Ok(vec![
+    let mut args = vec![
         "api".into(),
         "-X".into(),
         "PUT".into(),
         format!("repos/{{owner}}/{{repo}}/pulls/{number}/merge"),
         "-f".into(),
         format!("merge_method={normalized}"),
-    ])
+    ];
+    if let Some(sha) = expected_head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-f".into());
+        args.push(format!("sha={}", validate_git_sha(sha)?));
+    }
+    Ok(args)
+}
+
+/// Accepts only 7-64 hex characters so a SHA can never smuggle extra `gh api` arguments.
+pub fn validate_git_sha(sha: &str) -> Result<&str, String> {
+    if (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(sha)
+    } else {
+        Err("sha は 7〜64 桁の16進数で指定してください".into())
+    }
 }
 
 /// Builds REST `gh api` arguments for deleting a remote branch ref only.
@@ -706,7 +726,7 @@ mod tests {
     #[test]
     fn test_pr_merge_ready_review_and_self_review_guards() {
         assert_eq!(
-            build_pr_merge_api_args(30, "squash").expect("merge args"),
+            build_pr_merge_api_args(30, "squash", None).expect("merge args"),
             vec![
                 "api",
                 "-X",
@@ -716,7 +736,16 @@ mod tests {
                 "merge_method=squash",
             ]
         );
-        assert!(build_pr_merge_api_args(30, "fast-forward").is_err());
+        assert!(build_pr_merge_api_args(30, "fast-forward", None).is_err());
+        assert_eq!(
+            build_pr_merge_api_args(30, "merge", Some("abc1234")).expect("sha args")[4..],
+            ["-f", "merge_method=merge", "-f", "sha=abc1234"]
+        );
+        assert_eq!(
+            build_pr_merge_api_args(30, "merge", Some("  ")).expect("blank sha").len(),
+            6
+        );
+        assert!(build_pr_merge_api_args(30, "merge", Some("zz; -f x=y")).is_err());
         assert_eq!(
             build_delete_remote_branch_api_args("feat/test").expect("delete ref"),
             vec![
