@@ -422,6 +422,115 @@ export interface AutoResumeState {
   probeFailures?: number | undefined;
 }
 
+/** PR 自動対応のモード。既定は off。 */
+export type PrAutopilotMode = "off" | "watch" | "auto_fix" | "auto_fix_merge";
+
+/** 自動対応が反応する原因。上限・エスカレーションの単位。 */
+export type PrAutopilotTrigger = "conflict" | "ci_failure" | "review" | "behind" | "merge";
+
+export type PrAutopilotActionKind =
+  | "enqueue_fix"
+  | "push"
+  | "update_branch"
+  | "merge"
+  | "notify_ready"
+  | "escalate";
+
+export interface PrAutopilotLastAction {
+  kind: PrAutopilotActionKind;
+  trigger?: PrAutopilotTrigger | undefined;
+  /** 行動を決めた時点の PR head SHA。 */
+  headSha: string;
+  at: number;
+}
+
+export interface PrAutopilotEscalation {
+  trigger: PrAutopilotTrigger;
+  reason: string;
+  headSha: string;
+}
+
+export interface PrAutopilotState {
+  lastHeadSha?: string | undefined;
+  /** 修正ターンに渡し済みのコメント／レビュー ID。 */
+  handledCommentIds: string[];
+  /** `${trigger}@${headSha}` ごとの試行回数。 */
+  attemptsByKey: Record<string, number>;
+  /** trigger ごとの連続回数。原因が解消したら 0 に戻る。 */
+  streakByTrigger: Partial<Record<PrAutopilotTrigger, number>>;
+  dailyDateKey: string;
+  dailyCountByTrigger: Partial<Record<PrAutopilotTrigger, number>>;
+  lastAction?: PrAutopilotLastAction | undefined;
+  escalation?: PrAutopilotEscalation | undefined;
+  /** 準備完了を通知済みの head SHA。 */
+  notifiedReadySha?: string | undefined;
+  /** 表示用のステータス。 */
+  status: string;
+  /** 最後に PR の状態を確かめた時刻（ms）。表示用。 */
+  checkedAt?: number | undefined;
+}
+
+export interface PrAutopilotConfig {
+  mode: PrAutopilotMode;
+  state: PrAutopilotState;
+}
+
+export type PrWatchMergeMethod = "squash" | "merge" | "rebase";
+
+export interface PrWatchReviewComment {
+  id: string;
+  author: string;
+  authorAssociation: string;
+  body: string;
+  url: string;
+  createdAt: string;
+}
+
+export interface PrWatchReviewThread {
+  id: string;
+  isOutdated: boolean;
+  path: string;
+  line: number | null;
+  comments: PrWatchReviewComment[];
+}
+
+export interface PrWatchChangesRequestedReview {
+  id: string;
+  author: string;
+  authorAssociation: string;
+  body: string;
+  submittedAt: string;
+}
+
+export interface PrWatchFailingCheck {
+  name: string;
+  detailsUrl: string;
+  logTail: string;
+}
+
+/** POST /api/session/pr-watch/snapshot の成功時 `pr`。ブリッジ側と形を合わせる。 */
+export interface PrWatchSnapshot {
+  number: number;
+  url: string;
+  state: "OPEN" | "MERGED" | "CLOSED";
+  isDraft: boolean;
+  isCrossRepository: boolean;
+  headRefName: string;
+  headRefOid: string;
+  baseRefName: string;
+  mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  mergeStateStatus: "CLEAN" | "BEHIND" | "BLOCKED" | "DIRTY" | "DRAFT" | "HAS_HOOKS" | "UNKNOWN" | "UNSTABLE";
+  reviewDecision: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | "";
+  checks: {
+    state: "success" | "failure" | "pending" | "none";
+    pendingCount: number;
+    failing: PrWatchFailingCheck[];
+  };
+  reviewThreads: PrWatchReviewThread[];
+  changesRequestedReviews: PrWatchChangesRequestedReview[];
+  allowedMergeMethods: PrWatchMergeMethod[];
+}
+
 export interface EpicSubItem {
   id: string;
   prOrIssueCode: string;
@@ -471,6 +580,7 @@ export interface EpicSubItem {
   needsHuman?: boolean | undefined;
   needsHumanAt?: number | undefined;
   autoResumeState?: AutoResumeState | undefined;
+  prAutopilot?: PrAutopilotConfig | undefined;
   updatedAtRank?: number | undefined; // Larger = more recently updated
   createdAtRank?: number | undefined; // Larger = more recently created
   dateGroup?: "今日" | "昨日" | "今週" | undefined;
@@ -574,6 +684,7 @@ export interface QuickStandaloneSession {
   needsHuman?: boolean | undefined;
   needsHumanAt?: number | undefined;
   autoResumeState?: AutoResumeState | undefined;
+  prAutopilot?: PrAutopilotConfig | undefined;
   updatedAtRank?: number | undefined;
   createdAtRank?: number | undefined;
   dateGroup?: "今日" | "昨日" | "今週" | undefined;

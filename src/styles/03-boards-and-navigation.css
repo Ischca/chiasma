@@ -3269,3 +3269,75 @@ textarea:focus {
 .session-link-badges.compact .session-link-badge {
   padding: 0 4px;
 }
+
+/* ================= PR 自動対応（セッションの PR カード内） ================= */
+.pr-autopilot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.pr-autopilot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pr-autopilot-title {
+  font-size: 11px;
+  color: var(--text-muted, #9a9aa6);
+}
+
+.pr-autopilot-popover {
+  min-width: 232px;
+}
+
+.pr-autopilot-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pr-autopilot-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-primary, #e4e4ec);
+}
+
+.pr-autopilot-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #787882;
+  flex: none;
+}
+
+.pr-autopilot-dot.watching { background: var(--accent-blue, #38bdf8); }
+.pr-autopilot-dot.working { background: var(--accent-amber, #d49448); }
+.pr-autopilot-dot.ready,
+.pr-autopilot-dot.done { background: var(--accent-green, #4ade80); }
+.pr-autopilot-dot.attention { background: var(--accent-red, #f87171); }
+
+.pr-autopilot-detail {
+  color: var(--text-muted, #9a9aa6);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pr-autopilot-ago {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted, #9a9aa6);
+}
+
+.pr-autopilot-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted, #9a9aa6);
+}

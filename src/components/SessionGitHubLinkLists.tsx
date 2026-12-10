@@ -27,6 +27,7 @@ import type {
   LinkedPrInfo,
 } from "../types/kanban";
 import { StandaloneIssuePickerPopover } from "./ComposerIssuePicker";
+import { PrAutopilotControl, type PrAutopilotControlProps } from "./PrAutopilotControl";
 import {
   IconBranch,
   IconCheck,
@@ -37,6 +38,11 @@ import {
 } from "./Icons";
 
 type GitHubJsonData = Parameters<typeof parseGitHubIssueDetailResponse>[0];
+
+/** セッションの PR 自動対応。監視の対象になる PR のカードにだけ出す。 */
+export interface SessionPrAutopilotProps extends PrAutopilotControlProps {
+  prNumber: number;
+}
 
 export type SessionPrLinkInput = Pick<
   GitHubPrDetail,
@@ -429,9 +435,10 @@ const PrLinkRow: React.FC<{
   worktreeBranch: string;
   pr: LinkedPrInfo;
   isPrimary: boolean;
+  autopilot?: PrAutopilotControlProps | undefined;
   onOpenPrInView: (prNumber: number) => void;
   onUnlinkPr: (prNumber: number) => void;
-}> = ({ repoPath, worktreeBranch, pr, isPrimary, onOpenPrInView, onUnlinkPr }) => {
+}> = ({ repoPath, worktreeBranch, pr, isPrimary, autopilot, onOpenPrInView, onUnlinkPr }) => {
   const detail = useGitHubDetail(
     repoPath,
     "pr",
@@ -462,6 +469,12 @@ const PrLinkRow: React.FC<{
         {reviewDecision && <span className="gh-pr-review-pill">{reviewDecision}</span>}
         <span>{detail ? summarizePrChecks(detail.checks) : "チェック確認中..."}</span>
       </div>
+      {autopilot && (
+        <PrAutopilotControl
+          {...autopilot}
+          block={autopilot.block ?? (detail && !onCurrentBranch ? "branch_mismatch" : undefined)}
+        />
+      )}
       <LinkRowActions
         viewLabel="PR画面で開く"
         url={view.url}
@@ -479,6 +492,7 @@ export const SessionPrLinkSection: React.FC<{
   onLinkPr: (pr: SessionPrLinkInput) => void;
   onUnlinkPr: (prNumber: number) => void;
   onOpenPrInView: (prNumber: number) => void;
+  autopilot?: SessionPrAutopilotProps | undefined;
 }> = (props) => {
   const ordered = orderLinkedPrs(props.linkedPrs);
   return (
@@ -509,6 +523,7 @@ export const SessionPrLinkSection: React.FC<{
               worktreeBranch={props.worktreeBranch}
               pr={pr}
               isPrimary={idx === 0 && ordered.length > 1}
+              autopilot={props.autopilot?.prNumber === pr.number ? props.autopilot : undefined}
               onOpenPrInView={props.onOpenPrInView}
               onUnlinkPr={props.onUnlinkPr}
             />

@@ -1817,3 +1817,11 @@ a:focus {
   margin-top: 4px;
 }
 
+
+.chiasma-confirm-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #d4d4d8;
+}

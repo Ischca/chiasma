@@ -72,6 +72,7 @@ import type {
   ProjectsPayload,
   ProviderAuthQuotaStatus,
   PulseDigest,
+  PrAutopilotMode,
   QuickStandaloneSession,
   ReasoningEffort,
   RightChangesDiffState,
@@ -139,6 +140,10 @@ import { useEpicSharedBoardAndKanban } from "./hooks/useEpicSharedBoardAndKanban
 import { useSessionProposals } from "./hooks/useSessionProposals";
 import { parseSessionProposals } from "./lib/sessionProposals";
 import { useHarnessAndGitHub } from "./hooks/useHarnessAndGitHub";
+import { usePrAutopilot } from "./hooks/usePrAutopilot";
+import { parsePrAutopilotConfig } from "./lib/prAutopilotWatch";
+import { createInitialPrAutopilotState } from "./lib/prAutopilot";
+import { buildSessionPrAutopilotProps, prAutopilotModeLabel } from "./lib/prAutopilotDisplay";
 import { useRightWorkspaceDock } from "./hooks/useRightWorkspaceDock";
 import { useBrowserVaultActions } from "./hooks/useBrowserVaultActions";
 import { useLinkRouting } from "./hooks/useLinkRouting";
@@ -2495,6 +2500,7 @@ export function App() {
                   ? item.prOrIssueCode
                   : "",
               ...parseSessionLinkFields(item),
+              prAutopilot: parsePrAutopilotConfig(item.prAutopilot),
               sessionProposals: parseSessionProposals(item.sessionProposals),
               pulseDigest: {
                 conclusionLines: Array.isArray(item.pulseDigest.conclusionLines)
@@ -2527,6 +2533,7 @@ export function App() {
           ...q,
           prOrIssueCode: typeof q.prOrIssueCode === "string" ? q.prOrIssueCode : undefined,
           ...parseSessionLinkFields(q),
+          prAutopilot: parsePrAutopilotConfig(q.prAutopilot),
           sessionProposals: parseSessionProposals(q.sessionProposals),
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
@@ -8794,6 +8801,42 @@ export function App() {
     void syncSessionPrAndIssueLinks();
   };
 
+  const handleSetPrAutopilotMode = useCallback(
+    (mode: PrAutopilotMode) => {
+      const targetId = activeQuickSession?.id ?? focusedSubItem?.id;
+      if (!targetId) return;
+      const apply = <T extends QuickStandaloneSession | EpicSubItem>(s: T): T =>
+        s.id === targetId
+          ? { ...s, prAutopilot: { mode, state: s.prAutopilot?.state ?? createInitialPrAutopilotState() } }
+          : s;
+      setQuickSessions((prev) => prev.map(apply));
+      setEpics((prev) => prev.map((ep) => ({ ...ep, items: ep.items.map(apply) })));
+      setToastMessage(`PR 自動対応を「${prAutopilotModeLabel(mode)}」にしました`);
+    },
+    [activeQuickSession?.id, focusedSubItem?.id]
+  );
+
+  usePrAutopilot({
+    stateLoaded,
+    isSwitchingRepoRef,
+    repoEpochRef,
+    repoPath: workspaceInfo.repoPath,
+    epics,
+    quickSessions,
+    setEpics,
+    setQuickSessions,
+    managedRunStates,
+    directTurnsInFlight,
+    activePollingSessionsRef,
+    stopRequestedSessionsRef,
+    syncSessionPrAndIssueLinks,
+  });
+
+  const sessionPrAutopilot = useMemo(
+    () => buildSessionPrAutopilotProps(activeQuickSession ?? focusedSubItem, handleSetPrAutopilotMode),
+    [activeQuickSession, focusedSubItem, handleSetPrAutopilotMode]
+  );
+
   useEffect(() => {
     if (!stateLoaded || !workspaceInfo.repoPath || isSwitchingRepoRef.current) return;
     syncSessionPrAndIssueLinksRef.current();
@@ -10599,6 +10642,7 @@ export function App() {
             }
             linkedIssues={resolveLinkedIssues(activeQuickSession ?? focusedSubItem ?? {})}
             linkedPrs={resolveLinkedPrs(activeQuickSession ?? focusedSubItem ?? {})}
+            prAutopilot={sessionPrAutopilot}
             activeEpic={
               !activeQuickSession && activeEpic
                 ? { id: activeEpic.id, name: activeEpic.name }

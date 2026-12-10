@@ -7,6 +7,8 @@ export interface ConfirmDialogProps {
   open: boolean;
   title: string;
   message: string;
+  /** 本文の下に箇条書きで出す補足。 */
+  details?: readonly string[] | undefined;
   confirmLabel?: string | undefined;
   cancelLabel?: string | undefined;
   destructive?: boolean | undefined;
@@ -18,6 +20,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   open,
   title,
   message,
+  details,
   confirmLabel = "実行する",
   cancelLabel = "キャンセル",
   destructive = false,
@@ -58,6 +61,13 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           <span>{title}</span>
         </div>
         <p className="chiasma-confirm-body">{message}</p>
+        {details && details.length > 0 && (
+          <ul className="chiasma-confirm-list">
+            {details.map((d) => (
+              <li key={d}>{d}</li>
+            ))}
+          </ul>
+        )}
         <div className="chiasma-confirm-actions">
           <button
             type="button"

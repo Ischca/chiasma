@@ -413,6 +413,7 @@ export function buildBundledSubItem(
       suppressedAutoIssueNumbers: quick.suppressedAutoIssueNumbers,
     }),
     lastAgentEventAt: quick.lastAgentEventAt,
+    prAutopilot: quick.prAutopilot,
     title: quick.title,
     repo: quick.repo || opts.repoName || "workspace",
     repoPath: quick.repoPath,

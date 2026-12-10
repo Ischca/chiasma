@@ -11,6 +11,16 @@ impl LocalBridgeServer {
         let Some(req_repo) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
             return storage_root;
         };
+        Self::validate_allowed_repo_dir(state, req_repo).unwrap_or(storage_root)
+    }
+
+    /// Strict variant of `resolve_allowed_repo_dir`: `None` when `req_repo` is not the active
+    /// repository or one of the active project's repositories (no silent fallback).
+    pub(super) fn validate_allowed_repo_dir(
+        state: &DesktopAppState,
+        req_repo: &str,
+    ) -> Option<String> {
+        let storage_root = state.current_repo_path();
         let canon_req = std::fs::canonicalize(req_repo)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| req_repo.to_string());
@@ -21,11 +31,8 @@ impl LocalBridgeServer {
                 .map(|p| p.all_repos().iter().any(|r| r == &canon_req || r == req_repo))
                 .unwrap_or(false)
         };
-        if (allowed || canon_req == storage_root) && Path::new(&canon_req).is_dir() {
-            canon_req
-        } else {
-            storage_root
-        }
+        ((allowed || canon_req == storage_root) && Path::new(&canon_req).is_dir())
+            .then_some(canon_req)
     }
 
     pub(crate) fn evaluate_gh_issue_list_output(
@@ -2238,7 +2245,12 @@ impl LocalBridgeServer {
                         .get("deleteBranch")
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(false);
-                    let args = ga::build_pr_merge_api_args(num, method).map_err(|e| (true, e))?;
+                    let args = ga::build_pr_merge_api_args(
+                        num,
+                        method,
+                        parsed.get("sha").and_then(JsonValue::as_str),
+                    )
+                    .map_err(|e| (true, e))?;
                     Self::run_gh_mutation_checked(
                         &repo_dir,
                         &args,

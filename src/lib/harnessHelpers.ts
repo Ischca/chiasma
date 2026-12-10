@@ -30,6 +30,7 @@ import type {
   SessionLogEntry,
   WorktreeFileStat,
 } from "../types/kanban";
+import { isPrAutopilotEngaged } from "./prAutopilotGuards";
 
 export interface SyncedPrItem {
   id?: string | undefined;
@@ -313,7 +314,8 @@ export function collectAutoHealTargets(
       const matched = liveWorktrees.find(
         (wt) => wt.branch === it.worktreeBranch || (it.worktreePath && wt.path === it.worktreePath)
       );
-      if (matched?.has_conflicts) {
+      // PR 自動対応中のセッションは、そのセッション自身のエージェントが直すので別の修復セッションを起動しない。
+      if (matched?.has_conflicts && !isPrAutopilotEngaged(it)) {
         targets.push({
           targetId: it.id,
           title: it.title,
