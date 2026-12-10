@@ -3,7 +3,7 @@ use crate::goals::{
     number, obj, parse_image_paths, process_alive_since, report_from_messages,
     result_from_messages, result_json, s, text, worker_failure, worker_report,
 };
-use crate::session_proposals::MAX_PROPOSALS_PER_REVIEW;
+use crate::session_proposals::{title_key, MAX_PROPOSALS_PER_REVIEW, MAX_PROPOSALS_PER_RUN};
 use crate::subagents::{native_model, SubagentOverrides};
 use crate::{server::LocalBridgeServer, DesktopAppState};
 use agent_kanban_core::{
@@ -385,6 +385,9 @@ pub struct OrchestratorRun {
     /// `separate_sessions` of the latest review verdict, recorded as proposals after the store lock
     /// is released. Not persisted: a proposal lives on the owner session once recorded.
     pending_separate_sessions: Vec<J>,
+    /// Titles of every `separate_sessions` entry accepted in this run. Review rounds re-propose
+    /// the same work in new words, so the run-wide set and cap are the deterministic stop.
+    proposed_session_titles: Vec<String>,
 }
 
 impl OrchestratorRun {
@@ -437,6 +440,10 @@ impl OrchestratorRun {
             ("submissions", J::Array(self.submissions.clone())),
             ("conversation_history", s(&self.conversation_history)),
             ("wait_for_direct_turn", J::Bool(self.wait_for_direct_turn)),
+            (
+                "proposed_session_titles",
+                J::Array(self.proposed_session_titles.iter().map(|k| s(k)).collect()),
+            ),
             (
                 "activity",
                 J::Array(self.activity.iter().map(Activity::json).collect()),
@@ -531,6 +538,13 @@ impl OrchestratorRun {
             last_failure_prefix: String::new(),
             consecutive_same_failures: 0,
             pending_separate_sessions: Vec::new(),
+            proposed_session_titles: v
+                .get("proposed_session_titles")
+                .and_then(J::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|k| k.as_str().map(str::to_string))
+                .collect(),
             activity: v
                 .get("activity")
                 .and_then(J::as_array)
@@ -1753,6 +1767,7 @@ impl OrchestratorStore {
             last_failure_prefix: String::new(),
             consecutive_same_failures: 0,
             pending_separate_sessions: Vec::new(),
+            proposed_session_titles: Vec::new(),
         };
         let json = run.json();
         inner.records.push(run);
@@ -2605,6 +2620,7 @@ impl OrchestratorStore {
             last_failure_prefix: String::new(),
             consecutive_same_failures: 0,
             pending_separate_sessions: Vec::new(),
+            proposed_session_titles: Vec::new(),
         };
         run.subtasks = parse_plan(&mut run, body, SubtaskSource::Plan)?;
         let json = run.json();
@@ -2929,6 +2945,38 @@ fn worker_prompt(run: &OrchestratorRun, task: &OrchestratorSubtask) -> String {
     prompt
 }
 
+/// Keeps the `separate_sessions` entries not yet proposed in this run, within the run-wide cap, and
+/// remembers their title keys right away so a `continue` round cannot re-propose them.
+fn accept_separate_sessions(run: &mut OrchestratorRun, verdict: &J) -> Vec<J> {
+    let mut accepted = Vec::new();
+    let entries = verdict.get("separate_sessions").and_then(J::as_array).unwrap_or(&[]);
+    for entry in entries.iter().take(MAX_PROPOSALS_PER_REVIEW) {
+        if run.proposed_session_titles.len() >= MAX_PROPOSALS_PER_RUN {
+            break;
+        }
+        let title = text(entry, "title").trim();
+        let key = title_key(title);
+        if key.is_empty() || run.proposed_session_titles.iter().any(|t| title_key(t) == key) {
+            continue;
+        }
+        run.proposed_session_titles.push(truncate_utf8_bytes(title, 190).to_string());
+        accepted.push(entry.clone());
+    }
+    accepted
+}
+
+/// Lists up to three already-proposed titles (about 600 bytes) so the reviewer stops repeating them.
+fn append_proposed_titles(prompt: &mut String, run: &OrchestratorRun) {
+    if run.proposed_session_titles.is_empty() {
+        return;
+    }
+    prompt.push_str("\n次はすでに別セッションとして提案済みなので、同じ内容や言い換えをseparate_sessionsに入れないこと:");
+    for title in run.proposed_session_titles.iter().take(MAX_PROPOSALS_PER_RUN) {
+        prompt.push_str("\n- ");
+        prompt.push_str(title);
+    }
+}
+
 fn review_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
     let mut prompt = "全要件を読み取り専用で検証し、最終判定をJSONのみで返してください。afterは参照する先行タスク番号（独立なら[]）。形式: {\"verdict\":\"complete|continue|needs_input\",\"summary\":\"根拠\",\"follow_up_subtasks\":[{\"title\":\"...\",\"role\":\"implementer|verifier\",\"prompt\":\"指示\",\"after\":[1]}],\"question\":\"判断が必要な場合の質問\",\"separate_sessions\":[{\"title\":\"...\",\"prompt\":\"自己完結した指示\",\"reason\":\"...\"}]}".to_string();
     prompt.push_str("\n目的と関心の違う作業はfollow_up_subtasksでなくseparate_sessionsへ（別セッション化はユーザーが判断）。");
@@ -2941,6 +2989,7 @@ fn review_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
         prompt.push_str("\n前回のレビュー結果:\n");
         prompt.push_str(&run.review_summary);
     }
+    append_proposed_titles(&mut prompt, run);
     append_user_context(&mut prompt, run, previous);
     append_recent_answers(&mut prompt, run);
     if !run.verification_gate_summary.is_empty() {
@@ -3703,11 +3752,7 @@ fn advance_or_plan(
             if !summary.is_empty() {
                 run.review_summary = summary;
             }
-            run.pending_separate_sessions = json
-                .get("separate_sessions")
-                .and_then(J::as_array)
-                .map(|list| list.iter().take(MAX_PROPOSALS_PER_REVIEW).cloned().collect())
-                .unwrap_or_default();
+            run.pending_separate_sessions = accept_separate_sessions(run, &json);
             if verdict == "needs_input" {
                 run.question = if question.is_empty() {
                     "Orchestrator から確認が必要です。続行方針を入力してください。".into()
@@ -6087,7 +6132,7 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             assert_eq!(run.status, "needs_input", "needs_input still stops the run");
             std::mem::take(&mut run.pending_separate_sessions)
         };
-        assert_eq!(pending.len(), MAX_PROPOSALS_PER_REVIEW);
+        assert_eq!(pending.len(), 2, "the empty title is dropped before it uses a slot");
         assert!(review_prompt(&OrchestratorRun::read(&created).unwrap(), None).contains("separate_sessions"));
 
         state.record_orchestrator_proposals(&run_id, &format!("{run_id}-orch-plan"), &pending);
@@ -6101,6 +6146,122 @@ emit({"type": "result", "subtype": "success", "is_error": False})
         state.record_orchestrator_proposals(&run_id, sid, &pending);
         let again = LocalBridgeServer::route_request(&state, "GET", "/api/board/mutations?since_rev=0", "");
         assert_eq!(again.matches(r#""kind":"session_proposal""#).count(), 2, "{again}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn proposal_count(state: &DesktopAppState) -> usize {
+        LocalBridgeServer::route_request(state, "GET", "/api/board/mutations?since_rev=0", "")
+            .matches(r#""kind":"session_proposal""#)
+            .count()
+    }
+
+    fn proposal_fixture(sid: &str) -> (PathBuf, DesktopAppState, String) {
+        let (root, state) = fixture();
+        let saved = format!(
+            r#"{{"workspaceSaveVersion":1,"quickSessions":[{{"id":"{sid}","title":"q"}}],"epics":[]}}"#
+        );
+        assert_eq!(state.save_workspace_state_json(&saved), Ok(true));
+        let created = state.orchestrator.create(&state, &obj(vec![
+            ("session_id", s(sid)), ("prompt", s("実装して検証する")), ("trigger_log_id", s("u-dup")),
+            ("orchestrator_agent", s("codex")), ("worker_agent", s("codex")), ("base_branch", s("main")),
+        ])).unwrap();
+        let run_id = text(&created, "id").to_string();
+        (root, state, run_id)
+    }
+
+    /// Feeds one review verdict through the run and records what it accepted, like the tick does.
+    fn review_round(state: &DesktopAppState, run_id: &str, verdict: &str) -> usize {
+        let (session_id, pending) = {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = inner.records.iter_mut().find(|r| r.id == run_id).unwrap();
+            for task in &mut run.subtasks { task.status = "completed".into(); }
+            let mut review = Activity::new("review", String::new(), 42);
+            review.status = "completed".into();
+            review.answer_len = Some(run.answer.len() as u64);
+            review.events.push(obj(vec![("kind", s("agent_message")), ("text", s(verdict))]));
+            run.activity.push(review);
+            run.status = "reviewing".into();
+            advance_or_plan(state, run, false).unwrap();
+            (run.session_id.clone(), std::mem::take(&mut run.pending_separate_sessions))
+        };
+        state.record_orchestrator_proposals(run_id, &session_id, &pending);
+        pending.len()
+    }
+
+    #[test]
+    fn rephrased_prompt_with_same_title_adds_no_proposal() {
+        let (root, state, run_id) = proposal_fixture("quick-dup");
+        review_round(&state, &run_id, r#"{"verdict":"needs_input","question":"q","separate_sessions":[{"title":"別のバグ","prompt":"Xを直す"}]}"#);
+        assert_eq!(proposal_count(&state), 1);
+        review_round(&state, &run_id, r#"{"verdict":"needs_input","question":"q","separate_sessions":[{"title":"別の　バグ","prompt":"Xを直してください"}]}"#);
+        assert_eq!(proposal_count(&state), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn run_wide_cap_limits_proposals_across_rounds() {
+        let (root, state, run_id) = proposal_fixture("quick-cap");
+        for round in 0..4 {
+            let verdict = format!(
+                r#"{{"verdict":"needs_input","question":"q","separate_sessions":[{{"title":"案{round}a","prompt":"p"}},{{"title":"案{round}b","prompt":"p"}}]}}"#
+            );
+            review_round(&state, &run_id, &verdict);
+        }
+        assert_eq!(proposal_count(&state), MAX_PROPOSALS_PER_RUN);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn review_prompt_lists_proposed_titles_only_after_the_first() {
+        let (root, state, run_id) = proposal_fixture("quick-prompt");
+        let snapshot = |state: &DesktopAppState| {
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            inner.records.iter().find(|r| r.id == run_id).unwrap().clone()
+        };
+        let before = review_prompt(&snapshot(&state), None);
+        assert!(!before.contains("提案済み"), "{before}");
+        review_round(&state, &run_id, r#"{"verdict":"needs_input","question":"q","separate_sessions":[{"title":"別のバグ","prompt":"Xを直す"}]}"#);
+        let run = snapshot(&state);
+        let after = review_prompt(&run, None);
+        assert!(after.contains("提案済み") && after.contains("別のバグ"), "{after}");
+        let reread = OrchestratorRun::read(&run.json()).unwrap();
+        assert_eq!(reread.proposed_session_titles, run.proposed_session_titles, "persisted");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn agent_proposal_with_same_title_is_reported_as_duplicate() {
+        let sid = "quick-agent";
+        let (root, state, _) = proposal_fixture(sid);
+        let call = |title: &str| {
+            let args = J::parse(&format!(
+                r#"{{"caller_session_id":"{sid}","title":"{title}","prompt":"p","reason":"r"}}"#
+            ))
+            .unwrap();
+            state.call_session_propose_tool(&args)
+        };
+        let first = call("Fix X");
+        assert!(!first.contains("duplicate_of"), "{first}");
+        let second = call(" ｆｉｘ　x ");
+        assert!(second.contains("duplicate_of"), "{second}");
+        assert_eq!(proposal_count(&state), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn buffered_mutation_catches_duplicate_missing_from_saved_state() {
+        let sid = "quick-buffer";
+        let (root, state, _) = proposal_fixture(sid);
+        let args = |t: &str| J::parse(&format!(
+            r#"{{"caller_session_id":"{sid}","title":"{t}","prompt":"p","reason":"r"}}"#
+        )).unwrap();
+        state.call_session_propose_tool(&args("Same"));
+        // An autosave from the UI replaces the saved state before the proposal is merged.
+        let saved = format!(r#"{{"workspaceSaveVersion":1,"quickSessions":[{{"id":"{sid}","title":"q"}}],"epics":[]}}"#);
+        assert_eq!(state.save_workspace_state_json(&saved), Ok(true));
+        let second = state.call_session_propose_tool(&args("same"));
+        assert!(second.contains("duplicate_of"), "{second}");
+        assert_eq!(proposal_count(&state), 1);
         let _ = fs::remove_dir_all(root);
     }
 

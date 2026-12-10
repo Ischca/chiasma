@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound of proposals taken from one orchestrator review verdict.
 pub const MAX_PROPOSALS_PER_REVIEW: usize = 3;
+/// Upper bound of proposals one orchestrator run may add over all its review rounds.
+pub const MAX_PROPOSALS_PER_RUN: usize = 3;
 const MAX_TITLE_BYTES: usize = 240;
 const MAX_PROMPT_BYTES: usize = 16_000;
 const MAX_REASON_BYTES: usize = 2_000;
@@ -268,6 +270,47 @@ fn epic_id_of(parsed: &JsonValue, item_id: &str) -> String {
         .to_string()
 }
 
+/// Comparison key of a title: no whitespace, full-width ASCII folded to half-width, ASCII upper case
+/// lowered. The TS side (`titleKey`) must follow the same rules.
+pub fn title_key(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// An already-recorded proposal that makes a new one redundant.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ExistingProposal {
+    pub id: String,
+    pub status: String,
+    pub started_session_id: String,
+}
+
+fn existing_in_state(session: &BTreeMap<String, JsonValue>, proposal: &SessionProposal, key: &str) -> Option<ExistingProposal> {
+    session
+        .get(STATE_KEY)
+        .and_then(JsonValue::as_array)?
+        .iter()
+        .find(|p| {
+            p.get("id").and_then(JsonValue::as_str) == Some(proposal.id.as_str())
+                || p.get("title").and_then(JsonValue::as_str).is_some_and(|t| title_key(t) == key)
+        })
+        .map(|p| {
+            let field = |name: &str| p.get(name).and_then(JsonValue::as_str).unwrap_or("").to_string();
+            ExistingProposal {
+                id: field("id"),
+                status: if field("status").is_empty() { "pending".into() } else { field("status") },
+                started_session_id: field("startedSessionId"),
+            }
+        })
+}
+
 fn has_proposal(session: &BTreeMap<String, JsonValue>, proposal_id: &str) -> bool {
     session
         .get(STATE_KEY)
@@ -308,14 +351,37 @@ impl DesktopAppState {
 
     /// Records the proposal for the UI unless the owner session already has one with the same id.
     /// Fills `epic_id` from the saved state. Returns the mutation rev, or `None` when skipped.
-    pub(crate) fn record_session_proposal(&self, mut proposal: SessionProposal) -> Option<u64> {
+    pub(crate) fn record_session_proposal(&self, mut proposal: SessionProposal) -> Result<u64, ExistingProposal> {
         let parsed = self.read_saved_state().unwrap_or(JsonValue::Null);
+        let key = title_key(&proposal.title);
         let mut probe = parsed.clone();
-        if session_links::find_session_mut(&mut probe, &proposal.session_id).is_some_and(|s| has_proposal(s, &proposal.id)) {
-            return None;
+        if let Some(found) = session_links::find_session_mut(&mut probe, &proposal.session_id)
+            .and_then(|s| existing_in_state(s, &proposal, &key))
+        {
+            return Err(found);
+        }
+        // Not yet merged into the saved state when the UI autosave overwrote it first.
+        if let Some(found) = self.buffered_proposal(&proposal, &key) {
+            return Err(found);
         }
         proposal.epic_id = epic_id_of(&parsed, &proposal.session_id);
-        Some(self.record_mcp_board_mutation(crate::McpBoardMutationKind::SessionProposal(proposal)))
+        Ok(self.record_mcp_board_mutation(crate::McpBoardMutationKind::SessionProposal(proposal)))
+    }
+
+    fn buffered_proposal(&self, proposal: &SessionProposal, key: &str) -> Option<ExistingProposal> {
+        let guard = lock_or_recover(&self.mcp_board_mutations);
+        guard.1.iter().find_map(|m| match &m.kind {
+            crate::McpBoardMutationKind::SessionProposal(p)
+                if p.session_id == proposal.session_id && (p.id == proposal.id || title_key(&p.title) == key) =>
+            {
+                Some(ExistingProposal {
+                    id: p.id.clone(),
+                    status: "pending".into(),
+                    started_session_id: String::new(),
+                })
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn patch_workspace_state_session_proposal(&self, proposal: &SessionProposal) {
@@ -381,7 +447,19 @@ impl DesktopAppState {
             links,
             created_at: now_millis(),
         };
-        self.record_session_proposal(proposal);
+        if let Err(existing) = self.record_session_proposal(proposal) {
+            return JsonObjectBuilder::new()
+                .str("status", "ok")
+                .str("duplicate_of", &existing.id)
+                .str("existing_status", &existing.status)
+                .str("startedSessionId", &existing.started_session_id)
+                .str("session_id", &owner)
+                .str(
+                    "message",
+                    "A proposal with this title already exists, so no new card was created. Do not propose it again; the user decides what happens to the existing one.",
+                )
+                .build_string();
+        }
         JsonObjectBuilder::new()
             .str("status", "ok")
             .str("proposal_id", &id)
@@ -425,7 +503,7 @@ impl DesktopAppState {
                     .collect(),
                 created_at: now_millis(),
             };
-            self.record_session_proposal(proposal);
+            let _already_recorded = self.record_session_proposal(proposal);
         }
     }
 }
@@ -498,6 +576,17 @@ mod tests {
         let mutation = proposal.to_mutation_json(7).to_json_string();
         assert!(mutation.contains(r#""kind":"session_proposal""#), "{mutation}");
         assert!(mutation.contains(r#""worktreeMode":"isolated_worktree""#), "{mutation}");
+    }
+
+    #[test]
+    fn title_key_folds_whitespace_width_and_case() {
+        for (raw, want) in [
+            ("  Fix  X ", "fixx"),
+            ("PR のない　セッション", "prのないセッション"),
+            ("（ＡＢＣ）１２", "(abc)12"),
+        ] {
+            assert_eq!(title_key(raw), want, "{raw}");
+        }
     }
 
     #[test]
