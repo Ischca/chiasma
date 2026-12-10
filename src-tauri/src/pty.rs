@@ -368,7 +368,7 @@ impl PtyManager {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("CHIASMA_PTY", "1");
-        agent_kanban_core::worktree::WorktreeManager::apply_shared_cargo_target_dir(
+        agent_kanban_core::worktree::WorktreeManager::apply_isolated_cargo_target_dir_if_unset(
             &mut cmd, cwd_path,
         );
 

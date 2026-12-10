@@ -1374,7 +1374,10 @@ impl LiveProcessRunner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        crate::worktree::WorktreeManager::apply_shared_cargo_target_dir(&mut cmd, cwd_path);
+        crate::worktree::WorktreeManager::apply_isolated_cargo_target_dir_if_unset(
+            &mut cmd,
+            cwd_path,
+        );
         crate::apply_claude_config_dir_if_needed(&mut cmd, &launch_cmd.program);
         if Path::new(&launch_cmd.program).file_name().is_some_and(|name| name == "codex") {
             for key in ["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID"] {
