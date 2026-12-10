@@ -7,6 +7,7 @@ import {
   LOGIN_WATCH_TIMEOUT_MS,
   evaluateLoginWatch,
   isAuthErrorText,
+  isWatchingLogin,
   startLoginWatch,
   resolveLoginCommand,
   resolveManagedRunStatus,
@@ -24,6 +25,7 @@ import { queueTerminalInitialInput, takeTerminalInitialInput } from "../src/lib/
 import { resolveComposerActivityLabel, resolveQueuedTurnBlocker } from "../src/lib/queuedTurns";
 import type {
   EpicSubItem,
+  ProviderAccountStatus,
   ProviderAuthQuotaStatus,
   QuickStandaloneSession,
   SessionLogEntry,
@@ -340,5 +342,73 @@ describe("login launch and re-detection", () => {
     queueTerminalInitialInput("rtab-login-1", "claude auth login");
     expect(takeTerminalInitialInput("rtab-login-1")).toBe("claude auth login");
     expect(takeTerminalInitialInput("rtab-login-1")).toBeUndefined();
+  });
+});
+
+describe("per-account login watch", () => {
+  function account(id: string, overrides: Partial<ProviderAccountStatus> = {}): ProviderAccountStatus {
+    return {
+      id,
+      label: id,
+      kind: id === "default" ? "default" : "managed",
+      active: false,
+      logged_in: true,
+      usage_summary: "",
+      login_command: `CLAUDE_CONFIG_DIR='/x/${id}' claude auth login`,
+      removable: id !== "default",
+      ...overrides,
+    };
+  }
+
+  function multi(work: Partial<ProviderAccountStatus> = {}, def: Partial<ProviderAccountStatus> = {}): ProviderAuthQuotaStatus[] {
+    return [
+      provider({
+        id: "claude_code",
+        logged_in: true,
+        login_command_hint: "claude auth login",
+        active_account_id: "default",
+        multi_account_supported: true,
+        accounts: [account("default", { active: true, ...def }), account("work", work)],
+      }),
+    ];
+  }
+
+  it("uses the target account's own login command, not the active one's", () => {
+    const statuses = multi();
+    expect(resolveLoginCommand("claude_code", statuses, "work")).toBe("CLAUDE_CONFIG_DIR='/x/work' claude auth login");
+    expect(resolveLoginCommand("claude_code", statuses)).toBe("CLAUDE_CONFIG_DIR='/x/default' claude auth login");
+    expect(resolveLoginCommand("claude_code", statuses, "ghost")).toBe("");
+  });
+
+  it("judges completion by that account's logged_in, ignoring other accounts", () => {
+    const watch = startLoginWatch("claude_code", "internal", multi({ logged_in: false }), NOW, "work");
+    expect(watch.accountId).toBe("work");
+    expect(watch.sawLoggedOut).toBe(true);
+    // 既定アカウントがログイン済みでも、work が未ログインの間は完了にしない
+    expect(evaluateLoginWatch(watch, multi({ logged_in: false }), NOW + 1000)).toBe("continue");
+    expect(evaluateLoginWatch(watch, multi({ logged_in: true }), NOW + 1000)).toBe("logged_in");
+  });
+
+  it("does not confirm on another account's login", () => {
+    const watch = startLoginWatch("claude_code", "internal", multi({ logged_in: false }, { logged_in: false }), NOW, "work");
+    expect(evaluateLoginWatch(watch, multi({ logged_in: false }, { logged_in: true }), NOW + 1000)).toBe("continue");
+  });
+
+  it("waits for an account that is not listed yet (just added)", () => {
+    const only = multi().map((p) => ({ ...p, accounts: (p.accounts ?? []).filter((a) => a.id !== "work") }));
+    const watch = startLoginWatch("claude_code", "internal", only, NOW, "work");
+    expect(watch.sawLoggedOut).toBe(true);
+    expect(evaluateLoginWatch(watch, only, NOW + 1000)).toBe("continue");
+    expect(evaluateLoginWatch(watch, multi(), NOW + 2000)).toBe("logged_in");
+  });
+
+  it("pins the watch to the account that was active at launch", () => {
+    const watch = startLoginWatch("claude_code", "external", multi({ logged_in: false }, { logged_in: false }), NOW);
+    expect(watch.accountId).toBe("default");
+    expect(isWatchingLogin(watch, "claude_code", "default")).toBe(true);
+    expect(isWatchingLogin(watch, "claude_code", "work")).toBe(false);
+    expect(isWatchingLogin(watch, "claude_code")).toBe(true);
+    expect(isWatchingLogin(watch, "codex")).toBe(false);
+    expect(isWatchingLogin(null, "claude_code")).toBe(false);
   });
 });

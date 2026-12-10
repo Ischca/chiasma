@@ -24,6 +24,19 @@ pub struct ModelCooldownEntry {
     pub until_epoch: u64,
     pub reason: String,
     pub model_scoped: bool,
+    /// 制限を受けたプロバイダーアカウント。旧形式（記録なし）は `default`。
+    pub account_id: String,
+}
+
+/// クールダウンのキー。`default` アカウントは従来の `agent::model` のまま、
+/// それ以外は `agent#account::model` にして、アカウントごとに独立させる。
+pub(crate) fn cooldown_key(agent: &str, account_id: &str, model: &str) -> String {
+    let account = account_id.trim();
+    if account.is_empty() || account == crate::provider_accounts::DEFAULT_ACCOUNT_ID {
+        format!("{}::{}", agent.trim(), model)
+    } else {
+        format!("{}#{}::{}", agent.trim(), account, model)
+    }
 }
 
 impl ModelCooldownEntry {
@@ -38,6 +51,7 @@ impl ModelCooldownEntry {
         );
         map.insert("reason".to_string(), JsonValue::Str(self.reason.clone()));
         map.insert("model_scoped".to_string(), JsonValue::Bool(self.model_scoped));
+        map.insert("account_id".to_string(), JsonValue::Str(self.account_id.clone()));
         JsonValue::Object(map)
     }
 
@@ -67,6 +81,12 @@ impl ModelCooldownEntry {
             .get("model_scoped")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let account_id = val
+            .get("account_id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(crate::provider_accounts::DEFAULT_ACCOUNT_ID)
+            .to_string();
         Ok(Self {
             key,
             agent,
@@ -74,6 +94,7 @@ impl ModelCooldownEntry {
             until_epoch,
             reason,
             model_scoped,
+            account_id,
         })
     }
 }
@@ -268,7 +289,42 @@ impl DesktopAppState {
             .to_string()
     }
 
+    /// 既定アカウントの失敗として記録する（アカウントを区別しない呼び出し元・テスト用）。
     pub fn record_model_cooldown(&self, agent: &str, model: &str, error: &str, stderr: &str) {
+        self.record_model_cooldown_for_account(
+            agent,
+            crate::provider_accounts::DEFAULT_ACCOUNT_ID,
+            model,
+            error,
+            stderr,
+        );
+    }
+
+    /// セッションの直近の起動で使ったアカウントの失敗として記録する。
+    /// 切り替え後も動いていた元アカウントのプロセスの失敗が、切り替え先を止めないようにする。
+    pub fn record_model_cooldown_for_session(
+        &self,
+        session_id: &str,
+        agent: &str,
+        model: &str,
+        error: &str,
+        stderr: &str,
+    ) {
+        let account = self
+            .runner
+            .last_launch_account(session_id, agent)
+            .unwrap_or_else(|| crate::provider_accounts::DEFAULT_ACCOUNT_ID.to_string());
+        self.record_model_cooldown_for_account(agent, &account, model, error, stderr);
+    }
+
+    pub fn record_model_cooldown_for_account(
+        &self,
+        agent: &str,
+        account_id: &str,
+        model: &str,
+        error: &str,
+        stderr: &str,
+    ) {
         let now = now_epoch_secs();
         let norm_model = self.normalize_cooldown_model(agent, model);
         let classified = RateLimitClassifier::classify_failure(error, stderr, now);
@@ -301,7 +357,12 @@ impl DesktopAppState {
         } else {
             String::new()
         };
-        let key = format!("{}::{}", agent.trim(), clean_model);
+        let key = cooldown_key(agent, account_id, &clean_model);
+        let account_id = if account_id.trim().is_empty() {
+            crate::provider_accounts::DEFAULT_ACCOUNT_ID.to_string()
+        } else {
+            account_id.trim().to_string()
+        };
         {
             let mut map = lock_or_recover(&self.model_cooldowns);
             map.retain(|_, v| v.until_epoch > now);
@@ -314,25 +375,37 @@ impl DesktopAppState {
                     until_epoch,
                     reason,
                     model_scoped,
+                    account_id,
                 },
             );
         }
         self.save_l1_cooldowns();
     }
 
+    /// これから使うアカウント（アクティブなアカウント）のクールダウンを判定する。
     pub fn is_model_in_cooldown(&self, agent: &str, model: &str) -> Option<ModelCooldownEntry> {
+        let account = self.active_provider_account_id(agent);
+        self.is_model_in_cooldown_for_account(agent, &account, model)
+    }
+
+    pub fn is_model_in_cooldown_for_account(
+        &self,
+        agent: &str,
+        account_id: &str,
+        model: &str,
+    ) -> Option<ModelCooldownEntry> {
         let now = now_epoch_secs();
         let norm_model = self.normalize_cooldown_model(agent, model);
         let map = lock_or_recover(&self.model_cooldowns);
         if !norm_model.is_empty() {
-            let exact_key = format!("{}::{}", agent.trim(), norm_model);
+            let exact_key = cooldown_key(agent, account_id, &norm_model);
             if let Some(entry) = map.get(&exact_key) {
                 if entry.until_epoch > now {
                     return Some(entry.clone());
                 }
             }
         }
-        let provider_key = format!("{}::", agent.trim());
+        let provider_key = cooldown_key(agent, account_id, "");
         if let Some(entry) = map.get(&provider_key) {
             if entry.until_epoch > now {
                 return Some(entry.clone());
@@ -342,13 +415,25 @@ impl DesktopAppState {
     }
 
     pub fn clear_model_cooldown(&self, agent: Option<&str>, model: Option<&str>) -> usize {
+        self.clear_model_cooldown_for_account(agent, model, None)
+    }
+
+    /// `account_id` が `None` なら全アカウント、`Some` ならそのアカウントの分だけ消す。
+    pub fn clear_model_cooldown_for_account(
+        &self,
+        agent: Option<&str>,
+        model: Option<&str>,
+        account_id: Option<&str>,
+    ) -> usize {
         let removed = {
             let mut map = lock_or_recover(&self.model_cooldowns);
             let before = map.len();
             map.retain(|_, entry| {
                 let agent_match = agent.is_none_or(|a| a.trim().is_empty() || entry.agent == a.trim());
                 let model_match = model.is_none_or(|m| m.trim().is_empty() || entry.model == m.trim());
-                !(agent_match && model_match)
+                let account_match =
+                    account_id.is_none_or(|a| a.trim().is_empty() || entry.account_id == a.trim());
+                !(agent_match && model_match && account_match)
             });
             before.saturating_sub(map.len())
         };
@@ -581,7 +666,8 @@ impl DesktopAppState {
         }
         if snap.status == SessionStatus::Failed {
             let stderr_tail = snap.raw_lines.last().map(String::as_str).unwrap_or("");
-            self.record_model_cooldown(
+            self.record_model_cooldown_for_session(
+                session_id,
                 agent_slug,
                 snap.system_model.as_deref().unwrap_or(""),
                 &last_error,

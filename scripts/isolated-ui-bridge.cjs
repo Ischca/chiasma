@@ -201,6 +201,7 @@ function isolatedEnv({ home, repo, ui, port, mockBinDir, extra = {} }) {
     HOME: home,
     CFFIXED_USER_HOME: home,
     CODEX_HOME: path.join(home, '.codex'),
+    CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
     CHIASMA_HOME_DIR: path.join(home, '.chiasma'),
     CHIASMA_WORKSPACE_ROOT: repo,
     CHIASMA_DEV_PREVIEW: '1',

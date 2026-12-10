@@ -3400,7 +3400,8 @@ fn advance_or_plan(
                             let mut summary = worker_report(&snap);
                             let succeeded = snap.status == SessionStatus::Completed;
                             if let Some(error) = worker_failure(&snap) {
-                                state.record_model_cooldown(
+                                state.record_model_cooldown_for_session(
+                                    &pw_sid,
                                     &run.worker_agent,
                                     &run.worker_model,
                                     error,
@@ -3602,7 +3603,13 @@ fn advance_or_plan(
             let succeeded = snap.status == SessionStatus::Completed;
             if let Some(error) = worker_failure(&snap) {
                 run.record_failure_for_antithrash(error);
-                state.record_model_cooldown(&run.worker_agent, &run.worker_model, error, "");
+                state.record_model_cooldown_for_session(
+                    &run.session_id,
+                    &run.worker_agent,
+                    &run.worker_model,
+                    error,
+                    "",
+                );
                 let classified =
                     agent_kanban_core::context_spine::RateLimitClassifier::classify_failure(
                         error,

@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { LoginTerminalTarget, ProviderLoginWatch } from "../lib/providerAuth";
+import type { LoginAccountRef, LoginTerminalTarget, ProviderLoginWatch } from "../lib/providerAuth";
 import type { AgentKind } from "../types/kanban";
 
 /**
@@ -8,7 +8,8 @@ import type { AgentKind } from "../types/kanban";
  */
 export interface ProviderAuthActions {
   openAgentSettings: () => void;
-  launchLogin: (agent: AgentKind, target: LoginTerminalTarget) => void;
+  /** `account` 省略時はアクティブなアカウントでログインする。 */
+  launchLogin: (agent: AgentKind, target: LoginTerminalTarget, account?: LoginAccountRef) => void;
   loginWatch: ProviderLoginWatch | null;
 }
 

@@ -1424,14 +1424,25 @@ pub(crate) fn launch_agent_turn_with_harness(
     let normalized_model = normalize_model_spec(state, agent_id, model_spec);
     let bridge_port = state.bridge_port_number();
     let bridge_url = format!("http://127.0.0.1:{}", bridge_port);
-    let extra_env = vec![
+    // 切り替えは次の起動から効く。起動のたびにその時点のアクティブなアカウントを解決する。
+    let launch_account = state.resolve_launch_account(agent_id);
+    // 前回と違うアカウントで再開できないなら、再開せず引き継ぎ文脈つきの新しいセッションで続ける。
+    let (resume_id, recovered_prompt) = match resume_id {
+        Some(id) if !state.resume_allowed(sid, agent_id, &launch_account, &id) => {
+            let context = state.account_switch_recovery_context(sid);
+            (None, Some(format!("{context}{prompt}")))
+        }
+        other => (other, None),
+    };
+    let prompt = recovered_prompt.as_deref().unwrap_or(prompt);
+    let extra_env = launch_account.env_with(vec![
         ("CHIASMA_SESSION_ID".to_string(), sid.to_string()),
         ("CHIASMA_PROJECT_ID".to_string(), state.active_project_id()),
         ("CHIASMA_WORKTREE_PATH".to_string(), cwd.to_string()),
         ("CHIASMA_BRIDGE_URL".to_string(), bridge_url),
         ("CHIASMA_BRIDGE_TOKEN".to_string(), state.auth_token.clone()),
         ("CHIASMA_PORT".to_string(), bridge_port.to_string()),
-    ];
+    ]);
     let repo_path = state.current_repo_path();
     let cwd_path = Path::new(cwd);
     if cwd_path.exists() {
@@ -1561,6 +1572,7 @@ pub(crate) fn launch_agent_turn_with_harness(
         }
     };
     if spawn_res.is_ok() {
+        state.commit_launch_account(sid, agent_id, &launch_account);
         state.register_session_project_origin(sid, cwd);
     }
     spawn_res
@@ -1947,7 +1959,7 @@ fn advance_or_plan(
             goal.last_worker_failure_prefix = prefix;
             goal.consecutive_worker_failures = 1;
         }
-        state.record_model_cooldown(&goal.agent, &goal.model, failure, "");
+        state.record_model_cooldown_for_session(&goal.session_id, &goal.agent, &goal.model, failure, "");
         let classified = agent_kanban_core::context_spine::RateLimitClassifier::classify_failure(
             failure,
             "",

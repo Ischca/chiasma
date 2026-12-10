@@ -1,7 +1,8 @@
 import React from "react";
-import { FALLBACK_PROVIDER_STATUSES } from "../lib/providerAuth";
+import { FALLBACK_PROVIDER_STATUSES, isWatchingLogin } from "../lib/providerAuth";
 import type { ProviderAuthQuotaStatus } from "../types/kanban";
 import { IconTerminal } from "./Icons";
+import { SettingsProviderAccountList } from "./SettingsProviderAccountList";
 import { useProviderAuthActions, type ProviderAuthActions } from "./ProviderAuthContext";
 
 export interface SettingsProviderStatusCardProps {
@@ -33,7 +34,7 @@ function ProviderLoginActions({
   auth: ProviderAuthActions;
 }) {
   const verb = provider.logged_in ? "再ログイン" : "ログイン";
-  const watching = auth.loginWatch?.agent === provider.id;
+  const watching = isWatchingLogin(auth.loginWatch, provider.id);
   return (
     <div
       className={`provider-login-actions${provider.logged_in ? " is-muted" : ""}`}
@@ -78,10 +79,14 @@ function ProviderQuotaBar({ remaining }: { remaining: number }) {
 function ProviderStatusRow({
   provider: p,
   auth,
+  refreshProviderStatuses,
 }: {
   provider: ProviderAuthQuotaStatus;
   auth: ProviderAuthActions | null;
+  refreshProviderStatuses: (forceRefresh?: boolean) => Promise<void>;
 }) {
+  // アカウント一覧がある行は、ログイン操作を各アカウントに持たせる
+  const hasAccountList = (p.accounts?.length ?? 0) > 0;
   const resetStr = formatProviderResetTime(p.resets_at_epoch);
   return (
     <div className="provider-status-row">
@@ -100,7 +105,8 @@ function ProviderStatusRow({
           {resetStr && <span> · リセット {resetStr}</span>}
         </div>
         {typeof p.remaining_percent === "number" && <ProviderQuotaBar remaining={p.remaining_percent} />}
-        {p.available && auth && <ProviderLoginActions provider={p} auth={auth} />}
+        {p.available && auth && !hasAccountList && <ProviderLoginActions provider={p} auth={auth} />}
+        <SettingsProviderAccountList provider={p} auth={auth} refreshProviderStatuses={refreshProviderStatuses} />
       </div>
     </div>
   );
@@ -125,7 +131,7 @@ export const SettingsProviderStatusCard = React.memo<SettingsProviderStatusCardP
           </button>
         </div>
         {rows.map((p) => (
-          <ProviderStatusRow key={p.id} provider={p} auth={auth} />
+          <ProviderStatusRow key={p.id} provider={p} auth={auth} refreshProviderStatuses={refreshProviderStatuses} />
         ))}
       </div>
     );

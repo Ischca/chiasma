@@ -87,7 +87,20 @@ export function isProviderAuthQuotaStatus(value: unknown): value is ProviderAuth
     typeof value["display_name"] === "string" &&
     typeof value["available"] === "boolean" &&
     typeof value["logged_in"] === "boolean" &&
-    typeof value["auth_method"] === "string"
+    typeof value["auth_method"] === "string" &&
+    (value["accounts"] === undefined ||
+      (Array.isArray(value["accounts"]) && value["accounts"].every(isProviderAccountStatus)))
+  );
+}
+
+function isProviderAccountStatus(value: unknown): boolean {
+  return (
+    isJsonRecord(value) &&
+    typeof value["id"] === "string" &&
+    typeof value["label"] === "string" &&
+    typeof value["logged_in"] === "boolean" &&
+    typeof value["active"] === "boolean" &&
+    typeof value["login_command"] === "string"
   );
 }
 

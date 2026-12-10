@@ -7,6 +7,7 @@ import {
   evaluateLoginWatch,
   startLoginWatch,
   resolveLoginCommand,
+  type LoginAccountRef,
   type LoginTerminalTarget,
   type ProviderLoginWatch,
 } from "../lib/providerAuth";
@@ -23,12 +24,12 @@ export interface UseProviderLoginFlowParams {
   notify: (message: string) => void;
 }
 
-async function launchExternalLoginTerminal(agent: AgentKind): Promise<string | null> {
+async function launchExternalLoginTerminal(agent: AgentKind, accountId?: string): Promise<string | null> {
   try {
     const res = await apiFetch(`${BRIDGE_BASE_URL}/api/providers/login-terminal`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent }),
+      body: JSON.stringify(accountId ? { agent, account_id: accountId } : { agent }),
     });
     const data = await readJsonRecord(res);
     if (data?.["status"] === "ok") return null;
@@ -48,16 +49,16 @@ export function useProviderLoginFlow(params: UseProviderLoginFlowParams): Provid
   const latest = useRef(params);
   latest.current = params;
 
-  const launchLogin = useCallback((agent: AgentKind, target: LoginTerminalTarget) => {
+  const launchLogin = useCallback((agent: AgentKind, target: LoginTerminalTarget, account?: LoginAccountRef) => {
     const { providerStatuses, openLoginTerminal, notify } = latest.current;
     const label = PROVIDER_LOGIN_LABELS[agent];
-    const command = resolveLoginCommand(agent, providerStatuses);
+    const command = account?.loginCommand?.trim() || resolveLoginCommand(agent, providerStatuses, account?.id);
     if (!command) {
       notify(`${label} のログインコマンドが見つかりません`);
       return;
     }
     const start = () => {
-      setLoginWatch(startLoginWatch(agent, target, latest.current.providerStatuses, Date.now()));
+      setLoginWatch(startLoginWatch(agent, target, latest.current.providerStatuses, Date.now(), account?.id));
       notify(`${label} のログインを起動しました。完了すると自動で再確認します`);
     };
     if (target === "internal") {
@@ -65,7 +66,7 @@ export function useProviderLoginFlow(params: UseProviderLoginFlowParams): Provid
       start();
       return;
     }
-    void launchExternalLoginTerminal(agent).then((error) => {
+    void launchExternalLoginTerminal(agent, account?.id).then((error) => {
       if (error) latest.current.notify(error);
       else start();
     });

@@ -1976,6 +1976,110 @@ details[open] > summary > .chat-subagent-marker {
   color: #c4b5fd;
 }
 
+.provider-account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.provider-account-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.provider-account-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.provider-account-row.is-active {
+  border-color: rgba(167, 139, 250, 0.45);
+  background: rgba(167, 139, 250, 0.06);
+}
+
+.provider-account-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.provider-account-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.provider-account-active-badge {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: #c4b5fd;
+  background: rgba(167, 139, 250, 0.16);
+}
+
+.provider-account-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.provider-account-input {
+  height: 26px;
+  min-width: 160px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f4f5;
+  font-size: 11.5px;
+  outline: none;
+}
+
+.provider-account-input:focus-visible {
+  border-color: rgba(167, 139, 250, 0.6);
+}
+
+.provider-account-note,
+.provider-account-confirm {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.provider-account-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.provider-account-error {
+  width: 100%;
+  font-size: 11.5px;
+  color: #fca5a5;
+}
+
+.provider-login-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.provider-login-btn.is-danger {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.3);
+}
+
 .provider-quota-bar-wrap {
   display: flex;
   align-items: center;

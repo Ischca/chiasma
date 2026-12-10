@@ -1,5 +1,5 @@
 import { describeExecutionError } from "./executionError";
-import type { AgentKind, ProviderAuthQuotaStatus } from "../types/kanban";
+import type { AgentKind, ProviderAccountStatus, ProviderAuthQuotaStatus } from "../types/kanban";
 
 /**
  * Orchestrator / Goal が認証エラーで止まったとき、`managedRunStates` に入れる表示用の状態。
@@ -11,6 +11,12 @@ export const AUTH_REQUIRED_MANAGED_STATUS = "auth_required";
 export const AUTH_REQUIRED_SUMMARY = "認証切れ（CLI の再ログイン待ち）";
 
 export type LoginTerminalTarget = "internal" | "external";
+
+/** ログイン対象のアカウント。追加直後は状態一覧にまだ載らないため、コマンドを直接渡せる。 */
+export interface LoginAccountRef {
+  id: string;
+  loginCommand?: string | undefined;
+}
 
 const AUTH_HALT_STATUSES = new Set(["needs_input", "failed"]);
 
@@ -71,11 +77,42 @@ export function findProviderStatus(
   return statuses.find((p) => p.id === agent) ?? FALLBACK_PROVIDER_STATUSES.find((p) => p.id === agent);
 }
 
+/**
+ * 指定アカウントの状態。`accountId` 省略時はアクティブなアカウント。
+ * 旧形式（accounts なし）や未登録の ID では `undefined` を返す。
+ */
+export function findAccountStatus(
+  provider: ProviderAuthQuotaStatus | undefined,
+  accountId?: string
+): ProviderAccountStatus | undefined {
+  const id = accountId ?? provider?.active_account_id;
+  const accounts = provider?.accounts;
+  if (!accounts) return undefined;
+  return id ? accounts.find((a) => a.id === id) : accounts.find((a) => a.active);
+}
+
+/** アカウント単位のログイン状態。アカウント情報がなければプロバイダー全体の値で代用する。 */
+function accountLoggedIn(
+  provider: ProviderAuthQuotaStatus | undefined,
+  accountId: string | undefined
+): boolean | undefined {
+  const account = findAccountStatus(provider, accountId);
+  if (account) return account.logged_in;
+  // 指定された別アカウントがまだ一覧にない（追加直後など）ときは、アクティブの値で代用しない
+  if (accountId && accountId !== provider?.active_account_id) return undefined;
+  return provider?.logged_in;
+}
+
 export function resolveLoginCommand(
   agent: AgentKind,
-  statuses: readonly ProviderAuthQuotaStatus[]
+  statuses: readonly ProviderAuthQuotaStatus[],
+  accountId?: string
 ): string {
-  return findProviderStatus(agent, statuses)?.login_command_hint.trim() ?? "";
+  const provider = findProviderStatus(agent, statuses);
+  const account = findAccountStatus(provider, accountId);
+  // 別アカウントを指定したのに一覧にないときに、アクティブ側のコマンドで代用してはいけない
+  if (!account && accountId && provider?.accounts && accountId !== provider.active_account_id) return "";
+  return (account?.login_command ?? provider?.login_command_hint)?.trim() ?? "";
 }
 
 export const PROVIDER_LOGIN_LABELS: Record<AgentKind, string> = {
@@ -91,6 +128,8 @@ export const LOGIN_WATCH_INTERVAL_MS = 6_000;
 
 export interface ProviderLoginWatch {
   agent: AgentKind;
+  /** 監視対象のアカウント。開始時点のアクティブなアカウントに固定する（途中で切り替わっても追従しない）。 */
+  accountId: string | undefined;
   target: LoginTerminalTarget;
   startedAt: number;
   /**
@@ -104,10 +143,22 @@ export function startLoginWatch(
   agent: AgentKind,
   target: LoginTerminalTarget,
   statuses: readonly ProviderAuthQuotaStatus[],
-  nowMs: number
+  nowMs: number,
+  accountId?: string
 ): ProviderLoginWatch {
-  const current = statuses.find((p) => p.id === agent);
-  return { agent, target, startedAt: nowMs, sawLoggedOut: !current?.logged_in };
+  const provider = statuses.find((p) => p.id === agent);
+  const id = accountId ?? provider?.active_account_id;
+  return { agent, accountId: id, target, startedAt: nowMs, sawLoggedOut: !accountLoggedIn(provider, id) };
+}
+
+/** 監視がこの (agent, account) を指しているか。`accountId` 省略時はプロバイダー単位で見る。 */
+export function isWatchingLogin(
+  watch: ProviderLoginWatch | null,
+  agent: AgentKind,
+  accountId?: string
+): boolean {
+  if (!watch || watch.agent !== agent) return false;
+  return accountId === undefined || watch.accountId === undefined || watch.accountId === accountId;
 }
 
 export type LoginWatchOutcome = "logged_in" | "saw_logged_out" | "timeout" | "continue";
@@ -117,8 +168,8 @@ export function evaluateLoginWatch(
   statuses: readonly ProviderAuthQuotaStatus[],
   nowMs: number
 ): LoginWatchOutcome {
-  const current = statuses.find((p) => p.id === watch.agent);
-  if (current && !current.logged_in && !watch.sawLoggedOut) return "saw_logged_out";
-  if (current?.logged_in && watch.sawLoggedOut) return "logged_in";
+  const loggedIn = accountLoggedIn(statuses.find((p) => p.id === watch.agent), watch.accountId);
+  if (loggedIn === false && !watch.sawLoggedOut) return "saw_logged_out";
+  if (loggedIn === true && watch.sawLoggedOut) return "logged_in";
   return nowMs - watch.startedAt >= LOGIN_WATCH_TIMEOUT_MS ? "timeout" : "continue";
 }

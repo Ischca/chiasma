@@ -265,6 +265,9 @@ impl DesktopAppState {
             WorktreeManager::apply_shared_cargo_target_dir(&mut cmd, Path::new(&effective_cwd));
         }
         agent_kanban_core::apply_claude_config_dir_if_needed(&mut cmd, &bin_path);
+        for (key, value) in self.resolve_launch_account(tc_id).env {
+            cmd.env(key, value);
+        }
         cmd.args(build_cli_llm_args(
             tc_id,
             &normalized_model,
