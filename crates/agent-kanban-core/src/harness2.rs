@@ -528,14 +528,28 @@ pub struct Harness2Engine;
 
 impl Harness2Engine {
     fn tail_utf8_bytes(s: &str, max_bytes: usize) -> String {
-        if s.len() <= max_bytes {
-            return s.to_string();
+        crate::tail_utf8_bytes(s, max_bytes).to_string()
+    }
+
+    fn combine_output_tail(stdout_str: &str, stderr_str: &str, max_bytes: usize) -> String {
+        match (stdout_str.is_empty(), stderr_str.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => Self::tail_utf8_bytes(stdout_str, max_bytes),
+            (true, false) => Self::tail_utf8_bytes(stderr_str, max_bytes),
+            (false, false) => {
+                if stdout_str.len() + 1 + stderr_str.len() <= max_bytes {
+                    return format!("{stdout_str}\n{stderr_str}");
+                }
+                let budget = max_bytes.saturating_sub(1);
+                let stderr_cap = (budget * 2 / 5).max(1);
+                let stderr_budget = stderr_str.len().min(stderr_cap);
+                let stdout_budget = budget.saturating_sub(stderr_budget);
+                let stdout_tail = crate::tail_utf8_bytes(stdout_str, stdout_budget);
+                let remaining = budget.saturating_sub(stdout_tail.len());
+                let stderr_tail = crate::tail_utf8_bytes(stderr_str, remaining);
+                format!("{stdout_tail}\n{stderr_tail}")
+            }
         }
-        let mut start = s.len() - max_bytes;
-        while start < s.len() && !s.is_char_boundary(start) {
-            start += 1;
-        }
-        crate::truncate_utf8_bytes(&s[start..], max_bytes).to_string()
     }
 
     #[cfg(test)]
@@ -562,7 +576,7 @@ impl Harness2Engine {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        crate::worktree::WorktreeManager::apply_shared_cargo_target_dir(
+        crate::worktree::WorktreeManager::apply_isolated_cargo_target_dir(
             &mut cmd,
             std::path::Path::new(cwd),
         );
@@ -619,10 +633,20 @@ impl Harness2Engine {
         let drain_wait = std::time::Duration::from_millis(250);
         let stdout = stdout_rx.recv_timeout(drain_wait).unwrap_or_default();
         let stderr = stderr_rx.recv_timeout(drain_wait).unwrap_or_default();
-        let status = status?;
-        let code = status.code().unwrap_or(1);
         let stdout_str = String::from_utf8_lossy(&stdout);
         let stderr_str = String::from_utf8_lossy(&stderr);
+        let status = match status {
+            Ok(status) => status,
+            Err(err_msg) => {
+                let partial = Self::combine_output_tail(stdout_str.trim(), stderr_str.trim(), 2000);
+                return Err(if partial.is_empty() {
+                    err_msg
+                } else {
+                    format!("{err_msg}\n{partial}")
+                });
+            }
+        };
+        let code = status.code().unwrap_or(1);
         let stderr_snip: String = stderr_str
             .lines()
             .rev()
@@ -631,13 +655,7 @@ impl Harness2Engine {
             .chars()
             .take(120)
             .collect();
-        let combined = match (stdout_str.is_empty(), stderr_str.is_empty()) {
-            (true, true) => String::new(),
-            (false, true) => stdout_str.into_owned(),
-            (true, false) => stderr_str.into_owned(),
-            (false, false) => format!("{}\n{}", stdout_str, stderr_str),
-        };
-        let output_tail = Self::tail_utf8_bytes(&combined, 4000);
+        let output_tail = Self::combine_output_tail(&stdout_str, &stderr_str, 4000);
         Ok((status.success(), code, stderr_snip, output_tail))
     }
 
@@ -718,12 +736,22 @@ impl Harness2Engine {
         } else {
             "full"
         };
-        let inspected = worktree_mgr
-            .inspect_worktree_by_branch_or_path(if !worktree_path.is_empty() {
-                worktree_path
-            } else {
-                branch
-            });
+        let inspected = if !worktree_path.is_empty() {
+            let req_canon = std::fs::canonicalize(worktree_path).ok();
+            worktree_mgr
+                .inspect_worktree_by_branch_or_path(worktree_path)
+                .filter(|w| {
+                    w.path == worktree_path
+                        || req_canon
+                            .as_ref()
+                            .and_then(|rc| {
+                                std::fs::canonicalize(&w.path).ok().map(|wc| wc == *rc)
+                            })
+                            .unwrap_or(false)
+                })
+        } else {
+            worktree_mgr.inspect_worktree_by_branch_or_path(branch)
+        };
         let resolved_path = inspected
             .as_ref()
             .map(|w| w.path.clone())
@@ -1921,5 +1949,142 @@ mod tests {
         assert!(diags[1].contains("--> src/main.rs:10:5"));
         assert!(diags[2].contains("error TS2322"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_run_shell_with_timeout_keeps_stdout_tail_when_stderr_is_noisy_and_on_timeout() {
+        let cwd = std::env::temp_dir();
+        let cwd_str = cwd.to_string_lossy();
+        let script = concat!(
+            "python3 -c 'import sys; ",
+            "sys.stdout.write(\"ok line\\n\" * 400 + \"FAILED_TEST_MARKER\\n\"); ",
+            "sys.stderr.write(\"warning: noisy\\n\" * 400 + \"STDERR_END_MARKER\\n\"); ",
+            "sys.exit(1)'"
+        );
+        let res = Harness2Engine::run_shell_with_timeout_with_tail(
+            &cwd_str,
+            script,
+            std::time::Duration::from_secs(5),
+        );
+        assert!(res.is_ok());
+        if let Ok((ok, code, _snip, tail)) = res {
+            assert!(!ok);
+            assert_eq!(code, 1);
+            assert!(tail.len() <= 4000);
+            assert!(tail.contains("FAILED_TEST_MARKER"), "stdout tail lost: {tail}");
+            assert!(tail.contains("STDERR_END_MARKER"), "stderr tail lost: {tail}");
+        }
+
+        let timeout_res = Harness2Engine::run_shell_with_timeout_with_tail(
+            &cwd_str,
+            "printf 'BEFORE_TIMEOUT_LINE\\n'; sleep 5",
+            std::time::Duration::from_secs(1),
+        );
+        assert!(timeout_res.is_err());
+        if let Err(err) = timeout_res {
+            assert!(err.contains("タイムアウト"), "missing timeout message: {err}");
+            assert!(err.contains("BEFORE_TIMEOUT_LINE"), "missing partial output: {err}");
+        }
+    }
+
+    fn run_isolated_git(dir: &std::path::Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn setup_repro_rust_worktree_fixture(
+        root: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let repo = root.join("repo");
+        let wt_old = repo.join(".worktrees/wt-old");
+        let setup_ok = std::fs::create_dir_all(repo.join("src")).is_ok()
+            && run_isolated_git(&repo, &["init", "-b", "main"])
+            && run_isolated_git(&repo, &["config", "user.email", "test@chiasma.dev"])
+            && run_isolated_git(&repo, &["config", "user.name", "Chiasma Test"])
+            && std::fs::write(
+                repo.join("Cargo.toml"),
+                "[package]\nname = \"gate-repro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .is_ok()
+            && std::fs::write(
+                repo.join("src/lib.rs"),
+                "#[cfg(test)] mod tests { #[test] fn test_only_in_old_commit() { assert_eq!(1 + 1, 2); } }\n",
+            )
+            .is_ok()
+            && run_isolated_git(&repo, &["add", "."])
+            && run_isolated_git(&repo, &["commit", "-m", "old commit"])
+            && std::fs::create_dir_all(repo.join(".worktrees")).is_ok()
+            && run_isolated_git(
+                &repo,
+                &["worktree", "add", "-b", "feat/old", &wt_old.to_string_lossy(), "HEAD"],
+            );
+        assert!(setup_ok, "failed to initialize temp git worktree fixture");
+
+        // Ensure main's newer commit and shared target build have strictly newer mtime than wt-old.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let main_ok = std::fs::write(
+            repo.join("src/lib.rs"),
+            concat!(
+                "#[cfg(test)] mod tests {\n",
+                "  #[test] fn test_only_in_old_commit() { assert_eq!(1 + 1, 2); }\n",
+                "  #[test] fn test_only_in_newer_main() { assert_eq!(2 + 2, 4); }\n",
+                "}\n",
+            ),
+        )
+        .is_ok()
+            && run_isolated_git(&repo, &["add", "src/lib.rs"])
+            && run_isolated_git(&repo, &["commit", "-m", "newer main commit"])
+            && std::process::Command::new("cargo")
+                .current_dir(&repo)
+                .env("CARGO_TARGET_DIR", repo.join("target"))
+                .args(["test", "--no-run"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        assert!(main_ok, "failed to build newer main into shared target");
+        (repo, wt_old)
+    }
+
+    #[test]
+    fn test_verify_worktree_isolates_cargo_target_dir_from_shared_checkout() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("chiasma-gate-iso-repro-{nanos}"));
+        let (repo, wt_old) = setup_repro_rust_worktree_fixture(&root);
+
+        let mgr = WorktreeManager::new(&repo, repo.join(".worktrees"));
+        let mut profile = HarnessProfile::default_for_repo("gate-repro");
+        profile.update_component(HarnessComponentKind::Scripts, "cargo test", "test");
+        let res = Harness2Engine::verify_worktree_with_harness(
+            &mut profile,
+            "sess-repro",
+            "Gate isolation",
+            "feat/old",
+            &wt_old.to_string_lossy(),
+            &mgr,
+            "2026-12-10T00:00:00Z",
+        );
+        assert!(res.passed, "expected wt-old test pass, got: {}", res.output_tail);
+        assert!(
+            res.output_tail.contains("test_only_in_old_commit"),
+            "missing wt-old test: {}",
+            res.output_tail
+        );
+        assert!(
+            !res.output_tail.contains("test_only_in_newer_main"),
+            "gate ran test binary built from main instead of wt-old: {}",
+            res.output_tail
+        );
+        assert!(wt_old.join("target").is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

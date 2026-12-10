@@ -1826,6 +1826,10 @@ fn run_criterion_check_commands(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        agent_kanban_core::worktree::WorktreeManager::apply_isolated_cargo_target_dir(
+            &mut command,
+            Path::new(cwd),
+        );
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1880,7 +1884,7 @@ fn run_criterion_check_commands(
             (true, false) => stderr_str.into_owned(),
             (false, false) => format!("{}\n{}", stdout_str, stderr_str),
         };
-        let bounded = truncate_utf8_bytes(combined.trim(), 800);
+        let bounded = agent_kanban_core::tail_utf8_bytes(combined.trim(), 800);
         if timed_out {
             let msg = format!("タイムアウト(15秒超過): `{cmd}`\n{bounded}");
             failures.insert(c.id.clone(), msg);
