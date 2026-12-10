@@ -4,8 +4,9 @@ import {
   applySessionProposalMutationsToQuickSessions,
   buildEpicSubItemFromProposal,
   buildQuickSessionFromProposal,
-  countNewProposals,
   extractSessionProposalMutations,
+  findExistingStartedSessionId,
+  findNewProposalMutations,
   setProposalStatusInEpics,
   setProposalStatusInQuickSessions,
   type ProposalStatusPatch,
@@ -79,16 +80,24 @@ function findOwnerEpic(epics: readonly EpicGroup[], ownerSessionId: string): Epi
   return epics.find((ep) => ep.items.some((it) => it.id === ownerSessionId));
 }
 
+function findOwner(
+  quickSessions: readonly QuickStandaloneSession[],
+  epics: readonly EpicGroup[],
+  ownerSessionId: string
+): { sessionProposals?: SessionProposal[] | undefined } | undefined {
+  return (
+    quickSessions.find((q) => q.id === ownerSessionId) ??
+    findOwnerEpic(epics, ownerSessionId)?.items.find((it) => it.id === ownerSessionId)
+  );
+}
+
 function findProposal(
   quickSessions: readonly QuickStandaloneSession[],
   epics: readonly EpicGroup[],
   ownerSessionId: string,
   proposalId: string
 ): SessionProposal | undefined {
-  const owner =
-    quickSessions.find((q) => q.id === ownerSessionId) ??
-    findOwnerEpic(epics, ownerSessionId)?.items.find((it) => it.id === ownerSessionId);
-  return owner?.sessionProposals?.find((p) => p.id === proposalId);
+  return findOwner(quickSessions, epics, ownerSessionId)?.sessionProposals?.find((p) => p.id === proposalId);
 }
 
 /** 提案から新しいセッションを作って走らせ、その id を返す。 */
@@ -143,12 +152,6 @@ function startProposalSession(
   return newId;
 }
 
-function isNewProposal(p: UseSessionProposalsParams, proposalId: string): boolean {
-  const known = (list: readonly { sessionProposals?: SessionProposal[] | undefined }[]) =>
-    list.some((s) => s.sessionProposals?.some((x) => x.id === proposalId));
-  return !known(p.quickSessions) && !p.epics.some((ep) => known(ep.items));
-}
-
 /** 開始済みの提案から、そのセッションを開く。 */
 function openStartedSession(p: UseSessionProposalsParams, proposal: SessionProposal): void {
   if (proposal.startedSessionId) openSession(p, proposal.startedSessionId);
@@ -188,12 +191,12 @@ export function useSessionProposals(params: UseSessionProposalsParams) {
     const proposals = extractSessionProposalMutations(mutations);
     if (proposals.length === 0) return;
     const p = latest.current;
-    const fresh = countNewProposals(p.quickSessions, p.epics, proposals);
+    const fresh = findNewProposalMutations(p.quickSessions, p.epics, proposals);
     p.setQuickSessions((prev) => applySessionProposalMutationsToQuickSessions(prev, proposals));
     p.setEpics((prev) => applySessionProposalMutationsToEpics(prev, proposals));
-    const first = fresh > 0 ? proposals.find((m) => isNewProposal(p, m.proposal.id)) : undefined;
+    const first = fresh[0];
     if (first) {
-      const more = fresh > 1 ? ` ほか${fresh - 1}件` : "";
+      const more = fresh.length > 1 ? ` ほか${fresh.length - 1}件` : "";
       p.showToastWithAction(`別セッションの提案「${first.proposal.title}」${more}が届きました`, {
         label: "開く",
         onClick: () => openSession(latest.current, first.sessionId),
@@ -205,6 +208,16 @@ export function useSessionProposals(params: UseSessionProposalsParams) {
     const p = latest.current;
     const current = findProposal(p.quickSessions, p.epics, ownerSessionId, proposal.id);
     if (!current || current.status !== "pending" || inFlight.current.has(proposal.id)) return;
+    const existingId = findExistingStartedSessionId(
+      findOwner(p.quickSessions, p.epics, ownerSessionId)?.sessionProposals,
+      current,
+      (id) => !!findOwnerEpic(p.epics, id) || p.quickSessions.some((q) => q.id === id)
+    );
+    if (existingId) {
+      openSession(p, existingId);
+      p.setToastMessage("同じ提案から開始したセッションを開きました");
+      return;
+    }
     inFlight.current.add(proposal.id);
     const newId = startProposalSession(p, ownerSessionId, current);
     setStatus(ownerSessionId, proposal.id, { status: "started", startedSessionId: newId });

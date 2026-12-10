@@ -100,15 +100,54 @@ export function extractSessionProposalMutations(
   });
 }
 
+/**
+ * 題名の正規化キー。空白（全角空白を含む）を除き、全角 ASCII を半角にし、ASCII の A-Z だけを小文字にする。
+ * Rust 側（session_proposals.rs）と同じ対応表。toLowerCase は使わない（Unicode の大文字小文字は畳まない）。
+ */
+export function proposalTitleKey(title: string): string {
+  let out = "";
+  for (const ch of title) {
+    if (/\s/u.test(ch)) continue;
+    const code = ch.charCodeAt(0);
+    const narrow = code >= 0xff01 && code <= 0xff5e ? code - 0xfee0 : code;
+    const lowered = narrow >= 0x41 && narrow <= 0x5a ? narrow + 0x20 : narrow;
+    out += lowered === code ? ch : String.fromCharCode(lowered);
+  }
+  return out;
+}
+
+/** 1つのセッション内で題名キーが同じ提案は1つとして扱う。取り込み・表示・件数はすべてこの規則を使う。 */
+function proposalKeys(proposals: readonly SessionProposal[]): Set<string> {
+  return new Set(proposals.map((p) => proposalTitleKey(p.title)));
+}
+
+/** `incoming` のうち、既存（状態は問わない）や先に来たものと題名キーが同じものを除く。 */
+function newProposalsFor(
+  existing: readonly SessionProposal[],
+  incoming: readonly SessionProposal[]
+): SessionProposal[] {
+  const seen = proposalKeys(existing);
+  const ids = new Set(existing.map((e) => e.id));
+  const out: SessionProposal[] = [];
+  for (const p of incoming) {
+    const key = proposalTitleKey(p.title);
+    if (ids.has(p.id) || seen.has(key)) continue;
+    ids.add(p.id);
+    seen.add(key);
+    out.push(p);
+  }
+  return out;
+}
+
 function withAddedProposals<T extends ProposalHolder>(
   session: T,
   mutations: readonly SessionProposalMutation[]
 ): T {
   const existing = session.sessionProposals ?? [];
-  const added = mutations
-    .filter((m) => m.sessionId === session.id)
-    .map((m) => m.proposal)
-    .filter((p, i, list) => !existing.some((e) => e.id === p.id) && list.findIndex((q) => q.id === p.id) === i);
+  const added = newProposalsFor(
+    existing,
+    mutations.filter((m) => m.sessionId === session.id).map((m) => m.proposal)
+  );
   return added.length > 0 ? { ...session, sessionProposals: [...existing, ...added] } : session;
 }
 
@@ -132,18 +171,45 @@ export function applySessionProposalMutationsToEpics(
   });
 }
 
-/** 届いた提案のうち、まだ画面にないものの件数（通知用）。 */
+function proposalsOf(
+  quickSessions: readonly QuickStandaloneSession[],
+  epics: readonly EpicGroup[],
+  sessionId: string
+): readonly SessionProposal[] {
+  const quick = quickSessions.find((q) => q.id === sessionId);
+  if (quick) return quick.sessionProposals ?? [];
+  for (const ep of epics) {
+    const it = ep.items.find((i) => i.id === sessionId);
+    if (it) return it.sessionProposals ?? [];
+  }
+  return [];
+}
+
+/** 届いた提案のうち、まだ画面にないもの（同じセッション内で題名が同じものは1件）。通知用。 */
+export function findNewProposalMutations(
+  quickSessions: readonly QuickStandaloneSession[],
+  epics: readonly EpicGroup[],
+  mutations: readonly SessionProposalMutation[]
+): SessionProposalMutation[] {
+  const bySession = new Map<string, SessionProposalMutation[]>();
+  for (const m of mutations) bySession.set(m.sessionId, [...(bySession.get(m.sessionId) ?? []), m]);
+  const out: SessionProposalMutation[] = [];
+  for (const [sessionId, list] of bySession) {
+    const fresh = newProposalsFor(
+      proposalsOf(quickSessions, epics, sessionId),
+      list.map((m) => m.proposal)
+    );
+    out.push(...list.filter((m) => fresh.includes(m.proposal)));
+  }
+  return out;
+}
+
 export function countNewProposals(
   quickSessions: readonly QuickStandaloneSession[],
   epics: readonly EpicGroup[],
   mutations: readonly SessionProposalMutation[]
 ): number {
-  const known = new Set<string>();
-  for (const q of quickSessions) for (const p of q.sessionProposals ?? []) known.add(p.id);
-  for (const ep of epics) {
-    for (const it of ep.items) for (const p of it.sessionProposals ?? []) known.add(p.id);
-  }
-  return new Set(mutations.map((m) => m.proposal.id).filter((id) => !known.has(id))).size;
+  return findNewProposalMutations(quickSessions, epics, mutations).length;
 }
 
 export interface ProposalStatusPatch {
@@ -157,11 +223,16 @@ function withProposalStatus<T extends ProposalHolder>(
   patch: ProposalStatusPatch
 ): T {
   const list = session.sessionProposals;
-  if (!list?.some((p) => p.id === proposalId)) return session;
+  const target = list?.find((p) => p.id === proposalId);
+  if (!list || !target) return session;
+  const key = proposalTitleKey(target.title);
+  // 開始したときは、同じ題名の未対応の提案も開始済みにして、同じセッションを指す。
+  const sameStarted = (p: SessionProposal) =>
+    patch.status === "started" && p.status === "pending" && proposalTitleKey(p.title) === key;
   return {
     ...session,
     sessionProposals: list.map((p) =>
-      p.id === proposalId
+      p.id === proposalId || sameStarted(p)
         ? {
             ...p,
             status: patch.status,
@@ -199,15 +270,54 @@ export function setProposalStatusInEpics(
   );
 }
 
-/** カードに出す提案：未対応のものと、別セッションで開始したもの（開くため）。 */
+/**
+ * カードに出す提案：題名キーごとに1件。
+ * 開始済みがあればそれ（開くため）。なければ、here / dismissed がない場合に限り最も古い pending。
+ * 保存済みの状態は書き換えず、読み込むときに畳むだけ。
+ */
 export function visibleSessionProposals(
   proposals: readonly SessionProposal[] | undefined
 ): SessionProposal[] {
-  return (proposals ?? []).filter((p) => p.status === "pending" || p.status === "started");
+  const groups = new Map<string, SessionProposal[]>();
+  for (const p of proposals ?? []) {
+    const key = proposalTitleKey(p.title);
+    groups.set(key, [...(groups.get(key) ?? []), p]);
+  }
+  const chosen = new Set<SessionProposal>();
+  for (const group of groups.values()) {
+    const started = group.find((p) => p.status === "started");
+    if (started) {
+      chosen.add(started);
+      continue;
+    }
+    if (group.some((p) => p.status === "here" || p.status === "dismissed")) continue;
+    const oldest = group.reduce((a, b) => (b.createdAt < a.createdAt ? b : a));
+    chosen.add(oldest);
+  }
+  return (proposals ?? []).filter((p) => chosen.has(p));
 }
 
 export function pendingProposalCount(proposals: readonly SessionProposal[] | undefined): number {
-  return (proposals ?? []).filter((p) => p.status === "pending").length;
+  return visibleSessionProposals(proposals).filter((p) => p.status === "pending").length;
+}
+
+/**
+ * 同じ題名の提案から開始済みで、そのセッションがまだ残っていれば、その id を返す。
+ * 残っていなければ undefined（新しく開始する）。
+ */
+export function findExistingStartedSessionId(
+  ownerProposals: readonly SessionProposal[] | undefined,
+  proposal: SessionProposal,
+  sessionExists: (sessionId: string) => boolean
+): string | undefined {
+  const key = proposalTitleKey(proposal.title);
+  return (ownerProposals ?? []).find(
+    (p) =>
+      p.status === "started" &&
+      !!p.startedSessionId &&
+      proposalTitleKey(p.title) === key &&
+      sessionExists(p.startedSessionId)
+  )?.startedSessionId;
 }
 
 /** 提案の Issue / PR を、新しいセッションの手動の紐付けにする。 */

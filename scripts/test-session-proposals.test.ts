@@ -6,6 +6,8 @@ import {
   buildQuickSessionFromProposal,
   countNewProposals,
   extractSessionProposalMutations,
+  findExistingStartedSessionId,
+  proposalTitleKey,
   parseSessionProposals,
   pendingProposalCount,
   setProposalStatusInEpics,
@@ -168,5 +170,72 @@ describe("starting a session from a proposal", () => {
     expect(sub.prOrIssueCode).toBe("");
     expect(sub.assignedAgent).toBe("codex");
     expect(sub.sessionLogs?.[0]?.content).toBe(proposal.prompt);
+  });
+});
+
+describe("duplicate titles", () => {
+  const dup = (id: string, title: string, extra: Record<string, unknown> = {}) =>
+    mutation("quick-1", id, { title, ...extra });
+  const parse = (...raw: ReturnType<typeof mutation>[]) => extractSessionProposalMutations(raw);
+
+  it("normalizes titles", () => {
+    expect(proposalTitleKey("  Fix  X ")).toBe("fixx");
+    expect(proposalTitleKey("PR のない\u3000セッション")).toBe("prのないセッション");
+    expect(proposalTitleKey("（ＡＢＣ）１２")).toBe("(abc)12");
+    expect(proposalTitleKey("Ä")).toBe("Ä");
+  });
+
+  it("does not add a proposal whose title matches an existing one of any status", () => {
+    const base = applySessionProposalMutationsToQuickSessions([quick("quick-1")], parse(dup("a", "Fix X", { status: "dismissed" })));
+    const next = applySessionProposalMutationsToQuickSessions(base, parse(dup("b", "fix　x")));
+    expect(next).toBe(base);
+    expect(countNewProposals(base, [], parse(dup("b", "fix x")))).toBe(0);
+  });
+
+  it("collapses same-title proposals within one batch and across replays from rev 0", () => {
+    const batch = parse(dup("a", "Fix X"), dup("b", "fix x"), dup("c", "Other"));
+    expect(countNewProposals([quick("quick-1")], [], batch)).toBe(2);
+    const once = applySessionProposalMutationsToQuickSessions([quick("quick-1")], batch);
+    expect(once[0]?.sessionProposals?.map((p) => p.id)).toEqual(["a", "c"]);
+    const replayed = applySessionProposalMutationsToQuickSessions(once, batch);
+    expect(replayed).toBe(once);
+  });
+
+  it("shows and counts one card per title, preferring started, then the oldest pending", () => {
+    const [a, b, c] = parseSessionProposals([
+      { ...dup("a", "Fix X").proposal, createdAt: 9 },
+      { ...dup("b", "fix x").proposal, createdAt: 3 },
+      { ...dup("c", "FIX X").proposal, createdAt: 5, status: "started", startedSessionId: "quick-9" },
+    ]) ?? [];
+    if (!a || !b || !c) throw new Error("parse failed");
+    expect(visibleSessionProposals([a, b]).map((p) => p.id)).toEqual(["b"]);
+    expect(pendingProposalCount([a, b])).toBe(1);
+    expect(visibleSessionProposals([a, b, c]).map((p) => p.id)).toEqual(["c"]);
+    expect(pendingProposalCount([a, b, c])).toBe(0);
+    expect(visibleSessionProposals([a, { ...b, status: "dismissed" }])).toEqual([]);
+  });
+
+  it("opens the existing started session, or starts anew when it is gone", () => {
+    const [started, pending] = parseSessionProposals([
+      { ...dup("a", "Fix X").proposal, status: "started", startedSessionId: "quick-9" },
+      dup("b", "fix x").proposal,
+    ]) ?? [];
+    if (!started || !pending) throw new Error("parse failed");
+    expect(findExistingStartedSessionId([started, pending], pending, (id) => id === "quick-9")).toBe("quick-9");
+    expect(findExistingStartedSessionId([started, pending], pending, () => false)).toBeUndefined();
+    expect(findExistingStartedSessionId([pending], pending, () => true)).toBeUndefined();
+  });
+
+  it("marks same-title pending proposals as started with the same session", () => {
+    const base = applySessionProposalMutationsToQuickSessions([quick("quick-1")], parse(dup("a", "Fix X")));
+    const withSaved = base.map((q) => ({
+      ...q,
+      sessionProposals: [...(q.sessionProposals ?? []), ...(parseSessionProposals([dup("b", "fix x").proposal]) ?? [])],
+    }));
+    const next = setProposalStatusInQuickSessions(withSaved, "quick-1", "a", { status: "started", startedSessionId: "quick-7" });
+    expect(next[0]?.sessionProposals?.map((p) => [p.status, p.startedSessionId])).toEqual([
+      ["started", "quick-7"],
+      ["started", "quick-7"],
+    ]);
   });
 });
