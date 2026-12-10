@@ -1435,6 +1435,7 @@ pub(crate) fn launch_agent_turn_with_harness(
         other => (other, None),
     };
     let prompt = recovered_prompt.as_deref().unwrap_or(prompt);
+    let launched_resume_id = resume_id.clone();
     let extra_env = launch_account.env_with(vec![
         ("CHIASMA_SESSION_ID".to_string(), sid.to_string()),
         ("CHIASMA_PROJECT_ID".to_string(), state.active_project_id()),
@@ -1572,7 +1573,7 @@ pub(crate) fn launch_agent_turn_with_harness(
         }
     };
     if spawn_res.is_ok() {
-        state.commit_launch_account(sid, agent_id, &launch_account);
+        state.commit_launch_account(sid, agent_id, &launch_account, launched_resume_id.as_deref());
         state.register_session_project_origin(sid, cwd);
     }
     spawn_res

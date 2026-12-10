@@ -1136,7 +1136,7 @@ impl DesktopAppState {
             SessionOrigin::Direct,
             &launch_account.env,
         )?;
-        self.commit_launch_account(&session_id, agent_slug, &launch_account);
+        self.commit_launch_account(&session_id, agent_slug, &launch_account, None);
 
         let mut board = lock_or_recover(&self.board);
         if let Some(card) = board.cards.iter_mut().find(|c| c.id == card_id) {
@@ -2009,7 +2009,7 @@ impl DesktopAppState {
                 let (pid, acp_sid, reused) =
                     self.runner
                         .run_acp_turn(session_id, &launch_cmd, &acp_cfg)?;
-                self.commit_launch_account(session_id, agent_slug, &launch_account);
+                self.commit_launch_account(session_id, agent_slug, &launch_account, prior_external_session_id.as_deref());
                 self.register_session_project_origin(session_id, &active_repo);
                 self.commit_spine_provider_sync(
                     session_id,
@@ -2102,7 +2102,7 @@ impl DesktopAppState {
             SessionOrigin::Direct,
             &extra_env,
         )?;
-        self.commit_launch_account(session_id, agent_slug, &launch_account);
+        self.commit_launch_account(session_id, agent_slug, &launch_account, prior_external_session_id.as_deref());
         self.register_session_project_origin(session_id, &active_repo);
         self.commit_spine_provider_sync(
             session_id,

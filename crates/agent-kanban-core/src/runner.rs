@@ -7,7 +7,7 @@ use crate::json::JsonValue;
 use crate::codex_subagents::CodexSubagentRollouts;
 use crate::lock_or_recover;
 use crate::models::{AgentKind, HarnessMode, SessionStatus, StructuredSessionEvent};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -1201,6 +1201,8 @@ struct LiveProcessRunnerInner {
     seq_counter: Arc<std::sync::atomic::AtomicU64>,
     /// `(session_id, agent)` ごとに、直近の起動で使ったプロバイダーアカウント。メモリ上のみ。
     launch_accounts: Mutex<HashMap<(String, String), String>>,
+    /// 別アカウントで再開 ID を付けて起動した `(session_id, agent)`。結果が出るまで残す。メモリ上のみ。
+    switched_resumes: Mutex<HashSet<(String, String)>>,
 }
 
 impl Default for LiveProcessRunnerInner {
@@ -1210,6 +1212,7 @@ impl Default for LiveProcessRunnerInner {
             processes: Mutex::new(HashMap::new()),
             seq_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             launch_accounts: Mutex::new(HashMap::new()),
+            switched_resumes: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -1248,6 +1251,22 @@ impl LiveProcessRunner {
             (session_id.to_string(), agent.to_string()),
             account_id.to_string(),
         );
+    }
+
+    /// 別アカウントでの再開として起動したことを記録する（`mark`）／消す（`!mark`）。
+    pub fn set_switched_resume(&self, session_id: &str, agent: &str, mark: bool) {
+        let key = (session_id.to_string(), agent.to_string());
+        let mut set = lock_or_recover(&self.inner.switched_resumes);
+        if mark {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+
+    pub fn has_switched_resume(&self, session_id: &str, agent: &str) -> bool {
+        lock_or_recover(&self.inner.switched_resumes)
+            .contains(&(session_id.to_string(), agent.to_string()))
     }
 
     /// 直近の起動で使ったアカウント。未記録なら `None`。

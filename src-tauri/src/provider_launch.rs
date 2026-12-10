@@ -7,6 +7,8 @@
 
 use crate::provider_accounts::{self as accounts, DefaultDirs, DEFAULT_ACCOUNT_ID};
 use crate::DesktopAppState;
+use agent_kanban_core::context_spine::{ClassifiedFailure, RateLimitClassifier};
+use agent_kanban_core::models::SessionStatus;
 use std::path::{Path, PathBuf};
 
 /// 起動に使うと解決したアカウント。
@@ -123,9 +125,57 @@ impl DesktopAppState {
     }
 
     /// 起動に成功したあとに呼び、`(session_id, agent)` の直近アカウントを記録する。
-    pub(crate) fn commit_launch_account(&self, session_id: &str, agent: &str, account: &LaunchAccount) {
+    /// 別アカウントで `resume_id` つきの起動だったときは、結果が出るまで「切り替え再開」の印を残す。
+    pub(crate) fn commit_launch_account(
+        &self,
+        session_id: &str,
+        agent: &str,
+        account: &LaunchAccount,
+        resume_id: Option<&str>,
+    ) {
+        let last = self.runner.last_launch_account(session_id, agent);
         self.runner
             .record_launch_account(session_id, agent, &account.account_id);
+        if resume_id.is_none() {
+            self.runner.set_switched_resume(session_id, agent, false);
+        } else if is_account_switch(last.as_deref(), &account.account_id) {
+            self.runner.set_switched_resume(session_id, agent, true);
+        }
+    }
+
+    /// 切り替え再開だった前回のターンが、レート制限・認証切れ以外で失敗したか。
+    /// 成功していれば印を消す。制限や認証切れでの失敗は再開の可否と無関係なので、印を残す。
+    fn switched_resume_failed(&self, session_id: &str, agent: &str) -> bool {
+        if !self.runner.has_switched_resume(session_id, agent) {
+            return false;
+        }
+        let Some(snap) = self.runner.snapshot(session_id) else {
+            return false;
+        };
+        match snap.status {
+            SessionStatus::Completed => {
+                self.runner.set_switched_resume(session_id, agent, false);
+                false
+            }
+            SessionStatus::Failed => {
+                // 先頭の `$ <コマンドライン>` のエコーは、MCP 設定の URL などが分類を狂わせるので除く。
+                let output: Vec<&str> = snap
+                    .raw_lines
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|l| !l.starts_with("$ "))
+                    .collect();
+                let tail = output[output.len().saturating_sub(40)..].join("\n");
+                !matches!(
+                    RateLimitClassifier::classify_failure(&tail, "", crate::now_epoch_secs()),
+                    ClassifiedFailure::QuotaExhausted { .. }
+                        | ClassifiedFailure::RateLimited { .. }
+                        | ClassifiedFailure::Overloaded
+                        | ClassifiedFailure::AuthRequired
+                )
+            }
+            _ => false,
+        }
     }
 
     /// 前回と違うアカウントで `resume_id` を再開できるか。切り替えがなければ常に `true`。
@@ -137,6 +187,9 @@ impl DesktopAppState {
         account: &LaunchAccount,
         resume_id: &str,
     ) -> bool {
+        if self.switched_resume_failed(session_id, agent) {
+            return false;
+        }
         let last = self.runner.last_launch_account(session_id, agent);
         if !is_account_switch(last.as_deref(), &account.account_id) {
             return true;
@@ -263,7 +316,6 @@ mod tests {
     // ---- 起動経路・クールダウンの結合テスト（モックの CLI を使う） ----
 
     use crate::{lock_or_recover, server, DesktopAppState};
-    use agent_kanban_core::models::SessionStatus;
     use std::time::Duration;
 
     #[cfg(unix)]
@@ -380,6 +432,152 @@ mod tests {
         assert!(lines[2].contains("--resume claude-sess-1"), "{}", lines[2]);
         let _ = fs::remove_dir_all(&t.f.root);
         let _ = &t.repo;
+    }
+
+    /// 再開の引数（`resume` / `--resume`）と、管理アカウントの設定ディレクトリの両方を受け取ったときだけ失敗するモック。
+    #[cfg(unix)]
+    fn use_rejecting_mock(t: &StateFixture, failure_line: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let mock = t.f.root.join("mock-cli");
+        let script = format!(
+            "#!/bin/sh\nprintf 'CLAUDE=%s|CODEX=%s|ARGS=%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$CODEX_HOME\" \"$*\" >> '{}'\n\
+             a=\"$*\"; case \" ${{a%% -- *}}\" in *\" resume \"*|*\" --resume \"*) case \"$CLAUDE_CONFIG_DIR$CODEX_HOME\" in *provider-accounts*)\n\
+             echo '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"partial reply\"}}]}}}}'\n\
+             echo '{failure_line}'\nexit 1;; esac;; esac\n\
+             echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"mock-ext-1\"}}'\n\
+             echo '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"first reply\"}}]}}}}'\n\
+             echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}}'\n",
+            t.log.display()
+        );
+        fs::write(&mock, script).unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn wait_failed(state: &DesktopAppState, sid: &str) {
+        for _ in 0..300 {
+            if state.runner.snapshot(sid).is_some_and(|s| s.status == SessionStatus::Failed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("session {sid} did not fail");
+    }
+
+    #[cfg(unix)]
+    fn direct_run(t: &StateFixture, sid: &str, resume: &str, expect_failed: bool) {
+        let body = format!(
+            r#"{{"session_id":"{sid}","title":"T","agent":"claude_code","worktree_mode":"current_branch","prompt":"続けて","resume_external_session_id":"{resume}"}}"#
+        );
+        let resp = server::LocalBridgeServer::route_request(&t.state, "POST", "/api/session/run", &body);
+        assert!(resp.contains(r#""status":"ok""#), "{resp}");
+        if expect_failed {
+            wait_failed(&t.state, sid);
+        } else {
+            wait_completed(&t.state, sid);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_rejected_switched_resume_continues_as_new_session_next_turn() {
+        let t = state_fixture("rejected");
+        use_rejecting_mock(&t, r#"{"type":"result","is_error":true,"result":"invalid session"}"#);
+        let home = t.state.chiasma_home_dir();
+        direct_run(&t, "s1", "", false);
+        let work = accounts::add_account(&home, &t.f.dirs, "claude_code", "Work").unwrap();
+        accounts::activate_account(&home, "claude_code", &work.id).unwrap();
+
+        // 別アカウントでの再開が拒否されて失敗する。
+        direct_run(&t, "s1", "claude-sess-1", true);
+        assert!(t.state.runner.has_switched_resume("s1", "claude_code"));
+        // 次のターンは再開せず、引き継ぎ文脈つきの新しいセッションで続く。
+        direct_run(&t, "s1", "claude-sess-1", false);
+        let lines = log_lines(&t.log);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].contains("--resume claude-sess-1"), "{}", lines[1]);
+        assert!(!lines[2].contains("--resume"), "{}", lines[2]);
+        assert!(lines[2].contains("partial reply"), "引き継ぎ文脈が入るはず: {}", lines[2]);
+        assert!(!t.state.runner.has_switched_resume("s1", "claude_code"));
+        let _ = fs::remove_dir_all(&t.f.root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_rate_limited_switched_resume_keeps_native_resume() {
+        let t = state_fixture("limited");
+        use_rejecting_mock(&t, "usage limit reached|1890000000");
+        let home = t.state.chiasma_home_dir();
+        direct_run(&t, "s1", "", false);
+        let work = accounts::add_account(&home, &t.f.dirs, "claude_code", "Work").unwrap();
+        accounts::activate_account(&home, "claude_code", &work.id).unwrap();
+
+        direct_run(&t, "s1", "claude-sess-1", true);
+        // 制限で失敗しただけなので、次のターンもネイティブの再開を試す。
+        direct_run(&t, "s1", "claude-sess-1", true);
+        let lines = log_lines(&t.log);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[2].contains("--resume claude-sess-1"), "{}", lines[2]);
+        let _ = fs::remove_dir_all(&t.f.root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_resume_without_account_switch_is_unaffected_by_failure() {
+        let t = state_fixture("noswitch");
+        use_rejecting_mock(&t, r#"{"type":"result","is_error":true,"result":"invalid session"}"#);
+        let home = t.state.chiasma_home_dir();
+        let work = accounts::add_account(&home, &t.f.dirs, "claude_code", "Work").unwrap();
+        accounts::activate_account(&home, "claude_code", &work.id).unwrap();
+
+        // 最初の起動から管理アカウントなので、切り替えではない。失敗しても次も再開する。
+        direct_run(&t, "s1", "claude-sess-1", true);
+        assert!(!t.state.runner.has_switched_resume("s1", "claude_code"));
+        direct_run(&t, "s1", "claude-sess-1", true);
+        let lines = log_lines(&t.log);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("--resume claude-sess-1"), "{}", lines[1]);
+        let _ = fs::remove_dir_all(&t.f.root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn goal_rejected_switched_resume_continues_as_new_session_next_turn() {
+        let t = state_fixture("goal-rejected");
+        use_rejecting_mock(&t, r#"{"type":"result","is_error":true,"result":"invalid session"}"#);
+        let home = t.state.chiasma_home_dir();
+        let cwd = t.repo.to_string_lossy().to_string();
+        let launch = |resume: Option<&str>| {
+            crate::goals::launch_agent_turn(
+                &t.state,
+                "codex",
+                "",
+                &cwd,
+                "orch-codex",
+                "continue",
+                "plan_only",
+                resume.map(str::to_string),
+                &[],
+                None,
+                agent_kanban_core::runner::SessionOrigin::Managed,
+                None,
+            )
+        };
+        launch(None).unwrap();
+        wait_completed(&t.state, "orch-codex");
+        let codex = accounts::add_account(&home, &t.f.dirs, "codex", "Work").unwrap();
+        accounts::activate_account(&home, "codex", &codex.id).unwrap();
+
+        launch(Some("codex-sess-1")).unwrap();
+        wait_failed(&t.state, "orch-codex");
+        launch(Some("codex-sess-1")).unwrap();
+        wait_completed(&t.state, "orch-codex");
+        let lines = log_lines(&t.log);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        let args = |l: &str| l.split(" -- ").next().unwrap_or_default().to_string();
+        assert!(args(&lines[1]).contains("resume codex-sess-1"), "{}", lines[1]);
+        assert!(!args(&lines[2]).contains("resume"), "{}", lines[2]);
+        let _ = fs::remove_dir_all(&t.f.root);
     }
 
     #[cfg(unix)]
