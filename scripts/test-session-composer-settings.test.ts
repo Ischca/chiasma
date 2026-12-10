@@ -30,6 +30,15 @@ describe("resolveSessionComposerSettings priority", () => {
     expect(out.approvalMode).toBe("plan_only");
   });
 
+  it("keeps orchestrator mode, planner/subagent and goalMode of a seeded entry", () => {
+    const entry = { executionConfig: defaults.executionConfig, goalMode: true, approvalMode: "ask_permission" as const, updatedAt: 1 };
+    const out = resolveSessionComposerSettings(entry, { agent: "codex", modelId: "gpt-5.4", effort: "low" }, defaults);
+    expect(out.executionConfig.mode).toBe("orchestrator");
+    expect(out.executionConfig.orchestrator).toEqual(defaults.executionConfig.orchestrator);
+    expect(out.executionConfig.subagent).toEqual(defaults.executionConfig.subagent);
+    expect(out.goalMode).toBe(true);
+  });
+
   it("falls back to the session's last-run model in standard mode without goal", () => {
     const out = resolveSessionComposerSettings(undefined, { agent: "codex", modelId: "gpt-5.4", effort: "low" }, defaults);
     expect(out.executionConfig.mode).toBe("standard");
