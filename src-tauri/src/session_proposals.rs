@@ -349,8 +349,9 @@ impl DesktopAppState {
         }
     }
 
-    /// Records the proposal for the UI unless the owner session already has one with the same id.
-    /// Fills `epic_id` from the saved state. Returns the mutation rev, or `None` when skipped.
+    /// Records the proposal for the UI and returns the mutation rev. Fills `epic_id` from the saved state.
+    /// When the owner session already has a proposal with the same id or title key, in the saved state
+    /// or the mutation buffer, nothing is recorded and that existing proposal is returned as `Err`.
     pub(crate) fn record_session_proposal(&self, mut proposal: SessionProposal) -> Result<u64, ExistingProposal> {
         let parsed = self.read_saved_state().unwrap_or(JsonValue::Null);
         let key = title_key(&proposal.title);
