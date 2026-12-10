@@ -79,7 +79,8 @@
   min-width: 0;
 }
 
-.center-scroll-content:has(.codex-chat-stage) {
+.center-scroll-content:has(.codex-chat-stage),
+.center-scroll-content:has(.single-epic-board-wrapper) {
   padding-bottom: calc(var(--composer-height, 180px) + 42px);
   scroll-padding-bottom: calc(var(--composer-height, 180px) + 42px);
 }

@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import { isImeComposingEvent } from "../lib/ime";
 import { summarizeEpicGitHubLinks } from "../lib/githubPullRequests";
 import type {
   CenterMode,
@@ -18,7 +19,6 @@ import { resolveLinkedIssues, resolveLinkedPrs } from "../lib/sessionLinks";
 import {
   IconBranch,
   IconChevronDown,
-  IconChevronRight,
   IconExternalIde,
   IconIssue,
 } from "./Icons";
@@ -137,80 +137,98 @@ const PrCell: React.FC<{
 
 export const EpicLinkedGitHubPanel: React.FC<EpicLinkedGitHubPanelProps> = (props) => {
   const { activeEpic, setSelectedSubItemId, setCenterMode } = props;
+  const [open, setOpen] = useState(false);
+  const close = () => setOpen(false);
   const openIssue = (n: number) => {
+    close();
     if (props.onOpenIssue) props.onOpenIssue(n);
     else setCenterMode("github_issues");
   };
   const openPr = (n: number) => {
+    close();
     if (props.onOpenPr) props.onOpenPr(n);
     else setCenterMode("github_issues");
   };
-  const [expanded, setExpanded] = useState(true);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isImeComposingEvent(e)) setOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open]);
 
   const summary = useMemo(() => summarizeEpicGitHubLinks(activeEpic), [activeEpic]);
 
   return (
-    <section className="epic-linked-gh-panel">
-      <header className="epic-linked-gh-header">
-        <button
-          type="button"
-          className="epic-linked-gh-toggle"
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {expanded ? <IconChevronDown /> : <IconChevronRight />}
-          <span className="epic-linked-gh-title">PR・Issue</span>
-        </button>
-        <div className="epic-linked-gh-summary">
-          <span className="epic-gh-summary-chip">
-            Issue {summary.issueOpenCount} open / {summary.issueCount}件
-          </span>
-          <span className="epic-gh-summary-chip">
-            PR {summary.prOpenCount} open · {summary.prMergedCount} merged
-          </span>
-        </div>
-      </header>
+    <div className="board-popover-anchor epic-linked-gh-anchor">
+      <button
+        type="button"
+        className={`epic-linked-gh-trigger ${open ? "active" : ""}`}
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        title="PR・Issue の紐付け一覧"
+      >
+        <span className="epic-gh-summary-chip">
+          Issue {summary.issueOpenCount} open / {summary.issueCount}件
+        </span>
+        <span className="epic-gh-summary-chip">
+          PR {summary.prOpenCount} open · {summary.prMergedCount} merged
+        </span>
+        <IconChevronDown />
+      </button>
 
-      {expanded && (
-        <div className="epic-linked-gh-table-wrap">
-          {activeEpic.items.length === 0 ? (
-            <div className="epic-linked-gh-empty">この Epic にセッションがありません</div>
-          ) : (
-            <table className="epic-linked-gh-table">
-              <thead>
-                <tr>
-                  <th>セッション</th>
-                  <th>Issue</th>
-                  <th>PR・CI・レビュー</th>
-                </tr>
-              </thead>
-              <tbody>
-                {activeEpic.items.map((item) => (
-                  <tr key={item.id}>
-                    <td>
-                      <button
-                        type="button"
-                        className="epic-gh-session-btn"
-                        onClick={() => {
-                          setSelectedSubItemId(item.id);
-                          setCenterMode("focus_card");
-                        }}
-                      >
-                        <span className="epic-gh-session-title">{item.title}</span>
-                      </button>
-                    </td>
-                    <td>
-                      <IssueCell item={item} onOpenIssue={openIssue} />
-                    </td>
-                    <td>
-                      <PrCell item={item} changes={activeEpic.changes} onOpenPr={openPr} />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
+      {open && (
+        <>
+          <div className="popover-click-backdrop" onClick={close} />
+          <div
+            className="codex-filter-popover epic-linked-gh-popover"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="epic-linked-gh-table-wrap">
+              {activeEpic.items.length === 0 ? (
+                <div className="epic-linked-gh-empty">この Epic にセッションがありません</div>
+              ) : (
+                <table className="epic-linked-gh-table">
+                  <thead>
+                    <tr>
+                      <th>セッション</th>
+                      <th>Issue</th>
+                      <th>PR・CI・レビュー</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activeEpic.items.map((item) => (
+                      <tr key={item.id}>
+                        <td>
+                          <button
+                            type="button"
+                            className="epic-gh-session-btn"
+                            onClick={() => {
+                              close();
+                              setSelectedSubItemId(item.id);
+                              setCenterMode("focus_card");
+                            }}
+                          >
+                            <span className="epic-gh-session-title">{item.title}</span>
+                          </button>
+                        </td>
+                        <td>
+                          <IssueCell item={item} onOpenIssue={openIssue} />
+                        </td>
+                        <td>
+                          <PrCell item={item} changes={activeEpic.changes} onOpenPr={openPr} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </>
       )}
-    </section>
+    </div>
   );
 };

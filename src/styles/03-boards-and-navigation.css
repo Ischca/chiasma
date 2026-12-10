@@ -772,7 +772,7 @@
 .single-epic-board-wrapper {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 8px;
   width: 100%;
   max-width: 1180px;
   margin: 0 auto;
@@ -1815,45 +1815,37 @@
   color: var(--text-primary, #f4f4f6);
 }
 
-/* Epic Linked GitHub PR & Issue Panel */
-.epic-linked-gh-panel {
-  flex-shrink: 0;
-  margin: 0 0 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.02);
-  overflow: hidden;
+/* Epic Linked GitHub PR & Issue popover (trigger sits in the status info row) */
+.epic-linked-gh-anchor {
+  position: static;
+  flex: 0 0 auto;
 }
 
-.epic-linked-gh-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-}
-
-.epic-linked-gh-toggle {
+.epic-linked-gh-trigger {
   appearance: none;
-  border: none;
-  background: transparent;
-  color: var(--text-primary, #f4f4f6);
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
+  padding: 3px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-muted, #9a9aa6);
   cursor: pointer;
-  padding: 2px 4px;
   outline: none;
 }
 
-.epic-linked-gh-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+.epic-linked-gh-trigger:hover,
+.epic-linked-gh-trigger.active {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.codex-filter-popover.epic-linked-gh-popover {
+  left: auto;
+  right: 0;
+  width: min(720px, 100%);
+  padding: 0;
+  overflow: hidden;
 }
 
 .epic-gh-summary-chip,
@@ -1867,7 +1859,7 @@
 }
 
 .epic-linked-gh-table-wrap {
-  max-height: 320px;
+  max-height: min(60vh, 420px);
   overflow-y: auto;
 }
 

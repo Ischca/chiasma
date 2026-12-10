@@ -1,6 +1,5 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
-import { summarizeEpicStatuses } from "../lib/epicSummary";
 import {
   resolveManagedStatusForSession,
   resolveSubItemPlacement,
@@ -33,7 +32,7 @@ import {
 import { StandaloneIssuePickerPopover } from "./ComposerIssuePicker";
 import { describeExecutionError } from "../lib/executionError";
 import { AGENT_LABELS, UNIFIED_MODEL_CATALOG } from "../lib/modelCatalog";
-import { EpicLinkedGitHubPanel } from "./EpicLinkedGitHubPanel";
+import { EpicStatusInfoRow } from "./EpicStatusInfoRow";
 import { SessionLinkBadges, type SessionLinkOpenHandlers } from "./SessionLinkBadges";
 import { getPrimaryIssue, resolveLinkedIssues, resolveLinkedPrs } from "../lib/sessionLinks";
 import { EpicSharedBoardPopover } from "./EpicSharedBoardPopover";
@@ -825,23 +824,7 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                 </div>
               </div>
 
-              {(() => {
-                const epicSummary = summarizeEpicStatuses(activeEpic);
-                return (
-                  <div className="epic-status-summary-bar" aria-label="Epic 状況サマリー">
-                    {epicSummary.summaryLines.map((line, idx) => (
-                      <div
-                        key={idx}
-                        className={`epic-status-summary-line ${idx === 0 && line.startsWith("要対応:") ? "is-attention" : ""}`}
-                      >
-                        {line}
-                      </div>
-                    ))}
-                  </div>
-                );
-              })()}
-
-              <EpicLinkedGitHubPanel
+              <EpicStatusInfoRow
                 activeEpic={activeEpic}
                 setSelectedSubItemId={setSelectedSubItemId}
                 setCenterMode={setCenterMode}
