@@ -2874,6 +2874,141 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_base);
     }
 
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git should start");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit_file(dir: &Path, name: &str, body: &str) {
+        fs::write(dir.join(name), body).unwrap();
+        git_ok(dir, &["add", "."]);
+        git_ok(dir, &["commit", "-m", &format!("add {name}")]);
+    }
+
+    /// Temp repo on `main` wired to a local bare `origin`; returns (base, repo, origin).
+    fn repo_with_bare_origin(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("agent-kanban-push-{tag}-{nanos}"));
+        let repo = base.join("repo");
+        let origin = base.join("origin.git");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&origin).unwrap();
+        git_ok(&origin, &["init", "--bare", "-b", "main"]);
+        git_ok(&repo, &["init", "-b", "main"]);
+        git_ok(&repo, &["config", "user.email", "test@agentkanban.dev"]);
+        git_ok(&repo, &["config", "user.name", "AgentKanban Test"]);
+        git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+        git_ok(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        commit_file(&repo, "a.txt", "a\n");
+        (base, repo, origin)
+    }
+
+    #[test]
+    fn test_push_branch_pushes_new_commit_then_reports_up_to_date() {
+        let (base, repo, origin) = repo_with_bare_origin("ok");
+
+        assert_eq!(
+            WorktreeManager::push_branch(&repo, "main", false),
+            Ok(PushOutcome::Pushed)
+        );
+        assert_eq!(
+            git_ok(&origin, &["rev-parse", "main"]),
+            git_ok(&repo, &["rev-parse", "main"])
+        );
+
+        assert_eq!(
+            WorktreeManager::push_branch(&repo, "main", false),
+            Ok(PushOutcome::UpToDate)
+        );
+
+        commit_file(&repo, "b.txt", "b\n");
+        assert_eq!(
+            WorktreeManager::push_branch(&repo, "main", false),
+            Ok(PushOutcome::Pushed)
+        );
+        assert_eq!(
+            git_ok(&origin, &["rev-parse", "main"]),
+            git_ok(&repo, &["rev-parse", "main"])
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_push_branch_never_forces_when_origin_has_unseen_commits() {
+        let (base, repo, origin) = repo_with_bare_origin("nff");
+        WorktreeManager::push_branch(&repo, "main", false).unwrap();
+
+        // Another clone advances origin so our local main is behind and diverges.
+        let other = base.join("other");
+        git_ok(
+            &base,
+            &["clone", origin.to_str().unwrap(), other.to_str().unwrap()],
+        );
+        git_ok(&other, &["config", "user.email", "other@agentkanban.dev"]);
+        git_ok(&other, &["config", "user.name", "Other"]);
+        git_ok(&other, &["config", "commit.gpgsign", "false"]);
+        commit_file(&other, "remote.txt", "remote\n");
+        git_ok(&other, &["push", "origin", "main"]);
+        let origin_head = git_ok(&origin, &["rev-parse", "main"]);
+
+        commit_file(&repo, "local.txt", "local\n");
+        let result = WorktreeManager::push_branch(&repo, "main", false);
+        assert!(
+            matches!(result, Err(PushError::NonFastForward(_))),
+            "expected NonFastForward, got {result:?}"
+        );
+        assert_eq!(git_ok(&origin, &["rev-parse", "main"]), origin_head);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_push_branch_set_upstream_records_tracking_config() {
+        let (base, repo, _origin) = repo_with_bare_origin("upstream");
+        git_ok(&repo, &["checkout", "-b", "feat/track"]);
+        commit_file(&repo, "t.txt", "t\n");
+
+        assert_eq!(
+            WorktreeManager::push_branch(&repo, "feat/track", true),
+            Ok(PushOutcome::Pushed)
+        );
+        assert_eq!(
+            git_ok(&repo, &["config", "branch.feat/track.remote"]),
+            "origin"
+        );
+        assert_eq!(
+            git_ok(&repo, &["config", "branch.feat/track.merge"]),
+            "refs/heads/feat/track"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_push_branch_rejects_invalid_branch_names() {
+        let (base, repo, _origin) = repo_with_bare_origin("invalid");
+        assert!(matches!(
+            WorktreeManager::push_branch(&repo, "--force", false),
+            Err(PushError::Failed(_))
+        ));
+        assert!(matches!(
+            WorktreeManager::push_branch(&repo, "  ", false),
+            Err(PushError::Failed(_))
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn test_compute_worktree_spec_with_issue() {
         let mgr = WorktreeManager::new("/tmp/repo", "/tmp/repo/.worktrees");
