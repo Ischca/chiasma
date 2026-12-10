@@ -297,6 +297,7 @@ export function buildEpicSubItemFromProposal(
     ...buildProposalLinkFields(proposal.links),
     title: proposal.title,
     repo: opts.repoName || "workspace",
+    repoPath: opts.repoPath || undefined,
     stage: "in_progress",
     stateSummary: "提案から開始",
     nextActionText: "Worktreeでの実行完了待ち",

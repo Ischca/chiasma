@@ -439,6 +439,7 @@ export interface EpicSubItem {
   sessionProposals?: SessionProposal[] | undefined;
   title: string;
   repo: string;
+  repoPath?: string | undefined;
   stage?: WorkStage | undefined; // 左→右へ一方向に進む工程（未着手 / 実装中 / PR・検証中 / 完了）
   stateSummary: string;
   nextActionText: string;
