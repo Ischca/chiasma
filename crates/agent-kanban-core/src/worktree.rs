@@ -2141,6 +2141,36 @@ impl WorktreeManager {
             }
         }
     }
+
+    /// Resolves `<checkout_root>/target` for a Cargo repository or worktree so deterministic
+    /// verification never reuses test/build artifacts compiled from another checkout.
+    pub fn isolated_cargo_target_dir_for(cwd: &Path) -> Option<PathBuf> {
+        let mut cur = cwd;
+        let mut found: Option<PathBuf> = None;
+        loop {
+            if cur.join("Cargo.toml").is_file() {
+                found = Some(cur.join("target"));
+            }
+            if cur.join(".git").exists() {
+                break;
+            }
+            match cur.parent() {
+                Some(parent) if parent != cur => cur = parent,
+                _ => break,
+            }
+        }
+        found
+    }
+
+    /// Pins `CARGO_TARGET_DIR` to the target checkout's own `target/` (or removes any inherited
+    /// `CARGO_TARGET_DIR` for non-Cargo checkouts) so verification only tests the target worktree.
+    pub fn apply_isolated_cargo_target_dir(cmd: &mut Command, cwd: &Path) {
+        if let Some(target_dir) = Self::isolated_cargo_target_dir_for(cwd) {
+            cmd.env("CARGO_TARGET_DIR", target_dir);
+        } else {
+            cmd.env_remove("CARGO_TARGET_DIR");
+        }
+    }
 }
 
 pub fn slugify(input: &str) -> String {
@@ -2829,5 +2859,40 @@ mod tests {
 
         let plain = mgr.compute_worktree_spec_with_issue("sess-999", "Regular task", "main", None);
         assert!(plain.branch.starts_with("feat/sess-999"));
+    }
+
+    #[test]
+    fn test_isolated_cargo_target_dir_for_worktree_and_subdirs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("chiasma-iso-target-{nanos}"));
+        let repo = root.join("rust-repo");
+        let wt = repo.join(".worktrees/wt-a");
+        let sub = wt.join("crates/member");
+        let js_wt = root.join("js-repo/.worktrees/wt-b");
+        assert!(fs::create_dir_all(&sub).is_ok());
+        assert!(fs::create_dir_all(&js_wt).is_ok());
+        assert!(fs::write(repo.join("Cargo.toml"), "[workspace]\n").is_ok());
+        assert!(fs::write(wt.join("Cargo.toml"), "[workspace]\n").is_ok());
+        assert!(fs::write(wt.join(".git"), "gitdir: ../../.git/worktrees/wt-a\n").is_ok());
+        assert!(fs::write(sub.join("Cargo.toml"), "[package]\nname = \"member\"\n").is_ok());
+        assert!(fs::write(js_wt.join(".git"), "gitdir: ../../.git/worktrees/wt-b\n").is_ok());
+
+        assert_eq!(
+            WorktreeManager::isolated_cargo_target_dir_for(&wt),
+            Some(wt.join("target"))
+        );
+        assert_eq!(
+            WorktreeManager::isolated_cargo_target_dir_for(&sub),
+            Some(wt.join("target"))
+        );
+        assert_eq!(
+            WorktreeManager::isolated_cargo_target_dir_for(&js_wt),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

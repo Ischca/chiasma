@@ -241,6 +241,19 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Safely takes the trailing UTF-8 string slice whose byte length is at most `max_bytes`,
+/// snapping forward to the nearest UTF-8 char boundary.
+pub fn tail_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 /// Returns the current UTC timestamp in ISO 8601 (`YYYY-MM-DDTHH:MM:SSZ`) without external crates.
 pub fn now_iso8601_utc() -> String {
     let secs = SystemTime::now()

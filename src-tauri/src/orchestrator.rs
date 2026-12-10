@@ -3190,6 +3190,43 @@ fn subtask_deps_satisfied(subtasks: &[OrchestratorSubtask], task: &OrchestratorS
     }
 }
 
+fn format_verification_gate_summary(
+    res: &agent_kanban_core::harness2::HarnessWorktreeVerificationResult,
+) -> String {
+    let status = if res.passed { "PASS" } else { "FAIL" };
+    let header = format!("status={} cmd={}", status, res.script_checked);
+    let tail_budget = if res.passed { 1200 } else { 1600 };
+    let tail = agent_kanban_core::tail_utf8_bytes(res.output_tail.trim(), tail_budget);
+    let mut parts = vec![header];
+    if !res.passed {
+        if let Some(reason) = res.findings.get(1).map(String::as_str).filter(|s| !s.trim().is_empty()) {
+            let first_line = reason.lines().next().unwrap_or(reason).trim();
+            if !first_line.is_empty() {
+                parts.push(format!("reason={first_line}"));
+            }
+        }
+        if res.has_conflicts {
+            parts.push("conflicts=true".to_string());
+        }
+        let missing_diags: Vec<&str> = res
+            .diagnostics
+            .iter()
+            .map(String::as_str)
+            .filter(|diag| !tail.contains(*diag))
+            .take(5)
+            .collect();
+        if !missing_diags.is_empty() {
+            let joined = missing_diags.join("\n");
+            let bounded_diags = agent_kanban_core::truncate_utf8_bytes(&joined, 600);
+            parts.push(format!("diagnostics:\n{bounded_diags}"));
+        }
+    }
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+    parts.join("\n")
+}
+
 fn compute_deterministic_verification_gate(
     state: &DesktopAppState,
     session_id: &str,
@@ -3218,13 +3255,7 @@ fn compute_deterministic_verification_gate(
         &mgr,
         &ts,
     );
-    let status = if res.passed { "PASS" } else { "FAIL" };
-    let tail = agent_kanban_core::truncate_utf8_bytes(res.output_tail.trim(), 1200);
-    Some(if tail.is_empty() {
-        format!("status={} cmd={}", status, res.script_checked)
-    } else {
-        format!("status={} cmd={}\n{}", status, res.script_checked, tail)
-    })
+    Some(format_verification_gate_summary(&res))
 }
 
 fn has_verification_scripts(state: &DesktopAppState) -> bool {
@@ -6070,6 +6101,70 @@ emit({"type": "result", "subtype": "success", "is_error": False})
         state.record_orchestrator_proposals(&run_id, sid, &pending);
         let again = LocalBridgeServer::route_request(&state, "GET", "/api/board/mutations?since_rev=0", "");
         assert_eq!(again.matches(r#""kind":"session_proposal""#).count(), 2, "{again}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verification_gate_summary_preserves_failure_tail_and_reason() {
+        let mut big_output = String::new();
+        for idx in 0..120 {
+            big_output.push_str(&format!("test suite::passing_case_{idx:03} ... ok\n"));
+        }
+        big_output.push_str("failures:\n    suite::broken_case\n");
+        big_output.push_str("test result: FAILED. 120 passed; 1 failed\n");
+
+        let res = agent_kanban_core::harness2::HarnessWorktreeVerificationResult {
+            session_id: "sess-gate".into(),
+            branch: "feat/gate".into(),
+            worktree_path: "/tmp/wt".into(),
+            scope: "full".into(),
+            passed: false,
+            script_checked: "cargo test --workspace".into(),
+            additions: 1,
+            deletions: 0,
+            modified_files: vec!["src/lib.rs".into()],
+            has_conflicts: false,
+            findings: vec![
+                "Harness² Scripts [full] (`cargo test --workspace`) 検証: 要確認".into(),
+                "コマンド `cargo test --workspace` 失敗 (exit=101): error: test failed".into(),
+            ],
+            diagnostics: vec!["thread 'suite::broken_case' panicked at src/lib.rs:42".into()],
+            output_tail: big_output,
+            lesson_recorded: agent_kanban_core::harness2::HarnessLesson {
+                id: "l1".into(),
+                target_component: agent_kanban_core::harness2::HarnessComponentKind::Guardrails,
+                trigger_source: "test".into(),
+                summary: "warn".into(),
+                applied_patch: String::new(),
+                created_at: "2026-12-10T00:00:00Z".into(),
+            },
+        };
+        let summary = format_verification_gate_summary(&res);
+        assert!(summary.starts_with("status=FAIL cmd=cargo test --workspace\n"), "{summary}");
+        assert!(summary.contains("reason=コマンド `cargo test --workspace` 失敗 (exit=101)"), "{summary}");
+        assert!(summary.contains("suite::broken_case"), "failure tail missing: {summary}");
+        assert!(summary.contains("test result: FAILED. 120 passed; 1 failed"), "{summary}");
+        assert!(summary.contains("panicked at src/lib.rs:42"), "diagnostics missing: {summary}");
+
+        let (root, state) = fixture();
+        let _ = state.update_harness_component(
+            "scripts",
+            "python3 -c 'import sys; print(\"ok\\n\" * 800); print(\"TAIL_FAIL_REASON_XYZ\"); sys.exit(1)'",
+            "test",
+        );
+        let live_summary = compute_deterministic_verification_gate(
+            &state,
+            "sess-live-gate",
+            "Live gate",
+            "main",
+            &root.to_string_lossy(),
+        );
+        assert!(live_summary.is_some());
+        if let Some(text) = live_summary {
+            assert!(text.contains("status=FAIL"), "{text}");
+            assert!(text.contains("reason="), "{text}");
+            assert!(text.contains("TAIL_FAIL_REASON_XYZ"), "live tail was truncated from head: {text}");
+        }
         let _ = fs::remove_dir_all(root);
     }
 }
