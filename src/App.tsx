@@ -1252,8 +1252,8 @@ export function App() {
     }
   };
   // New sessions start from the current new-session default.
-  const seedSessionComposerSettings = (sessionId: string) => {
-    sessionComposer.writeSession(sessionId, globalDefaultsRef.current);
+  const seedSessionComposerSettings = (sessionId: string, settings?: ComposerDefaults) => {
+    sessionComposer.writeSession(sessionId, settings ?? globalDefaultsRef.current);
   };
   const orchestratorMode = executionConfig.mode === "orchestrator";
   const subagent = executionConfig.subagent;
@@ -7665,6 +7665,13 @@ export function App() {
       ? mentionSpec.defaultEffort
       : selectedEffort;
     const text = `${contextPrefix}${effectiveRawText}`;
+    // Capture the composer selection at submit time (before any await) so a new session
+    // is seeded with what was sent, not with whatever the selection becomes later.
+    const submittedComposerSettings: ComposerDefaults = {
+      executionConfig: executionSettingsRef.current.executionConfig,
+      goalMode: executionSettingsRef.current.goalMode,
+      approvalMode: approvalModeRef.current,
+    };
     if (trimmedInput) {
       pushComposerHistory(trimmedInput, undefined, composerDraftScopeKey);
     }
@@ -7877,6 +7884,9 @@ export function App() {
         }
         const appendManagedLogs = (logs: SessionLogEntry[] = []) =>
           logs.some((entry) => entry.id === triggerLogId) ? logs : [...logs, ...newLogs];
+        if (!existing) {
+          seedSessionComposerSettings(sessionId, submittedComposerSettings);
+        }
         if (targetEpic) {
           setEpics((previous) =>
             previous.map((epic) => {
@@ -8067,7 +8077,7 @@ export function App() {
             ? "in_progress"
             : draftSessionConfig.targetStage;
 
-        seedSessionComposerSettings(newSubId);
+        seedSessionComposerSettings(newSubId, submittedComposerSettings);
         const newSubItem: EpicSubItem = {
           id: newSubId,
           prOrIssueCode: issueFields.prOrIssueCode,
@@ -8240,7 +8250,7 @@ export function App() {
           ],
         };
 
-        seedSessionComposerSettings(newId);
+        seedSessionComposerSettings(newId, submittedComposerSettings);
         setQuickSessions((prev) => [newQuick, ...prev]);
         setSelectedQuickId(newId);
         setSelectedSubItemId(null);
@@ -8468,7 +8478,7 @@ export function App() {
       // Create a new sub-session in "in_progress" for this prompt and start it on a real worktree
       const currentBoard = getEffectiveEpicBoard(activeEpic);
       const newSubId = `session-${Date.now()}`;
-      seedSessionComposerSettings(newSubId);
+      seedSessionComposerSettings(newSubId, submittedComposerSettings);
       const subTitle = rawText.slice(0, 32);
       const branchSlug = `feat/task-${Date.now().toString().slice(-4)}`;
       const epicSubRepoPath = activeEpic.repoPath || workspaceInfo.repoPath;
