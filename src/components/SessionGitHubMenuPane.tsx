@@ -1,5 +1,6 @@
 import React from "react";
 import type { LinkedGitHubIssue, LinkedIssueInfo, LinkedPrInfo } from "../types/kanban";
+import type { SessionCompletionControls } from "../hooks/useSessionManualCompletion";
 import { IconClose, IconEpic } from "./Icons";
 import {
   SessionIssueLinkSection,
@@ -15,6 +16,7 @@ export interface SessionGitHubMenuPaneProps {
   linkedPrs: readonly LinkedPrInfo[];
   prAutopilot?: SessionPrAutopilotProps | undefined;
   activeEpic?: { id: string; name: string } | undefined;
+  completion?: SessionCompletionControls | null | undefined;
   onClose: () => void;
   onLinkIssue: (issue: LinkedGitHubIssue) => void;
   onUnlinkIssue: (issueNumber: number) => void;
@@ -24,6 +26,40 @@ export interface SessionGitHubMenuPaneProps {
   onOpenPrInView: (prNumber: number) => void;
   onNavigateToEpic?: ((epicId: string) => void) | undefined;
 }
+
+const SessionCompletionSection: React.FC<{ completion: SessionCompletionControls }> = ({
+  completion,
+}) => {
+  if (!completion.isManuallyCompleted && !completion.waitsForPrMerge && !completion.canComplete) {
+    return null;
+  }
+  return (
+    <section className="session-gh-menu-section">
+      <div className="session-gh-menu-section-head">
+        <span className="session-gh-menu-section-title">
+          <span>状態</span>
+        </span>
+      </div>
+      {completion.isManuallyCompleted ? (
+        <div className="session-gh-menu-actions">
+          <button type="button" className="session-gh-menu-btn" onClick={completion.onUndo}>
+            完了を取り消す
+          </button>
+        </div>
+      ) : completion.waitsForPrMerge ? (
+        <div className="session-gh-menu-empty-row">
+          <span className="gh-issue-meta-muted">PR がマージされると自動で完了になります</span>
+        </div>
+      ) : (
+        <div className="session-gh-menu-actions">
+          <button type="button" className="session-gh-menu-btn" onClick={completion.onComplete}>
+            完了にする
+          </button>
+        </div>
+      )}
+    </section>
+  );
+};
 
 export const SessionGitHubMenuPane: React.FC<SessionGitHubMenuPaneProps> = (props) => (
   <aside className="session-github-menu-pane" aria-label="セッションGitHub連携メニュー">
@@ -41,6 +77,8 @@ export const SessionGitHubMenuPane: React.FC<SessionGitHubMenuPaneProps> = (prop
     </div>
 
     <div className="session-gh-menu-body">
+      {props.completion && <SessionCompletionSection completion={props.completion} />}
+
       <SessionIssueLinkSection
         repoPath={props.repoPath}
         linkedIssues={props.linkedIssues}

@@ -531,6 +531,14 @@ export interface PrWatchSnapshot {
   allowedMergeMethods: PrWatchMergeMethod[];
 }
 
+/** 手動で完了にした記録。取り消しと、新しいターンでの再開のために元の値を持つ。 */
+export interface ManualCompletionRecord {
+  completedAt: number;
+  prevStage?: WorkStage | undefined;
+  prevStatus?: "idle" | "running" | "needs_decision" | "done" | undefined;
+  prevHealth?: ItemHealth | undefined;
+}
+
 export interface EpicSubItem {
   id: string;
   prOrIssueCode: string;
@@ -549,6 +557,7 @@ export interface EpicSubItem {
   title: string;
   repo: string;
   repoPath?: string | undefined;
+  manualCompletion?: ManualCompletionRecord | undefined;
   stage?: WorkStage | undefined; // 左→右へ一方向に進む工程（未着手 / 実装中 / PR・検証中 / 完了）
   stateSummary: string;
   nextActionText: string;
@@ -656,6 +665,7 @@ export interface QuickStandaloneSession {
   modelId?: string | undefined;
   effort?: ReasoningEffort | undefined;
   pendingApproval?: PendingApprovalItem | undefined;
+  manualCompletion?: ManualCompletionRecord | undefined;
   stage?: WorkStage | undefined;
   status: "idle" | "running" | "needs_decision" | "done";
   worktreeBranch: string;

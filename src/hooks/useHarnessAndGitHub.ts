@@ -47,6 +47,7 @@ import {
   collectOpenLinkedPrNumbers,
   parsePrsByNumberResponse,
 } from "../lib/linkedWorkWatch";
+import { releaseSubItemManualCompletion } from "../lib/sessionCompletion";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import {
   asNumber,
@@ -219,8 +220,8 @@ function markSubItemIssueStarted(
       it.id !== itemId
         ? it
         : {
-            ...it,
-            stage: resolveRunStartStage(resolveSubItemStage(it)),
+            ...releaseSubItemManualCompletion(it),
+            stage: resolveRunStartStage(resolveSubItemStage(releaseSubItemManualCompletion(it))),
             health: "running_in_worktree",
             worktreeBranch,
             stateSummary: "Issue 対応を開始",

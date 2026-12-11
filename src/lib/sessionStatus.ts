@@ -439,7 +439,7 @@ export function resolveStopReason(input: SessionStatusInput): SessionStopReason 
   return "none";
 }
 
-function isSessionDone(input: SessionStatusInput): boolean {
+export function isSessionDone(input: SessionStatusInput): boolean {
   return (
     input.stage === "done" ||
     input.health === "merged_unreleased" ||
@@ -448,7 +448,7 @@ function isSessionDone(input: SessionStatusInput): boolean {
   );
 }
 
-function isSessionRunning(input: SessionStatusInput): boolean {
+export function isSessionRunning(input: SessionStatusInput): boolean {
   return Boolean(
     input.health === "running_in_worktree" ||
       input.status === "running" ||
@@ -473,13 +473,18 @@ function badgeForStopReason(stopReason: Exclude<SessionStopReason, "none">): Ses
   };
 }
 
+/** 紐付いた PR のマージで完了したときだけ「マージ済」。Issue のクローズや手動での完了は「完了」。 */
+export function resolveDoneLabel(input: LinkedWorkInput): "マージ済" | "完了" {
+  return isPrLinkCompletion(resolveLinkedPrs(input)) ? "マージ済" : "完了";
+}
+
 export function resolveSessionBadge(input: SessionStatusInput): SessionBadgeInfo {
   if (isSessionDone(input)) {
     return {
       health: "merged_unreleased",
       stopReason: "none",
       badgeClass: "badge-merged_unreleased",
-      badgeText: "マージ済",
+      badgeText: resolveDoneLabel(input),
       isAttention: false,
       isRunning: false,
     };
@@ -573,7 +578,7 @@ export function resolvePostTurnTransition(
       nextHealth: "merged_unreleased",
       nextQuickStatus: "done",
       stopReason: "none",
-      stateSummary: "完了・マージ済み",
+      stateSummary: resolveDoneLabel(input) === "マージ済" ? "完了・マージ済み" : "完了",
       blockerReason: "",
     };
   }
