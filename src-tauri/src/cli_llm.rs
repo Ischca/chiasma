@@ -262,7 +262,10 @@ impl DesktopAppState {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         if !req.isolated {
-            WorktreeManager::apply_shared_cargo_target_dir(&mut cmd, Path::new(&effective_cwd));
+            WorktreeManager::apply_isolated_cargo_target_dir_if_unset(
+                &mut cmd,
+                Path::new(&effective_cwd),
+            );
         }
         agent_kanban_core::apply_claude_config_dir_if_needed(&mut cmd, &bin_path);
         for (key, value) in self.resolve_launch_account(tc_id).env {

@@ -1238,7 +1238,7 @@ impl LocalBridgeServer {
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
-                agent_kanban_core::worktree::WorktreeManager::apply_shared_cargo_target_dir(
+                agent_kanban_core::worktree::WorktreeManager::apply_isolated_cargo_target_dir_if_unset(
                     &mut cmd_builder,
                     std::path::Path::new(&resolved_cwd),
                 );

@@ -2175,31 +2175,6 @@ impl WorktreeManager {
         &self.repo_root
     }
 
-    /// Resolves `<repo_root>/target` when `cwd` is an isolated worktree under `<repo_root>/.worktrees/`
-    /// of a Cargo workspace/package, so parallel Rust worktrees share compiled artifacts.
-    pub fn shared_cargo_target_dir_for(cwd: &str) -> Option<String> {
-        let (repo_root, _) = cwd.split_once("/.worktrees/")?;
-        if repo_root.trim().is_empty() {
-            return None;
-        }
-        let cargo_toml = Path::new(repo_root).join("Cargo.toml");
-        if cargo_toml.is_file() {
-            Some(format!("{}/target", repo_root))
-        } else {
-            None
-        }
-    }
-
-    /// Injects `CARGO_TARGET_DIR` into subprocess commands running inside a Rust worktree unless overridden.
-    pub fn apply_shared_cargo_target_dir(cmd: &mut Command, cwd: &Path) {
-        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
-            let cwd_str = cwd.to_string_lossy();
-            if let Some(target_dir) = Self::shared_cargo_target_dir_for(&cwd_str) {
-                cmd.env("CARGO_TARGET_DIR", target_dir);
-            }
-        }
-    }
-
     /// Resolves `<checkout_root>/target` for a Cargo repository or worktree so deterministic
     /// verification never reuses test/build artifacts compiled from another checkout.
     pub fn isolated_cargo_target_dir_for(cwd: &Path) -> Option<PathBuf> {
@@ -2228,6 +2203,30 @@ impl WorktreeManager {
         } else {
             cmd.env_remove("CARGO_TARGET_DIR");
         }
+    }
+
+    fn apply_isolated_cargo_target_dir_with_override(
+        command: &mut Command,
+        cwd: &Path,
+        has_explicit_override: bool,
+    ) {
+        if has_explicit_override {
+            return;
+        }
+        if let Some(target_dir) = Self::isolated_cargo_target_dir_for(cwd) {
+            command.env("CARGO_TARGET_DIR", target_dir);
+        }
+    }
+
+    /// Sets `CARGO_TARGET_DIR` to the target checkout's own `target/` unless the user explicitly
+    /// set `CARGO_TARGET_DIR`, avoiding cross-checkout Cargo artifact reuse in agent/shell runs
+    /// while respecting explicit user overrides.
+    pub fn apply_isolated_cargo_target_dir_if_unset(command: &mut Command, cwd: &Path) {
+        Self::apply_isolated_cargo_target_dir_with_override(
+            command,
+            cwd,
+            crate::env_config::has_explicit_cargo_target_dir(),
+        );
     }
 }
 
@@ -2641,33 +2640,53 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_cargo_target_dir_for_worktree() {
-        let tmp_base = std::env::temp_dir().join(format!(
-            "chiasma-cargo-target-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    fn test_apply_isolated_cargo_target_dir_if_unset_respects_explicit_override() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_base = std::env::temp_dir().join(format!("chiasma-cargo-target-opt-{nanos}"));
         let rust_repo = tmp_base.join("rust-repo");
         let rust_wt = rust_repo.join(".worktrees").join("feat-split");
-        let js_repo = tmp_base.join("js-repo");
-        let js_wt = js_repo.join(".worktrees").join("feat-ui");
+        let js_wt = tmp_base.join("js-repo").join(".worktrees").join("feat-ui");
         fs::create_dir_all(&rust_wt).unwrap();
         fs::create_dir_all(&js_wt).unwrap();
         fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(rust_wt.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(rust_wt.join(".git"), "gitdir: ../../.git/worktrees/feat-split\n").unwrap();
+        fs::write(js_wt.join(".git"), "gitdir: ../../.git/worktrees/feat-ui\n").unwrap();
+
+        let probe_env = |cwd: &Path, inherited: Option<&Path>| -> String {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "printf '%s' \"${CARGO_TARGET_DIR:-}\""]);
+            cmd.env_remove("CARGO_TARGET_DIR");
+            if let Some(explicit) = inherited {
+                cmd.env("CARGO_TARGET_DIR", explicit);
+            }
+            WorktreeManager::apply_isolated_cargo_target_dir_with_override(
+                &mut cmd,
+                cwd,
+                inherited.is_some(),
+            );
+            let out = cmd.output().expect("probe shell should run");
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
 
         assert_eq!(
-            WorktreeManager::shared_cargo_target_dir_for(&rust_wt.to_string_lossy()),
-            Some(format!("{}/target", rust_repo.to_string_lossy()))
+            probe_env(&rust_wt, None),
+            rust_wt.join("target").to_string_lossy()
+        );
+        assert_eq!(probe_env(&js_wt, None), "");
+
+        let custom = tmp_base.join("custom-target");
+        assert_eq!(
+            probe_env(&rust_wt, Some(&custom)),
+            custom.to_string_lossy()
         );
         assert_eq!(
-            WorktreeManager::shared_cargo_target_dir_for(&rust_repo.to_string_lossy()),
-            None
-        );
-        assert_eq!(
-            WorktreeManager::shared_cargo_target_dir_for(&js_wt.to_string_lossy()),
-            None
+            probe_env(&js_wt, Some(&custom)),
+            custom.to_string_lossy()
         );
 
         let _ = fs::remove_dir_all(&tmp_base);
@@ -3085,6 +3104,80 @@ mod tests {
             WorktreeManager::isolated_cargo_target_dir_for(&js_wt),
             None
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_apply_isolated_cargo_target_dir_if_unset_prevents_cross_checkout_cargo_test() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("chiasma-agent-iso-repro-{nanos}"));
+        let repo = root.join("repo");
+        let wt_old = repo.join(".worktrees/wt-old");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("git should start");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.email", "test@chiasma.dev"]);
+        git(&repo, &["config", "user.name", "Chiasma Test"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"agent-iso-repro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/lib.rs"),
+            "#[cfg(test)] mod tests { #[test] fn test_only_in_wt_old() { assert_eq!(1 + 1, 2); } }\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "old commit"]);
+        fs::create_dir_all(repo.join(".worktrees")).unwrap();
+        git(&repo, &["worktree", "add", "-b", "feat/old", &wt_old.to_string_lossy(), "HEAD"]);
+
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        fs::write(
+            repo.join("src/lib.rs"),
+            "#[cfg(test)] mod tests { #[test] fn test_only_in_newer_main() { assert_eq!(2 + 2, 4); } }\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "src/lib.rs"]);
+        git(&repo, &["commit", "-m", "newer main"]);
+        let build_main = Command::new("cargo")
+            .current_dir(&repo)
+            .env("CARGO_TARGET_DIR", repo.join("target"))
+            .args(["test", "--no-run"])
+            .status()
+            .expect("cargo build on main should start");
+        assert!(build_main.success());
+
+        let mut agent_cmd = Command::new("cargo");
+        agent_cmd
+            .current_dir(&wt_old)
+            .env_remove("CARGO_TARGET_DIR")
+            .arg("test");
+        WorktreeManager::apply_isolated_cargo_target_dir_with_override(&mut agent_cmd, &wt_old, false);
+        let out = agent_cmd.output().expect("agent cargo test should run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "cargo test failed: {stdout}");
+        assert!(stdout.contains("test_only_in_wt_old"), "missing wt-old test: {stdout}");
+        assert!(
+            !stdout.contains("test_only_in_newer_main"),
+            "ran test binary from main instead of wt-old: {stdout}"
+        );
+        assert!(wt_old.join("target").is_dir());
 
         let _ = fs::remove_dir_all(&root);
     }

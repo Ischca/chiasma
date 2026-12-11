@@ -72,6 +72,13 @@ pub fn chiasma_home_dir() -> Option<String> {
     read_env_non_empty("CHIASMA_HOME_DIR")
 }
 
+/// `CARGO_TARGET_DIR` が空でない値で明示設定されているかを返す。
+#[must_use]
+pub fn has_explicit_cargo_target_dir() -> bool {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .is_some_and(|val| !val.to_string_lossy().trim().is_empty())
+}
+
 /// 隔離モードでエージェント CLI (`claude`, `codex`, `agy`) の探索先を固定するディレクトリを返す。
 #[must_use]
 pub fn agent_bin_dir() -> Option<PathBuf> {
