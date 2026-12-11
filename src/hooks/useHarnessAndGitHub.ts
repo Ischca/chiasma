@@ -38,6 +38,15 @@ import {
   runTwoPhasePpc,
   syncLinkedIssuesInQuickSessions,
 } from "../lib/harnessHelpers";
+import {
+  applyPrsByNumberToCapsule,
+  applyPrsByNumberToEpic,
+  applyPrsByNumberToList,
+  applyPrsByNumberToQuickSession,
+  buildLinkedWorkWatchRequest,
+  collectOpenLinkedPrNumbers,
+  parsePrsByNumberResponse,
+} from "../lib/linkedWorkWatch";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import {
   asNumber,
@@ -50,6 +59,7 @@ import {
 import type {
   AgentKind,
   CenterMode,
+  CompressedSessionCapsuleItem,
   EpicGroup,
   EpicSubItem,
   HarnessComponentItem,
@@ -76,6 +86,8 @@ export interface UseHarnessAndGitHubParams {
   centerMode: CenterMode;
   quickSessions: QuickStandaloneSession[];
   setQuickSessions: Dispatch<SetStateAction<QuickStandaloneSession[]>>;
+  compressedCapsules: CompressedSessionCapsuleItem[];
+  setCompressedCapsules: Dispatch<SetStateAction<CompressedSessionCapsuleItem[]>>;
   setSelectedQuickId?: Dispatch<SetStateAction<string | null>> | undefined;
   setSelectedSubItemId?: Dispatch<SetStateAction<string | null>> | undefined;
   setCenterMode?: Dispatch<SetStateAction<CenterMode>> | undefined;
@@ -223,6 +235,27 @@ function markSubItemIssueStarted(
   });
 }
 
+/** 監視は対象のセッションだけを送る（snapshotOverride は使わない）。それ以外は全体同期の本文。 */
+function buildGitHubSyncBody(
+  current: {
+    epics: EpicGroup[];
+    quickSessions: QuickStandaloneSession[];
+    capsules: CompressedSessionCapsuleItem[];
+  },
+  snapshotOverride: { epicsSnapshot?: EpicGroup[] | undefined; quickSessionsSnapshot?: QuickStandaloneSession[] | undefined } | undefined,
+  watchOnly: boolean | undefined
+) {
+  if (watchOnly) return buildLinkedWorkWatchRequest(current.epics, current.quickSessions, current.capsules);
+  const epics = snapshotOverride?.epicsSnapshot ?? current.epics;
+  const quickSessions = snapshotOverride?.quickSessionsSnapshot ?? current.quickSessions;
+  return {
+    issueNumbers: collectLinkedIssueNumbers(epics, quickSessions),
+    branches: collectSessionBranches(epics, quickSessions),
+    worktreePaths: collectSessionWorktreePaths(epics, quickSessions),
+    prNumbers: collectOpenLinkedPrNumbers(epics, quickSessions, current.capsules),
+  };
+}
+
 export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
   const {
     stateLoaded,
@@ -236,6 +269,8 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     centerMode,
     quickSessions,
     setQuickSessions,
+    compressedCapsules,
+    setCompressedCapsules,
     setSelectedQuickId,
     setSelectedSubItemId,
     setCenterMode,
@@ -288,8 +323,9 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     }
   };
 
-  const applySyncedGitHubData = (data: Record<string, unknown>) => {
-    const syncedPrs = filterArray(data["prs"], isSyncedPrItem);
+  const applySyncedGitHubData = (data: Record<string, unknown>, watchOnly?: boolean) => {
+    // 監視では Worktree や直近の PR から変更の行を足さない。紐付け済みの状態を更新するだけにする
+    const syncedPrs = watchOnly ? [] : filterArray(data["prs"], isSyncedPrItem);
     const syncedIssues = filterArray(data["issues"], isSyncedIssueItem);
     const prSync = buildPrSyncContext(data);
     const prsByBranch = prSync.prsByBranch;
@@ -323,7 +359,21 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
         )
       );
     }
+    applyPrsByNumberFromSync(data);
     return { syncedPrs, syncedIssues, prsByBranch };
+  };
+
+  /** ブランチで引けない（手動で紐付けた別ブランチの）PR と、アーカイブ済みのカプセルの状態を番号で更新する。 */
+  const applyPrsByNumberFromSync = (data: Record<string, unknown>) => {
+    const prsByNumber = parsePrsByNumberResponse(data["prsByNumber"]);
+    if (prsByNumber.size === 0) return;
+    setEpics((prev) => applyPrsByNumberToList(prev, (ep) => applyPrsByNumberToEpic(ep, prsByNumber)));
+    setQuickSessions((prev) =>
+      applyPrsByNumberToList(prev, (qs) => applyPrsByNumberToQuickSession(qs, prsByNumber))
+    );
+    setCompressedCapsules((prev) =>
+      applyPrsByNumberToList(prev, (cap) => applyPrsByNumberToCapsule(cap, prsByNumber))
+    );
   };
 
   const handleSyncGitHubIssuesAndPrs = async (
@@ -331,19 +381,22 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     snapshotOverride?: {
       epicsSnapshot?: EpicGroup[] | undefined;
       quickSessionsSnapshot?: QuickStandaloneSession[] | undefined;
-    }
+    },
+    watchOnly?: boolean
   ): Promise<{ prCount: number; issueCount: number; ghAvailable: boolean }> => {
     const syncEpoch = repoEpochRef.current;
     try {
-      const sourceEpics = snapshotOverride?.epicsSnapshot ?? epics;
-      const sourceQuicks = snapshotOverride?.quickSessionsSnapshot ?? quickSessions;
-      const issueNumbers = collectLinkedIssueNumbers(sourceEpics, sourceQuicks);
-      const branches = collectSessionBranches(sourceEpics, sourceQuicks);
-      const worktreePaths = collectSessionWorktreePaths(sourceEpics, sourceQuicks);
+      const syncBody = buildGitHubSyncBody(
+        { epics, quickSessions, capsules: compressedCapsules },
+        snapshotOverride,
+        watchOnly
+      );
+      if (!syncBody) return { prCount: 0, issueCount: 0, ghAvailable: false };
+      const issueNumbers = syncBody.issueNumbers;
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/github/sync`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ issueNumbers, branches, worktreePaths }),
+        body: JSON.stringify(syncBody),
       });
       if (repoEpochRef.current !== syncEpoch) {
         return { prCount: 0, issueCount: 0, ghAvailable: false };
@@ -352,7 +405,7 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
       if (!data || data["status"] !== "ok") {
         return { prCount: 0, issueCount: 0, ghAvailable: false };
       }
-      const { syncedPrs, syncedIssues, prsByBranch } = applySyncedGitHubData(data);
+      const { syncedPrs, syncedIssues, prsByBranch } = applySyncedGitHubData(data, watchOnly);
       if (!silentToast) {
         const modeLabel = data["ghAvailable"] ? "gh CLI Connected" : "Local Git Bridge";
         setToastMessage(
@@ -668,9 +721,21 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
   const syncGitHubRef = useRef(handleSyncGitHubIssuesAndPrs);
   syncGitHubRef.current = handleSyncGitHubIssuesAndPrs;
 
+  // 全体同期が一度でも要求されたら、監視用に絞った同期より優先する（全体が監視の対象を含むため）
+  const fullSyncRequestedRef = useRef(false);
+  const watchSyncRequestedRef = useRef(false);
+
   const syncSessionPrAndIssueLinksOnce = async () => {
     if (!stateLoaded || isSwitchingRepoRef.current) return;
     const syncEpoch = repoEpochRef.current;
+    const fullRequested = fullSyncRequestedRef.current;
+    fullSyncRequestedRef.current = false;
+    const watchRequested = watchSyncRequestedRef.current;
+    watchSyncRequestedRef.current = false;
+    if (!fullRequested && watchRequested) {
+      await syncGitHubRef.current(true, undefined, true);
+      return;
+    }
     try {
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/sync`, {
         method: "POST",
@@ -716,8 +781,10 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
     };
   }, []);
 
-  const syncSessionPrAndIssueLinks = () => {
+  const syncSessionPrAndIssueLinks = (opts?: { watchOnly?: boolean }) => {
     if (!stateLoaded || isSwitchingRepoRef.current) return Promise.resolve();
+    if (opts?.watchOnly) watchSyncRequestedRef.current = true;
+    else fullSyncRequestedRef.current = true;
     return syncLinksRunnerRef.current ? syncLinksRunnerRef.current.trigger() : Promise.resolve();
   };
 

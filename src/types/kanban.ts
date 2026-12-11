@@ -888,7 +888,7 @@ export interface CompressedSessionCapsuleItem {
   originalSubItem?: EpicSubItem | undefined;
   originalQuickSession?: QuickStandaloneSession | undefined;
   originalEpic?: EpicGroup | undefined;
-  /** アーカイブした時点の状態。以後は更新しない。 */
+  /** アーカイブした時点の状態。以後は更新しないが、紐付いた PR のマージだけは反映する。 */
   finalStatus?: SessionStatusIndicator | undefined;
 }
 

@@ -140,6 +140,7 @@ import { useEpicSharedBoardAndKanban } from "./hooks/useEpicSharedBoardAndKanban
 import { useSessionProposals } from "./hooks/useSessionProposals";
 import { parseSessionProposals } from "./lib/sessionProposals";
 import { useHarnessAndGitHub } from "./hooks/useHarnessAndGitHub";
+import { useLinkedWorkWatch } from "./hooks/useLinkedWorkWatch";
 import { usePrAutopilot } from "./hooks/usePrAutopilot";
 import { parsePrAutopilotConfig } from "./lib/prAutopilotWatch";
 import { createInitialPrAutopilotState } from "./lib/prAutopilot";
@@ -8777,6 +8778,8 @@ export function App() {
     centerMode,
     quickSessions,
     setQuickSessions,
+    compressedCapsules,
+    setCompressedCapsules,
     setSelectedQuickId,
     setSelectedSubItemId,
     setCenterMode,
@@ -8810,6 +8813,13 @@ export function App() {
   syncSessionPrAndIssueLinksRef.current = () => {
     void syncSessionPrAndIssueLinks();
   };
+  useLinkedWorkWatch({
+    stateLoaded,
+    isSwitchingRepoRef,
+    epics,
+    quickSessions,
+    syncLinks: syncSessionPrAndIssueLinks,
+  });
 
   const handleSetPrAutopilotMode = useCallback(
     (mode: PrAutopilotMode) => {
