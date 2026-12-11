@@ -121,14 +121,12 @@
   border-left: 2px solid rgba(167, 139, 250, 0.6);
 }
 
-.session-digest-card.digest-running_in_worktree,
-.session-digest-card.digest-running {
+.session-digest-card.digest-running_in_worktree {
   border-left: 2px solid rgba(56, 189, 248, 0.45);
 }
 
 .session-digest-card.digest-ready_for_review,
-.session-digest-card.digest-merged_unreleased,
-.session-digest-card.digest-done {
+.session-digest-card.digest-merged_unreleased {
   border-left: 2px solid rgba(16, 185, 129, 0.5);
 }
 
