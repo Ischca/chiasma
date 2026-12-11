@@ -69,21 +69,23 @@ impl LocalBridgeServer {
                 )
             }
             ("POST", "/api/providers/login-terminal") => {
-                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
-                let agent = parsed.get("agent").and_then(|v| v.as_str()).unwrap_or_default();
-                match crate::providers::launch_login_in_external_terminal(agent) {
-                    Ok(command) => format!(
-                        r#"{{"status":"ok","command":"{}"}}"#,
-                        escape_json_str(command)
-                    ),
-                    Err(e) => format!(r#"{{"status":"error","error":"{}"}}"#, escape_json_str(&e)),
-                }
+                crate::provider_accounts_api::handle_login_terminal(state, body)
+            }
+            ("POST", "/api/providers/accounts/add") => {
+                crate::provider_accounts_api::handle_add(state, body)
+            }
+            ("POST", "/api/providers/accounts/activate") => {
+                crate::provider_accounts_api::handle_activate(state, body)
+            }
+            ("POST", "/api/providers/accounts/remove") => {
+                crate::provider_accounts_api::handle_remove(state, body)
             }
             ("POST", "/api/providers/clear-cooldown") => {
                 let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
                 let agent = parsed.get("agent").and_then(|v| v.as_str());
                 let model = parsed.get("model").and_then(|v| v.as_str());
-                let cleared = state.clear_model_cooldown(agent, model);
+                let account_id = parsed.get("account_id").and_then(|v| v.as_str());
+                let cleared = state.clear_model_cooldown_for_account(agent, model, account_id);
                 let providers = state.get_provider_statuses(false);
                 format!(
                     r#"{{"status":"ok","cleared":{},"providers":{}}}"#,

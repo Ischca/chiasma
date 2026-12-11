@@ -25,8 +25,22 @@ async function waitFor(label, check, timeoutMs = 20_000) {
   throw new Error('Timed out waiting for ' + label);
 }
 
+const AGY_UNSUPPORTED_REASON = 'Antigravity はアカウントを分ける手段がありません (fixture)';
+
 function provider(id, display_name, logged_in, login_command_hint) {
-  return { id, display_name, available: true, logged_in, auth_method: logged_in ? 'oauth' : 'none', usage_summary: logged_in ? 'ログイン済み (fixture)' : '未ログイン (fixture)', login_command_hint };
+  const usage_summary = logged_in ? 'ログイン済み (fixture)' : '未ログイン (fixture)';
+  const multi = id !== 'antigravity';
+  return {
+    id, display_name, available: true, logged_in, auth_method: logged_in ? 'oauth' : 'none', usage_summary, login_command_hint,
+    active_account_id: 'default',
+    multi_account_supported: multi,
+    multi_account_unsupported_reason: multi ? null : AGY_UNSUPPORTED_REASON,
+    accounts: [{
+      id: 'default', label: 'デフォルト', kind: 'default', active: true, logged_in,
+      account_email: null, plan_label: null, remaining_percent: null, usage_summary,
+      login_command: login_command_hint, removable: false,
+    }],
+  };
 }
 
 function writeFakeCli(bin, name, script) {
@@ -134,17 +148,26 @@ async function checkErrorCard(page, card, externalCalls, shotDir) {
   await card.getByRole('button', { name: /設定（エージェント & CLI）を開く/ }).click();
 }
 
-async function checkSettingsLogin(page, marker, shotDir) {
+async function checkSettingsLogin(page, marker, externalCalls, shotDir) {
   const claudeRow = page.locator('.provider-status-row').filter({ hasText: 'Anthropic Claude Code' });
   await claudeRow.waitFor();
   assert.ok(await claudeRow.getByText('未ログイン').first().isVisible());
   await shoot(page, shotDir, '03-settings-provider-login', page.locator('.provider-quota-card'));
+  // Account list: the active default account is marked and cannot be removed; Antigravity shows why it has no add form.
+  assert.ok(await claudeRow.getByText('使用中').first().isVisible());
+  assert.equal(await claudeRow.getByRole('button', { name: '削除' }).count(), 0);
+  assert.ok(await claudeRow.getByPlaceholder('表示名（例: 個人用）').isVisible());
+  const agyRow = page.locator('.provider-status-row').filter({ hasText: 'Google Antigravity' });
+  assert.ok(await agyRow.getByText(AGY_UNSUPPORTED_REASON, { exact: false }).isVisible());
+  assert.equal(await agyRow.getByPlaceholder('表示名（例: 個人用）').count(), 0);
   // Re-login for a provider that already reads as logged in must not report success on the cached status.
   const codexRow = page.locator('.provider-status-row').filter({ hasText: 'OpenAI Codex' });
   await codexRow.getByRole('button', { name: '外部ターミナルで開く' }).click();
+  await waitFor('codex external login request carries the account id', async () => externalCalls.length === 2);
+  assert.deepEqual(externalCalls[1], { agent: 'codex', account_id: 'default' });
   await delay(7_000);
   assert.equal(await page.getByText('Codex のログインを確認しました', { exact: false }).count(), 0);
-  await claudeRow.getByRole('button', { name: /内蔵ターミナルでログイン/ }).click();
+  await claudeRow.getByRole('button', { name: '内蔵ターミナルでログイン', exact: true }).click();
   await waitFor('fake claude auth login ran in the built-in terminal', async () => fs.existsSync(marker), 30_000);
   await waitFor('login re-detected and confirmed', async () => (await page.getByText('Claude Code のログインを確認しました', { exact: false }).count()) > 0, 30_000);
   await shoot(page, shotDir, '04-login-terminal-confirmed');
@@ -173,7 +196,7 @@ async function verify() {
     await page.goto(qa.base);
     const card = await checkStatusDisplay(page, shotDir);
     await checkErrorCard(page, card, externalCalls, shotDir);
-    await checkSettingsLogin(page, clis.marker, shotDir);
+    await checkSettingsLogin(page, clis.marker, externalCalls, shotDir);
     console.log('auth UI verification passed');
   } catch (error) {
     if (qa) console.error('bridge log: ' + qa.bridgeLog);

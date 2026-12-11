@@ -27,10 +27,20 @@ struct ChildRollout {
 }
 
 impl CodexSubagentRollouts {
-    pub(crate) fn new() -> Option<Self> {
-        let home = std::env::var_os("CODEX_HOME")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
+    /// 起動する子プロセスに渡す環境（`extra_env` の `CODEX_HOME`）を優先して rollout を読む。
+    /// 渡されていなければプロセス環境、それも無ければ `$HOME/.codex`。
+    pub(crate) fn for_launch_env(extra_env: &[(String, String)]) -> Option<Self> {
+        let launch_home = extra_env
+            .iter()
+            .rev()
+            .find(|(k, v)| k == "CODEX_HOME" && !v.is_empty())
+            .map(|(_, v)| PathBuf::from(v));
+        let home = launch_home
+            .or_else(|| {
+                std::env::var_os("CODEX_HOME")
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+            })
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))?;
         Some(Self::from_sessions_root(home.join("sessions")))
     }
@@ -480,6 +490,16 @@ impl ChildRollout {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn rollouts_follow_the_launch_codex_home_over_the_process_environment() {
+        let env = vec![
+            ("CODEX_HOME".to_string(), "/old".to_string()),
+            ("CODEX_HOME".to_string(), "/acct/codex".to_string()),
+        ];
+        let rollouts = CodexSubagentRollouts::for_launch_env(&env).unwrap();
+        assert_eq!(rollouts.root, PathBuf::from("/acct/codex/sessions"));
+    }
 
     #[test]
     fn polls_only_new_children_of_the_active_codex_thread() {

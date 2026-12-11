@@ -7,7 +7,7 @@ use crate::json::JsonValue;
 use crate::codex_subagents::CodexSubagentRollouts;
 use crate::lock_or_recover;
 use crate::models::{AgentKind, HarnessMode, SessionStatus, StructuredSessionEvent};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -1199,6 +1199,10 @@ struct LiveProcessRunnerInner {
     launch_lock: Mutex<()>,
     processes: Mutex<HashMap<String, Arc<Mutex<ManagedProcess>>>>,
     seq_counter: Arc<std::sync::atomic::AtomicU64>,
+    /// `(session_id, agent)` ごとに、直近の起動で使ったプロバイダーアカウント。メモリ上のみ。
+    launch_accounts: Mutex<HashMap<(String, String), String>>,
+    /// 別アカウントで再開 ID を付けて起動した `(session_id, agent)`。結果が出るまで残す。メモリ上のみ。
+    switched_resumes: Mutex<HashSet<(String, String)>>,
 }
 
 impl Default for LiveProcessRunnerInner {
@@ -1207,6 +1211,8 @@ impl Default for LiveProcessRunnerInner {
             launch_lock: Mutex::new(()),
             processes: Mutex::new(HashMap::new()),
             seq_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            launch_accounts: Mutex::new(HashMap::new()),
+            switched_resumes: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -1237,6 +1243,37 @@ impl LiveProcessRunner {
 
     pub fn session_busy(&self, id: &str) -> bool {
         self.busy_origin(id).is_some()
+    }
+
+    /// 起動に使ったアカウントを `(session_id, agent)` に記録する（ファイルには保存しない）。
+    pub fn record_launch_account(&self, session_id: &str, agent: &str, account_id: &str) {
+        lock_or_recover(&self.inner.launch_accounts).insert(
+            (session_id.to_string(), agent.to_string()),
+            account_id.to_string(),
+        );
+    }
+
+    /// 別アカウントでの再開として起動したことを記録する（`mark`）／消す（`!mark`）。
+    pub fn set_switched_resume(&self, session_id: &str, agent: &str, mark: bool) {
+        let key = (session_id.to_string(), agent.to_string());
+        let mut set = lock_or_recover(&self.inner.switched_resumes);
+        if mark {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+
+    pub fn has_switched_resume(&self, session_id: &str, agent: &str) -> bool {
+        lock_or_recover(&self.inner.switched_resumes)
+            .contains(&(session_id.to_string(), agent.to_string()))
+    }
+
+    /// 直近の起動で使ったアカウント。未記録なら `None`。
+    pub fn last_launch_account(&self, session_id: &str, agent: &str) -> Option<String> {
+        lock_or_recover(&self.inner.launch_accounts)
+            .get(&(session_id.to_string(), agent.to_string()))
+            .cloned()
     }
 
     pub fn busy_origin(&self, id: &str) -> Option<SessionOrigin> {
@@ -1518,7 +1555,7 @@ impl LiveProcessRunner {
 
         let is_oneshot_codex = agent == AgentKind::Codex && !keep_stdin_open;
         let codex_children = if is_oneshot_codex {
-            CodexSubagentRollouts::new().map(|r| Arc::new(Mutex::new(r)))
+            CodexSubagentRollouts::for_launch_env(extra_env).map(|r| Arc::new(Mutex::new(r)))
         } else {
             None
         };
@@ -3169,6 +3206,49 @@ mod tests {
             assert!(master_ids.contains(&entry.id));
             assert!(!entry.resolved_cli_model.is_empty());
         }
+    }
+
+    #[test]
+    fn launch_env_reaches_child_and_launch_account_is_recorded_in_memory() {
+        let runner = LiveProcessRunner::new();
+        assert_eq!(runner.last_launch_account("s", "claude_code"), None);
+        runner.record_launch_account("s", "claude_code", "work");
+        runner.record_launch_account("s", "codex", "other");
+        assert_eq!(runner.last_launch_account("s", "claude_code").as_deref(), Some("work"));
+        runner.record_launch_account("s", "claude_code", "default");
+        assert_eq!(runner.last_launch_account("s", "claude_code").as_deref(), Some("default"));
+        assert_eq!(runner.last_launch_account("s", "codex").as_deref(), Some("other"));
+
+        let cwd = std::env::temp_dir();
+        let cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo \"home=$CODEX_HOME cfg=$CLAUDE_CONFIG_DIR\"".to_string()],
+            cwd: cwd.to_string_lossy().into_owned(),
+            mode: SessionMode::StructuredStream,
+        };
+        runner
+            .spawn_session_process_with_origin_and_env(
+                "env-sess",
+                AgentKind::Codex,
+                &cmd,
+                &[],
+                false,
+                SessionOrigin::Direct,
+                &[
+                    ("CODEX_HOME".to_string(), "/acct/codex".to_string()),
+                    ("CLAUDE_CONFIG_DIR".to_string(), "/acct/claude".to_string()),
+                ],
+            )
+            .unwrap();
+        for _ in 0..200 {
+            if runner.snapshot("env-sess").is_some_and(|s| {
+                s.raw_lines.iter().any(|l| l.contains("home=/acct/codex cfg=/acct/claude"))
+            }) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("env did not reach the child process");
     }
 
     #[test]

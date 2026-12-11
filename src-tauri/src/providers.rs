@@ -1,3 +1,7 @@
+use crate::provider_accounts::{
+    self as accounts, AccountEnv, AccountKind, AccountRecord, DefaultDirs,
+};
+use crate::provider_accounts_api::{assemble_provider_status, AccountProbe, ProviderAccountsInfo};
 use crate::DesktopAppState;
 use agent_kanban_core::{
     json::JsonValue as J,
@@ -35,6 +39,8 @@ pub struct ProviderAuthQuotaStatus {
     pub cooldown_reason: Option<String>,
     pub exhausted_models: Vec<String>,
     pub status_level: String,
+    /// アクティブなアカウントと、登録済みアカウントの一覧。
+    pub accounts_info: ProviderAccountsInfo,
 }
 
 impl ProviderAuthQuotaStatus {
@@ -86,6 +92,28 @@ impl ProviderAuthQuotaStatus {
                     ),
                 ),
                 ("status_level", J::Str(self.status_level.clone())),
+                (
+                    "active_account_id",
+                    J::Str(self.accounts_info.active_account_id.clone()),
+                ),
+                (
+                    "multi_account_supported",
+                    J::Bool(self.accounts_info.multi_account_supported),
+                ),
+                (
+                    "multi_account_unsupported_reason",
+                    opt_str(&self.accounts_info.multi_account_unsupported_reason),
+                ),
+                (
+                    "accounts",
+                    J::Array(
+                        self.accounts_info
+                            .accounts
+                            .iter()
+                            .map(crate::provider_accounts_api::AccountView::json)
+                            .collect(),
+                    ),
+                ),
             ]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
@@ -124,15 +152,22 @@ fn build_terminal_login_script(command: &str) -> String {
     )
 }
 
-/// Opens Terminal.app and runs the provider's login command there (macOS only).
+/// Opens Terminal.app and runs the account's login command there (macOS only).
+/// `account_id` が `None` ならアクティブなアカウントを使う。
 ///
 /// # Errors
-/// Returns an error for an unknown agent id, or when `osascript` cannot open Terminal.app.
-pub fn launch_login_in_external_terminal(agent: &str) -> Result<&'static str, String> {
-    let command = login_command_for_agent(agent)
-        .ok_or_else(|| format!("未対応のエージェントです: {agent}"))?;
+/// Returns an error for an unknown agent id or account, or when `osascript` cannot open Terminal.app.
+pub fn launch_login_in_external_terminal(
+    chiasma_home: &Path,
+    agent: &str,
+    account_id: Option<&str>,
+) -> Result<String, String> {
+    let id = account_id
+        .map(str::to_string)
+        .unwrap_or_else(|| accounts::active_account_id(chiasma_home, agent));
+    let command = accounts::login_command(chiasma_home, &DefaultDirs::detect(), agent, &id)?;
     let output = Command::new("osascript")
-        .args(["-e", &build_terminal_login_script(command)])
+        .args(["-e", &build_terminal_login_script(&command)])
         .output()
         .map_err(|e| format!("外部ターミナルを起動できませんでした: {e}"))?;
     if output.status.success() {
@@ -214,18 +249,15 @@ fn run_cmd_capture_with_env_timeout(
     }
 }
 
-fn run_cmd_capture_with_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<(bool, String, String)> {
-    run_cmd_capture_with_env_timeout(program, args, &[], timeout)
+fn env_refs(env: &[(String, String)]) -> Vec<(&str, &str)> {
+    env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
 }
 
 fn run_jsonrpc_probe(
     program: &str,
     args: &[&str],
     cwd: Option<&str>,
+    env: &[(String, String)],
     requests: &[&str],
     stop_id: u64,
     timeout: Duration,
@@ -242,6 +274,9 @@ fn run_jsonrpc_probe(
     }
     if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {
         cmd.current_dir(dir);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
     }
     let Ok(mut child) = cmd.spawn() else {
         return Vec::new();
@@ -440,10 +475,11 @@ fn build_codex_status_from_rpc(
         } else {
             "healthy".to_string()
         },
+        accounts_info: ProviderAccountsInfo::default(),
     }
 }
 
-fn probe_codex(tc: Option<&ToolchainStatus>) -> ProviderAuthQuotaStatus {
+fn probe_codex(tc: Option<&ToolchainStatus>, acct: &AccountEnv) -> ProviderAuthQuotaStatus {
     let available = tc.map(|t| t.available).unwrap_or(false);
     let Some(bin) = tc.and_then(|t| t.binary_path.as_deref()).filter(|_| available) else {
         return build_codex_status_from_rpc(false, None, None, None);
@@ -453,6 +489,7 @@ fn probe_codex(tc: Option<&ToolchainStatus>) -> ProviderAuthQuotaStatus {
         bin,
         &["app-server", "--stdio"],
         None,
+        &acct.env,
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"chiasma","version":"0.1.0"}}}"#,
             r#"{"jsonrpc":"2.0","id":2,"method":"account/read","params":{}}"#,
@@ -463,7 +500,8 @@ fn probe_codex(tc: Option<&ToolchainStatus>) -> ProviderAuthQuotaStatus {
     );
     let (acct_res, rate_res) = parse_codex_rpc_lines(&lines);
     let fallback = if acct_res.is_none() {
-        run_cmd_capture_with_timeout(bin, &["login", "status"], Duration::from_millis(2000))
+        let env = env_refs(&acct.env);
+        run_cmd_capture_with_env_timeout(bin, &["login", "status"], &env, Duration::from_millis(2000))
             .map(|(_, o, e)| format!("{}{}", o, e))
     } else {
         None
@@ -606,7 +644,7 @@ fn build_claude_status_from_json(
             "auth_required".to_string()
         } else {
             "healthy".to_string()
-        },
+        },        accounts_info: ProviderAccountsInfo::default(),
     }
 }
 
@@ -631,17 +669,22 @@ fn select_newer_claude_cfg(candidates: Vec<J>) -> Option<J> {
     })
 }
 
-fn load_best_claude_oauth_cfg(home: &str, preferred_config_dir: Option<&Path>) -> Option<J> {
-    if home.is_empty() {
-        return None;
-    }
+/// 設定ファイル（`.claude.json`）を読む。`include_fallbacks` が偽（管理アカウント）の場合は、
+/// 他アカウントの情報が混ざらないよう `preferred_config_dir` のものだけを読む。
+fn load_best_claude_oauth_cfg(
+    home: &str,
+    preferred_config_dir: Option<&Path>,
+    include_fallbacks: bool,
+) -> Option<J> {
     let mut paths = Vec::new();
     if let Some(dir) = preferred_config_dir {
         paths.push(dir.join(".claude.json"));
     }
-    let home_path = Path::new(home);
-    paths.push(home_path.join(".claude").join(".claude.json"));
-    paths.push(home_path.join(".claude.json"));
+    if include_fallbacks && !home.is_empty() {
+        let home_path = Path::new(home);
+        paths.push(home_path.join(".claude").join(".claude.json"));
+        paths.push(home_path.join(".claude.json"));
+    }
 
     let mut parsed = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -658,63 +701,28 @@ fn load_best_claude_oauth_cfg(home: &str, preferred_config_dir: Option<&Path>) -
     select_newer_claude_cfg(parsed)
 }
 
-fn probe_claude(tc: Option<&ToolchainStatus>) -> ProviderAuthQuotaStatus {
+/// 起動と同じ環境変数（`acct`）で `claude auth status` を確認する。
+fn probe_claude(
+    tc: Option<&ToolchainStatus>,
+    acct: &AccountEnv,
+    is_default: bool,
+) -> ProviderAuthQuotaStatus {
     let available = tc.map(|t| t.available).unwrap_or(false);
     let home = agent_kanban_core::env_config::home_dir().unwrap_or_default();
     let recent = count_recent_claude_sessions(&home);
+    let cfg_json = load_best_claude_oauth_cfg(&home, acct.config_dir.as_deref(), is_default);
 
     let Some(bin) = tc.and_then(|t| t.binary_path.as_deref()).filter(|_| available) else {
-        let cfg_json = load_best_claude_oauth_cfg(&home, None);
         return build_claude_status_from_json(false, None, cfg_json.as_ref(), recent);
     };
-
-    let mut auth_json = run_cmd_capture_with_timeout(
+    let env = env_refs(&acct.env);
+    let auth_json = run_cmd_capture_with_env_timeout(
         bin,
         &["auth", "status"],
+        &env,
         Duration::from_millis(2500),
     )
     .and_then(|(_, out, err)| parse_claude_auth_output(&out, &err));
-
-    let mut resolved_config_dir: Option<std::path::PathBuf> = None;
-    let is_logged_in = |j: Option<&J>| -> bool {
-        j.and_then(|v| v.get("loggedIn"))
-            .and_then(J::as_bool)
-            .unwrap_or(false)
-    };
-
-    // macOS Keychain stores Claude Code credentials under a SHA-256 suffix derived from
-    // `CLAUDE_CONFIG_DIR`. When launched from Finder/LaunchServices without that env var,
-    // probe `$HOME/.claude` (and `$HOME/.claude-personal` if present).
-    let env_unset = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(|v| v.is_empty())
-        .unwrap_or(true);
-    if !is_logged_in(auth_json.as_ref()) && env_unset && !home.is_empty() {
-        let home_path = Path::new(&home);
-        for cand_dir in [home_path.join(".claude"), home_path.join(".claude-personal")] {
-            if !cand_dir.is_dir() {
-                continue;
-            }
-            let Some(dir_str) = cand_dir.to_str() else {
-                continue;
-            };
-            if let Some((_, out, err)) = run_cmd_capture_with_env_timeout(
-                bin,
-                &["auth", "status"],
-                &[("CLAUDE_CONFIG_DIR", dir_str)],
-                Duration::from_millis(2500),
-            ) {
-                if let Some(cand_json) = parse_claude_auth_output(&out, &err) {
-                    if is_logged_in(Some(&cand_json)) {
-                        auth_json = Some(cand_json);
-                        resolved_config_dir = Some(cand_dir);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let cfg_json = load_best_claude_oauth_cfg(&home, resolved_config_dir.as_deref());
     build_claude_status_from_json(available, auth_json.as_ref(), cfg_json.as_ref(), recent)
 }
 
@@ -779,22 +787,30 @@ fn build_antigravity_status_from_acp(
             "auth_required".to_string()
         } else {
             "healthy".to_string()
-        },
+        },        accounts_info: ProviderAccountsInfo::default(),
     }
 }
 
 pub fn merge_cooldowns_into_statuses(
     mut statuses: Vec<ProviderAuthQuotaStatus>,
     cooldowns: &std::collections::BTreeMap<String, crate::ModelCooldownEntry>,
+    active_accounts: &std::collections::BTreeMap<String, String>,
     now_epoch: u64,
 ) -> Vec<ProviderAuthQuotaStatus> {
     for status in &mut statuses {
+        // これから使うアカウント（アクティブ）の分だけを反映する。
+        let active = active_accounts
+            .get(&status.id)
+            .map_or(crate::provider_accounts::DEFAULT_ACCOUNT_ID, String::as_str);
         let mut max_until: Option<u64> = None;
         let mut provider_wide_until: Option<u64> = None;
         let mut reason: Option<String> = None;
         let mut exhausted: Vec<String> = Vec::new();
         for entry in cooldowns.values() {
-            if entry.until_epoch <= now_epoch || entry.agent != status.id {
+            if entry.until_epoch <= now_epoch
+                || entry.agent != status.id
+                || entry.account_id != active
+            {
                 continue;
             }
             if max_until.is_none_or(|cur| entry.until_epoch > cur) {
@@ -844,6 +860,7 @@ fn probe_antigravity(tc: Option<&ToolchainStatus>, repo_path: &str) -> ProviderA
         bin,
         &["acp"],
         Some(repo_path),
+        &[],
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"chiasma","version":"0.1.0"}}}"#,
             &req2,
@@ -862,65 +879,131 @@ fn probe_antigravity(tc: Option<&ToolchainStatus>, repo_path: &str) -> ProviderA
     build_antigravity_status_from_acp(available, true, res.as_ref())
 }
 
+/// アカウントごとに（並列で）状態を確認し、プロバイダー1件にまとめる。
+/// 起動と同じ [`accounts::resolve_account_env`] を使うので、表示と起動先がずれない。
+fn probe_agent_accounts(
+    home: &Path,
+    dirs: &DefaultDirs,
+    agent: &str,
+    probe: &(dyn Fn(&AccountEnv, &AccountRecord) -> ProviderAuthQuotaStatus + Sync),
+    blank: &(dyn Fn() -> ProviderAuthQuotaStatus + Sync),
+) -> ProviderAuthQuotaStatus {
+    let records = accounts::list_accounts(home, agent);
+    let active_id = accounts::active_account_id(home, agent);
+    let probes = thread::scope(|s| {
+        let handles: Vec<_> = records
+            .iter()
+            .map(|record| {
+                s.spawn(move || {
+                    let login_command =
+                        accounts::login_command(home, dirs, agent, &record.id).unwrap_or_default();
+                    let status = match accounts::resolve_account_env(home, dirs, agent, &record.id) {
+                        Ok(env) => probe(&env, record),
+                        Err(e) => {
+                            let mut st = blank();
+                            st.usage_summary = e;
+                            st
+                        }
+                    };
+                    (status, login_command)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .zip(&records)
+            .map(|(h, record)| {
+                let (status, login_command) = h.join().unwrap_or_else(|_| (blank(), String::new()));
+                AccountProbe {
+                    record: record.clone(),
+                    status,
+                    login_command,
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    assemble_provider_status(agent, probes, &active_id)
+}
+
+#[cfg(test)]
+pub(crate) fn blank_status_for_tests(id: &str) -> ProviderAuthQuotaStatus {
+    let mut st = build_codex_status_from_rpc(false, None, None, None);
+    st.id = id.to_string();
+    st
+}
+
 pub fn probe_all_providers(state: &DesktopAppState, force_live: bool) -> Vec<ProviderAuthQuotaStatus> {
     let toolchains = lock_or_recover(&state.toolchains).clone();
     let repo_path = state.current_repo_path();
+    let home = state.chiasma_home_dir();
+    let dirs = DefaultDirs::detect();
 
     let codex_tc = toolchains.iter().find(|t| t.id == "codex").cloned();
     let claude_tc = toolchains.iter().find(|t| t.id == "claude_code").cloned();
     let agy_tc = toolchains.iter().find(|t| t.id == "antigravity").cloned();
+    let stub = cfg!(test) || (!force_live && crate::is_ephemeral_test_repo(&repo_path));
+    let avail = |tc: &Option<ToolchainStatus>| tc.as_ref().map(|t| t.available).unwrap_or(false);
 
-    if cfg!(test) || (!force_live && crate::is_ephemeral_test_repo(&repo_path)) {
-        return vec![
-            build_codex_status_from_rpc(
-                codex_tc.as_ref().map(|t| t.available).unwrap_or(false),
-                None,
-                None,
-                Some("Logged in using ChatGPT"),
-            ),
-            build_claude_status_from_json(
-                claude_tc.as_ref().map(|t| t.available).unwrap_or(false),
-                None,
-                None,
-                0,
-            ),
-            build_antigravity_status_from_acp(
-                agy_tc.as_ref().map(|t| t.available).unwrap_or(false),
-                true,
-                None,
-            ),
-        ];
-    }
+    let codex = || {
+        probe_agent_accounts(
+            &home,
+            &dirs,
+            "codex",
+            &|env, _| {
+                if stub {
+                    build_codex_status_from_rpc(avail(&codex_tc), None, None, Some("Logged in using ChatGPT"))
+                } else {
+                    probe_codex(codex_tc.as_ref(), env)
+                }
+            },
+            &|| build_codex_status_from_rpc(avail(&codex_tc), None, None, None),
+        )
+    };
+    let claude = || {
+        probe_agent_accounts(
+            &home,
+            &dirs,
+            "claude_code",
+            &|env, record| {
+                if stub {
+                    build_claude_status_from_json(avail(&claude_tc), None, None, 0)
+                } else {
+                    probe_claude(claude_tc.as_ref(), env, record.kind == AccountKind::Default)
+                }
+            },
+            &|| build_claude_status_from_json(avail(&claude_tc), None, None, 0),
+        )
+    };
+    // Antigravity は認証情報を分けられないため、既定アカウント1件のまま確認する。
+    let antigravity = || {
+        probe_agent_accounts(
+            &home,
+            &dirs,
+            "antigravity",
+            &|_, _| {
+                if stub {
+                    build_antigravity_status_from_acp(avail(&agy_tc), true, None)
+                } else {
+                    probe_antigravity(agy_tc.as_ref(), &repo_path)
+                }
+            },
+            &|| build_antigravity_status_from_acp(avail(&agy_tc), true, None),
+        )
+    };
 
     thread::scope(|s| {
-        let h1 = s.spawn(|| probe_codex(codex_tc.as_ref()));
-        let h2 = s.spawn(|| probe_claude(claude_tc.as_ref()));
-        let h3 = s.spawn(|| probe_antigravity(agy_tc.as_ref(), &repo_path));
-        vec![
-            h1.join().unwrap_or_else(|_| {
-                build_codex_status_from_rpc(
-                    codex_tc.as_ref().map(|t| t.available).unwrap_or(false),
-                    None,
-                    None,
-                    None,
-                )
-            }),
-            h2.join().unwrap_or_else(|_| {
-                build_claude_status_from_json(
-                    claude_tc.as_ref().map(|t| t.available).unwrap_or(false),
-                    None,
-                    None,
-                    0,
-                )
-            }),
-            h3.join().unwrap_or_else(|_| {
-                build_antigravity_status_from_acp(
-                    agy_tc.as_ref().map(|t| t.available).unwrap_or(false),
-                    true,
-                    None,
-                )
-            }),
-        ]
+        let h1 = s.spawn(codex);
+        let h2 = s.spawn(claude);
+        let h3 = s.spawn(antigravity);
+        [h1, h2, h3]
+            .into_iter()
+            .zip([
+                build_codex_status_from_rpc(avail(&codex_tc), None, None, None),
+                build_claude_status_from_json(avail(&claude_tc), None, None, 0),
+                build_antigravity_status_from_acp(avail(&agy_tc), true, None),
+            ])
+            .map(|(h, fallback)| h.join().unwrap_or(fallback))
+            .collect()
     })
 }
 

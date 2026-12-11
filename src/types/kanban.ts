@@ -738,6 +738,22 @@ export interface ConnectivityReport {
   edges: ConnectivityEdge[];
 }
 
+/** 1 プロバイダー配下のログイン済みアカウント（`default` は普段の CLI、`managed` は Chiasma が持つ独立した設定ディレクトリ）。 */
+export interface ProviderAccountStatus {
+  id: string;
+  label: string;
+  kind: "default" | "managed";
+  active: boolean;
+  logged_in: boolean;
+  account_email?: string | null | undefined;
+  plan_label?: string | null | undefined;
+  remaining_percent?: number | null | undefined;
+  usage_summary: string;
+  /** このアカウントでログインするコマンド。環境変数付きで、そのまま端末に入力できる。 */
+  login_command: string;
+  removable: boolean;
+}
+
 export interface ProviderAuthQuotaStatus {
   id: AgentKind;
   display_name: string;
@@ -758,6 +774,11 @@ export interface ProviderAuthQuotaStatus {
   cooldown_reason?: string | null | undefined;
   exhausted_models?: string[] | undefined;
   status_level?: "healthy" | "low" | "cooldown" | "auth_required" | undefined;
+  /** 以降はアカウント切り替え対応。既存フィールドはアクティブなアカウントの値。 */
+  active_account_id?: string | undefined;
+  multi_account_supported?: boolean | undefined;
+  multi_account_unsupported_reason?: string | null | undefined;
+  accounts?: ProviderAccountStatus[] | undefined;
 }
 
 export interface WorkspaceWorktreeEntry {

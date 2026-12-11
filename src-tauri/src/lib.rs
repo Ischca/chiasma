@@ -7,6 +7,9 @@ mod harness_sync;
 pub mod orchestrator;
 pub mod projects;
 pub mod reply_polish_cache;
+pub mod provider_accounts;
+pub mod provider_accounts_api;
+mod provider_launch;
 pub mod providers;
 pub mod pty;
 pub mod server;
@@ -277,6 +280,8 @@ pub struct DesktopAppState {
     direct_turns: Mutex<std::collections::VecDeque<((String, String), DirectTurnSlot)>>,
     recorded_direct_turns: Mutex<std::collections::HashMap<String, (u32, u64)>>,
     pub model_cooldowns: Mutex<std::collections::BTreeMap<String, ModelCooldownEntry>>,
+    /// プロバイダーの既定ディレクトリの差し替え（テスト専用。本番は常に `None`）。
+    pub provider_default_dirs: Mutex<Option<provider_accounts::DefaultDirs>>,
     pub context_spine: Mutex<ContextSpineStore>,
     pub(crate) context_spine_io_lock: Mutex<()>,
     pub project_registry: Mutex<projects::ProjectRegistryStore>,
@@ -692,6 +697,7 @@ impl DesktopAppState {
             direct_turns: Mutex::default(),
             recorded_direct_turns: Mutex::new(std::collections::HashMap::new()),
             model_cooldowns: Mutex::new(l1_cooldowns),
+            provider_default_dirs: Mutex::new(None),
             context_spine: Mutex::new(ContextSpineStore::load_from_repo(&effective_repo)),
             context_spine_io_lock: Mutex::new(()),
             project_registry: Mutex::new(project_registry),
@@ -771,6 +777,7 @@ impl DesktopAppState {
             direct_turns: Mutex::default(),
             recorded_direct_turns: Mutex::new(std::collections::HashMap::new()),
             model_cooldowns: Mutex::new(l1_cooldowns),
+            provider_default_dirs: Mutex::new(None),
             context_spine: Mutex::new(ContextSpineStore::load_from_repo(repo_path)),
             context_spine_io_lock: Mutex::new(()),
             project_registry: Mutex::new(project_registry),
@@ -865,8 +872,13 @@ impl DesktopAppState {
         let cat = AgentToolchainProbe::resolve_environment_model_catalog(&fresh);
         *lock_or_recover(&self.toolchains) = fresh.clone();
         *lock_or_recover(&self.cached_model_catalog) = cat;
-        *lock_or_recover(&self.provider_statuses) = (None, Vec::new());
+        self.invalidate_provider_status_cache();
         fresh
+    }
+
+    /// プロバイダー状態の60秒キャッシュを捨てる（アカウントの追加・切り替え・削除のあと）。
+    pub fn invalidate_provider_status_cache(&self) {
+        *lock_or_recover(&self.provider_statuses) = (None, Vec::new());
     }
 
     pub fn get_provider_statuses(&self, force_refresh: bool) -> Vec<providers::ProviderAuthQuotaStatus> {
@@ -915,7 +927,11 @@ impl DesktopAppState {
         };
         let now = now_epoch_secs();
         let cooldowns = lock_or_recover(&self.model_cooldowns).clone();
-        providers::merge_cooldowns_into_statuses(fresh, &cooldowns, now)
+        let active_accounts: std::collections::BTreeMap<String, String> = fresh
+            .iter()
+            .map(|status| (status.id.clone(), self.active_provider_account_id(&status.id)))
+            .collect();
+        providers::merge_cooldowns_into_statuses(fresh, &cooldowns, &active_accounts, now)
     }
 
 
@@ -1109,13 +1125,18 @@ impl DesktopAppState {
         let seq = LIVE_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("live-sess-{}-{}-{}", card_id, session_num, seq);
         let keep_stdin_open = !initial_stdin.is_empty();
-        let pid = self.runner.spawn_session_process_with_stdin_mode(
+        let agent_slug = Self::agent_kind_slug(&agent);
+        let launch_account = self.resolve_launch_account(agent_slug);
+        let pid = self.runner.spawn_session_process_with_origin_and_env(
             &session_id,
             agent.clone(),
             &launch_cmd,
             &initial_stdin,
             keep_stdin_open,
+            SessionOrigin::Direct,
+            &launch_account.env,
         )?;
+        self.commit_launch_account(&session_id, agent_slug, &launch_account, None);
 
         let mut board = lock_or_recover(&self.board);
         if let Some(card) = board.cards.iter_mut().find(|c| c.id == card_id) {
@@ -1709,6 +1730,14 @@ impl DesktopAppState {
         }
         .map(str::to_owned);
 
+        // 切り替えは次のターンから効く。前回と違うアカウントで再開できないなら、
+        // 再開を諦めて Chiasma の引き継ぎ文脈で新しいセッションとして続ける。
+        let agent_slug = Self::agent_kind_slug(&agent);
+        let launch_account = self.resolve_launch_account(agent_slug);
+        let prior_external_session_id = prior_external_session_id.filter(|id| {
+            self.resume_allowed(session_id, agent_slug, &launch_account, id)
+        });
+
         let last_orch_rev = lock_or_recover(&self.last_direct_handoff_ts)
             .get(session_id)
             .copied()
@@ -1931,7 +1960,7 @@ impl DesktopAppState {
             .get(session_id)
             .cloned()
             .unwrap_or_default();
-        let extra_env = vec![
+        let extra_env = launch_account.env_with(vec![
             ("CHIASMA_SESSION_ID".to_string(), session_id.to_string()),
             ("CHIASMA_TURN_ID".to_string(), turn_id),
             ("CHIASMA_PROJECT_ID".to_string(), self.active_project_id()),
@@ -1939,7 +1968,7 @@ impl DesktopAppState {
             ("CHIASMA_BRIDGE_URL".to_string(), bridge_url),
             ("CHIASMA_BRIDGE_TOKEN".to_string(), self.auth_token.clone()),
             ("CHIASMA_PORT".to_string(), bridge_port.to_string()),
-        ];
+        ]);
 
         if is_cli_available && matches!(agent, AgentKind::Antigravity) {
             let agy_bin = resolved_bin
@@ -1980,6 +2009,7 @@ impl DesktopAppState {
                 let (pid, acp_sid, reused) =
                     self.runner
                         .run_acp_turn(session_id, &launch_cmd, &acp_cfg)?;
+                self.commit_launch_account(session_id, agent_slug, &launch_account, prior_external_session_id.as_deref());
                 self.register_session_project_origin(session_id, &active_repo);
                 self.commit_spine_provider_sync(
                     session_id,
@@ -2072,6 +2102,7 @@ impl DesktopAppState {
             SessionOrigin::Direct,
             &extra_env,
         )?;
+        self.commit_launch_account(session_id, agent_slug, &launch_account, prior_external_session_id.as_deref());
         self.register_session_project_origin(session_id, &active_repo);
         self.commit_spine_provider_sync(
             session_id,
