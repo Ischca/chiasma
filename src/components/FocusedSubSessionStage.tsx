@@ -2,6 +2,7 @@ import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import { extractRecentTurnLogs } from "../lib/epicSummary";
 import { resolveSubItemPlacement } from "../lib/sessionStatus";
+import { resolveDigestStatusBadge } from "../lib/sessionStatusIndicator";
 import type {
   AgentKind,
   DecisionOption,
@@ -33,15 +34,6 @@ function findLastErrorEntry(logs: SessionLogEntry[]): SessionLogEntry | undefine
   return undefined;
 }
 
-const HEALTH_LABELS: Record<EpicSubItem["health"], string> = {
-  draft_conflict: "要対応：マージ競合",
-  draft_ci_failed: "要対応：CI失敗",
-  needs_decision: "判断待ち",
-  running_in_worktree: "Worktreeで自走中",
-  ready_for_review: "レビュー準備完了",
-  merged_unreleased: "Merged（未リリース）",
-};
-
 interface FocusedDigestCardProps {
   item: EpicSubItem;
   collapsed: boolean;
@@ -49,14 +41,16 @@ interface FocusedDigestCardProps {
   onResummarize: () => void;
   latestDeltaNotice: { sessionId: string; ruleText: string } | null;
   onUndoDeltaReflection: () => void;
+  managedStatus?: string | undefined;
 }
 
 const FocusedSubDigestCard = React.memo<FocusedDigestCardProps>((props) => {
   const { item } = props;
-  const isAuth = resolveSubItemPlacement(item).badge.stopReason === "auth_required";
-  const statusKey = isAuth ? "auth_required" : item.health;
+  const { badgeClass, badgeText, cardClass } = resolveDigestStatusBadge(
+    resolveSubItemPlacement(item, props.managedStatus)
+  );
   return (
-    <section className={`session-digest-card digest-${statusKey}`}>
+    <section className={`session-digest-card ${cardClass}`}>
       <div
         className="session-digest-header"
         role="button"
@@ -73,9 +67,9 @@ const FocusedSubDigestCard = React.memo<FocusedDigestCardProps>((props) => {
       >
         <div className="digest-header-left">
           <span className="digest-section-tag">現在のサマリー</span>
-          <span className={`mc-status-badge badge-${statusKey}`}>
+          <span className={`mc-status-badge ${badgeClass}`}>
             <span className="badge-dot" />
-            {isAuth ? "認証待ち" : HEALTH_LABELS[item.health]}
+            {badgeText}
           </span>
           <span className="digest-blocker-text">{item.pulseDigest.blockerReason}</span>
         </div>
@@ -216,6 +210,7 @@ const FocusedApprovalCard = React.memo<FocusedApprovalCardProps>(
 
 export interface FocusedSubSessionStageProps {
   focusedSubItem: EpicSubItem;
+  managedStatus?: string | undefined;
   digestCollapsedMap: Record<string, boolean>;
   setDigestCollapsedMap: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   latestDeltaNotice: { sessionId: string; ruleText: string } | null;
@@ -317,6 +312,7 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
       <div className="codex-chat-stream">
         <FocusedSubDigestCard
           item={focusedSubItem}
+          managedStatus={props.managedStatus}
           collapsed={Boolean(props.digestCollapsedMap[focusedSubItem.id])}
           onToggleCollapse={() =>
             props.setDigestCollapsedMap((prev) => ({

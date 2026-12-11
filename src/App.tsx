@@ -10137,6 +10137,7 @@ export function App() {
           {!stateLoaded ? (isLeftSidebarCollapsed ? workspaceRestoreNotice : null) : activeQuickSession ? (
             <QuickSessionStage
               session={activeQuickSession}
+              managedStatus={resolveManagedStatusForSession(activeQuickSession.id, managedRunStates)}
               proposalHandlers={proposalHandlers}
               workspaceInfo={workspaceInfo}
               digestCollapsedMap={digestCollapsedMap}
@@ -10384,6 +10385,7 @@ export function App() {
             focusedSubItem && (
               <FocusedSubSessionStage
                 focusedSubItem={focusedSubItem}
+                managedStatus={resolveManagedStatusForSession(focusedSubItem.id, managedRunStates)}
                 proposalHandlers={proposalHandlers}
                 digestCollapsedMap={digestCollapsedMap}
                 setDigestCollapsedMap={setDigestCollapsedMap}

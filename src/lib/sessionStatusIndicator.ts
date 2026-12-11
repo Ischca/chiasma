@@ -77,3 +77,18 @@ export function resolveQuickStatusCategory(placement: BoardPlacementResult): Qui
   if (tone === "running") return "running";
   return "review_or_todo";
 }
+
+export interface DigestStatusBadge {
+  badgeClass: string;
+  badgeText: string;
+  cardClass: string;
+}
+
+/**
+ * サマリーカードのバッジと枠色を配置判定のバッジから決める。
+ * 進行中レーンでは配置判定がバッジを差し替えるため、必ず配置結果から取る。
+ */
+export function resolveDigestStatusBadge(placement: BoardPlacementResult): DigestStatusBadge {
+  const { badgeClass, badgeText } = placement.badge;
+  return { badgeClass, badgeText, cardClass: badgeClass.replace(/^badge-/, "digest-") };
+}

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  resolveDigestStatusBadge,
   resolveEpicStatusIndicator,
   resolveQuickStatusCategory,
   resolveSessionStatusIndicator,
@@ -9,6 +10,7 @@ import {
   resolveEpicAggregateBadge,
   resolvePlacementDotClass,
   resolveQuickSessionPlacement,
+  resolveSubItemPlacement,
 } from "../src/lib/sessionStatus";
 import type { EpicGroup, EpicSubItem, QuickStandaloneSession } from "../src/types/kanban";
 
@@ -136,4 +138,78 @@ describe("ボードの点とサイドバーの点の色クラス", () => {
       expect(boardClass(qs)).toBe(expected);
     });
   }
+});
+
+describe("resolveDigestStatusBadge", () => {
+  function makeSub(overrides: Partial<EpicSubItem> = {}): EpicSubItem {
+    return {
+      id: "sub-1",
+      prOrIssueCode: "#1",
+      title: "Sub",
+      repo: "chiasma",
+      stateSummary: "",
+      nextActionText: "",
+      health: "ready_for_review",
+      worktreeBranch: "feat/sub",
+      additions: 0,
+      deletions: 0,
+      assignedAgent: "claude_code",
+      pulseDigest: { conclusionLines: [], blockerReason: "", options: [] },
+      ...overrides,
+    };
+  }
+
+  it("配置判定のバッジと一致する", () => {
+    const placements = [
+      resolveQuickSessionPlacement(makeQuick()),
+      resolveQuickSessionPlacement(makeQuick({ status: "done" })),
+      resolveQuickSessionPlacement(makeQuick({ status: "running" })),
+      resolveQuickSessionPlacement(makeQuick({ status: "needs_decision" })),
+      resolveQuickSessionPlacement(makeQuick(), "auth_required"),
+      resolveSubItemPlacement(makeSub()),
+      resolveSubItemPlacement(makeSub({ health: "merged_unreleased" })),
+      resolveSubItemPlacement(makeSub({ health: "running_in_worktree" })),
+    ];
+    for (const placement of placements) {
+      const badge = resolveDigestStatusBadge(placement);
+      expect(badge.badgeText).toBe(placement.badge.badgeText);
+      expect(badge.badgeClass).toBe(placement.badge.badgeClass);
+      expect(badge.cardClass).toBe(placement.badge.badgeClass.replace(/^badge-/, "digest-"));
+    }
+  });
+
+  it("未着手の単発は「完了」にならない", () => {
+    const badge = resolveDigestStatusBadge(resolveQuickSessionPlacement(makeQuick()));
+    expect(badge.badgeText).toBe("未着手");
+    expect(badge.badgeClass).toBe("badge-idle");
+  });
+
+  it("完了した単発はボードと同じ「マージ済」", () => {
+    const badge = resolveDigestStatusBadge(resolveQuickSessionPlacement(makeQuick({ status: "done" })));
+    expect(badge.badgeText).toBe("マージ済");
+  });
+
+  it("Epic の子はボードと同じ文言になる", () => {
+    const review = resolveDigestStatusBadge(
+      resolveSubItemPlacement(
+        makeSub({
+          health: "ready_for_review",
+          linkedPr: { number: 10, url: "https://example.com/pr/10", state: "OPEN" },
+        })
+      )
+    );
+    expect(review.badgeText).toBe("レビュー可");
+    const merged = resolveDigestStatusBadge(
+      resolveSubItemPlacement(makeSub({ health: "merged_unreleased" }))
+    );
+    expect(merged.badgeText).toBe("マージ済");
+  });
+
+  it("managedStatus で認証待ち・自走中になる", () => {
+    const auth = resolveDigestStatusBadge(resolveQuickSessionPlacement(makeQuick(), "auth_required"));
+    expect(auth.badgeText).toBe("認証待ち");
+    expect(auth.badgeClass).toBe("badge-auth_required");
+    const working = resolveDigestStatusBadge(resolveQuickSessionPlacement(makeQuick(), "working"));
+    expect(working.badgeText).toBe("自走中");
+  });
 });

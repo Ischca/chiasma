@@ -2,6 +2,7 @@ import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import { extractRecentTurnLogs } from "../lib/epicSummary";
 import { resolveQuickSessionPlacement } from "../lib/sessionStatus";
+import { resolveDigestStatusBadge } from "../lib/sessionStatusIndicator";
 import type {
   AgentKind,
   ProviderAuthQuotaStatus,
@@ -41,28 +42,17 @@ interface QuickDigestCardProps {
   onResummarize: () => void;
   latestDeltaNotice: { sessionId: string; ruleText: string } | null;
   onUndoDeltaReflection: () => void;
+  managedStatus?: string | undefined;
 }
 
 const QuickSessionDigestCard = React.memo<QuickDigestCardProps>((props) => {
   const { session } = props;
-  const isAuth = resolveQuickSessionPlacement(session).badge.stopReason === "auth_required";
-  const badgeCls = isAuth
-    ? "badge-auth_required"
-    : session.status === "needs_decision"
-      ? "badge-needs_decision"
-      : session.status === "running"
-      ? "badge-running_in_worktree"
-      : "badge-ready_for_review";
-  const statusText = isAuth
-    ? "認証待ち"
-    : session.status === "needs_decision"
-      ? "判断待ち"
-      : session.status === "running"
-      ? "自走中"
-      : "完了";
+  const { badgeClass, badgeText, cardClass } = resolveDigestStatusBadge(
+    resolveQuickSessionPlacement(session, props.managedStatus)
+  );
 
   return (
-    <section className={`session-digest-card digest-${isAuth ? "auth_required" : session.status}`}>
+    <section className={`session-digest-card ${cardClass}`}>
       <div
         className="session-digest-header"
         role="button"
@@ -79,9 +69,9 @@ const QuickSessionDigestCard = React.memo<QuickDigestCardProps>((props) => {
       >
         <div className="digest-header-left">
           <span className="digest-section-tag">現在のサマリー</span>
-          <span className={`mc-status-badge ${badgeCls}`}>
+          <span className={`mc-status-badge ${badgeClass}`}>
             <span className="badge-dot" />
-            {statusText}
+            {badgeText}
           </span>
           <span className="digest-blocker-text">{session.pulseDigest.blockerReason}</span>
         </div>
@@ -220,6 +210,7 @@ const QuickApprovalCard = React.memo<QuickApprovalCardProps>(({ sessionId, appro
 
 export interface QuickSessionStageProps {
   session: QuickStandaloneSession;
+  managedStatus?: string | undefined;
   workspaceInfo: WorkspaceInfo;
   digestCollapsedMap: Record<string, boolean>;
   setDigestCollapsedMap: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
@@ -365,6 +356,7 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
       <div className="codex-chat-stream">
         <QuickSessionDigestCard
           session={session}
+          managedStatus={props.managedStatus}
           collapsed={Boolean(props.digestCollapsedMap[session.id])}
           onToggleCollapse={() =>
             props.setDigestCollapsedMap((prev) => ({ ...prev, [session.id]: !prev[session.id] }))
