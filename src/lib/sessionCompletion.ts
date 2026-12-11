@@ -3,6 +3,7 @@ import { isPrStateClosed, isPrStateMerged, resolveLinkedPrs } from "./sessionLin
 import {
   isSessionDone,
   isSessionRunning,
+  resolveManagedStatusForSession,
   type SessionStatusInput,
 } from "./sessionStatus";
 import type {
@@ -39,6 +40,22 @@ export function canCompleteManually(input: CompletionInput): boolean {
   if (input.streamPid !== undefined) return false;
   if (input.pendingApproval && !input.pendingApproval.resolved) return false;
   return !hasOpenLinkedPr(input);
+}
+
+/** Orchestrator・Goal の実行状態（managedRunStates）を反映したうえで、手動完了できるかを判定する。 */
+export function canCompleteManuallyWithManagedStatus(
+  input: CompletionInput & { id: string },
+  managedRunStates: Record<string, string> | undefined
+): boolean {
+  return canCompleteManually(withManagedStatus(input, managedRunStates));
+}
+
+export function withManagedStatus<T extends { id: string }>(
+  input: T,
+  managedRunStates: Record<string, string> | undefined
+): T & { managedStatus?: string | undefined } {
+  const managedStatus = resolveManagedStatusForSession(input.id, managedRunStates);
+  return managedStatus === undefined ? input : { ...input, managedStatus };
 }
 
 export function isManuallyCompleted(input: {

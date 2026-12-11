@@ -8866,6 +8866,7 @@ export function App() {
     activeEpicId: activeEpic?.id,
     activeQuickSession,
     focusedSubItem,
+    managedRunStates,
     setEpics,
     setQuickSessions,
     setToastMessage,

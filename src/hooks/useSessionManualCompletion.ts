@@ -1,6 +1,6 @@
 import type { Dispatch, SetStateAction } from "react";
 import {
-  canCompleteManually,
+  canCompleteManuallyWithManagedStatus,
   completeQuickManually,
   completeSubItemManually,
   hasOpenLinkedPr,
@@ -24,6 +24,8 @@ export interface UseSessionManualCompletionParams {
   activeEpicId: string | undefined;
   activeQuickSession: QuickStandaloneSession | null;
   focusedSubItem: EpicSubItem | null;
+  /** Orchestrator・Goal の実行状態。実行中のセッションを手動完了の対象から外すのに使う。 */
+  managedRunStates: Record<string, string>;
   setEpics: Dispatch<SetStateAction<EpicGroup[]>>;
   setQuickSessions: Dispatch<SetStateAction<QuickStandaloneSession[]>>;
   setToastMessage: (msg: string | null) => void;
@@ -78,14 +80,14 @@ export function useSessionManualCompletion(
   const complete = () => {
     const now = Date.now();
     apply(
-      (qs) => (canCompleteManually(qs) ? completeQuickManually(qs, now) : qs),
-      (it) => (canCompleteManually(it) ? completeSubItemManually(it, now) : it)
+      (qs) => (canCompleteManuallyWithManagedStatus(qs, params.managedRunStates) ? completeQuickManually(qs, now) : qs),
+      (it) => (canCompleteManuallyWithManagedStatus(it, params.managedRunStates) ? completeSubItemManually(it, now) : it)
     );
     params.showToastWithAction("完了にしました", { label: "元に戻す", onClick: undo });
   };
 
   return {
-    canComplete: canCompleteManually(current),
+    canComplete: canCompleteManuallyWithManagedStatus(current, params.managedRunStates),
     waitsForPrMerge: hasOpenLinkedPr(current),
     isManuallyCompleted: isManuallyCompleted(current),
     onComplete: complete,

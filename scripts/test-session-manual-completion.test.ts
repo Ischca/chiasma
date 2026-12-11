@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   canCompleteManually,
+  canCompleteManuallyWithManagedStatus,
   completeQuickManually,
   completeSubItemManually,
   parseManualCompletion,
@@ -81,6 +82,29 @@ describe("canCompleteManually", () => {
     expect(canCompleteManually(makeQuick({ linkedPrs: [pr("OPEN")] }))).toBe(false);
     expect(canCompleteManually(makeQuick({ linkedPrs: [pr("CLOSED")] }))).toBe(true);
     expect(canCompleteManually(makeQuick({ linkedPrs: [pr("CLOSED", 1), pr("OPEN", 2)] }))).toBe(false);
+  });
+});
+
+describe("canCompleteManuallyWithManagedStatus", () => {
+  it("orchestrator・goal が planning / working のあいだは対象外", () => {
+    for (const status of ["planning", "working"]) {
+      expect(canCompleteManuallyWithManagedStatus(makeQuick(), { "orchestrator:q1": status })).toBe(false);
+      expect(canCompleteManuallyWithManagedStatus(makeItem(), { "goal:s1": status })).toBe(false);
+    }
+  });
+
+  it("needs_input・completed はほかの条件どおりに判定する", () => {
+    for (const status of ["needs_input", "completed"]) {
+      expect(canCompleteManuallyWithManagedStatus(makeQuick(), { "orchestrator:q1": status })).toBe(true);
+      expect(
+        canCompleteManuallyWithManagedStatus(makeQuick({ linkedPrs: [pr("OPEN")] }), { "goal:q1": status })
+      ).toBe(false);
+    }
+  });
+
+  it("別セッションの状態や未登録なら影響しない", () => {
+    expect(canCompleteManuallyWithManagedStatus(makeQuick(), { "orchestrator:other": "working" })).toBe(true);
+    expect(canCompleteManuallyWithManagedStatus(makeQuick(), undefined)).toBe(true);
   });
 });
 
