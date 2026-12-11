@@ -6,8 +6,259 @@ use agent_kanban_core::{
     json::{escape_json_str, JsonObjectBuilder, JsonValue},
     lock_or_recover,
     mcp::{AgentCapabilityEntry, KanbanMcpServer},
-    models::AgentKind,
+    models::{AgentKind, StructuredSessionEvent, WorktreeInfo},
+    worktree::WorktreeManager,
 };
+
+struct ResolvedVerifyTarget {
+    session_id: String,
+    title: String,
+    branch: String,
+    worktree_path: String,
+    repo_root: Option<String>,
+}
+
+fn non_empty_trimmed(val: Option<&JsonValue>) -> Option<&str> {
+    val.and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_session_worktree_hint_from_entry(
+    entry: &JsonValue,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let wt_path = non_empty_trimmed(entry.get("worktreePath"))
+        .filter(|p| *p != ".")
+        .map(str::to_string);
+    let branch = non_empty_trimmed(entry.get("worktreeBranch")).map(str::to_string);
+    let title = non_empty_trimmed(entry.get("title")).map(str::to_string);
+    (wt_path, branch, title)
+}
+
+fn find_workspace_session_worktree_hint(
+    state: &DesktopAppState,
+    session_id: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let io_guard = lock_or_recover(&state.state_io_lock);
+    let repo = state.current_repo_path();
+    let Ok(Some((_, parsed))) = state.read_workspace_state_for_repo_cached(&io_guard, &repo) else {
+        return (None, None, None);
+    };
+    let matches_id = |v: &JsonValue| v.get("id").and_then(JsonValue::as_str) == Some(session_id);
+    if let Some(entry) = parsed
+        .get("quickSessions")
+        .and_then(JsonValue::as_array)
+        .and_then(|list| list.iter().find(|v| matches_id(v)))
+    {
+        return extract_session_worktree_hint_from_entry(entry);
+    }
+    if let Some(epics) = parsed.get("epics").and_then(JsonValue::as_array) {
+        for epic in epics {
+            for key in ["items", "subItems"] {
+                if let Some(entry) = epic
+                    .get(key)
+                    .and_then(JsonValue::as_array)
+                    .and_then(|list| list.iter().find(|v| matches_id(v)))
+                {
+                    return extract_session_worktree_hint_from_entry(entry);
+                }
+            }
+        }
+    }
+    (None, None, None)
+}
+
+fn resolve_session_worktree_hint(
+    state: &DesktopAppState,
+    session_id: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let runner_cwd = state.runner.snapshot(session_id).and_then(|snap| {
+        snap.events.iter().rev().find_map(|ev| match ev {
+            StructuredSessionEvent::SystemInit { cwd, .. } if !cwd.trim().is_empty() => {
+                Some(cwd.trim().to_string())
+            }
+            _ => None,
+        })
+    });
+    let (ws_path, ws_branch, ws_title) = find_workspace_session_worktree_hint(state, session_id);
+    let (board_path, board_branch, board_title) = {
+        let board = lock_or_recover(&state.board);
+        board
+            .cards
+            .iter()
+            .find(|c| c.id == session_id)
+            .map(|card| {
+                let title = (!card.title.trim().is_empty()).then(|| card.title.clone());
+                let (wt_path, wt_branch) = card
+                    .worktree
+                    .as_ref()
+                    .filter(|wt| {
+                        let p = wt.path.trim();
+                        !p.is_empty() && p != "."
+                    })
+                    .map(|wt| {
+                        (
+                            Some(wt.path.trim().to_string()),
+                            (!wt.branch.trim().is_empty()).then(|| wt.branch.trim().to_string()),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                (wt_path, wt_branch, title)
+            })
+            .unwrap_or((None, None, None))
+    };
+    (
+        runner_cwd.or(ws_path).or(board_path),
+        ws_branch.or(board_branch),
+        ws_title.or(board_title),
+    )
+}
+
+fn inspect_worktree_exact_path(mgr: &WorktreeManager, wt_path: &str) -> Option<WorktreeInfo> {
+    let req_canon = std::fs::canonicalize(wt_path).ok();
+    mgr.inspect_worktree_by_branch_or_path(wt_path)
+        .filter(|w| {
+            w.path == wt_path
+                || req_canon
+                    .as_ref()
+                    .and_then(|rc| std::fs::canonicalize(&w.path).ok().map(|wc| wc == *rc))
+                    .unwrap_or(false)
+        })
+}
+
+fn session_origin_repo_path(state: &DesktopAppState, session_id: Option<&str>) -> Option<String> {
+    let sid = session_id?;
+    let origins = lock_or_recover(&state.session_project_origins);
+    origins
+        .get(sid)
+        .map(|o| o.repo_path.trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
+fn inspect_worktree_for_path(
+    state: &DesktopAppState,
+    wt_path: &str,
+    session_id: Option<&str>,
+) -> Option<(WorktreeInfo, Option<String>)> {
+    let active_mgr = state.current_worktree_mgr();
+    if let Some(wt) = inspect_worktree_exact_path(&active_mgr, wt_path) {
+        return Some((wt, None));
+    }
+    if let Some(origin_repo) = session_origin_repo_path(state, session_id) {
+        let origin_mgr = state.worktree_mgr_for_repo(Some(&origin_repo));
+        if let Some(wt) = inspect_worktree_exact_path(&origin_mgr, wt_path) {
+            return Some((wt, Some(origin_repo)));
+        }
+    }
+    if std::path::Path::new(wt_path).is_dir() {
+        let candidate_root = crate::projects::resolve_project_repo_root(wt_path);
+        if !candidate_root.is_empty() && candidate_root != state.current_repo_path() {
+            let candidate_mgr = state.worktree_mgr_for_repo(Some(&candidate_root));
+            if let Some(wt) = inspect_worktree_exact_path(&candidate_mgr, wt_path) {
+                return Some((wt, Some(candidate_root)));
+            }
+        }
+    }
+    None
+}
+
+fn inspect_worktree_for_branch(
+    state: &DesktopAppState,
+    branch: &str,
+    session_id: Option<&str>,
+) -> Option<(WorktreeInfo, Option<String>)> {
+    let active_mgr = state.current_worktree_mgr();
+    if let Some(wt) = active_mgr.inspect_worktree_by_branch_or_path(branch) {
+        return Some((wt, None));
+    }
+    if let Some(origin_repo) = session_origin_repo_path(state, session_id) {
+        let origin_mgr = state.worktree_mgr_for_repo(Some(&origin_repo));
+        if let Some(wt) = origin_mgr.inspect_worktree_by_branch_or_path(branch) {
+            return Some((wt, Some(origin_repo)));
+        }
+    }
+    None
+}
+
+fn resolve_verify_worktree_target(
+    state: &DesktopAppState,
+    parsed: &JsonValue,
+) -> Result<ResolvedVerifyTarget, String> {
+    let req_session_id = non_empty_trimmed(parsed.get("session_id"));
+    let req_title = non_empty_trimmed(parsed.get("title"));
+    let req_branch = non_empty_trimmed(parsed.get("branch"));
+    let req_worktree_path =
+        non_empty_trimmed(parsed.get("worktree_path").or_else(|| parsed.get("path")));
+    let session_hint = req_session_id.map(|sid| resolve_session_worktree_hint(state, sid));
+    let hint_title = session_hint.as_ref().and_then(|(_, _, t)| t.as_deref());
+    let resolved_session_id = req_session_id.unwrap_or("sess-verify").to_string();
+    let resolved_title = req_title.or(hint_title).unwrap_or("Session").to_string();
+
+    if let Some(wt_path) = req_worktree_path {
+        let Some((wt, repo_root)) = inspect_worktree_for_path(state, wt_path, req_session_id)
+        else {
+            return Err(format!(
+                "Cannot resolve target worktree for worktree_path '{}': directory does not belong to an active Git worktree",
+                wt_path
+            ));
+        };
+        return Ok(ResolvedVerifyTarget {
+            session_id: resolved_session_id,
+            title: resolved_title,
+            branch: wt.branch,
+            worktree_path: wt.path,
+            repo_root,
+        });
+    }
+
+    if let Some(branch) = req_branch {
+        if let Some((wt, repo_root)) = inspect_worktree_for_branch(state, branch, req_session_id) {
+            return Ok(ResolvedVerifyTarget {
+                session_id: resolved_session_id,
+                title: resolved_title,
+                branch: wt.branch,
+                worktree_path: wt.path,
+                repo_root,
+            });
+        }
+        return Ok(ResolvedVerifyTarget {
+            session_id: resolved_session_id,
+            title: resolved_title,
+            branch: branch.to_string(),
+            worktree_path: String::new(),
+            repo_root: None,
+        });
+    }
+
+    let Some(sid) = req_session_id else {
+        return Err(
+            "Cannot resolve target worktree: pass worktree_path or branch, or invoke from a Chiasma session with CHIASMA_WORKTREE_PATH / CHIASMA_SESSION_ID set"
+                .to_string(),
+        );
+    };
+    let (hint_path, hint_branch, _) = session_hint.unwrap_or((None, None, None));
+    let resolved = hint_path
+        .as_deref()
+        .and_then(|p| inspect_worktree_for_path(state, p, Some(sid)))
+        .or_else(|| {
+            hint_branch
+                .as_deref()
+                .and_then(|b| inspect_worktree_for_branch(state, b, Some(sid)))
+        });
+    let Some((wt, repo_root)) = resolved else {
+        return Err(format!(
+            "Cannot resolve target worktree for session '{}': pass worktree_path or branch explicitly, or ensure the session has an active Git worktree",
+            sid
+        ));
+    };
+    Ok(ResolvedVerifyTarget {
+        session_id: resolved_session_id,
+        title: resolved_title,
+        branch: wt.branch,
+        worktree_path: wt.path,
+        repo_root,
+    })
+}
 
 fn percent_encode_query_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -1067,23 +1318,17 @@ impl LocalBridgeServer {
             }
             ("POST", "/api/harness/verify-worktree") => {
                 let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
-                let session_id = parsed
-                    .get("session_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("sess-verify");
-                let title = parsed
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Session");
-                let branch = parsed
-                    .get("branch")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("main");
-                let worktree_path = parsed
-                    .get("worktree_path")
-                    .or_else(|| parsed.get("path"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let target = match resolve_verify_worktree_target(state, &parsed) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return Some(
+                            JsonObjectBuilder::new()
+                                .str("status", "error")
+                                .str("error", &err)
+                                .build_string(),
+                        );
+                    }
+                };
                 let scope = parsed
                     .get("scope")
                     .and_then(|v| v.as_str())
@@ -1105,11 +1350,12 @@ impl LocalBridgeServer {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&default_rev_effort);
 
-                let res = state.verify_worktree_with_scope(
-                    session_id,
-                    title,
-                    branch,
-                    worktree_path,
+                let res = state.verify_worktree_with_scope_in_repo(
+                    target.repo_root.as_deref(),
+                    &target.session_id,
+                    &target.title,
+                    &target.branch,
+                    &target.worktree_path,
                     scope,
                 );
 
@@ -1118,7 +1364,7 @@ impl LocalBridgeServer {
                 let mut shadow_fix_prompt = String::new();
 
                 if shadow_review {
-                    let mgr = state.current_worktree_mgr();
+                    let mgr = state.worktree_mgr_for_repo(target.repo_root.as_deref());
                     let diff_excerpt = mgr
                         .capture_unified_diff(&res.worktree_path, 4096)
                         .unwrap_or_default();

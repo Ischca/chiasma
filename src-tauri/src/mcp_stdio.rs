@@ -124,14 +124,24 @@ fn enrich_mcp_tool_args(tool_name: &str, tool_args: &agent_kanban_core::json::Js
         }
         if matches!(
             tool_name,
-            "harness_verify_worktree"
-                | "gh_pr_create"
+            "gh_pr_create"
                 | "gh_pr_checks"
                 | "chiasma_context_brief"
                 | "chiasma_read_terminal_output"
                 | "chiasma_worktree_status"
         ) {
             insert_env(map, "worktree_path", "CHIASMA_WORKTREE_PATH");
+        }
+        if tool_name == "harness_verify_worktree" {
+            let has_explicit_target = ["branch", "worktree_path", "path"].iter().any(|k| {
+                map.get(*k)
+                    .and_then(JsonValue::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            });
+            if !has_explicit_target {
+                insert_env(map, "worktree_path", "CHIASMA_WORKTREE_PATH");
+            }
         }
         if is_session_link_tool(tool_name) {
             pin_caller_session(
@@ -187,9 +197,14 @@ fn call_local_mcp_fallback(
     let res = match tool_name {
         "gh_issue_sync" => LocalBridgeServer::route_request(state, "POST", "/api/github/sync", "{}"),
         "harness_verify_worktree" => {
-            let br = tool_args.get("branch").and_then(|v| v.as_str()).unwrap_or("main");
-            let body = format!(r#"{{"branch":"{}"}}"#, agent_kanban_core::json::escape_json_str(br));
-            LocalBridgeServer::route_request(state, "POST", "/api/harness/verify-worktree", &body)
+            let res = LocalBridgeServer::route_request(
+                state,
+                "POST",
+                "/api/harness/verify-worktree",
+                tool_args_str,
+            );
+            let err = is_error_json_response(&res);
+            return (res, err);
         }
         "skill_browser_use_navigate" => {
             let default_nav = format!("http://127.0.0.1:{}", read_bridge_port());
@@ -239,6 +254,13 @@ fn handle_mcp_tools_list(id_raw: &str) -> String {
     )
 }
 
+fn is_error_json_response(raw: &str) -> bool {
+    agent_kanban_core::json::JsonValue::parse(raw)
+        .ok()
+        .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "error"))
+        .unwrap_or(false)
+}
+
 fn handle_mcp_tools_call(
     id_raw: &str,
     parsed: &agent_kanban_core::json::JsonValue,
@@ -254,7 +276,8 @@ fn handle_mcp_tools_call(
     let tool_args_str = enrich_mcp_tool_args(tool_name, &tool_args);
     let (res_str, is_error) =
         if let Some(live_resp) = forward_mcp_to_live_bridge(tool_name, &tool_args_str, Some(repo_dir)) {
-            (live_resp, false)
+            let err = is_error_json_response(&live_resp);
+            (live_resp, err)
         } else {
             call_local_mcp_fallback(tool_name, &tool_args, &tool_args_str, repo_dir, lazy_state)
         };
@@ -454,5 +477,157 @@ mod tests {
         let enriched = enrich_mcp_tool_args("chiasma_session_link_add", &args);
         assert!(!enriched.contains("caller_session_id"), "{enriched}");
         match prev { Some(v) => std::env::set_var("CHIASMA_SESSION_ID", v), None => std::env::remove_var("CHIASMA_SESSION_ID") }
+    }
+
+    fn setup_mcp_stdio_worktree_repo(
+        tag: &str,
+    ) -> (std::path::PathBuf, agent_kanban_core::models::WorktreeInfo) {
+        let tmp_repo = std::env::temp_dir().join(format!(
+            "chiasma-mcp-stdio-verify-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_repo);
+        std::fs::create_dir_all(&tmp_repo).unwrap();
+
+        let git_ok = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_ok(&tmp_repo, &["init", "-b", "main"]);
+        git_ok(&tmp_repo, &["config", "user.email", "test@chiasma.dev"]);
+        git_ok(&tmp_repo, &["config", "user.name", "Chiasma Test"]);
+        std::fs::write(tmp_repo.join("README.md"), "init\n").unwrap();
+        git_ok(&tmp_repo, &["add", "README.md"]);
+        git_ok(&tmp_repo, &["commit", "-m", "init"]);
+
+        let mgr = agent_kanban_core::worktree::WorktreeManager::new(
+            &tmp_repo,
+            tmp_repo.join(".worktrees"),
+        );
+        let spec = mgr.compute_worktree_spec("stdio-sess-1", "stdio-repro", "main");
+        let wt = mgr.ensure_worktree(&spec).expect("worktree created");
+        std::fs::write(std::path::Path::new(&wt.path).join("added.txt"), "hello\nworld\n").unwrap();
+        git_ok(std::path::Path::new(&wt.path), &["add", "added.txt"]);
+        git_ok(std::path::Path::new(&wt.path), &["commit", "-m", "Add file in worktree"]);
+        (tmp_repo, wt)
+    }
+
+    fn restore_env(key: &str, prev: Option<String>) {
+        match prev {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    #[test]
+    fn mcp_stdio_harness_verify_worktree_uses_env_in_local_fallback_and_errors_without_target() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let (tmp_repo, wt) = setup_mcp_stdio_worktree_repo("fallback");
+        let prev_url = agent_kanban_core::env_config::read_env_raw("CHIASMA_BRIDGE_URL");
+        let prev_sid = agent_kanban_core::env_config::read_env_raw("CHIASMA_SESSION_ID");
+        let prev_wt = agent_kanban_core::env_config::read_env_raw("CHIASMA_WORKTREE_PATH");
+
+        let closed_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::env::set_var("CHIASMA_BRIDGE_URL", format!("http://127.0.0.1:{closed_port}"));
+        std::env::set_var("CHIASMA_SESSION_ID", "stdio-sess-1");
+        std::env::set_var("CHIASMA_WORKTREE_PATH", &wt.path);
+
+        let mut lazy_state = None;
+        let repo_str = tmp_repo.to_string_lossy().to_string();
+        let resp = process_mcp_stdio_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"harness_verify_worktree","arguments":{"scope":"fast"}}}"#,
+            &repo_str,
+            &mut lazy_state,
+        )
+        .unwrap();
+        assert!(!resp.contains(r#""isError":true"#), "{resp}");
+        assert!(resp.contains(&wt.branch), "must verify env worktree branch, not main: {resp}");
+        assert!(!resp.contains(r#"\"branch\":\"main\""#), "{resp}");
+        assert!(resp.contains(r#"\"scope\":\"fast\""#), "{resp}");
+        assert!(resp.contains(r#"\"additions\":2"#), "{resp}");
+
+        std::env::remove_var("CHIASMA_SESSION_ID");
+        std::env::remove_var("CHIASMA_WORKTREE_PATH");
+        let err_resp = process_mcp_stdio_line(
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"harness_verify_worktree","arguments":{}}}"#,
+            &repo_str,
+            &mut lazy_state,
+        )
+        .unwrap();
+        assert!(err_resp.contains(r#""isError":true"#), "{err_resp}");
+        assert!(err_resp.contains(r#"\"status\":\"error\""#), "{err_resp}");
+        assert!(!err_resp.contains(r#"\"branch\":\"main\""#), "{err_resp}");
+
+        restore_env("CHIASMA_BRIDGE_URL", prev_url);
+        restore_env("CHIASMA_SESSION_ID", prev_sid);
+        restore_env("CHIASMA_WORKTREE_PATH", prev_wt);
+        let _ = std::fs::remove_dir_all(&tmp_repo);
+    }
+
+    #[test]
+    fn mcp_stdio_harness_verify_worktree_enriches_live_forward_and_keeps_explicit_branch() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let (tmp_repo, wt) = setup_mcp_stdio_worktree_repo("forward");
+        let prev_url = agent_kanban_core::env_config::read_env_raw("CHIASMA_BRIDGE_URL");
+        let prev_sid = agent_kanban_core::env_config::read_env_raw("CHIASMA_SESSION_ID");
+        let prev_wt = agent_kanban_core::env_config::read_env_raw("CHIASMA_WORKTREE_PATH");
+
+        std::env::set_var("CHIASMA_SESSION_ID", "stdio-live-1");
+        std::env::set_var("CHIASMA_WORKTREE_PATH", &wt.path);
+
+        let explicit_enriched = enrich_mcp_tool_args(
+            "harness_verify_worktree",
+            &agent_kanban_core::json::JsonValue::parse(r#"{"branch":"feat/explicit"}"#).unwrap(),
+        );
+        assert!(explicit_enriched.contains(r#""branch":"feat/explicit""#), "{explicit_enriched}");
+        assert!(!explicit_enriched.contains("worktree_path"), "{explicit_enriched}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let resp_body = r#"{"status":"ok","branch":"feat/forwarded"}"#;
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        std::env::set_var("CHIASMA_BRIDGE_URL", format!("http://127.0.0.1:{port}"));
+        let mut lazy_state = None;
+        let repo_str = tmp_repo.to_string_lossy().to_string();
+        let fwd_resp = process_mcp_stdio_line(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"harness_verify_worktree","arguments":{"scope":"fast"}}}"#,
+            &repo_str,
+            &mut lazy_state,
+        )
+        .unwrap();
+        assert!(fwd_resp.contains("feat/forwarded"), "{fwd_resp}");
+        let captured = handle.join().unwrap();
+        assert!(captured.contains(r#""session_id":"stdio-live-1""#), "{captured}");
+        assert!(
+            captured.contains(&agent_kanban_core::json::escape_json_str(&wt.path)),
+            "{captured}"
+        );
+
+        restore_env("CHIASMA_BRIDGE_URL", prev_url);
+        restore_env("CHIASMA_SESSION_ID", prev_sid);
+        restore_env("CHIASMA_WORKTREE_PATH", prev_wt);
+        let _ = std::fs::remove_dir_all(&tmp_repo);
     }
 }

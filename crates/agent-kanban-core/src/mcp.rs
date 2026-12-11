@@ -1539,8 +1539,8 @@ impl KanbanMcpServer {
             },
             McpToolDefinition {
                 name: "harness_verify_worktree".to_string(),
-                description: "Run Harness² Scripts and Guardrails verification checks inside the target worktree branch, returning structured diagnostics.".to_string(),
-                input_schema_json: r#"{"type":"object","properties":{"branch":{"type":"string"},"worktree_path":{"type":"string"},"session_id":{"type":"string"},"scope":{"type":"string","enum":["fast","full"],"description":"'fast' for quick compile/typecheck during edits; 'full' (default) before completing work"},"shadow_review":{"type":"boolean"}}}"#.to_string(),
+                description: "Run Harness² Scripts and Guardrails verification checks inside the target worktree (defaults to the calling session's worktree via CHIASMA_WORKTREE_PATH / CHIASMA_SESSION_ID; returns an error if unresolved instead of falling back to main), returning structured diagnostics.".to_string(),
+                input_schema_json: r#"{"type":"object","properties":{"branch":{"type":"string","description":"Target branch name (optional; omit to verify the calling session's worktree)"},"worktree_path":{"type":"string","description":"Target worktree path (optional; auto-resolved from CHIASMA_WORKTREE_PATH / CHIASMA_SESSION_ID when omitted)"},"session_id":{"type":"string","description":"Calling session ID (optional; auto-resolved from CHIASMA_SESSION_ID)"},"scope":{"type":"string","enum":["fast","full"],"description":"'fast' for quick compile/typecheck during edits; 'full' (default) before completing work"},"shadow_review":{"type":"boolean"}}}"#.to_string(),
             },
             McpToolDefinition {
                 name: "harness_record_lesson".to_string(),
@@ -1782,7 +1782,34 @@ impl KanbanMcpServer {
                     escape_json_str(branch)
                 )
             }
-            "harness_verify_worktree" | "harness_record_lesson" => {
+            "harness_verify_worktree" => {
+                let worktree_path = args
+                    .get("worktree_path")
+                    .or_else(|| args.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let branch = args
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let session_id = args
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if worktree_path.is_none() && branch.is_none() && session_id.is_none() {
+                    return r#"{"status":"error","isError":true,"error":"worktree target could not be resolved: pass worktree_path or branch, or invoke from a session with CHIASMA_WORKTREE_PATH / CHIASMA_SESSION_ID set","tool":"harness_verify_worktree"}"#.to_string();
+                }
+                format!(
+                    r#"{{"status":"ok","tool":"harness_verify_worktree","branch":"{}","worktree_path":"{}","session_id":"{}","bridge_endpoint":"POST /api/harness/verify-worktree"}}"#,
+                    escape_json_str(branch.unwrap_or("")),
+                    escape_json_str(worktree_path.unwrap_or("")),
+                    escape_json_str(session_id.unwrap_or(""))
+                )
+            }
+            "harness_record_lesson" => {
                 let branch = args
                     .get("branch")
                     .and_then(|v| v.as_str())
@@ -2094,6 +2121,28 @@ mod tests {
             &JsonValue::parse(r#"{"session_id":"sess-linked-99"}"#).unwrap(),
         );
         assert!(got.contains(r#""card_id":"card-99""#), "{got}");
+    }
+
+    #[test]
+    fn test_harness_verify_worktree_rejects_omitted_target_without_main_fallback() {
+        let mut board = crate::create_empty_board(".");
+        let missing = KanbanMcpServer::handle_tool_call(
+            &mut board,
+            "harness_verify_worktree",
+            &JsonValue::parse(r#"{"scope":"fast"}"#).unwrap(),
+        );
+        assert!(missing.contains(r#""status":"error""#), "{missing}");
+        assert!(missing.contains(r#""isError":true"#), "{missing}");
+        assert!(!missing.contains(r#""branch":"main""#), "{missing}");
+
+        let with_wt = KanbanMcpServer::handle_tool_call(
+            &mut board,
+            "harness_verify_worktree",
+            &JsonValue::parse(r#"{"worktree_path":"/tmp/wt-feat","session_id":"sess-1"}"#).unwrap(),
+        );
+        assert!(with_wt.contains(r#""status":"ok""#), "{with_wt}");
+        assert!(with_wt.contains(r#""worktree_path":"/tmp/wt-feat""#), "{with_wt}");
+        assert!(with_wt.contains(r#""session_id":"sess-1""#), "{with_wt}");
     }
 }
 

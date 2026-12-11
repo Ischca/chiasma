@@ -976,6 +976,14 @@ impl DesktopAppState {
         WorktreeManager::new(&active, wt_base)
     }
 
+    /// Returns a `WorktreeManager` bound to `repo_root` when provided, or the active repository otherwise.
+    pub(crate) fn worktree_mgr_for_repo(&self, repo_root: Option<&str>) -> WorktreeManager {
+        match repo_root.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(root) => WorktreeManager::new(root, format!("{}/.worktrees", root)),
+            None => self.current_worktree_mgr(),
+        }
+    }
+
 
 
     /// Returns a snapshot of the detected local agent CLIs (`git`, `claude`, `codex`, `antigravity`, `gh`).
@@ -2128,7 +2136,21 @@ impl DesktopAppState {
         worktree_path: &str,
         scope: &str,
     ) -> HarnessWorktreeVerificationResult {
-        let mgr = self.current_worktree_mgr();
+        self.verify_worktree_with_scope_in_repo(None, session_id, title, branch, worktree_path, scope)
+    }
+
+    /// Runs `"fast"` or `"full"` Harness² verification using the specified repository's `WorktreeManager`
+    /// (falling back to the active repository when `repo_root` is `None`).
+    pub(crate) fn verify_worktree_with_scope_in_repo(
+        &self,
+        repo_root: Option<&str>,
+        session_id: &str,
+        title: &str,
+        branch: &str,
+        worktree_path: &str,
+        scope: &str,
+    ) -> HarnessWorktreeVerificationResult {
+        let mgr = self.worktree_mgr_for_repo(repo_root);
         let mut profile_clone = lock_or_recover(&self.harness_profile).clone();
         let res = Harness2Engine::verify_worktree_with_scope(
             &mut profile_clone,
@@ -3847,11 +3869,22 @@ mod tests {
         );
         assert!(browser_console.contains(r#""entries":[]"#), "{browser_console}");
 
-        let fast_verify = server::LocalBridgeServer::route_request(
+        let fast_verify_missing = server::LocalBridgeServer::route_request(
             &state,
             "POST",
             "/mcp",
             r#"{"tool":"harness_verify_worktree","arguments":{"scope":"fast"}}"#,
+        );
+        assert!(
+            fast_verify_missing.contains(r#""status":"error""#),
+            "omitted branch/worktree_path/session_id must error instead of verifying main: {fast_verify_missing}"
+        );
+
+        let fast_verify = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/mcp",
+            r#"{"tool":"harness_verify_worktree","arguments":{"branch":"feat/fast-check","scope":"fast"}}"#,
         );
         assert!(fast_verify.contains(r#""scope":"fast""#), "{fast_verify}");
         assert!(fast_verify.contains(r#""diagnostics":["#), "{fast_verify}");
@@ -5301,5 +5334,183 @@ mod tests {
             .unwrap_or("");
         assert!(summary_line.contains("1行目のタイトル候補"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn setup_verify_worktree_fixture(
+        tag: &str,
+    ) -> (std::path::PathBuf, DesktopAppState, agent_kanban_core::models::WorktreeInfo) {
+        let tmp_repo = std::env::temp_dir().join(format!(
+            "chiasma-test-verify-wt-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_repo);
+        fs::create_dir_all(&tmp_repo).unwrap();
+
+        git_ok(&tmp_repo, &["init", "-b", "main"]);
+        git_ok(&tmp_repo, &["config", "user.email", "test@chiasma.dev"]);
+        git_ok(&tmp_repo, &["config", "user.name", "Chiasma Test"]);
+        fs::write(tmp_repo.join("README.md"), "init\n").unwrap();
+        git_ok(&tmp_repo, &["add", "README.md"]);
+        git_ok(&tmp_repo, &["commit", "-m", "init"]);
+
+        let state = DesktopAppState::new(&tmp_repo.to_string_lossy());
+        let mgr = state.current_worktree_mgr();
+        let spec = mgr.compute_worktree_spec("pr63-session", "pr63-repro", "main");
+        let wt = mgr.ensure_worktree(&spec).expect("feature worktree created");
+        // Leave `main` clean (+0) and add diff only in the feature worktree.
+        fs::write(Path::new(&wt.path).join("feature.txt"), "line1\nline2\nline3\n").unwrap();
+        git_ok(Path::new(&wt.path), &["add", "feature.txt"]);
+        git_ok(Path::new(&wt.path), &["commit", "-m", "Add feature lines"]);
+        fs::write(Path::new(&wt.path).join("wip.txt"), "wip1\nwip2\n").unwrap();
+
+        let repo_escaped = agent_kanban_core::json::escape_json_str(&tmp_repo.to_string_lossy());
+        let wt_escaped = agent_kanban_core::json::escape_json_str(&wt.path);
+        let branch_escaped = agent_kanban_core::json::escape_json_str(&wt.branch);
+        let workspace_json = format!(
+            r#"{{
+                "workspaceRepository":"{repo_escaped}",
+                "workspaceSaveVersion":1,
+                "quickSessions":[
+                    {{"id":"qs-pr63","title":"PR63 Quick","worktreePath":"{wt_escaped}","worktreeBranch":"{branch_escaped}","sessionLogs":[]}}
+                ],
+                "epics":[
+                    {{
+                        "id":"epic-pr63",
+                        "title":"PR63 Epic",
+                        "items":[
+                            {{"id":"epic-item-wt","title":"Epic With WT","worktreePath":"{wt_escaped}","worktreeBranch":"{branch_escaped}","kanbanStage":"in_progress"}},
+                            {{"id":"epic-item-no-wt","title":"Epic Without WT","kanbanStage":"in_progress"}}
+                        ]
+                    }}
+                ]
+            }}"#
+        );
+        assert_eq!(state.save_workspace_state_json(&workspace_json), Ok(true));
+        let _ = state.load_workspace_state_json();
+        (tmp_repo, state, wt)
+    }
+
+    fn assert_verified_feature_worktree(resp: &str, wt: &agent_kanban_core::models::WorktreeInfo) {
+        let json = JsonValue::parse(resp).unwrap();
+        assert_eq!(json.get("status").and_then(JsonValue::as_str), Some("ok"), "{resp}");
+        assert_eq!(json.get("branch").and_then(JsonValue::as_str), Some(wt.branch.as_str()), "{resp}");
+        assert_ne!(json.get("branch").and_then(JsonValue::as_str), Some("main"), "{resp}");
+        assert!(
+            json.get("additions").and_then(JsonValue::as_u64).unwrap_or(0) > 0,
+            "must verify feature worktree with real diff rather than clean main (+0): {resp}"
+        );
+        assert_eq!(
+            fs::canonicalize(json.get("worktreePath").and_then(JsonValue::as_str).unwrap()).unwrap(),
+            fs::canonicalize(&wt.path).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_harness_verify_worktree_resolves_session_worktree_from_workspace_and_path() {
+        let (tmp_repo, state, wt) = setup_verify_worktree_fixture("resolve");
+        let wt_escaped = agent_kanban_core::json::escape_json_str(&wt.path);
+
+        let resp_qs = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/mcp",
+            r#"{"tool":"harness_verify_worktree","arguments":{"session_id":"qs-pr63","scope":"fast"}}"#,
+        );
+        assert_verified_feature_worktree(&resp_qs, &wt);
+
+        let resp_epic = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/mcp",
+            r#"{"tool":"harness_verify_worktree","arguments":{"session_id":"epic-item-wt","scope":"fast"}}"#,
+        );
+        assert_verified_feature_worktree(&resp_epic, &wt);
+
+        let resp_wt = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/mcp",
+            &format!(
+                r#"{{"tool":"harness_verify_worktree","arguments":{{"worktree_path":"{wt_escaped}","scope":"fast"}}}}"#
+            ),
+        );
+        assert_verified_feature_worktree(&resp_wt, &wt);
+
+        let _ = fs::remove_dir_all(&tmp_repo);
+    }
+
+    #[test]
+    fn test_harness_verify_worktree_refuses_main_fallback_when_unresolved() {
+        let (tmp_repo, state, _wt) = setup_verify_worktree_fixture("refuse");
+
+        let cases = [
+            r#"{"tool":"harness_verify_worktree","arguments":{"scope":"fast"}}"#,
+            r#"{"tool":"harness_verify_worktree","arguments":{"session_id":"unknown-session-id","scope":"fast"}}"#,
+            r#"{"tool":"harness_verify_worktree","arguments":{"session_id":"epic-item-no-wt","scope":"fast"}}"#,
+            r#"{"tool":"harness_verify_worktree","arguments":{"worktree_path":"/nonexistent/chiasma/worktree","scope":"fast"}}"#,
+        ];
+        for body in cases {
+            let resp = server::LocalBridgeServer::route_request(&state, "POST", "/mcp", body);
+            let json = JsonValue::parse(&resp).unwrap();
+            assert_eq!(
+                json.get("status").and_then(JsonValue::as_str),
+                Some("error"),
+                "must error instead of verifying main for {body}: {resp}"
+            );
+            assert!(json.get("branch").is_none(), "must not return main result: {resp}");
+        }
+
+        let _ = fs::remove_dir_all(&tmp_repo);
+    }
+
+    #[test]
+    fn test_harness_verify_worktree_resolves_live_runner_system_init_cwd() {
+        let (tmp_repo, state, wt) = setup_verify_worktree_fixture("live");
+        let wt_escaped = agent_kanban_core::json::escape_json_str(&wt.path);
+        let init_json = format!(
+            r#"{{"type":"system","subtype":"init","session_id":"ext-7777","model":"claude-sonnet-4-5","cwd":"{wt_escaped}"}}"#
+        );
+        let live_cmd = agent_kanban_core::adapters::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"printf '%s\n' "$1""#.to_string(),
+                "chiasma-test-init".to_string(),
+                init_json,
+            ],
+            cwd: wt.path.clone(),
+            mode: SessionMode::StructuredStream,
+        };
+        state
+            .runner
+            .spawn_session_process_with_stdin_mode(
+                "live-runner-only",
+                AgentKind::ClaudeCode,
+                &live_cmd,
+                &[],
+                false,
+            )
+            .expect("spawn live runner session");
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < wait_deadline {
+            let has_init = state.runner.snapshot("live-runner-only").is_some_and(|snap| {
+                snap.events.iter().any(|ev| {
+                    matches!(ev, StructuredSessionEvent::SystemInit { cwd, .. } if !cwd.is_empty())
+                })
+            });
+            if has_init {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let resp_live = server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/mcp",
+            r#"{"tool":"harness_verify_worktree","arguments":{"session_id":"live-runner-only","scope":"fast"}}"#,
+        );
+        assert_verified_feature_worktree(&resp_live, &wt);
+        let _ = state.runner.kill_session("live-runner-only");
+        let _ = fs::remove_dir_all(&tmp_repo);
     }
 }

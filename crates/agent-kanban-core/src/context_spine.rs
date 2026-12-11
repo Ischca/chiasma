@@ -760,7 +760,7 @@ pub const CHIASMA_AGENT_PLAYBOOK: &str = "[Chiasma Agent Playbook] \
 1) Orientation & Live Diagnostics: Call `chiasma_context_brief` (IDs auto-resolve from env) for session/epic/verification context, `chiasma_worktree_status` for branch/file-diff state, `chiasma_read_terminal_output` for PTY build/server logs, and `chiasma_read_browser_console` for in-app browser errors. \
 2) Delegation: For multi-step or parallelizable work, use `chiasma_plan_tasks` (`auto_execute:true` hands execution to Orchestrator) or `kanban_spawn_subagent` (isolated Git Worktree); handle simple Q&A or single-file edits directly. \
 3) Epic Sync (L3): Share cross-session specs/decisions via `chiasma_epic_read` / `chiasma_epic_upsert` (`intent`|`contract`|`decision`). Always re-read files listed in `[外部変更ファイル通知]` before editing. \
-4) Verify & Reflect: Run `harness_verify_worktree` (`scope:\"fast\"` during edits, `scope:\"full\"` before handoff) and save reusable repo pitfalls via `harness_record_lesson`.";
+4) Verify & Reflect: Run `harness_verify_worktree` (`scope:\"fast\"` during edits, `scope:\"full\"` before handoff; worktree/session auto-resolve from env) and save reusable repo pitfalls via `harness_record_lesson`.";
 
 impl HarnessCrossCompiler {
     /// Builds a static, prompt-cache-safe Project L2 appendix (zero timestamps or volatile counters).
