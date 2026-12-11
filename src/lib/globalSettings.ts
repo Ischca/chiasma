@@ -386,10 +386,6 @@ export function extractLegacyGlobalSettingsFromWorkspace(
   return extracted;
 }
 
-/**
- * Overlays `primary` global settings on top of any legacy settings extracted from
- * `fallbackLegacy`, merging nested `composerState` and `layoutState` objects.
- */
 export interface RoleEfforts {
   worker?: ReasoningEffort;
   conductor?: ReasoningEffort;
@@ -411,6 +407,10 @@ export function extractRoleEfforts(data: Partial<Record<keyof GlobalSettingsPayl
   return out;
 }
 
+/**
+ * Overlays `primary` global settings on top of any legacy settings extracted from
+ * `fallbackLegacy`, merging nested `composerState` and `layoutState` objects.
+ */
 export function mergeGlobalSettings(
   primary: Record<string, unknown> | null,
   fallbackLegacy: Record<string, unknown> | null
