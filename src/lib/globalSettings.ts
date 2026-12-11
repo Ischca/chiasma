@@ -7,6 +7,7 @@ import type {
   ReasoningEffort,
   WorktreeDepStrategy,
 } from "../types/kanban";
+import { isReasoningEffort } from "./modelCatalog";
 import { parseReplyPolishSettings, type ReplyPolishSettings } from "./replyHooks/settings";
 
 export const LOCAL_STORAGE_GLOBAL_SETTINGS_KEY = "chiasma-global-settings-v1";
@@ -141,20 +142,7 @@ function asAgentKind(value: unknown): AgentKind | undefined {
 }
 
 function asReasoningEffort(value: unknown): ReasoningEffort | undefined {
-  switch (value) {
-    case "off":
-    case "minimal":
-    case "dynamic":
-    case "low":
-    case "medium":
-    case "high":
-    case "xhigh":
-    case "max":
-    case "ultra":
-      return value;
-    default:
-      return undefined;
-  }
+  return isReasoningEffort(value) ? value : undefined;
 }
 
 function asWorktreeDepStrategy(value: unknown): WorktreeDepStrategy | undefined {
@@ -402,6 +390,27 @@ export function extractLegacyGlobalSettingsFromWorkspace(
  * Overlays `primary` global settings on top of any legacy settings extracted from
  * `fallbackLegacy`, merging nested `composerState` and `layoutState` objects.
  */
+export interface RoleEfforts {
+  worker?: ReasoningEffort;
+  conductor?: ReasoningEffort;
+  reviewer?: ReasoningEffort;
+  lightweight?: ReasoningEffort;
+}
+
+/** Picks the valid per-role efforts from a settings payload; invalid or missing roles are omitted. */
+export function extractRoleEfforts(data: Partial<Record<keyof GlobalSettingsPayload, unknown>>): RoleEfforts {
+  const out: RoleEfforts = {};
+  const worker = asReasoningEffort(data.defaultWorkerEffort);
+  if (worker !== undefined) out.worker = worker;
+  const conductor = asReasoningEffort(data.defaultConductorEffort);
+  if (conductor !== undefined) out.conductor = conductor;
+  const reviewer = asReasoningEffort(data.defaultReviewerEffort);
+  if (reviewer !== undefined) out.reviewer = reviewer;
+  const lightweight = asReasoningEffort(data.lightweightEffort);
+  if (lightweight !== undefined) out.lightweight = lightweight;
+  return out;
+}
+
 export function mergeGlobalSettings(
   primary: Record<string, unknown> | null,
   fallbackLegacy: Record<string, unknown> | null
