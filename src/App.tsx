@@ -8555,10 +8555,12 @@ export function App() {
       void runAgentSessionOnBackend(
         newSubId,
         subTitle,
-        selectedAgent,
+        turnAgent,
         text,
         activeEpic.id,
-        executionConfig.standard,
+        mentionSpec
+          ? { modelId: turnModelId, effort: turnEffort }
+          : executionConfig.standard,
         {
           worktreeMode: "worktree",
           imagePaths: uploadedImagePaths,
