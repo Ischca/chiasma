@@ -1520,6 +1520,7 @@ impl SemanticSessionArchiver {
 
     /// Compresses a `TaskCard` into a lightweight `CompressedSessionCapsule` and optionally cleans up
     /// its on-disk `.worktrees/<id>` directory while keeping the Git branch & metadata for 1-click hydration.
+    /// A worktree with uncommitted or unpushed work stays on disk (`WorktreeManager::reclaim_worktree`).
     pub fn compress_card(
         card: &TaskCard,
         epic_name: Option<String>,
@@ -1555,7 +1556,7 @@ impl SemanticSessionArchiver {
             .unwrap_or_else(|| vec![card.description.clone()]);
 
         if remove_disk_worktree && !path.is_empty() {
-            if let Err(err) = worktree_mgr.remove_worktree(&path, true) {
+            if let Err(err) = worktree_mgr.reclaim_worktree(&path) {
                 conclusion_lines.push(format!("Worktree removal error: {}", err));
             }
         }

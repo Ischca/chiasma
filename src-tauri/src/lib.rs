@@ -1580,7 +1580,11 @@ impl DesktopAppState {
                         && fs::canonicalize(&wt.path).ok() != repo_root_canon
                 })
         });
-        found
+        // A session whose worktree was reclaimed resumes on its old branch at its old path.
+        found.or_else(|| {
+            let requested = requested_worktree_path.map(str::trim).filter(|s| !s.is_empty())?;
+            mgr.restore_reclaimed_worktree(requested)?.ok()
+        })
     }
 
     #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
@@ -2415,7 +2419,8 @@ impl DesktopAppState {
         }
     }
 
-    /// Compresses a session into an Arc-style `CompressedSessionCapsule`, stopping any live process before removing its worktree.
+    /// Compresses a session into an Arc-style `CompressedSessionCapsule`, stopping any live process before
+    /// removing its worktree directory (kept while it holds uncommitted or unpushed work; the branch always stays).
     pub fn compress_session_to_capsule(
         &self,
         capsule: CompressedSessionCapsule,
@@ -2424,7 +2429,7 @@ impl DesktopAppState {
         let _ = self.runner.kill_session(&capsule.session_id);
         if remove_disk_worktree && !capsule.worktree_path.is_empty() {
             let mgr = self.current_worktree_mgr();
-            let _ = mgr.remove_worktree(&capsule.worktree_path, true);
+            let _ = mgr.reclaim_worktree(&capsule.worktree_path);
         }
         {
             let mut capsules = lock_or_recover(&self.compressed_capsules);

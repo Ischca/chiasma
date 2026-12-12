@@ -5,6 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod reclaim;
+pub use reclaim::ReclaimOutcome;
+
 #[derive(Debug)]
 pub enum WorktreeError {
     GitCommandFailed(String),
@@ -309,8 +312,16 @@ impl WorktreeManager {
     }
 
     /// Ensures the isolated Git worktree exists on disk, creating it via `git worktree add` if needed,
-    /// and refreshes its live diff statistics.
+    /// and refreshes its live diff statistics. A path that `reclaim_worktree` emptied gets the branch
+    /// it had back, even when `spec` names another one.
     pub fn ensure_worktree(&self, spec: &WorktreeInfo) -> Result<WorktreeInfo, WorktreeError> {
+        match self.reclaimed_spec(spec) {
+            Some(restored) => self.restore_reclaimed_spec(&restored),
+            None => self.ensure_worktree_at(spec),
+        }
+    }
+
+    fn ensure_worktree_at(&self, spec: &WorktreeInfo) -> Result<WorktreeInfo, WorktreeError> {
         Self::validate_branch_name(&spec.branch)?;
         let mut updated = spec.clone();
         let wt_path = Path::new(&spec.path);
