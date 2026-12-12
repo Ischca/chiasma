@@ -134,6 +134,19 @@ describe("collectWorktreeReclaimTargets", () => {
     ).toEqual([]);
   });
 
+  it("開いている PR が紐付いたセッションは、長く更新がなくても対象にしない", () => {
+    expect(
+      summary({
+        quickSessions: [
+          quick("q-open-pr", { updatedAtRank: LONG_AGO, linkedPrs: [pr(5, "OPEN")] }),
+          quick("q-done-open-pr", { status: "done", linkedPrs: [pr(6, "OPEN")] }),
+          quick("q-closed-pr", { updatedAtRank: LONG_AGO, linkedPrs: [pr(7, "CLOSED")] }),
+        ],
+        epics: [epic([sub("s-open-pr", { updatedAtRank: LONG_AGO, linkedPrs: [pr(8, "OPEN")] })])],
+      })
+    ).toEqual(["q-closed-pr:idle"]);
+  });
+
   it("開いたままのほかのセッションが使うワークツリーは、完了やアーカイブがあっても対象にしない", () => {
     const shared = wt("shared");
     expect(

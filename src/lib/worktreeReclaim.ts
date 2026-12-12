@@ -1,3 +1,4 @@
+import { hasOpenLinkedPr } from "./sessionCompletion";
 import {
   isSessionDone,
   isSessionRunning,
@@ -69,9 +70,12 @@ function isIdleSince(session: LiveSession, now: number): boolean {
   return lastActive > 0 && now - lastActive >= WORKTREE_RECLAIM_IDLE_MS;
 }
 
-/** 開いたままのセッションのワークツリーを片付けてよい理由。使われている・使われうるなら null。 */
+/**
+ * 開いたままのセッションのワークツリーを片付けてよい理由。使われている・使われうるなら null。
+ * 開いた PR があるセッションは、PR 自動対応がコンフリクトを直す前にワークツリーへ base を取り込むので残す。
+ */
 function classifyLiveSession(session: LiveSession, input: WorktreeReclaimInput): WorktreeReclaimReason | null {
-  if (input.protectedSessionIds.has(session.id) || isPinned(session)) return null;
+  if (input.protectedSessionIds.has(session.id) || isPinned(session) || hasOpenLinkedPr(session)) return null;
   const status = withManagedRunStatus(session, input);
   if (isSessionRunning(status) || status.streamPid !== undefined) return null;
   if (isSessionDone(status)) return "done";

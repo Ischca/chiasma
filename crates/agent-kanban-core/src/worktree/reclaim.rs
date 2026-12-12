@@ -130,18 +130,19 @@ impl WorktreeManager {
         &self,
         worktree_path: &str,
     ) -> Option<Result<WorktreeInfo, WorktreeError>> {
+        let path = worktree_path.trim();
+        let branch = self.reclaimed_branch_at(path)?;
         let (_, _, base_branch) = self.detect_git_metadata();
-        let spec = WorktreeInfo {
-            branch: String::new(),
+        let restored = WorktreeInfo {
+            branch,
             base_branch,
-            path: worktree_path.trim().to_string(),
+            path: path.to_string(),
             additions: 0,
             deletions: 0,
             modified_files: Vec::new(),
             file_stats: Vec::new(),
             is_clean: true,
         };
-        let restored = self.reclaimed_spec(&spec)?;
         Some(self.restore_reclaimed_spec(&restored))
     }
 

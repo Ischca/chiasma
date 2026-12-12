@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // E2E: with the app open, the background sweep removes the worktrees of finished, merged, archived and long-idle
-// sessions, and keeps those with uncommitted or unpushed work and those of sessions still in use. Every branch
-// survives, and resuming a reclaimed session checks its branch out again at the same path.
+// sessions, and keeps those with uncommitted or unpushed work, those of sessions still in use and those with an
+// open PR. Every branch survives, and resuming a reclaimed session checks its branch out again at the same path.
 // Requires Playwright with Chromium installed and a built debug bridge (see isolated-ui-bridge.cjs).
 // Run: node scripts/test-worktree-reclaim-ui.cjs   (about 40s: the first sweep runs 30s after the state loads)
 const assert = require('node:assert/strict');
@@ -19,11 +19,12 @@ const WORKTREES = {
   'quick-active': { outcome: null },
   'quick-done': { outcome: 'reclaimed', buildOutput: true },
   'quick-pr-merged': { outcome: 'reclaimed' },
-  'quick-idle': { outcome: 'reclaimed' },
   'quick-dirty': { outcome: 'kept_uncommitted', dirty: true },
   'quick-unpushed': { outcome: 'kept_unpushed', unpushed: true },
   'session-epic-active': { outcome: null },
   'session-epic-done': { outcome: 'reclaimed' },
+  'session-epic-idle': { outcome: 'reclaimed' },
+  'session-epic-idle-open-pr': { outcome: null },
   'session-archived': { outcome: 'reclaimed' },
 };
 
@@ -108,13 +109,21 @@ function seedState(paths) {
       executedCommandsCount: 0, lastCommandPreview: '', updatedAtRank: now, createdAtRank: now,
       mentalContextSnapshot: { headline: '', remainingSummary: '', lastUpdated: '' },
       artifacts: [], changes: [],
-      items: [item('session-epic-active'), item('session-epic-done', { stage: 'done' })],
+      // Epic items: quick sessions idle past `autoArchiveIdleHours` are archived before the sweep looks at them.
+      items: [
+        item('session-epic-active'),
+        item('session-epic-done', { stage: 'done' }),
+        item('session-epic-idle', { updatedAtRank: now - 8 * DAY_MS }),
+        item('session-epic-idle-open-pr', {
+          updatedAtRank: now - 8 * DAY_MS,
+          linkedPrs: [{ number: 10, url: 'https://github.com/example/repo/pull/10', state: 'OPEN' }],
+        }),
+      ],
     }],
     quickSessions: [
       quick('quick-active'),
       quick('quick-done', { status: 'done' }),
       quick('quick-pr-merged', { linkedPrs: [{ number: 9, url: 'https://github.com/example/repo/pull/9', state: 'MERGED' }] }),
-      quick('quick-idle', { updatedAtRank: now - 8 * DAY_MS }),
       quick('quick-dirty', { status: 'done' }),
       quick('quick-unpushed', { status: 'done' }),
     ],
@@ -215,7 +224,7 @@ async function verify() {
     await waitFor('the first reclaim sweep', () => responses.length > 0, 75_000);
     console.log('PASS: the sweep ran ' + Math.round((Date.now() - loadedAt) / 1000) + 's after the state loaded');
     assertSweep(qa, paths, responses);
-    console.log('PASS: done, merged, archived and idle worktrees removed; dirty, unpushed and active ones kept; all branches kept');
+    console.log('PASS: done, merged, archived and idle worktrees removed; dirty, unpushed, active and open-PR ones kept; all branches kept');
     await assertResumeRestores(qa, paths);
     console.log('PASS: resuming a reclaimed session restores its branch at the same path');
   } catch (error) {
