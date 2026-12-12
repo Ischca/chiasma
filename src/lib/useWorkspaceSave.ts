@@ -5,9 +5,9 @@ import type {
   ExecutionConfig,
   ExecutionMode,
   ModelEffortConfig,
-  ReasoningEffort,
 } from "../types/kanban";
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
+import { isReasoningEffort } from "./modelCatalog";
 
 declare global {
   interface Window {
@@ -29,23 +29,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isAgentKind(value: unknown): value is AgentKind {
   return value === "claude_code" || value === "codex" || value === "antigravity";
-}
-
-function isReasoningEffort(value: unknown): value is ReasoningEffort {
-  switch (value) {
-    case "off":
-    case "minimal":
-    case "dynamic":
-    case "low":
-    case "medium":
-    case "high":
-    case "xhigh":
-    case "max":
-    case "ultra":
-      return true;
-    default:
-      return false;
-  }
 }
 
 function isExecutionMode(value: unknown): value is ExecutionMode {

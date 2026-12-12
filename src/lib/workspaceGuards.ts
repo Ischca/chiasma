@@ -14,7 +14,6 @@ import type {
   ProjectsPayload,
   ProviderAuthQuotaStatus,
   QuickStandaloneSession,
-  ReasoningEffort,
   SessionLogEntry,
   SettingsTabId,
   ToolchainStatus,
@@ -271,10 +270,6 @@ export interface ReloadComposerState {
   promptInput: string;
   pastedImages?: PastedImageAttachment[] | undefined;
   attachedContextItems?: string[] | undefined;
-}
-
-export function isReasoningEffort(value: unknown): value is ReasoningEffort {
-  return value === "off" || value === "minimal" || value === "dynamic";
 }
 
 const SETTINGS_TAB_IDS = new Set<string>([

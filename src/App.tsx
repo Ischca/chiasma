@@ -129,6 +129,7 @@ import {
   type GlobalSettingsPayload,
   GLOBAL_SETTINGS_SCHEMA_VERSION,
   LOCAL_STORAGE_GLOBAL_SETTINGS_KEY,
+  extractRoleEfforts,
   hasPersistedGlobalSettings,
   mergeGlobalSettings,
 } from "./lib/globalSettings";
@@ -278,7 +279,6 @@ import {
   isJsonRecord,
   isProviderAuthQuotaStatus,
   isQuickStandaloneSession,
-  isReasoningEffort,
   isSessionLogEntry,
   isSettingsTabId,
   isSignalAborted,
@@ -2206,6 +2206,7 @@ export function App() {
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   ) => {
     if (!data) return;
+    const roleEfforts = extractRoleEfforts(data);
     const composer = isJsonRecord(data.composerState) ? data.composerState : null;
 
     const rawExecVer = composer?.["executionConfigVersion"];
@@ -2254,8 +2255,8 @@ export function App() {
       ).id;
       setDefaultWorkerModelId(normalizedWorkerModel);
     }
-    if (isReasoningEffort(data.defaultWorkerEffort)) {
-      setDefaultWorkerEffort(data.defaultWorkerEffort);
+    if (roleEfforts.worker !== undefined) {
+      setDefaultWorkerEffort(roleEfforts.worker);
     }
     if (
       data.defaultConductorAgent === "claude_code" ||
@@ -2277,8 +2278,8 @@ export function App() {
         getModelSpecById(data.defaultConductorModelId, conductorAgent).id
       );
     }
-    if (isReasoningEffort(data.defaultConductorEffort)) {
-      setDefaultConductorEffort(data.defaultConductorEffort);
+    if (roleEfforts.conductor !== undefined) {
+      setDefaultConductorEffort(roleEfforts.conductor);
     }
     if (
       data.defaultReviewerAgent === "claude_code" ||
@@ -2300,8 +2301,8 @@ export function App() {
         getModelSpecById(data.defaultReviewerModelId, reviewerAgent).id
       );
     }
-    if (isReasoningEffort(data.defaultReviewerEffort)) {
-      setDefaultReviewerEffort(data.defaultReviewerEffort);
+    if (roleEfforts.reviewer !== undefined) {
+      setDefaultReviewerEffort(roleEfforts.reviewer);
     }
     if (typeof data.lightweightModelId === "string" && data.lightweightModelId) {
       const normalizedLightId =
@@ -2312,8 +2313,8 @@ export function App() {
         getModelSpecById(normalizedLightId, "claude_code").id
       );
     }
-    if (isReasoningEffort(data.lightweightEffort)) {
-      setLightweightEffort(data.lightweightEffort);
+    if (roleEfforts.lightweight !== undefined) {
+      setLightweightEffort(roleEfforts.lightweight);
     }
     if (typeof data.autoLightweightSummarize === "boolean") {
       setAutoLightweightSummarize(data.autoLightweightSummarize);

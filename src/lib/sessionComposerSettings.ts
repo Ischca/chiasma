@@ -1,14 +1,6 @@
 import type { AgentKind, ExecutionConfig, ModelEffortConfig, ReasoningEffort } from "../types/kanban";
+import { isReasoningEffort } from "./modelCatalog";
 import { isAgentKind } from "./workspaceGuards";
-
-const REASONING_EFFORTS: ReadonlySet<unknown> = new Set<ReasoningEffort>([
-  "off", "minimal", "dynamic", "low", "medium", "high", "xhigh", "max", "ultra",
-]);
-
-// workspaceGuards.isReasoningEffort only accepts off/minimal/dynamic, so use the full set here.
-function isReasoningEffort(value: unknown): value is ReasoningEffort {
-  return REASONING_EFFORTS.has(value);
-}
 
 export type SessionApprovalMode = "auto_approve" | "ask_permission" | "plan_only";
 
