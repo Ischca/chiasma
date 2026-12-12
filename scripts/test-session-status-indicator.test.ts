@@ -192,9 +192,16 @@ describe("resolveDigestStatusBadge", () => {
     expect(badge.badgeClass).toBe("badge-idle");
   });
 
-  it("完了した単発はボードと同じ「マージ済」", () => {
+  it("未着手の Epic 子は「レビュー準備完了」ではなく「未着手」になる", () => {
+    const badge = resolveDigestStatusBadge(resolveSubItemPlacement(makeSub()));
+    expect(badge.badgeText).toBe("未着手");
+    expect(badge.badgeClass).toBe("badge-idle");
+    expect(badge.cardClass).toBe("digest-idle");
+  });
+
+  it("PR 無しで完了した単発はボードと同じ「完了」", () => {
     const badge = resolveDigestStatusBadge(resolveQuickSessionPlacement(makeQuick({ status: "done" })));
-    expect(badge.badgeText).toBe("マージ済");
+    expect(badge.badgeText).toBe("完了");
   });
 
   it("Epic の子はボードと同じ文言になる", () => {
@@ -208,7 +215,12 @@ describe("resolveDigestStatusBadge", () => {
     );
     expect(review.badgeText).toBe("レビュー可");
     const merged = resolveDigestStatusBadge(
-      resolveSubItemPlacement(makeSub({ health: "merged_unreleased" }))
+      resolveSubItemPlacement(
+        makeSub({
+          health: "merged_unreleased",
+          linkedPr: { number: 10, url: "https://example.com/pr/10", state: "MERGED" },
+        })
+      )
     );
     expect(merged.badgeText).toBe("マージ済");
   });
