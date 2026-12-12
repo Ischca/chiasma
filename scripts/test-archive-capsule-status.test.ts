@@ -66,7 +66,7 @@ describe("resolveCapsuleFinalStatus", () => {
 
   it("finalStatus がなければ originalQuickSession から求める", () => {
     const cap = makeCapsule({ originalQuickSession: makeQuick({ status: "done" }) });
-    expect(resolveCapsuleFinalStatus(cap)).toEqual({ tone: "done", label: "マージ済" });
+    expect(resolveCapsuleFinalStatus(cap)).toEqual({ tone: "done", label: "完了" });
   });
 
   it("originalSubItem から求める", () => {

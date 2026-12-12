@@ -5,6 +5,26 @@ use agent_kanban_core::json::{escape_json_str, JsonObjectBuilder, JsonValue};
 use agent_kanban_core::lock_or_recover;
 use std::path::Path;
 
+/// `/api/github/sync` が PR をブランチ別・番号別に引いた結果。
+struct PrLookup {
+    gh_ok: bool,
+    by_branch: JsonValue,
+    by_branch_all: JsonValue,
+    by_number: JsonValue,
+}
+
+impl Default for PrLookup {
+    fn default() -> Self {
+        let empty = || JsonValue::Object(std::collections::BTreeMap::new());
+        Self {
+            gh_ok: false,
+            by_branch: empty(),
+            by_branch_all: empty(),
+            by_number: empty(),
+        }
+    }
+}
+
 impl LocalBridgeServer {
     fn resolve_allowed_repo_dir(state: &DesktopAppState, requested: Option<&str>) -> String {
         let storage_root = state.current_repo_path();
@@ -385,49 +405,31 @@ impl LocalBridgeServer {
         )
     }
 
-    /// Returns `(gh_ok, prsByBranch, prsByBranchAll)`. `prsByBranch` keeps one PR per branch
-    /// (open first, then latest); `prsByBranchAll` keeps every PR of the same repository per branch.
+    /// One `gh pr list` call serves both lookups. `prsByBranch` keeps one PR per branch
+    /// (open first, then latest); `prsByBranchAll` keeps every PR of the same repository per
+    /// branch; `prsByNumber` returns the state of the requested PR numbers (PRs older than the
+    /// latest 100 are not found, so they stay as they are on the client).
     fn fetch_prs_by_branch_map(
         repo_dir: &str,
         branches: &[String],
-    ) -> (bool, JsonValue, JsonValue) {
-        if branches.is_empty() {
-            return (
-                false,
-                JsonValue::Object(std::collections::BTreeMap::new()),
-                JsonValue::Object(std::collections::BTreeMap::new()),
-            );
+        pr_numbers: &[u64],
+    ) -> PrLookup {
+        let mut lookup = PrLookup::default();
+        if branches.is_empty() && pr_numbers.is_empty() {
+            return lookup;
         }
-        let target_set: std::collections::HashSet<&str> =
-            branches.iter().map(String::as_str).collect();
         let mut map = std::collections::BTreeMap::new();
         let mut all: std::collections::BTreeMap<String, Vec<JsonValue>> =
             std::collections::BTreeMap::new();
-        let mut gh_ok = false;
+        let mut by_number = std::collections::BTreeMap::new();
 
         let args = GitHubIssuesAdapter::build_pr_list_query_args("all", None, None, None, 100);
         if let Ok(raw) = Self::run_gh_bounded_with_availability(repo_dir, &args, "PR一覧取得失敗")
         {
-            gh_ok = true;
-            if let Ok(pairs) = GitHubIssuesAdapter::parse_prs_by_branch_map(&raw) {
-                for (branch, val) in pairs {
-                    if target_set.contains(branch.as_str()) {
-                        all.entry(branch.clone()).or_default().push(val.clone());
-                        match map.get_mut(&branch) {
-                            Some(existing)
-                                if GitHubIssuesAdapter::should_replace_pr_branch_entry(
-                                    existing, &val,
-                                ) =>
-                            {
-                                *existing = val;
-                            }
-                            None => {
-                                map.insert(branch, val);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+            lookup.gh_ok = true;
+            Self::collect_branch_entries(&raw, branches, &mut map, &mut all);
+            if let Ok(pairs) = GitHubIssuesAdapter::parse_prs_by_number_map(&raw, pr_numbers) {
+                by_number.extend(pairs.into_iter().map(|(n, v)| (n.to_string(), v)));
             }
         }
 
@@ -439,7 +441,7 @@ impl LocalBridgeServer {
             if let Ok(raw) =
                 Self::run_gh_bounded_with_availability(repo_dir, &view_args, "PR not found")
             {
-                gh_ok = true;
+                lookup.gh_ok = true;
                 if let Ok((b, val)) = GitHubIssuesAdapter::parse_pr_branch_link_from_view(&raw) {
                     all.entry(b.clone()).or_default().push(val.clone());
                     map.entry(b).or_insert(val);
@@ -447,12 +449,44 @@ impl LocalBridgeServer {
             }
         }
 
-        let all_json = JsonValue::Object(
+        lookup.by_branch = JsonValue::Object(map);
+        lookup.by_branch_all = JsonValue::Object(
             all.into_iter()
                 .map(|(k, v)| (k, JsonValue::Array(v)))
                 .collect(),
         );
-        (gh_ok, JsonValue::Object(map), all_json)
+        lookup.by_number = JsonValue::Object(by_number);
+        lookup
+    }
+
+    fn collect_branch_entries(
+        raw: &str,
+        branches: &[String],
+        map: &mut std::collections::BTreeMap<String, JsonValue>,
+        all: &mut std::collections::BTreeMap<String, Vec<JsonValue>>,
+    ) {
+        let target_set: std::collections::HashSet<&str> =
+            branches.iter().map(String::as_str).collect();
+        let Ok(pairs) = GitHubIssuesAdapter::parse_prs_by_branch_map(raw) else {
+            return;
+        };
+        for (branch, val) in pairs {
+            if !target_set.contains(branch.as_str()) {
+                continue;
+            }
+            all.entry(branch.clone()).or_default().push(val.clone());
+            match map.get_mut(&branch) {
+                Some(existing)
+                    if GitHubIssuesAdapter::should_replace_pr_branch_entry(existing, &val) =>
+                {
+                    *existing = val;
+                }
+                None => {
+                    map.insert(branch, val);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Recent branches each session worktree's HEAD has been on, keyed by worktree path.
@@ -1412,6 +1446,17 @@ impl LocalBridgeServer {
                             .collect()
                     })
                     .unwrap_or_default();
+                let requested_pr_numbers: Vec<u64> = parsed_body
+                    .get("prNumbers")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(JsonValue::as_u64)
+                            .filter(|&n| n > 0)
+                            .take(200)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let requested_branches: Vec<String> = parsed_body
                     .get("branches")
                     .and_then(|v| v.as_array())
@@ -1603,8 +1648,11 @@ impl LocalBridgeServer {
                     }
                 }
 
-                let (pr_branch_ok, prs_by_branch, prs_by_branch_all) =
-                    Self::fetch_prs_by_branch_map(&repo_dir, &requested_branches);
+                let pr_lookup = Self::fetch_prs_by_branch_map(
+                    &repo_dir,
+                    &requested_branches,
+                    &requested_pr_numbers,
+                );
                 let history_json = JsonValue::Object(
                     branch_history
                         .into_iter()
@@ -1613,19 +1661,20 @@ impl LocalBridgeServer {
                         })
                         .collect(),
                 );
-                if pr_branch_ok {
+                if pr_lookup.gh_ok {
                     gh_available = true;
                 }
 
                 format!(
-                    r#"{{"status":"ok","ghAvailable":{},"count":{},"prs":[{}],"issues":[{}],"items":[{}],"prsByBranch":{},"prsByBranchAll":{},"worktreeBranchHistory":{}}}"#,
+                    r#"{{"status":"ok","ghAvailable":{},"count":{},"prs":[{}],"issues":[{}],"items":[{}],"prsByBranch":{},"prsByBranchAll":{},"prsByNumber":{},"worktreeBranchHistory":{}}}"#,
                     gh_available,
                     synced_items.len(),
                     prs_json.join(","),
                     issues_json.join(","),
                     synced_items.join(","),
-                    prs_by_branch.to_json_string(),
-                    prs_by_branch_all.to_json_string(),
+                    pr_lookup.by_branch.to_json_string(),
+                    pr_lookup.by_branch_all.to_json_string(),
+                    pr_lookup.by_number.to_json_string(),
                     history_json.to_json_string()
                 )
             }

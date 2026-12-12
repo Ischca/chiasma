@@ -142,7 +142,7 @@ function buildSubCapsule(
   };
 }
 
-function checkSubItemArchiveEligibility(sub: EpicSubItem): {
+export function checkSubItemArchiveEligibility(sub: EpicSubItem): {
   ok: boolean;
   protectedItem: boolean;
   reason: string;

@@ -140,6 +140,7 @@ import { useEpicSharedBoardAndKanban } from "./hooks/useEpicSharedBoardAndKanban
 import { useSessionProposals } from "./hooks/useSessionProposals";
 import { parseSessionProposals } from "./lib/sessionProposals";
 import { useHarnessAndGitHub } from "./hooks/useHarnessAndGitHub";
+import { useLinkedWorkWatch } from "./hooks/useLinkedWorkWatch";
 import { usePrAutopilot } from "./hooks/usePrAutopilot";
 import { parsePrAutopilotConfig } from "./lib/prAutopilotWatch";
 import { createInitialPrAutopilotState } from "./lib/prAutopilot";
@@ -193,6 +194,12 @@ import { EpicsOverviewBoard } from "./components/EpicsOverviewBoard";
 import { EpicDetailKanbanBoard } from "./components/EpicDetailKanbanBoard";
 import { GitHubIssuesView } from "./components/GitHubIssuesView";
 import { applyIssueDetailToSessions, applyPrDetailToSessions } from "./lib/githubActions";
+import { useSessionManualCompletion } from "./hooks/useSessionManualCompletion";
+import {
+  parseManualCompletion,
+  releaseQuickManualCompletion,
+  releaseSubItemManualCompletion,
+} from "./lib/sessionCompletion";
 import { SessionGitHubMenuPane } from "./components/SessionGitHubMenuPane";
 import { resolveLinkedIssues, resolveLinkedPrs } from "./lib/sessionLinks";
 import { RightWorkspaceDock } from "./components/RightWorkspaceDock";
@@ -2501,6 +2508,7 @@ export function App() {
                   : "",
               ...parseSessionLinkFields(item),
               prAutopilot: parsePrAutopilotConfig(item.prAutopilot),
+              manualCompletion: parseManualCompletion(item.manualCompletion),
               sessionProposals: parseSessionProposals(item.sessionProposals),
               pulseDigest: {
                 conclusionLines: Array.isArray(item.pulseDigest.conclusionLines)
@@ -2534,6 +2542,7 @@ export function App() {
           prOrIssueCode: typeof q.prOrIssueCode === "string" ? q.prOrIssueCode : undefined,
           ...parseSessionLinkFields(q),
           prAutopilot: parsePrAutopilotConfig(q.prAutopilot),
+          manualCompletion: parseManualCompletion(q.manualCompletion),
           sessionProposals: parseSessionProposals(q.sessionProposals),
           worktreeBranch:
             typeof q.worktreeBranch === "string" ? q.worktreeBranch : "",
@@ -5000,7 +5009,7 @@ export function App() {
             const updatedItems = ep.items.map((it) =>
               it.id === cardId
                 ? {
-                    ...it,
+                    ...releaseSubItemManualCompletion(it),
                     worktreeBranch: branchName,
                     worktreePath: wtPath,
                     additions,
@@ -5046,7 +5055,7 @@ export function App() {
           prev.map((qs) =>
             qs.id === cardId
               ? {
-                  ...qs,
+                  ...releaseQuickManualCompletion(qs),
                   worktreeBranch: branchName,
                   worktreePath: wtPath,
                   additions,
@@ -5895,7 +5904,7 @@ export function App() {
                     ...(pid !== undefined ? { streamPid: pid } : {}),
                     fileStats: initialStats ?? it.fileStats,
                     health: "running_in_worktree",
-                    stage: resolveRunStartStage(resolveSubItemStage(it)),
+                    stage: resolveRunStartStage(resolveSubItemStage(releaseSubItemManualCompletion(it))),
                     lastAgentEventAt: Date.now(),
                     assignedAgent: agent,
                     modelId: effectiveModelId,
@@ -5927,7 +5936,7 @@ export function App() {
                   streamCursor: 0,
                   ...(pid !== undefined ? { streamPid: pid } : {}),
                   fileStats: initialStats ?? qs.fileStats,
-                  stage: resolveRunStartStage(resolveQuickSessionStage(qs)),
+                  stage: resolveRunStartStage(resolveQuickSessionStage(releaseQuickManualCompletion(qs))),
                   status: "running",
                   lastAgentEventAt: Date.now(),
                   agent,
@@ -7895,9 +7904,11 @@ export function App() {
                 ? epic.items.map((item) =>
                     item.id === sessionId
                       ? {
-                          ...item,
+                          ...releaseSubItemManualCompletion(item),
                           ...(isManagedDefaultTitle ? { title } : {}),
-                          stage: resolveRunStartStage(resolveSubItemStage(item)),
+                          stage: resolveRunStartStage(
+                            resolveSubItemStage(releaseSubItemManualCompletion(item))
+                          ),
                           worktreeBranch: managedBranch,
                           worktreePath: managedPath,
                           stateSummary: supplement ? item.stateSummary : stateMsg,
@@ -8779,6 +8790,8 @@ export function App() {
     centerMode,
     quickSessions,
     setQuickSessions,
+    compressedCapsules,
+    setCompressedCapsules,
     setSelectedQuickId,
     setSelectedSubItemId,
     setCenterMode,
@@ -8812,6 +8825,13 @@ export function App() {
   syncSessionPrAndIssueLinksRef.current = () => {
     void syncSessionPrAndIssueLinks();
   };
+  useLinkedWorkWatch({
+    stateLoaded,
+    isSwitchingRepoRef,
+    epics,
+    quickSessions,
+    syncLinks: syncSessionPrAndIssueLinks,
+  });
 
   const handleSetPrAutopilotMode = useCallback(
     (mode: PrAutopilotMode) => {
@@ -8842,6 +8862,17 @@ export function App() {
     activePollingSessionsRef,
     stopRequestedSessionsRef,
     syncSessionPrAndIssueLinks,
+  });
+
+  const sessionCompletion = useSessionManualCompletion({
+    activeEpicId: activeEpic?.id,
+    activeQuickSession,
+    focusedSubItem,
+    managedRunStates,
+    setEpics,
+    setQuickSessions,
+    setToastMessage,
+    showToastWithAction,
   });
 
   const sessionPrAutopilot = useMemo(
@@ -10657,6 +10688,7 @@ export function App() {
             linkedIssues={resolveLinkedIssues(activeQuickSession ?? focusedSubItem ?? {})}
             linkedPrs={resolveLinkedPrs(activeQuickSession ?? focusedSubItem ?? {})}
             prAutopilot={sessionPrAutopilot}
+            completion={sessionCompletion}
             activeEpic={
               !activeQuickSession && activeEpic
                 ? { id: activeEpic.id, name: activeEpic.name }

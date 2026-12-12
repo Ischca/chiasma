@@ -827,6 +827,25 @@ impl GitHubIssuesAdapter {
             .collect()
     }
 
+    /// `prsByBranch` / `prsByNumber` の 1 件分。同じ形で返すので、フロントは同じ解析で読める。
+    fn build_pr_state_value(item: &JsonValue, num: u64) -> JsonValue {
+        let title = item.get("title").and_then(JsonValue::as_str).unwrap_or("");
+        let url = item.get("url").and_then(JsonValue::as_str).unwrap_or("");
+        let state = item.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        let is_draft = item.get("isDraft").and_then(JsonValue::as_bool).unwrap_or(false);
+        let review_decision = item.get("reviewDecision").and_then(JsonValue::as_str).unwrap_or("");
+        let closing_issues = Self::extract_closing_issue_numbers(item);
+        crate::json::JsonObjectBuilder::new()
+            .num_u64("number", num)
+            .str("title", title)
+            .str("url", url)
+            .str("state", state)
+            .bool_val("isDraft", is_draft)
+            .str("reviewDecision", review_decision)
+            .val("closingIssues", JsonValue::Array(closing_issues))
+            .build()
+    }
+
     fn build_pr_branch_link_value(item: &JsonValue) -> Option<(String, JsonValue)> {
         let num = item.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
         if num == 0 {
@@ -840,21 +859,7 @@ impl GitHubIssuesAdapter {
         if item.get("isCrossRepository").and_then(JsonValue::as_bool).unwrap_or(false) {
             return None;
         }
-        let title = item.get("title").and_then(JsonValue::as_str).unwrap_or("");
-        let url = item.get("url").and_then(JsonValue::as_str).unwrap_or("");
-        let state = item.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
-        let is_draft = item.get("isDraft").and_then(JsonValue::as_bool).unwrap_or(false);
-        let review_decision = item.get("reviewDecision").and_then(JsonValue::as_str).unwrap_or("");
-        let closing_issues = Self::extract_closing_issue_numbers(item);
-        let val = crate::json::JsonObjectBuilder::new()
-            .num_u64("number", num)
-            .str("title", title)
-            .str("url", url)
-            .str("state", state)
-            .bool_val("isDraft", is_draft)
-            .str("reviewDecision", review_decision)
-            .val("closingIssues", JsonValue::Array(closing_issues))
-            .build();
+        let val = Self::build_pr_state_value(item, num);
         Some((branch.to_string(), val))
     }
 
@@ -932,6 +937,25 @@ impl GitHubIssuesAdapter {
         let root = JsonValue::parse(raw_json)?;
         let items = root.as_array().ok_or("expected JSON array of pull requests")?;
         Ok(items.iter().filter_map(Self::build_pr_branch_link_value).collect())
+    }
+
+    /// Parses `gh pr list --json` output into `(number, JsonValue)` pairs for `prsByNumber`,
+    /// keeping only the requested numbers. Unlike the branch map, fork PRs are kept: a PR number
+    /// is unique within the repository. PRs older than the list limit are absent from the result.
+    pub fn parse_prs_by_number_map(
+        raw_json: &str,
+        numbers: &[u64],
+    ) -> Result<Vec<(u64, JsonValue)>, String> {
+        let root = JsonValue::parse(raw_json)?;
+        let items = root.as_array().ok_or("expected JSON array of pull requests")?;
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                let num = item.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
+                (num > 0 && numbers.contains(&num))
+                    .then(|| (num, Self::build_pr_state_value(item, num)))
+            })
+            .collect())
     }
 
     /// Parses a single `gh pr view --json` output into `(headRefName, JsonValue)` for `prsByBranch`.
@@ -1699,6 +1723,22 @@ mod tests {
         let by_branch = GitHubIssuesAdapter::parse_prs_by_branch_map(sample).expect("by branch");
         assert_eq!(by_branch.len(), 1);
         assert_eq!(by_branch[0].1.get("number").and_then(JsonValue::as_u64), Some(2));
+    }
+
+    #[test]
+    fn test_prs_by_number_map_keeps_only_requested_numbers_and_fork_prs() {
+        let sample = r#"[
+            {"number": 1, "headRefName": "feat/a", "state": "MERGED", "title": "a", "url": "u1", "isCrossRepository": true},
+            {"number": 2, "headRefName": "feat/b", "state": "OPEN"},
+            {"number": 3, "headRefName": "feat/c", "state": "CLOSED"}
+        ]"#;
+        let by_number =
+            GitHubIssuesAdapter::parse_prs_by_number_map(sample, &[1, 3, 99]).expect("by number");
+        let numbers: Vec<u64> = by_number.iter().map(|(n, _)| *n).collect();
+        assert_eq!(numbers, vec![1, 3]);
+        assert_eq!(by_number[0].1.get("state").and_then(JsonValue::as_str), Some("MERGED"));
+        assert_eq!(by_number[0].1.get("url").and_then(JsonValue::as_str), Some("u1"));
+        assert!(GitHubIssuesAdapter::parse_prs_by_number_map("{}", &[1]).is_err());
     }
 
     #[test]

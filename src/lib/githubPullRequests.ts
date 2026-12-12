@@ -75,7 +75,7 @@ function parseClosingIssuesArray(raw: unknown): number[] {
   return raw.filter((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0);
 }
 
-function parsePrByBranchEntry(val: unknown): SyncedPrByBranchEntry | undefined {
+export function parsePrByBranchEntry(val: unknown): SyncedPrByBranchEntry | undefined {
   if (!isJsonRecord(val)) return undefined;
   const num = asNumber(val["number"], 0);
   if (!Number.isFinite(num) || num <= 0) return undefined;

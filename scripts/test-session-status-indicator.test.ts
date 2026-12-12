@@ -35,8 +35,16 @@ describe("resolveSessionStatusIndicator", () => {
     expect(indicatorOf(makeQuick())).toEqual({ tone: "idle", label: "未着手" });
   });
 
-  it("完了は done、label は マージ済", () => {
-    expect(indicatorOf(makeQuick({ status: "done" }))).toEqual({ tone: "done", label: "マージ済" });
+  it("PR 無しの完了は done、label は 完了", () => {
+    expect(indicatorOf(makeQuick({ status: "done" }))).toEqual({ tone: "done", label: "完了" });
+  });
+
+  it("紐付いた PR のマージで完了したときだけ label は マージ済", () => {
+    const pr = { number: 1, url: "u", state: "MERGED", isDraft: false, reviewDecision: "" };
+    expect(indicatorOf(makeQuick({ status: "done", linkedPrs: [pr] }))).toEqual({
+      tone: "done",
+      label: "マージ済",
+    });
   });
 
   it("実行中は running", () => {
