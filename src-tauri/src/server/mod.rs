@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod browser_routes;
 mod harness_routes;
+mod missing_worktree;
 mod pr_watch_routes;
 mod project_routes;
 mod reply_routes;

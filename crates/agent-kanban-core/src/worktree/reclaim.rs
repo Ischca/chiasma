@@ -251,7 +251,21 @@ impl WorktreeManager {
         let _ = Self::run_git(&self.repo_root, &["config", "--unset-all", &key]);
     }
 
+    /// The branch checked out again when `worktree_path` is restored: the recorded one, unless
+    /// another worktree has it checked out.
     fn reclaimed_branch_at(&self, worktree_path: &str) -> Option<String> {
+        let branch = self.recorded_reclaimed_branch(worktree_path)?;
+        let checked_out = self
+            .registered_worktrees()
+            .ok()?
+            .iter()
+            .any(|wt| wt.branch.as_deref() == Some(branch.as_str()));
+        (!checked_out).then_some(branch)
+    }
+
+    /// The branch `reclaim_worktree` removed from `worktree_path`, while that path is gone and the
+    /// branch still exists.
+    pub(super) fn recorded_reclaimed_branch(&self, worktree_path: &str) -> Option<String> {
         let trimmed = worktree_path.trim();
         if trimmed.is_empty() || Path::new(trimmed).exists() {
             return None;
@@ -272,12 +286,7 @@ impl WorktreeManager {
             .find(|(_, recorded)| normalize_path(Path::new(recorded)) == target)
             .and_then(|(key, _)| key.strip_prefix("branch.")?.strip_suffix(suffix.as_str()))?
             .to_string();
-        let checked_out = self
-            .registered_worktrees()
-            .ok()?
-            .iter()
-            .any(|wt| wt.branch.as_deref() == Some(branch.as_str()));
-        (!checked_out && self.branch_exists(&branch)).then_some(branch)
+        self.branch_exists(&branch).then_some(branch)
     }
 }
 
