@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod branch_diff;
 mod reclaim;
 pub use reclaim::ReclaimOutcome;
 
