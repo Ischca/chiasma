@@ -105,6 +105,7 @@ fn repo_dir_from(state: &DesktopAppState, parsed: &JsonValue) -> Result<PathBuf,
 }
 
 /// `worktree_path` must exist and be the repository itself or live under `<repo>/.worktrees/`.
+/// A worktree that `WorktreeManager::reclaim_worktree` emptied is checked out there again first.
 fn worktree_dir_from(repo_dir: &Path, parsed: &JsonValue) -> Result<PathBuf, String> {
     let requested = parsed
         .get("worktree_path")
@@ -112,6 +113,12 @@ fn worktree_dir_from(repo_dir: &Path, parsed: &JsonValue) -> Result<PathBuf, Str
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("worktree_path を指定してください")?;
+    if !Path::new(requested).exists() {
+        let mgr = WorktreeManager::new(repo_dir, repo_dir.join(".worktrees"));
+        if let Some(Err(err)) = mgr.restore_reclaimed_worktree(requested) {
+            return Err(format!("片付けたワークツリーを戻せませんでした: {err}"));
+        }
+    }
     let dir = std::fs::canonicalize(requested)
         .ok()
         .filter(|p| p.is_dir())
@@ -358,6 +365,45 @@ mod tests {
         assert!(worktree_dir_from(&root, &JsonValue::Null).is_err());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn worktree_dir_checks_out_a_reclaimed_worktree_again() {
+        use agent_kanban_core::worktree::ReclaimOutcome;
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let root = std::env::temp_dir().join(format!("pr-watch-reclaimed-{}", std::process::id()));
+        let repo = root.join("repo");
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::create_dir_all(&origin).expect("mkdir origin");
+        git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "test@chiasma.dev"]);
+        git(&repo, &["config", "user.name", "Chiasma Test"]);
+        git(&repo, &["remote", "add", "origin", &origin.to_string_lossy()]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&repo, &["push", "-q", "-u", "origin", "main"]);
+        let mgr = WorktreeManager::new(&repo, repo.join(".worktrees"));
+        let wt = mgr
+            .ensure_worktree(&mgr.compute_worktree_spec("quick-1797200000001", "PR fix", "main"))
+            .expect("worktree");
+        assert!(matches!(mgr.reclaim_worktree(&wt.path), Ok(ReclaimOutcome::Reclaimed { .. })));
+        assert!(!Path::new(&wt.path).exists());
+
+        let body = JsonObjectBuilder::new().str("worktree_path", &wt.path).build();
+        let dir = worktree_dir_from(&repo, &body).expect("restored worktree");
+        assert_eq!(git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]), wt.branch);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

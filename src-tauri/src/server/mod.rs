@@ -14,6 +14,7 @@ mod reply_routes;
 mod serializers;
 mod session_routes;
 mod workspace_routes;
+mod worktree_reclaim_routes;
 mod worktree_routes;
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -1137,6 +1138,7 @@ impl LocalBridgeServer {
         Self::route_workspace(state, method, path, raw_target, body)
             .or_else(|| Self::route_projects(state, method, path, raw_target, body))
             .or_else(|| Self::route_worktree(state, method, path, raw_target, body))
+            .or_else(|| Self::route_worktree_reclaim(state, method, path, body))
             .or_else(|| Self::route_harness(state, method, path, raw_target, body))
             .or_else(|| Self::route_browser(state, method, path, raw_target, body))
             .or_else(|| Self::route_pr_watch(state, method, path, raw_target, body))

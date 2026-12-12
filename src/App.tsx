@@ -142,6 +142,7 @@ import { useSessionProposals } from "./hooks/useSessionProposals";
 import { parseSessionProposals } from "./lib/sessionProposals";
 import { useHarnessAndGitHub } from "./hooks/useHarnessAndGitHub";
 import { useLinkedWorkWatch } from "./hooks/useLinkedWorkWatch";
+import { useWorktreeReclaim } from "./hooks/useWorktreeReclaim";
 import { usePrAutopilot } from "./hooks/usePrAutopilot";
 import { parsePrAutopilotConfig } from "./lib/prAutopilotWatch";
 import { createInitialPrAutopilotState } from "./lib/prAutopilot";
@@ -8832,6 +8833,17 @@ export function App() {
     epics,
     quickSessions,
     syncLinks: syncSessionPrAndIssueLinks,
+  });
+  useWorktreeReclaim({
+    stateLoaded,
+    isSwitchingRepoRef,
+    epics,
+    quickSessions,
+    compressedCapsules,
+    managedRunStates,
+    selectedQuickId,
+    selectedSubItemId,
+    activePollingSessionsRef,
   });
 
   const handleSetPrAutopilotMode = useCallback(
