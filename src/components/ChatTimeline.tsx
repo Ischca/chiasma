@@ -21,15 +21,22 @@ import {
 import { useStickToBottom } from "../hooks/useStickToBottom";
 import { ImagePreview } from "./ImagePreview";
 import {
+  aggregateDiagnosticEntries,
+  classifyDiagnostic,
+  type AggregatedDiagnosticItem,
+} from "../lib/diagnostics";
+import {
   IconAlertTriangle,
   IconChevronDown,
   IconClock,
   IconCopy,
   IconDiff,
+  IconInfo,
   IconLightbulb,
   IconTerminal,
   IconThumbDown,
   IconThumbUp,
+  IconXCircle,
 } from "./Icons";
 import { GoalPanel, type ContinuousGoal, type GoalSessionConfig } from "./GoalPanel";
 import { MarkdownMessage } from "./MarkdownMessage";
@@ -470,14 +477,31 @@ const ResponseGroupRow = React.memo<ResponseGroupRowProps>(({
     );
   }
 
-  if (isErrorEntry(e) || e.eventKind === "stderr_line") {
+  if (e.eventKind === "stderr_line") {
+    const classification = classifyDiagnostic(e.content, false);
+    const firstLine = e.content.split(/\r?\n/)[0]?.trim() ?? e.content;
+    return (
+      <DiagnosticLogCard
+        item={{
+          key: e.id,
+          representative: e,
+          classification,
+          count: 1,
+          details: [e.content],
+          summary: firstLine,
+        }}
+        isExpanded={isExpanded}
+        onToggle={onToggleTool}
+      />
+    );
+  }
+
+  if (isErrorEntry(e)) {
     return (
       <div className="chat-error-card">
         <div className="chat-error-title">
-          <IconAlertTriangle />
-          <span>
-            {e.eventKind === "stderr_line" ? "CLI診断ログ" : "実行エラー"}
-          </span>
+          <IconXCircle />
+          <span>実行エラー</span>
         </div>
         <pre className="chat-error-body">{e.content}</pre>
       </div>
@@ -502,6 +526,57 @@ const ResponseGroupRow = React.memo<ResponseGroupRowProps>(({
       </button>
       {isExpanded && (
         <pre className="chat-tool-output">{e.content}</pre>
+      )}
+    </div>
+  );
+});
+
+interface DiagnosticLogCardProps {
+  item: AggregatedDiagnosticItem;
+  isExpanded: boolean;
+  onToggle: (id: string) => void;
+}
+
+const DiagnosticLogCard: React.FC<DiagnosticLogCardProps> = React.memo(function DiagnosticLogCard({
+  item,
+  isExpanded,
+  onToggle,
+}) {
+  const { severity, label, serviceName, recoveryHint } = item.classification;
+  const icon =
+    severity === "info" ? (
+      <IconInfo />
+    ) : severity === "error" ? (
+      <IconXCircle />
+    ) : (
+      <IconAlertTriangle />
+    );
+  const expandable =
+    item.count > 1 ||
+    item.details.some((d) => d.includes("\n") || d.trim() !== item.summary);
+
+  return (
+    <div className={`chat-diag-card is-${severity}`}>
+      <button
+        type="button"
+        className="chat-diag-toggle"
+        aria-expanded={expandable ? isExpanded : undefined}
+        onClick={() => expandable && onToggle(item.representative.id)}
+      >
+        <span className="chat-diag-icon">{icon}</span>
+        <span className={`chat-diag-badge is-${severity}`}>{label}</span>
+        {serviceName && <span className="chat-diag-service">{serviceName}</span>}
+        {item.count > 1 && <span className="chat-diag-repeat">×{item.count}</span>}
+        <span className="chat-diag-summary">{item.summary}</span>
+        {expandable && (
+          <span className={`chat-chevron ${isExpanded ? "open" : ""}`}>
+            <IconChevronDown />
+          </span>
+        )}
+      </button>
+      {recoveryHint && <div className="chat-diag-hint">{recoveryHint}</div>}
+      {expandable && isExpanded && (
+        <pre className="chat-diag-body">{item.details.join("\n---\n")}</pre>
       )}
     </div>
   );
@@ -1070,13 +1145,21 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       folded = [];
       const key = firstFolded.key;
       const open = expandedTurnHistory[key] ?? inSubagentPane;
-      const toolCount = entries.filter(({ entries: [entry] }) =>
+      const diagEntries = entries
+        .map((g) => g.entries[0])
+        .filter((entry): entry is SessionLogEntry => Boolean(entry && entry.eventKind === "stderr_line"));
+      const aggregatedDiags = aggregateDiagnosticEntries(diagEntries);
+      const diagByRepId = new Map(aggregatedDiags.map((item) => [item.representative.id, item]));
+      const nonDiagGroups = entries.filter(({ entries: [entry] }) => entry?.eventKind !== "stderr_line");
+      const toolCount = nonDiagGroups.filter(({ entries: [entry] }) =>
         entry && (entry.eventKind === "tool_call" || entry.eventKind === "file_diff") && !isErrorEntry(entry)
       ).length;
-      const errorCount = entries.filter(({ entries: [entry] }) =>
+      const errorCount = nonDiagGroups.filter(({ entries: [entry] }) =>
         entry && (isErrorEntry(entry) || toolResults.get(entry)?.isError)
       ).length;
-      const diagnosticCount = entries.filter(({ entries: [entry] }) => entry?.eventKind === "stderr_line").length;
+      const warningCount = aggregatedDiags.filter((d) => d.classification.severity === "warning").length;
+      const infoCount = aggregatedDiags.filter((d) => d.classification.severity === "info").length;
+      const stepCount = nonDiagGroups.length + aggregatedDiags.length;
       rows.push(
         <details
           key={key}
@@ -1092,16 +1175,29 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
             {running ? <span className="mini-status-dot running" /> : <IconTerminal />}
             <span className="chat-turn-history-title">作業ログ</span>
             <span className="chat-turn-history-count">
-              {entries.length}ステップ{toolCount > 0 ? ` · ツール ${toolCount}` : ""}
+              {stepCount}ステップ{toolCount > 0 ? ` · ツール ${toolCount}` : ""}
             </span>
             {errorCount > 0 && <span className="chat-turn-history-errors">エラー {errorCount}</span>}
-            {diagnosticCount > 0 && <span className="chat-turn-history-count">診断 {diagnosticCount}</span>}
+            {warningCount > 0 && <span className="chat-turn-history-warnings">警告 {warningCount}</span>}
+            {infoCount > 0 && <span className="chat-turn-history-info">案内 {infoCount}</span>}
             <span className={`chat-chevron${open ? " open" : ""}`}><IconChevronDown /></span>
           </summary>
           {open && <div className="chat-turn-history-body">
             {entries.map((group) => {
               const entry = group.entries[0];
               if (!entry) return null;
+              if (entry.eventKind === "stderr_line") {
+                const diagItem = diagByRepId.get(entry.id);
+                if (!diagItem) return null;
+                return (
+                  <DiagnosticLogCard
+                    key={diagItem.representative.id}
+                    item={diagItem}
+                    isExpanded={!!expandedTools[diagItem.representative.id]}
+                    onToggle={handleToggleTool}
+                  />
+                );
+              }
               return renderResponseGroup(group, null, toolResults.get(entry), active && !finishedStreams.has(entry.streamPid));
             })}
           </div>}

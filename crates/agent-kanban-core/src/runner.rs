@@ -1,7 +1,12 @@
 use crate::acp::{self, AcpIncomingMessage, AcpPendingPermission, AcpPromptConfig};
 use crate::adapters::{
-    antigravity::AntigravityAdapter, claude::ClaudeCodeAdapter, codex::CodexAdapter, AgentAdapter,
-    AgentLaunchCommand,
+    antigravity::AntigravityAdapter,
+    claude::ClaudeCodeAdapter,
+    codex::{
+        CodexAdapter, CodexAppServerLaunch, CodexApprovalRpcInfo, CodexLaunchPlan,
+        CODEX_THREAD_ID_PLACEHOLDER,
+    },
+    AgentAdapter, AgentLaunchCommand,
 };
 use crate::json::JsonValue;
 use crate::codex_subagents::CodexSubagentRollouts;
@@ -1181,8 +1186,70 @@ struct ManagedProcess {
     turn_seq: u64,
     acp: Option<AcpRuntimeState>,
     codex_children: Option<Arc<Mutex<CodexSubagentRollouts>>>,
-    pending_codex_rpc_ids: HashMap<String, String>,
+    pending_codex_rpc_ids: HashMap<String, CodexApprovalRpcInfo>,
     change_notifier: Arc<(Mutex<u64>, Condvar)>,
+}
+
+enum CodexHandshakeStage {
+    AwaitingInitialize,
+    AwaitingThread,
+    ActiveTurn,
+}
+
+struct CodexAppServerHandshake {
+    stage: CodexHandshakeStage,
+    launch: CodexAppServerLaunch,
+}
+
+impl CodexAppServerHandshake {
+    fn new(launch: CodexAppServerLaunch) -> Self {
+        Self {
+            stage: CodexHandshakeStage::AwaitingInitialize,
+            launch,
+        }
+    }
+
+    /// Advances the `codex app-server` JSON-RPC 2.0 handshake when `initialize` (`id: 1`)
+    /// or `thread/start` / `thread/resume` (`id: 2`) completes, returning lines to write to `stdin`.
+    fn on_stdout_line(&mut self, trimmed: &str) -> Vec<String> {
+        if matches!(self.stage, CodexHandshakeStage::ActiveTurn) {
+            return Vec::new();
+        }
+        let Ok(val) = JsonValue::parse(trimmed) else {
+            return Vec::new();
+        };
+        if val.get("method").is_some() || val.get("error").is_some() {
+            return Vec::new();
+        }
+        let Some(id) = val.get("id").and_then(JsonValue::as_i64) else {
+            return Vec::new();
+        };
+        match (&self.stage, id) {
+            (CodexHandshakeStage::AwaitingInitialize, 1) => {
+                self.stage = CodexHandshakeStage::AwaitingThread;
+                vec![
+                    self.launch.initialized_notification.clone(),
+                    self.launch.thread_request.clone(),
+                ]
+            }
+            (CodexHandshakeStage::AwaitingThread, 2) => {
+                let Some(tid) = val
+                    .pointer("/result/thread/id")
+                    .or_else(|| val.pointer("/result/threadId"))
+                    .and_then(JsonValue::as_str)
+                else {
+                    return Vec::new();
+                };
+                self.stage = CodexHandshakeStage::ActiveTurn;
+                let turn_req = self.launch.turn_request_template.replace(
+                    CODEX_THREAD_ID_PLACEHOLDER,
+                    &crate::json::escape_json_str(tid),
+                );
+                vec![turn_req]
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl ManagedProcess {
@@ -1574,6 +1641,37 @@ impl LiveProcessRunner {
         )
     }
 
+    /// Spawns either `codex exec --json` or `codex app-server --stdio` according to `CodexLaunchPlan`.
+    pub fn spawn_codex_launch_plan(
+        &self,
+        session_id: &str,
+        plan: &CodexLaunchPlan,
+        origin: SessionOrigin,
+        extra_env: &[(String, String)],
+    ) -> Result<u32, String> {
+        match plan {
+            CodexLaunchPlan::Exec(cmd) => self.spawn_session_process_with_origin_and_env(
+                session_id,
+                AgentKind::Codex,
+                cmd,
+                &[],
+                false,
+                origin,
+                extra_env,
+            ),
+            CodexLaunchPlan::AppServer(launch) => self.spawn_session_process_internal(
+                session_id,
+                AgentKind::Codex,
+                &launch.command,
+                std::slice::from_ref(&launch.initialize_request),
+                true,
+                origin,
+                extra_env,
+                Some(launch.clone()),
+            ),
+        }
+    }
+
     #[expect(
         clippy::cognitive_complexity,
         reason = "レガシー関数：段階的リファクタリング対象"
@@ -1587,6 +1685,34 @@ impl LiveProcessRunner {
         keep_stdin_open: bool,
         origin: SessionOrigin,
         extra_env: &[(String, String)],
+    ) -> Result<u32, String> {
+        self.spawn_session_process_internal(
+            session_id,
+            agent,
+            launch_cmd,
+            initial_stdin_lines,
+            keep_stdin_open,
+            origin,
+            extra_env,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::cognitive_complexity,
+        clippy::too_many_arguments,
+        reason = "レガシー関数：段階的リファクタリング対象"
+    )]
+    fn spawn_session_process_internal(
+        &self,
+        session_id: &str,
+        agent: AgentKind,
+        launch_cmd: &AgentLaunchCommand,
+        initial_stdin_lines: &[String],
+        keep_stdin_open: bool,
+        origin: SessionOrigin,
+        extra_env: &[(String, String)],
+        codex_app_server_launch: Option<CodexAppServerLaunch>,
     ) -> Result<u32, String> {
         let cwd_path = Path::new(&launch_cmd.cwd);
         if !cwd_path.exists() || !cwd_path.is_dir() {
@@ -1668,6 +1794,9 @@ impl LiveProcessRunner {
             let agent_clone = agent.clone();
             let launch_cwd = launch_cmd.cwd.clone();
             let seq_ref = Arc::clone(&self.inner.seq_counter);
+            let stdin_for_handshake = Arc::clone(&stdin_arc);
+            let mut codex_handshake = codex_app_server_launch.map(CodexAppServerHandshake::new);
+            let has_codex_handshake = codex_handshake.is_some();
             thread::spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut buf = Vec::with_capacity(4096);
@@ -1691,17 +1820,25 @@ impl LiveProcessRunner {
                                 continue;
                             }
                             let parsed_events = Self::parse_events_for_agent(&agent_clone, trimmed);
-                            let codex_rpc_id = if agent_clone == AgentKind::Codex {
-                                CodexAdapter::extract_approval_rpc_id(trimmed)
+                            let codex_rpc_info = if agent_clone == AgentKind::Codex {
+                                CodexAdapter::extract_approval_rpc_info(trimmed)
                             } else {
                                 None
                             };
+                            let handshake_writes = codex_handshake
+                                .as_mut()
+                                .map(|hs| hs.on_stdout_line(trimmed))
+                                .unwrap_or_default();
                             let mut start_oneshot_watcher = false;
+                            let mut close_app_server_stdin = false;
                             {
                                 let mut guard = lock_or_recover(&proc_ref);
                                 guard.push_raw_line(trimmed.to_string());
-                                if let Some((req_id, rpc_id_raw)) = codex_rpc_id {
-                                    guard.pending_codex_rpc_ids.insert(req_id, rpc_id_raw);
+                                if let Some(info) = codex_rpc_info {
+                                    guard.pending_codex_rpc_ids.insert(info.request_id.clone(), info);
+                                }
+                                for req in &handshake_writes {
+                                    guard.push_raw_line(format!("-> {}", req));
                                 }
 
                                 if parsed_events.is_empty() {
@@ -1739,6 +1876,9 @@ impl LiveProcessRunner {
                                                     guard.status = SessionStatus::Completed;
                                                     guard.finished_seq =
                                                         seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                    if has_codex_handshake {
+                                                        close_app_server_stdin = true;
+                                                    }
                                                 }
                                             }
                                             StructuredSessionEvent::TurnFailed { .. } => {
@@ -1750,12 +1890,21 @@ impl LiveProcessRunner {
                                                 guard.status = SessionStatus::Failed;
                                                 guard.finished_seq =
                                                     seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                if has_codex_handshake {
+                                                    close_app_server_stdin = true;
+                                                }
                                             }
                                             _ => {}
                                         }
                                         guard.push_event(evt);
                                     }
                                 }
+                            }
+                            if !handshake_writes.is_empty() {
+                                write_stdin_lines(&stdin_for_handshake, &handshake_writes);
+                            }
+                            if close_app_server_stdin {
+                                *lock_or_recover(&stdin_for_handshake) = None;
                             }
                             if start_oneshot_watcher {
                                 let proc_watch = Arc::clone(&proc_ref);
@@ -1967,6 +2116,17 @@ impl LiveProcessRunner {
         request_id: &str,
         approved: bool,
     ) -> Result<(), String> {
+        self.respond_codex_approval_with_policy(session_id, request_id, approved, false)
+    }
+
+    /// Sends a JSON-RPC 2.0 approval response (with optional session-wide allow) to a live `codex app-server` session.
+    pub fn respond_codex_approval_with_policy(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        approved: bool,
+        allow_always: bool,
+    ) -> Result<(), String> {
         let proc_arc = {
             let map = lock_or_recover(&self.inner.processes);
             map.get(session_id)
@@ -1975,7 +2135,7 @@ impl LiveProcessRunner {
         };
 
         let (rpc_line, stdin_arc) = {
-            let mut guard = lock_or_recover(&proc_arc);
+            let guard = lock_or_recover(&proc_arc);
             let has_pending = guard.events.iter().any(|ev| {
                 matches!(
                     ev,
@@ -1989,17 +2149,24 @@ impl LiveProcessRunner {
             if !has_pending {
                 return Err(format!("no pending Codex approval '{}'", request_id));
             }
-            let rpc_line = match guard.pending_codex_rpc_ids.remove(request_id) {
-                Some(rpc_id_raw) => CodexAdapter::build_jsonrpc_approval_response(&rpc_id_raw, approved),
+            let rpc_line = match guard.pending_codex_rpc_ids.get(request_id) {
+                Some(info) => CodexAdapter::build_jsonrpc_approval_response_with_policy(
+                    &info.method,
+                    &info.rpc_id_raw,
+                    info.permissions_json.as_deref(),
+                    approved,
+                    allow_always,
+                ),
                 None => CodexAdapter::build_approval_response(request_id, approved),
             };
-            guard.push_raw_line(format!("-> {}", rpc_line));
             (rpc_line, Arc::clone(&guard.stdin))
         };
 
         write_stdin_line(&stdin_arc, &rpc_line)?;
 
         let mut guard = lock_or_recover(&proc_arc);
+        guard.pending_codex_rpc_ids.remove(request_id);
+        guard.push_raw_line(format!("-> {}", rpc_line));
         let mut any_unresolved = false;
         for ev in &mut guard.events {
             if let StructuredSessionEvent::ApprovalRequest {
@@ -2931,7 +3098,12 @@ impl LiveProcessRunner {
         };
         let is_acp = lock_or_recover(&proc_arc).acp.is_some();
         if !is_acp {
-            return self.respond_codex_approval(session_id, request_id, approved);
+            return self.respond_codex_approval_with_policy(
+                session_id,
+                request_id,
+                approved,
+                allow_always,
+            );
         }
 
         let (reply, stdin_arc, pending) = {
@@ -4199,5 +4371,148 @@ while True:
             matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
         });
         assert!(snap2.turn_seq > snap1.turn_seq);
+    }
+
+    #[test]
+    fn test_codex_app_server_handshake_approval_and_decline() {
+        let runner = LiveProcessRunner::new();
+        let mut plan = CodexAdapter::build_launch_plan_with_options(
+            ".",
+            "Run tests and edit",
+            &crate::adapters::SessionLaunchOptions {
+                approval_mode: Some("ask_permission"),
+                ..Default::default()
+            },
+        );
+        let CodexLaunchPlan::AppServer(ref mut launch) = plan else {
+            panic!("expected AppServer plan for ask_permission");
+        };
+        launch.command = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"read init_line
+case "$init_line" in *'"method":"initialize"'*) ;; *) echo '{"type":"error","message":"missing initialize"}'; exit 1;; esac
+echo '{"id":1,"result":{"userAgent":"codex/0.163.0"}}'
+read inited_line
+case "$inited_line" in *'"method":"initialized"'*) ;; *) echo '{"type":"error","message":"missing initialized"}'; exit 1;; esac
+read thread_line
+case "$thread_line" in *'"method":"thread/start"'*) ;; *) echo '{"type":"error","message":"missing thread/start"}'; exit 1;; esac
+echo '{"id":2,"result":{"thread":{"id":"thr-hs-1"}}}'
+read turn_line
+case "$turn_line" in *'"method":"turn/start"'*'"threadId":"thr-hs-1"'*) ;; *) echo '{"type":"error","message":"missing turn/start with threadId"}'; exit 1;; esac
+echo '{"id":101,"method":"item/commandExecution/requestApproval","params":{"threadId":"thr-hs-1","turnId":"turn-1","itemId":"cmd-1","kind":"command","command":"cargo test","reason":"Verify"}}'
+read apr1
+case "$apr1" in *'"id":101'*'"decision":"accept"'*) ;; *) echo '{"type":"error","message":"bad apr1"}'; exit 1;; esac
+echo '{"id":102,"method":"item/fileChange/requestApproval","params":{"threadId":"thr-hs-1","turnId":"turn-1","itemId":"fc-1","reason":"Write file"}}'
+read apr2
+case "$apr2" in *'"id":102'*'"decision":"decline"'*) ;; *) echo '{"type":"error","message":"bad apr2"}'; exit 1;; esac
+echo '{"method":"item/completed","params":{"threadId":"thr-hs-1","turnId":"turn-1","completedAtMs":1,"item":{"type":"agentMessage","id":"m1","text":"Done with approvals."}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thr-hs-1","turn":{"id":"turn-1","status":"completed","durationMs":42}}}'
+cat >/dev/null"#
+                    .to_string(),
+            ],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+
+        runner
+            .spawn_codex_launch_plan("sess-codex-hs", &plan, SessionOrigin::Direct, &[])
+            .expect("spawn codex app-server handshake");
+
+        let awaiting1 = wait_for_snapshot(&runner, "sess-codex-hs", |s| {
+            s.status == SessionStatus::AwaitingApproval
+                && s.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        StructuredSessionEvent::ApprovalRequest { request_id, resolved: false, .. }
+                        if request_id == "101"
+                    )
+                })
+        });
+        assert_eq!(awaiting1.external_session_id.as_deref(), Some("thr-hs-1"));
+
+        runner
+            .respond_approval("sess-codex-hs", "101", true, false)
+            .expect("approve 101");
+
+        let _awaiting2 = wait_for_snapshot(&runner, "sess-codex-hs", |s| {
+            s.status == SessionStatus::AwaitingApproval
+                && s.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        StructuredSessionEvent::ApprovalRequest { request_id, resolved: false, .. }
+                        if request_id == "102"
+                    )
+                })
+        });
+
+        runner
+            .respond_approval("sess-codex-hs", "102", false, false)
+            .expect("decline 102");
+
+        let completed = wait_for_snapshot(&runner, "sess-codex-hs", |s| {
+            matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+        });
+        assert_eq!(completed.status, SessionStatus::Completed, "raw={:?}", completed.raw_lines);
+        assert!(completed.events.iter().any(|e| matches!(
+            e,
+            StructuredSessionEvent::AgentMessage { text } if text == "Done with approvals."
+        )));
+    }
+
+    #[test]
+    fn test_codex_approval_retry_preserves_rpc_id_on_stdin_failure() {
+        let runner = LiveProcessRunner::new();
+        let cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"id":303,"method":"item/commandExecution/requestApproval","params":{"command":"cargo test"}}'
+read reply
+case "$reply" in *'"id":303'*'"decision":"accept"'*) ;; *) echo '{"type":"error","message":"lost rpc id on retry"}'; exit 1;; esac
+echo '{"method":"turn/completed","params":{"turn":{"id":"t1","status":"completed","durationMs":5}}}'
+cat >/dev/null"#
+                    .to_string(),
+            ],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+        runner
+            .spawn_session_process("sess-codex-retry", AgentKind::Codex, &cmd, &[])
+            .unwrap();
+
+        let _awaiting = wait_for_snapshot(&runner, "sess-codex-retry", |s| {
+            s.status == SessionStatus::AwaitingApproval
+        });
+
+        // Simulate transient stdin unavailability.
+        let saved_stdin = {
+            let map = lock_or_recover(&runner.inner.processes);
+            let proc_arc = map.get("sess-codex-retry").unwrap().clone();
+            let guard = lock_or_recover(&proc_arc);
+            let mut stdin_guard = lock_or_recover(&guard.stdin);
+            stdin_guard.take()
+        };
+        let err = runner
+            .respond_approval("sess-codex-retry", "303", true, false)
+            .expect_err("closed stdin should fail");
+        assert!(err.contains("stdin"));
+
+        // Restore stdin and retry: RPC id 303 must still be preserved!
+        {
+            let map = lock_or_recover(&runner.inner.processes);
+            let proc_arc = map.get("sess-codex-retry").unwrap().clone();
+            let guard = lock_or_recover(&proc_arc);
+            *lock_or_recover(&guard.stdin) = saved_stdin;
+        }
+        runner
+            .respond_approval("sess-codex-retry", "303", true, false)
+            .expect("retry after stdin restore should succeed with rpc id 303");
+
+        let done = wait_for_snapshot(&runner, "sess-codex-retry", |s| {
+            matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+        });
+        assert_eq!(done.status, SessionStatus::Completed, "raw={:?}", done.raw_lines);
     }
 }
