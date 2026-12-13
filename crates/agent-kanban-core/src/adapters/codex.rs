@@ -3,6 +3,8 @@ use crate::json::{escape_json_str, JsonValue};
 use crate::models::{AgentKind, HarnessMode, SessionMode, StructuredSessionEvent};
 
 const CODEX_DISPLAY_MODEL_ALIASES: &[(&str, &str)] = &[
+    ("GPT-6.3-Astra", "gpt-6.3-astra"),
+    ("GPT-6.3 Astra", "gpt-6.3-astra"),
     ("GPT-6.2-Astra", "gpt-6.2-astra"),
     ("GPT-6.2 Astra", "gpt-6.2-astra"),
     ("GPT-6.2-Sol", "gpt-6.2-sol"),
@@ -11,6 +13,8 @@ const CODEX_DISPLAY_MODEL_ALIASES: &[(&str, &str)] = &[
     ("GPT-6 Astra", "gpt-6-astra"),
     ("GPT-6.1-Sol", "gpt-6.1-sol"),
     ("GPT-6.1 Sol", "gpt-6.1-sol"),
+    ("GPT-6.1-Terra", "gpt-6.1-terra"),
+    ("GPT-6.1 Terra", "gpt-6.1-terra"),
     ("GPT-6-Sol", "gpt-6-sol"),
     ("GPT-6 Sol", "gpt-6-sol"),
     ("GPT-6-Luna", "gpt-6-luna"),
@@ -215,6 +219,7 @@ impl CodexAdapter {
             "xhigh" | "極高" => Some("xhigh"),
             "max" => Some("max"),
             "ultra" => Some("ultra"),
+            "persistent" => Some("persistent"),
             _ => None,
         }
     }
@@ -922,6 +927,60 @@ impl AgentAdapter for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_6_3_astra_display_name_and_variant_resolve_to_cli_args() {
+        assert_eq!(resolve_codex_cli_model("GPT-6.3 Astra"), Some("gpt-6.3-astra"));
+        assert_eq!(resolve_codex_cli_model("GPT-6.3-Astra"), Some("gpt-6.3-astra"));
+
+        let cmd = CodexAdapter::build_exec_json_command_with_launch_options(
+            "/tmp/wt",
+            "hi",
+            &SessionLaunchOptions {
+                model_variant: Some("gpt-6.3-astra@xhigh"),
+                ..Default::default()
+            },
+        );
+        let m = cmd.args.iter().position(|a| a == "-m").expect("-m flag");
+        assert_eq!(cmd.args[m + 1], "gpt-6.3-astra");
+        assert!(cmd.args.iter().any(|a| a == "model_reasoning_effort=\"xhigh\""));
+    }
+
+    #[test]
+    fn persistent_effort_reaches_cli_and_native_subagent_config_unchanged() {
+        let cmd = CodexAdapter::build_exec_json_command_with_launch_options(
+            "/tmp/wt",
+            "hi",
+            &SessionLaunchOptions {
+                model_variant: Some("gpt-6.3-astra@persistent"),
+                ..Default::default()
+            },
+        );
+        assert!(cmd.args.iter().any(|a| a == "model_reasoning_effort=\"persistent\""));
+        // Native subagents are worker-style runs, so persistent is passed through, not rounded down.
+        let child = CodexAdapter::subagent_config_args("gpt-6.3-astra@persistent");
+        assert!(child
+            .iter()
+            .any(|a| a == "agents.default_subagent_reasoning_effort=\"persistent\""));
+    }
+
+    #[test]
+    fn gpt_6_1_terra_display_name_and_variant_resolve_to_cli_args() {
+        assert_eq!(resolve_codex_cli_model("GPT-6.1 Terra"), Some("gpt-6.1-terra"));
+        assert_eq!(resolve_codex_cli_model("GPT-6.1-Terra"), Some("gpt-6.1-terra"));
+
+        let cmd = CodexAdapter::build_exec_json_command_with_launch_options(
+            "/tmp/wt",
+            "hi",
+            &SessionLaunchOptions {
+                model_variant: Some("gpt-6.1-terra@medium"),
+                ..Default::default()
+            },
+        );
+        let m = cmd.args.iter().position(|a| a == "-m").expect("-m flag");
+        assert_eq!(cmd.args[m + 1], "gpt-6.1-terra");
+        assert!(cmd.args.iter().any(|a| a == "model_reasoning_effort=\"medium\""));
+    }
 
     #[test]
     fn test_diagnostics_do_not_terminate_a_turn() {

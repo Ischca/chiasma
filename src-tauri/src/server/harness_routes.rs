@@ -1349,6 +1349,8 @@ impl LocalBridgeServer {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&default_rev_effort);
+                let reviewer_effort =
+                    agent_kanban_core::runner::bound_effort_for_short_turn(reviewer_effort, false);
 
                 let res = state.verify_worktree_with_scope_in_repo(
                     target.repo_root.as_deref(),

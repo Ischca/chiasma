@@ -1613,10 +1613,16 @@ fn launch(
 
     let child = state.resolve_subagent(&goal.subagent, &goal.agent);
     let native_model = native_model(state, &goal.agent, &child.agent, &child.model);
+    // 条件づくり・条件確認は 900 秒で打ち切られるため、24 時間動く persistent は渡さない。
+    let model_spec = if review {
+        agent_kanban_core::runner::bound_model_spec_for_short_turn(&goal.model, false)
+    } else {
+        goal.model.clone()
+    };
     launch_agent_turn_with_harness(
         state,
         &goal.agent,
-        &goal.model,
+        &model_spec,
         &goal.cwd,
         sid,
         prompt,
@@ -2584,6 +2590,33 @@ emit({"type": "item.completed", "item": {"id": "answer", "type": "agent_message"
                 );
             }
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn goal_bounds_persistent_effort_for_reviewer_only() {
+        let (root, state) = fixture();
+        let request = J::parse(
+            r#"{"session_id":"qa-goal","title":"Goal","prompt":"Work and verify","agent":"codex","model_spec":"gpt-6.3-astra@persistent","base_branch":"main"}"#,
+        ).unwrap();
+        state.goals.create(&state, &request).unwrap();
+        let done = pump(&state, |goal| goal.status == "complete");
+        let log = fs::read_to_string(Path::new(&done.cwd).join(".goal-launches.jsonl")).unwrap();
+        let (mut reviewers, mut workers) = (0, 0);
+        for line in log.lines() {
+            let args = J::parse(line).unwrap();
+            let args = args.as_array().unwrap();
+            let readonly = args.iter().any(|arg| arg.as_str() == Some("read-only"));
+            let expected = if readonly {
+                reviewers += 1;
+                r#"model_reasoning_effort="xhigh""#
+            } else {
+                workers += 1;
+                r#"model_reasoning_effort="persistent""#
+            };
+            assert!(args.iter().any(|arg| arg.as_str() == Some(expected)), "{line}");
+        }
+        assert!(reviewers > 0 && workers > 0);
         fs::remove_dir_all(root).unwrap();
     }
 

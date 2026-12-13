@@ -4,7 +4,7 @@ import type { ReasoningEffort } from "../src/types/kanban";
 
 // Typed as a record so adding a ReasoningEffort member fails the typecheck until it is listed here.
 const EFFORT_SET: Record<ReasoningEffort, true> = {
-  off: true, minimal: true, dynamic: true, low: true, medium: true, high: true, xhigh: true, max: true, ultra: true,
+  off: true, minimal: true, dynamic: true, low: true, medium: true, high: true, xhigh: true, max: true, ultra: true, persistent: true,
 };
 const ALL_EFFORTS = Object.keys(EFFORT_SET) as ReasoningEffort[];
 

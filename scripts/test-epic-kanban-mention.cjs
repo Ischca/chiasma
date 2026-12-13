@@ -166,7 +166,7 @@ async function verify() {
     const firstRun = runBodies[0];
     assert.equal(firstRun.epic_id, EPIC_ID, 'first run must belong to the active epic');
     assert.equal(firstRun.agent, 'codex', 'first run must route to mentioned agent codex');
-    assert.equal(firstRun.model_id, 'gpt-6.2-astra', 'first run must use codex default model_id');
+    assert.equal(firstRun.model_id, 'gpt-6.3-astra', 'first run must use codex default model_id');
     assert.equal(firstRun.effort, 'xhigh', 'first run must use codex default effort');
     assert.equal(firstRun.prompt, MENTION_BODY, 'leading @codex mention must be stripped from prompt');
     await shoot(page, shotDir, '01-epic-kanban-after-mention');
@@ -181,7 +181,7 @@ async function verify() {
     });
     const focusedModelText = (await modelTrigger.textContent()) || '';
     assert.ok(
-      focusedModelText.includes('Claude Opus 5.5') && !focusedModelText.includes('GPT-6.2'),
+      focusedModelText.includes('Claude Opus 5.5') && !focusedModelText.includes('GPT-6.3'),
       'new session composer must preserve pre-mention selection, got: ' + focusedModelText
     );
     await shoot(page, shotDir, '02-created-subsession-composer');

@@ -754,7 +754,7 @@ impl LocalBridgeServer {
                     || std::path::Path::new("/Applications/Antigravity.app").exists();
 
                 format!(
-                    r#"{{"status":"ok","source":"local_cli_probe","probes":{{"codex_cli":{},"claude_app":{},"antigravity_app":{}}},"models":["claude-opus-5-5","claude-sonnet-5-5","claude-fable-5-1","claude-haiku-5-5","gpt-6.2-astra","gpt-6.2-sol","gpt-6-astra","gpt-6.1-sol","gpt-6-sol","gpt-6-luna","gemini-3.1-pro","gemini-3.6-flash","gemini-3.5-flash","gemini-3.1-flash-lite"]}}"#,
+                    r#"{{"status":"ok","source":"local_cli_probe","probes":{{"codex_cli":{},"claude_app":{},"antigravity_app":{}}},"models":["claude-opus-5-5","claude-sonnet-5-5","claude-fable-5-1","claude-haiku-5-5","gpt-6.3-astra","gpt-6.2-astra","gpt-6.2-sol","gpt-6-astra","gpt-6.1-sol","gpt-6.1-terra","gpt-6-sol","gpt-6-luna","gemini-3.1-pro","gemini-3.6-flash","gemini-3.5-flash","gemini-3.1-flash-lite"]}}"#,
                     codex_bin_exists, claude_app_exists, antigravity_exists
                 )
             }

@@ -264,7 +264,15 @@ impl DesktopAppState {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(if role == ModelRole::Lightweight { "low" } else { "high" });
             if let Some(m) = saved_model {
-                return (m.to_string(), saved_effort.to_string());
+                let effort = if role == ModelRole::Worker {
+                    saved_effort
+                } else {
+                    agent_kanban_core::runner::bound_effort_for_short_turn(
+                        saved_effort,
+                        role == ModelRole::Lightweight,
+                    )
+                };
+                return (m.to_string(), effort.to_string());
             }
         }
         let catalog = lock_or_recover(&self.cached_model_catalog).0.clone();

@@ -81,7 +81,8 @@ export const DEFAULT_HARNESS_COMPONENTS: HarnessComponentItem[] = [
 export function buildFiveStepEfforts(
   mechanism: "claude" | "codex",
   defaultId: ReasoningEffort,
-  includeUltra = false
+  includeUltra = false,
+  includePersistent = false
 ): ModelEffortOption[] {
   const formatFlag = (eff: string) =>
     mechanism === "claude"
@@ -105,6 +106,14 @@ export function buildFiveStepEfforts(
       label: "超最大",
       shortLabel: "Ultra",
       desc: "最深推論モード (ultra)",
+    });
+  }
+  if (includePersistent) {
+    steps.push({
+      id: "persistent",
+      label: "持続",
+      shortLabel: "Persistent",
+      desc: "長時間タスク向けの持続モード（最大 24 時間）",
     });
   }
   return steps.map((s) => ({
@@ -150,6 +159,18 @@ export function buildGeminiEfforts(
 
 export const MASTER_MODEL_CATALOG: AgentModelSpec[] = [
   {
+    id: "gpt-6.3-astra",
+    agent: "codex",
+    label: "GPT-6.3 Astra",
+    shortLabel: "GPT-6.3 Astra",
+    tier: "flagship",
+    effortMechanismLabel: "Codex Reasoning Effort (-c model_reasoning_effort)",
+    defaultEffort: "xhigh",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    effortOptions: buildFiveStepEfforts("codex", "xhigh", true, true),
+    description: "Latest frontier intelligence for the most demanding work",
+  },
+  {
     id: "gpt-6.2-astra",
     agent: "codex",
     label: "GPT-6.2 Astra",
@@ -159,7 +180,7 @@ export const MASTER_MODEL_CATALOG: AgentModelSpec[] = [
     defaultEffort: "xhigh",
     supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
     effortOptions: buildFiveStepEfforts("codex", "xhigh", true),
-    description: "Latest frontier intelligence for the most demanding work",
+    description: "Previous generation frontier model for complex coding and professional work",
   },
   {
     id: "gpt-6.2-sol",
@@ -184,6 +205,18 @@ export const MASTER_MODEL_CATALOG: AgentModelSpec[] = [
     supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     effortOptions: buildFiveStepEfforts("codex", "high"),
     description: "Latest workhorse model for coding and everyday work (872k max ctx)",
+  },
+  {
+    id: "gpt-6.1-terra",
+    agent: "codex",
+    label: "GPT-6.1 Terra",
+    shortLabel: "GPT-6.1 Terra",
+    tier: "balanced",
+    effortMechanismLabel: "Codex Reasoning Effort (-c model_reasoning_effort)",
+    defaultEffort: "medium",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    effortOptions: buildFiveStepEfforts("codex", "medium", true),
+    description: "Efficient model that excels at visual understanding and computer use",
   },
   {
     id: "gpt-6-astra",
@@ -557,6 +590,7 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
     case "xhigh":
     case "max":
     case "ultra":
+    case "persistent":
       return true;
     default:
       return false;
@@ -594,7 +628,8 @@ function buildDynamicEffortOptions(
       : buildFiveStepEfforts(
           agent === "codex" ? "codex" : "claude",
           defEff,
-          efforts.includes("ultra")
+          efforts.includes("ultra"),
+          efforts.includes("persistent")
         ).filter((opt) => efforts.includes(opt.id));
   return options.length > 0
     ? options

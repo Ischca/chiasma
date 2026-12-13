@@ -9,7 +9,8 @@ export type ReasoningEffort =
   | "high"
   | "xhigh"
   | "max"
-  | "ultra";
+  | "ultra"
+  | "persistent";
 
 export interface ModelEffortOption {
   id: ReasoningEffort;
