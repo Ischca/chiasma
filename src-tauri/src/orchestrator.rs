@@ -3849,27 +3849,60 @@ mod tests {
             r##"#!/usr/bin/env python3
 import json, sys, pathlib, time
 args = sys.argv[1:]
+app_server = len(args) >= 2 and args[0] == "app-server" and args[1] == "--stdio"
 readonly = ("-s" in args and "read-only" in args)
 model = ""
-if "-m" in args:
-    idx = args.index("-m")
-    if idx + 1 < len(args):
-        model = args[idx + 1]
-prompt = args[-1] if args else ""
+prompt = ""
+resumed = False
+if app_server:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get("method", "")
+        if method == "initialize":
+            print(json.dumps({"id": msg["id"], "result": {"userAgent": "codex-fixture"}}), flush=True)
+        elif method in ("thread/start", "thread/resume"):
+            resumed = (method == "thread/resume")
+            params = msg.get("params", {})
+            model = params.get("model") or model
+            tid = params.get("threadId") or "sub-thread"
+            print(json.dumps({"id": msg["id"], "result": {"thread": {"id": tid}}}), flush=True)
+        elif method == "turn/start":
+            params = msg.get("params", {})
+            model = params.get("model") or model
+            inp = params.get("input", [])
+            if inp and isinstance(inp[0], dict):
+                prompt = inp[0].get("text", "")
+            break
+else:
+    if "-m" in args:
+        idx = args.index("-m")
+        if idx + 1 < len(args):
+            model = args[idx + 1]
+    prompt = args[-1] if args else ""
+    resumed = any(a in args[:-1] for a in ("resume", "--resume", "--fixture-resident"))
 log_path = pathlib.Path(".orch-calls.jsonl")
 def record(reply):
     with log_path.open("a") as f:
-        f.write(json.dumps({"readonly": readonly, "model": model, "args": args[:-1], "cwd": str(pathlib.Path.cwd()), "prompt": prompt, "reply": reply, "resumed": any(a in args[:-1] for a in ("resume", "--resume", "--fixture-resident"))}) + "\n")
+        f.write(json.dumps({"readonly": readonly, "model": model, "args": args if app_server else args[:-1], "cwd": str(pathlib.Path.cwd()), "prompt": prompt, "reply": reply, "resumed": resumed}) + "\n")
 
 emit = lambda v: print(json.dumps(v, ensure_ascii=False), flush=True)
+def emit_msg(item_id, text):
+    if app_server:
+        emit({"method": "item/completed", "params": {"item": {"id": item_id, "type": "agentMessage", "text": text}}})
+    else:
+        emit({"type": "item.completed", "item": {"id": item_id, "type": "agent_message", "text": text}})
 progress = "成果物 artifacts/auth-check.txt。検証 cargo test auth は成功。"
 prior = "成果物 artifacts/compat.json。検証は2件成功。失敗理由: 旧APIがタイムアウト。"
 duplicate = f"実装完了。\n\n{progress}\n\n次の担当へ引き継ぐ。"
 correction = "訂正: 検証は1件成功。旧APIの互換性は未確認。"
 def worker_messages(previous, final):
     for item_id, text in [("progress", previous), ("final", final)]:
-        emit({"type": "item.completed", "item": {"id": item_id, "type": "agent_message", "text": text}})
-emit({"type": "thread.started", "thread_id": "orch-thread" if readonly else "sub-thread"})
+        emit_msg(item_id, text)
+if not app_server:
+    emit({"type": "thread.started", "thread_id": "orch-thread" if readonly else "sub-thread"})
 review_count = pathlib.Path(".orch-reviews")
 selective = pathlib.Path(".orch-selective").exists()
 if "サブタスクへ分解" in prompt:
@@ -3958,7 +3991,9 @@ else:
             "実装の成果物 src/auth.rs" if "機能を追加する" in prompt else "回帰テスト通過"
         )
     record(text)
-    emit({"type": "item.completed", "item": {"id": "w1", "type": "agent_message", "text": text}})
+    emit_msg("w1", text)
+    if app_server:
+        emit({"method": "turn/completed", "params": {"turn": {"id": "t1", "status": "completed", "durationMs": 1}}})
     sys.exit(0)
 
 reply = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)

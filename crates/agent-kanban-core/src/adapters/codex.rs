@@ -544,6 +544,35 @@ impl CodexAdapter {
         (cli_model, cli_effort)
     }
 
+    fn append_disabled_user_mcp_args_for_strict(
+        args: &mut Vec<String>,
+        worktree_path: &str,
+    ) {
+        let Some(codex_home) = crate::env_config::codex_home_dir() else {
+            return;
+        };
+        let Ok(raw_user) = std::fs::read_to_string(codex_home.join("config.toml")) else {
+            return;
+        };
+        let wt = std::path::Path::new(worktree_path);
+        let wt_toml = std::fs::read_to_string(wt.join(".codex/config.toml")).unwrap_or_default();
+        let wt_toml_keys: std::collections::BTreeSet<String> =
+            Self::collect_toml_mcp_server_keys(&wt_toml).into_iter().collect();
+        let chiasma_mcp_keys: std::collections::BTreeSet<String> =
+            std::fs::read_to_string(wt.join(".chiasma/mcp.json"))
+                .ok()
+                .and_then(|raw| JsonValue::parse(&raw).ok())
+                .and_then(|v| v.get("mcpServers").and_then(JsonValue::as_object).cloned())
+                .map(|obj| obj.keys().cloned().collect())
+                .unwrap_or_default();
+        for key in Self::collect_toml_mcp_server_keys(&raw_user) {
+            if !wt_toml_keys.contains(&key) && !chiasma_mcp_keys.contains(&key) {
+                args.push("-c".to_string());
+                args.push(format!("mcp_servers.{}.enabled=false", Self::format_toml_key(&key)));
+            }
+        }
+    }
+
     fn append_mcp_and_subagent_config_args(
         args: &mut Vec<String>,
         worktree_path: &str,
@@ -571,26 +600,37 @@ impl CodexAdapter {
                 true,
             ));
         } else {
+            if opts.harness_mode == HarnessMode::Strict && include_user_codex_home {
+                Self::append_disabled_user_mcp_args_for_strict(args, worktree_path);
+            }
             args.extend(Self::mcp_config_args_from_worktree(worktree_path));
         }
     }
 
     /// Chooses the appropriate Codex launch mode for `opts.approval_mode`:
-    /// - `ask_permission` / `auto_edit` -> bidirectional `codex app-server --stdio` for card approvals
     /// - `auto_approve` / `plan_only` / `danger_full_access` -> non-interactive `codex exec --json`
+    /// - `ask_permission` / `auto_edit` / unspecified / unrecognized -> bidirectional `codex app-server --stdio`
     pub fn build_launch_plan_with_options(
         worktree_path: &str,
         prompt: &str,
         opts: &SessionLaunchOptions,
     ) -> CodexLaunchPlan {
-        if matches!(opts.approval_mode, Some("ask_permission" | "auto_edit")) {
-            CodexLaunchPlan::AppServer(Self::build_app_server_launch_with_options(
+        let mode = opts
+            .approval_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ask_permission");
+        if matches!(
+            mode,
+            "auto_approve" | "full_auto" | "plan_only" | "read_only" | "danger_full_access"
+        ) {
+            CodexLaunchPlan::Exec(Self::build_exec_json_command_with_launch_options(
                 worktree_path,
                 prompt,
                 opts,
             ))
         } else {
-            CodexLaunchPlan::Exec(Self::build_exec_json_command_with_launch_options(
+            CodexLaunchPlan::AppServer(Self::build_app_server_launch_with_options(
                 worktree_path,
                 prompt,
                 opts,
@@ -730,7 +770,7 @@ impl CodexAdapter {
             args.push(dir);
         }
 
-        match approval_mode {
+        match approval_mode.map(str::trim).filter(|s| !s.is_empty()) {
             Some("auto_approve" | "full_auto") => {
                 // Explicitly pin `workspace-write` + `approval_policy="never"` so user
                 // `~/.codex/config.toml` interactive approval settings cannot block non-interactive `exec`.
@@ -750,13 +790,10 @@ impl CodexAdapter {
                 args.push("-c".to_string());
                 args.push("approval_policy=\"never\"".to_string());
             }
-            Some("ask_permission" | "auto_edit") => {
+            Some("ask_permission" | "auto_edit" | _) | None => {
+                // Never silently downgrade unspecified/unrecognized approval modes to `approval_policy="never"`.
                 args.push("-s".to_string());
                 args.push("workspace-write".to_string());
-            }
-            Some(_) | None => {
-                args.push("-c".to_string());
-                args.push("approval_policy=\"never\"".to_string());
             }
         }
 
@@ -1893,6 +1930,38 @@ mod tests {
         assert!(resume_launch.thread_request.contains("\"method\":\"thread/resume\""));
         assert!(resume_launch.thread_request.contains("\"threadId\":\"thr-existing-1\""));
         assert!(!resume_launch.thread_request.contains("developerInstructions"));
+    }
+
+    #[test]
+    fn test_unspecified_or_invalid_approval_mode_never_drops_to_approval_never() {
+        for mode in [None, Some(""), Some("   "), Some("unknown_invalid_mode")] {
+            let plan = CodexAdapter::build_launch_plan_with_options(
+                "/tmp/wt",
+                "Safe default",
+                &SessionLaunchOptions {
+                    approval_mode: mode,
+                    ..Default::default()
+                },
+            );
+            let CodexLaunchPlan::AppServer(launch) = plan else {
+                panic!("mode={mode:?} must safely default to AppServer");
+            };
+            assert!(launch.thread_request.contains("\"approvalPolicy\":\"untrusted\""));
+
+            let exec_cmd = CodexAdapter::build_exec_json_command_with_launch_options(
+                "/tmp/wt",
+                "Safe exec",
+                &SessionLaunchOptions {
+                    approval_mode: mode,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !exec_cmd.args.iter().any(|a| a.contains("approval_policy=\"never\"")),
+                "mode={mode:?} must not emit approval_policy=\"never\""
+            );
+            assert!(exec_cmd.args.windows(2).any(|w| w == ["-s", "workspace-write"]));
+        }
     }
 
     #[test]

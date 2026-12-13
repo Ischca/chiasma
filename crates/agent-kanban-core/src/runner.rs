@@ -2135,7 +2135,7 @@ impl LiveProcessRunner {
         };
 
         let (rpc_line, stdin_arc) = {
-            let mut guard = lock_or_recover(&proc_arc);
+            let guard = lock_or_recover(&proc_arc);
             let has_pending = guard.events.iter().any(|ev| {
                 matches!(
                     ev,
@@ -2149,7 +2149,7 @@ impl LiveProcessRunner {
             if !has_pending {
                 return Err(format!("no pending Codex approval '{}'", request_id));
             }
-            let rpc_line = match guard.pending_codex_rpc_ids.remove(request_id) {
+            let rpc_line = match guard.pending_codex_rpc_ids.get(request_id) {
                 Some(info) => CodexAdapter::build_jsonrpc_approval_response_with_policy(
                     &info.method,
                     &info.rpc_id_raw,
@@ -2159,13 +2159,14 @@ impl LiveProcessRunner {
                 ),
                 None => CodexAdapter::build_approval_response(request_id, approved),
             };
-            guard.push_raw_line(format!("-> {}", rpc_line));
             (rpc_line, Arc::clone(&guard.stdin))
         };
 
         write_stdin_line(&stdin_arc, &rpc_line)?;
 
         let mut guard = lock_or_recover(&proc_arc);
+        guard.pending_codex_rpc_ids.remove(request_id);
+        guard.push_raw_line(format!("-> {}", rpc_line));
         let mut any_unresolved = false;
         for ev in &mut guard.events {
             if let StructuredSessionEvent::ApprovalRequest {
@@ -4458,5 +4459,60 @@ cat >/dev/null"#
             e,
             StructuredSessionEvent::AgentMessage { text } if text == "Done with approvals."
         )));
+    }
+
+    #[test]
+    fn test_codex_approval_retry_preserves_rpc_id_on_stdin_failure() {
+        let runner = LiveProcessRunner::new();
+        let cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"id":303,"method":"item/commandExecution/requestApproval","params":{"command":"cargo test"}}'
+read reply
+case "$reply" in *'"id":303'*'"decision":"accept"'*) ;; *) echo '{"type":"error","message":"lost rpc id on retry"}'; exit 1;; esac
+echo '{"method":"turn/completed","params":{"turn":{"id":"t1","status":"completed","durationMs":5}}}'
+cat >/dev/null"#
+                    .to_string(),
+            ],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+        runner
+            .spawn_session_process("sess-codex-retry", AgentKind::Codex, &cmd, &[])
+            .unwrap();
+
+        let _awaiting = wait_for_snapshot(&runner, "sess-codex-retry", |s| {
+            s.status == SessionStatus::AwaitingApproval
+        });
+
+        // Simulate transient stdin unavailability.
+        let saved_stdin = {
+            let map = lock_or_recover(&runner.inner.processes);
+            let proc_arc = map.get("sess-codex-retry").unwrap().clone();
+            let guard = lock_or_recover(&proc_arc);
+            let mut stdin_guard = lock_or_recover(&guard.stdin);
+            stdin_guard.take()
+        };
+        let err = runner
+            .respond_approval("sess-codex-retry", "303", true, false)
+            .expect_err("closed stdin should fail");
+        assert!(err.contains("stdin"));
+
+        // Restore stdin and retry: RPC id 303 must still be preserved!
+        {
+            let map = lock_or_recover(&runner.inner.processes);
+            let proc_arc = map.get("sess-codex-retry").unwrap().clone();
+            let guard = lock_or_recover(&proc_arc);
+            *lock_or_recover(&guard.stdin) = saved_stdin;
+        }
+        runner
+            .respond_approval("sess-codex-retry", "303", true, false)
+            .expect("retry after stdin restore should succeed with rpc id 303");
+
+        let done = wait_for_snapshot(&runner, "sess-codex-retry", |s| {
+            matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+        });
+        assert_eq!(done.status, SessionStatus::Completed, "raw={:?}", done.raw_lines);
     }
 }

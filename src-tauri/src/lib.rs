@@ -1857,6 +1857,10 @@ impl DesktopAppState {
             })
         };
 
+        let effective_approval_mode = approval_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ask_permission");
         let md = format!(
             "# {}\n\n- Session ID: `{}`\n- Branch: `{}`\n- Agent: `{}`\n- Model Variant: `{}`\n- Approval Mode: `{}`\n- Worktree Mode: `{}`\n- Harness Mode: `{}`\n- Harness² Generation: `v{}`\n{}",
             title,
@@ -1864,7 +1868,7 @@ impl DesktopAppState {
             live_wt.branch,
             agent.display_name(),
             model_variant.unwrap_or("default"),
-            approval_mode.unwrap_or("ask_permission"),
+            effective_approval_mode,
             worktree_mode.unwrap_or("worktree"),
             harness_mode.as_slug(),
             harness_gen_version,
@@ -1958,7 +1962,7 @@ impl DesktopAppState {
         let launch_opts = SessionLaunchOptions {
             resume_session_id: resume_id_ref,
             model_variant: effective_variant_ref,
-            approval_mode,
+            approval_mode: Some(effective_approval_mode),
             image_paths: &valid_images,
             harness_mode,
             append_system_prompt: outer_context.as_deref(),
