@@ -6405,119 +6405,105 @@ emit({"type": "result", "subtype": "success", "is_error": False})
     fn approval_inheritance_across_mcp_plan_tasks_orchestrator_and_goal() {
         let (root, state) = fixture();
 
-        // 1. Parent session sets `ask_permission`; `chiasma_plan_tasks` without `approval_mode` inherits it.
-        state.set_session_approval_mode("sess-parent-ask", "ask_permission");
-        let mcp_resp = J::parse(&crate::server::LocalBridgeServer::route_request(
-            &state,
-            "POST",
-            "/mcp",
-            r#"{"tool":"chiasma_plan_tasks","arguments":{"session_id":"sess-parent-ask","objective":"Inherit ask_permission","auto_execute":true,"subtasks":[{"title":"Investigate","role":"researcher","prompt":"Inspect"},{"title":"Implement","role":"implementer","prompt":"Edit"}]}}"#,
-        ))
-        .unwrap();
-        assert_eq!(text(&mcp_resp, "status"), "ok", "{}", mcp_resp.to_json_string());
-        let run_id = text(mcp_resp.get("run").unwrap(), "id");
-        let inherited = state.orchestrator.get_json(run_id).unwrap();
-        assert_eq!(text(&inherited, "approval"), "ask_permission");
-
-        // 2. No parent session and no `approval_mode` -> safe default `ask_permission` (not `full_auto`/`auto_approve`).
-        let orch_default = J::parse(&crate::server::LocalBridgeServer::route_request(
-            &state,
-            "POST",
-            "/api/orchestrator",
-            r#"{"session_id":"sess-no-parent","prompt":"Safe default orchestrator","orchestrator_agent":"codex","worktree_mode":"current_branch"}"#,
-        ))
-        .unwrap();
-        assert_eq!(text(&orch_default, "status"), "ok", "{}", orch_default.to_json_string());
-        let orch_default_run_id = text(orch_default.get("run").unwrap(), "id");
-        let orch_run = state.orchestrator.get_json(orch_default_run_id).unwrap();
-        assert_eq!(text(&orch_run, "approval"), "ask_permission");
-
-        // 3. Explicit `full_auto` / `auto_approve` is preserved on Orchestrator and Goal.
-        let orch_auto = J::parse(&crate::server::LocalBridgeServer::route_request(
-            &state,
-            "POST",
-            "/api/orchestrator",
-            r#"{"session_id":"sess-explicit-auto","prompt":"Auto orchestrator","orchestrator_agent":"codex","approval_mode":"full_auto","worktree_mode":"current_branch"}"#,
-        ))
-        .unwrap();
-        assert_eq!(text(&orch_auto, "status"), "ok", "{}", orch_auto.to_json_string());
-        let orch_auto_run_id = text(orch_auto.get("run").unwrap(), "id");
-        let orch_auto_run = state.orchestrator.get_json(orch_auto_run_id).unwrap();
-        assert_eq!(text(&orch_auto_run, "approval"), "full_auto");
-
-        let goal_explicit_auto = state
-            .goals
-            .create(
+        let assert_mcp_approval = |sid: &str, expected: &str| {
+            let body = obj(vec![
+                ("tool", s("chiasma_plan_tasks")),
+                (
+                    "arguments",
+                    obj(vec![
+                        ("session_id", s(sid)),
+                        ("objective", s("Inherit approval")),
+                        ("auto_execute", J::Bool(true)),
+                        (
+                            "subtasks",
+                            J::Array(vec![obj(vec![
+                                ("title", s("Implement")),
+                                ("role", s("implementer")),
+                                ("prompt", s("Edit")),
+                            ])]),
+                        ),
+                    ]),
+                ),
+            ]);
+            let resp = J::parse(&crate::server::LocalBridgeServer::route_request(
                 &state,
-                &J::parse(
-                    r#"{"session_id":"sess-goal-explicit-auto","agent":"codex","prompt":"Goal explicit full_auto","approval_mode":"full_auto","worktree_mode":"current_branch"}"#,
-                )
-                .unwrap(),
-            )
+                "POST",
+                "/mcp",
+                &body.to_json_string(),
+            ))
             .unwrap();
-        assert_eq!(text(&goal_explicit_auto, "approval"), "full_auto");
+            assert_eq!(text(&resp, "status"), "ok", "{}", resp.to_json_string());
+            let run = state
+                .orchestrator
+                .get_json(text(resp.get("run").unwrap(), "id"))
+                .unwrap();
+            assert_eq!(text(&run, "approval"), expected);
+        };
 
-        // 4. Parent session `ask_permission` and `plan_only` (read-only) are inherited by Orchestrator, MCP plan_tasks, and Goal.
-        let goal_default = state
-            .goals
-            .create(
+        let assert_orch_approval = |sid: &str, explicit: Option<&str>, expected: &str| {
+            let mut fields = vec![
+                ("session_id", s(sid)),
+                ("prompt", s("Orchestrator approval check")),
+                ("orchestrator_agent", s("codex")),
+                ("worktree_mode", s("current_branch")),
+            ];
+            if let Some(mode) = explicit {
+                fields.push(("approval_mode", s(mode)));
+            }
+            let resp = J::parse(&crate::server::LocalBridgeServer::route_request(
                 &state,
-                &J::parse(r#"{"session_id":"sess-parent-ask","agent":"codex","prompt":"Goal inherits parent","worktree_mode":"current_branch"}"#)
-                    .unwrap(),
-            )
+                "POST",
+                "/api/orchestrator",
+                &obj(fields).to_json_string(),
+            ))
             .unwrap();
-        assert_eq!(text(&goal_default, "approval"), "ask_permission");
+            assert_eq!(text(&resp, "status"), "ok", "{}", resp.to_json_string());
+            let run = state
+                .orchestrator
+                .get_json(text(resp.get("run").unwrap(), "id"))
+                .unwrap();
+            assert_eq!(text(&run, "approval"), expected);
+        };
 
-        state.set_session_approval_mode("sess-parent-ro", "plan_only");
-        let mcp_ro = J::parse(&crate::server::LocalBridgeServer::route_request(
-            &state,
-            "POST",
-            "/mcp",
-            r#"{"tool":"chiasma_plan_tasks","arguments":{"session_id":"sess-parent-ro","objective":"Inherit plan_only","auto_execute":true,"subtasks":[{"title":"Implement","role":"implementer","prompt":"Edit"}]}}"#,
-        ))
-        .unwrap();
-        assert_eq!(text(&mcp_ro, "status"), "ok", "{}", mcp_ro.to_json_string());
-        let mcp_ro_run = state
-            .orchestrator
-            .get_json(text(mcp_ro.get("run").unwrap(), "id"))
-            .unwrap();
-        assert_eq!(text(&mcp_ro_run, "approval"), "plan_only");
+        let assert_goal_approval = |sid: &str, explicit: Option<&str>, expected: &str| {
+            let mut fields = vec![
+                ("session_id", s(sid)),
+                ("agent", s("codex")),
+                ("prompt", s("Goal approval check")),
+                ("worktree_mode", s("current_branch")),
+            ];
+            if let Some(mode) = explicit {
+                fields.push(("approval_mode", s(mode)));
+            }
+            let goal = state.goals.create(&state, &obj(fields)).unwrap();
+            assert_eq!(text(&goal, "approval"), expected);
+        };
 
-        let orch_ro = J::parse(&crate::server::LocalBridgeServer::route_request(
-            &state,
-            "POST",
-            "/api/orchestrator",
-            r#"{"session_id":"sess-parent-ro","prompt":"Read-only parent","orchestrator_agent":"codex","worktree_mode":"current_branch"}"#,
-        ))
-        .unwrap();
-        assert_eq!(text(&orch_ro, "status"), "ok", "{}", orch_ro.to_json_string());
-        let orch_ro_run = state
-            .orchestrator
-            .get_json(text(orch_ro.get("run").unwrap(), "id"))
-            .unwrap();
-        assert_eq!(text(&orch_ro_run, "approval"), "plan_only");
+        // 1. No parent session and no `approval_mode` -> safe default `ask_permission`.
+        assert_orch_approval("sess-no-parent", None, "ask_permission");
+        assert_goal_approval("sess-fresh-goal", None, "ask_permission");
 
-        let goal_ro = state
-            .goals
-            .create(
-                &state,
-                &J::parse(r#"{"session_id":"sess-parent-ro","agent":"codex","prompt":"Goal inherits plan_only","worktree_mode":"current_branch"}"#)
-                    .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(text(&goal_ro, "approval"), "plan_only");
+        // 2. Explicit `full_auto` is preserved on Orchestrator and Goal.
+        assert_orch_approval("sess-explicit-auto", Some("full_auto"), "full_auto");
+        assert_goal_approval("sess-goal-explicit-auto", Some("full_auto"), "full_auto");
 
-        let goal_no_parent = state
-            .goals
-            .create(
-                &state,
-                &J::parse(r#"{"session_id":"sess-fresh-goal","agent":"codex","prompt":"Goal safe default","worktree_mode":"current_branch"}"#)
-                    .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(text(&goal_no_parent, "approval"), "ask_permission");
+        // 3. Parent `ask_permission` and `plan_only` (read-only) are inherited across all 3 paths.
+        for (sid, parent_mode) in [
+            ("sess-parent-ask", "ask_permission"),
+            ("sess-parent-ro", "plan_only"),
+        ] {
+            state.set_session_approval_mode(sid, parent_mode);
+            assert_mcp_approval(sid, parent_mode);
+            assert_orch_approval(sid, None, parent_mode);
+            assert_goal_approval(sid, None, parent_mode);
+        }
 
-        // 5. Cross-session task.md and untrusted approval_mode must not escalate permissions.
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cross_session_task_md_and_untrusted_approval_never_escalate() {
+        let (root, state) = fixture();
         fs::create_dir_all(root.join(".chiasma")).unwrap();
         fs::write(
             root.join(".chiasma/task.md"),
@@ -6539,7 +6525,6 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             None,
         );
         assert_eq!(untrusted, "ask_permission");
-
         let _ = fs::remove_dir_all(root);
     }
 }
