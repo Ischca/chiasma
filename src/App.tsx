@@ -2985,7 +2985,7 @@ export function App() {
       target &&
       !target.classList.contains("popover-click-backdrop") &&
       target.closest(
-        ".codex-filter-popover, .codex-inline-popover, .codex-popover-menu, .codex-browser-menu, .codex-url-autocomplete, .codex-inline-popover-anchor, .board-popover-anchor, .sidebar-header-actions, .codex-browser-more-wrap, .codex-right-address-bar, .settings-popover-anchor, .codex-composer-stop-wrap"
+        ".codex-filter-popover, .codex-inline-popover, .codex-model-flyout, .codex-popover-menu, .codex-browser-menu, .codex-url-autocomplete, .codex-inline-popover-anchor, .board-popover-anchor, .sidebar-header-actions, .codex-browser-more-wrap, .codex-right-address-bar, .settings-popover-anchor, .codex-composer-stop-wrap"
       )
     ) {
       return;
