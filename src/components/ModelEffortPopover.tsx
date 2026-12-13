@@ -5,6 +5,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import type {
   AgentKind,
   AgentModelSpec,
@@ -20,6 +21,10 @@ import {
   normalizeEffortForSpec,
 } from "../lib/modelCatalog";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
+import {
+  computeFlyoutPosition,
+  type FlyoutPlacement,
+} from "../lib/flyoutPosition";
 import { useDismissPopover } from "../lib/useDismissPopover";
 import { IconCheck } from "./Icons";
 
@@ -37,7 +42,18 @@ type FlyoutTargetKey =
   | { kind: "model_effort"; modelId: string }
   | { kind: "usage" };
 
-type FlyoutTarget = FlyoutTargetKey & { top: number };
+type FlyoutTarget = FlyoutTargetKey & {
+  preferredTop: number;
+  top: number;
+  left: number;
+  placement: FlyoutPlacement;
+};
+
+const DEFAULT_FLYOUT_WIDTH: Record<FlyoutTargetKey["kind"], number> = {
+  model_effort: 260,
+  usage: 288,
+  orchestrator: 304,
+};
 
 const FLYOUT_OPEN_DELAY_MS = 100;
 const FLYOUT_CLOSE_GRACE_MS = 160;
@@ -299,12 +315,27 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
     };
   }, [view.kind]);
 
-  const computeFlyoutTop = (rowEl: HTMLElement): number => {
-    const popoverEl = popoverRef.current;
-    if (!popoverEl) return 0;
+  const buildFlyoutTarget = (
+    target: FlyoutTargetKey,
+    rowEl: HTMLElement
+  ): FlyoutTarget => {
     const rowRect = rowEl.getBoundingClientRect();
-    const popoverRect = popoverEl.getBoundingClientRect();
-    return Math.max(0, Math.round(rowRect.top - popoverRect.top));
+    const popoverRect = popoverRef.current?.getBoundingClientRect() ?? rowRect;
+    const pos = computeFlyoutPosition({
+      popoverRect,
+      preferredTop: rowRect.top,
+      flyoutWidth: DEFAULT_FLYOUT_WIDTH[target.kind],
+      flyoutHeight: 0,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    return {
+      ...target,
+      preferredTop: rowRect.top,
+      top: pos.top,
+      left: pos.left,
+      placement: pos.placement,
+    };
   };
 
   useLayoutEffect(() => {
@@ -312,16 +343,43 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
     const popoverEl = popoverRef.current;
     if (!flyout || !flyoutEl || !popoverEl) return;
 
-    const popoverRect = popoverEl.getBoundingClientRect();
-    const flyoutHeight = flyoutEl.getBoundingClientRect().height;
-    const maxTop = Math.floor(
-      window.innerHeight - 12 - popoverRect.top - flyoutHeight
-    );
-    const minTop = Math.ceil(12 - popoverRect.top);
-    const clampedTop = Math.max(minTop, Math.min(flyout.top, maxTop));
-    if (clampedTop !== flyout.top) {
-      setFlyout((prev) => (prev ? { ...prev, top: clampedTop } : prev));
-    }
+    const syncFlyoutPosition = () => {
+      const currentFlyout = flyoutRef.current;
+      const currentPopover = popoverRef.current;
+      if (!currentFlyout || !currentPopover) return;
+      const popoverRect = currentPopover.getBoundingClientRect();
+      const flyoutRect = currentFlyout.getBoundingClientRect();
+      const next = computeFlyoutPosition({
+        popoverRect,
+        preferredTop: flyout.preferredTop,
+        flyoutWidth: flyoutRect.width || DEFAULT_FLYOUT_WIDTH[flyout.kind],
+        flyoutHeight: flyoutRect.height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      });
+      setFlyout((prev) => {
+        if (
+          !prev ||
+          (prev.top === next.top &&
+            prev.left === next.left &&
+            prev.placement === next.placement)
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          top: next.top,
+          left: next.left,
+          placement: next.placement,
+        };
+      });
+    };
+
+    syncFlyoutPosition();
+    window.addEventListener("resize", syncFlyoutPosition);
+    return () => {
+      window.removeEventListener("resize", syncFlyoutPosition);
+    };
   }, [flyout]);
 
   const scheduleFlyoutOpen = (
@@ -337,7 +395,6 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
       openTimerRef.current = null;
     }
 
-    const top = computeFlyoutTop(rowEl);
     const isSame =
       flyout !== null &&
       flyout.kind === target.kind &&
@@ -348,13 +405,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
 
     openTimerRef.current = window.setTimeout(() => {
       openTimerRef.current = null;
-      if (target.kind === "orchestrator") {
-        setFlyout({ kind: "orchestrator", top });
-      } else if (target.kind === "usage") {
-        setFlyout({ kind: "usage", top });
-      } else {
-        setFlyout({ kind: "model_effort", modelId: target.modelId, top });
-      }
+      setFlyout(buildFlyoutTarget(target, rowEl));
     }, FLYOUT_OPEN_DELAY_MS);
   };
 
@@ -483,25 +534,23 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
       if (flyoutKind === "orchestrator" && rowEl) {
         event.preventDefault();
         clearFlyoutTimers();
-        setFlyout({ kind: "orchestrator", top: computeFlyoutTop(rowEl) });
+        setFlyout(buildFlyoutTarget({ kind: "orchestrator" }, rowEl));
         focusFlyoutFirstItem();
         return;
       }
       if (flyoutKind === "usage" && rowEl) {
         event.preventDefault();
         clearFlyoutTimers();
-        setFlyout({ kind: "usage", top: computeFlyoutTop(rowEl) });
+        setFlyout(buildFlyoutTarget({ kind: "usage" }, rowEl));
         focusFlyoutFirstItem();
         return;
       }
       if (flyoutKind === "model_effort" && flyoutModel && rowEl) {
         event.preventDefault();
         clearFlyoutTimers();
-        setFlyout({
-          kind: "model_effort",
-          modelId: flyoutModel,
-          top: computeFlyoutTop(rowEl),
-        });
+        setFlyout(
+          buildFlyoutTarget({ kind: "model_effort", modelId: flyoutModel }, rowEl)
+        );
         focusFlyoutFirstItem();
         return;
       }
@@ -661,6 +710,15 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
   const renderFlyout = () => {
     if (view.kind !== "root" || !flyout) return null;
 
+    const placementClass =
+      flyout.placement === "right" ? " is-placement-right" : "";
+    const flyoutStyle: React.CSSProperties = {
+      top: flyout.top,
+      left: flyout.left,
+    };
+    const renderInPortal = (node: React.ReactElement) =>
+      typeof document === "undefined" ? node : createPortal(node, document.body);
+
     if (flyout.kind === "usage") {
       const nowSec = Math.floor(Date.now() / 1000);
       const rows = PROVIDER_FALLBACK_ORDER.map(({ id, label }) => {
@@ -681,11 +739,12 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
         (r) => r.status?.logged_in && r.status.available && r.health.state !== "cooldown"
       ).length;
 
-      return (
+      return renderInPortal(
         <div
           ref={flyoutRef}
-          className="codex-model-flyout is-usage"
-          style={{ top: flyout.top }}
+          className={`codex-model-flyout is-usage${placementClass}`}
+          data-placement={flyout.placement}
+          style={flyoutStyle}
           role="dialog"
           aria-label="プロバイダー利用状況"
           onMouseEnter={cancelFlyoutClose}
@@ -753,11 +812,12 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
         ? executionMode === "standard" && standardSpec.id === spec.id
         : standardSpec.id === spec.id;
 
-      return (
+      return renderInPortal(
         <div
           ref={flyoutRef}
-          className="codex-model-flyout"
-          style={{ top: flyout.top }}
+          className={`codex-model-flyout${placementClass}`}
+          data-placement={flyout.placement}
+          style={flyoutStyle}
           role="dialog"
           aria-label={`${spec.label}の推論強度`}
           onMouseEnter={cancelFlyoutClose}
@@ -813,11 +873,12 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
       );
     }
 
-    return (
+    return renderInPortal(
       <div
         ref={flyoutRef}
-        className="codex-model-flyout is-orchestrator"
-        style={{ top: flyout.top }}
+        className={`codex-model-flyout is-orchestrator${placementClass}`}
+        data-placement={flyout.placement}
+        style={flyoutStyle}
         role="dialog"
         aria-label="オーケストレーター設定"
         onMouseEnter={cancelFlyoutClose}
