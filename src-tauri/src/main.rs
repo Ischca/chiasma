@@ -3,6 +3,7 @@
 mod mcp_stdio;
 
 use agent_kanban_core::env_config::{self, BridgeEnvConfig};
+use agent_kanban_core::runner::AgentToolchainProbe;
 use agent_kanban_desktop_lib::{server::LocalBridgeServer, DesktopAppState};
 use std::sync::Arc;
 
@@ -203,6 +204,7 @@ fn print_build_info() {
 }
 
 fn main() {
+    AgentToolchainProbe::allow_host_search();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--build-info") {
         print_build_info();
