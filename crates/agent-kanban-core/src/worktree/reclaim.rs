@@ -21,6 +21,10 @@ const IN_PROGRESS_MARKERS: [&str; 6] = [
     "BISECT_LOG",
 ];
 
+/// `origin`'s default branch when `refs/remotes/origin/HEAD` is not set.
+const REMOTE_DEFAULT_FALLBACKS: [&str; 2] =
+    ["refs/remotes/origin/main", "refs/remotes/origin/master"];
+
 /// What `WorktreeManager::reclaim_worktree` did with a worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReclaimOutcome {
@@ -30,7 +34,8 @@ pub enum ReclaimOutcome {
     NotFound,
     /// Kept: uncommitted changes, or a merge, rebase, cherry-pick, revert or bisect in progress.
     KeptUncommitted,
-    /// Kept: HEAD has commits that no remote-tracking branch contains.
+    /// Kept: HEAD has commits that no remote-tracking branch contains, and their changes are not
+    /// all on `origin`'s default branch either.
     KeptUnpushed { commits: u32 },
 }
 
@@ -93,7 +98,9 @@ impl WorktreeManager {
     /// can check it out again later. Only touches worktrees of this repository inside
     /// `worktrees_base_dir`, and keeps any that still hold work nobody else has: uncommitted
     /// changes (chiasma's own runtime files aside, as in `inspect_live_worktree`), an operation in
-    /// progress, or commits no remote-tracking branch contains.
+    /// progress, or commits no remote-tracking branch contains. Such commits do not count when
+    /// `origin`'s default branch already has all their changes: a squash-merged PR whose branch
+    /// was deleted, then pruned from the remote-tracking branches, leaves them behind.
     ///
     /// # Errors
     /// Returns an error when git cannot list, inspect or remove the worktree.
@@ -106,7 +113,7 @@ impl WorktreeManager {
             return Ok(ReclaimOutcome::KeptUncommitted);
         }
         let commits = Self::count_unpushed_commits(wt_path)?;
-        if commits > 0 {
+        if commits > 0 && !Self::is_merged_into_remote_default(wt_path) {
             return Ok(ReclaimOutcome::KeptUnpushed { commits });
         }
         if let Some(branch) = registered.branch.as_deref() {
@@ -234,6 +241,48 @@ impl WorktreeManager {
                 err
             ))
         })
+    }
+
+    /// Whether `origin`'s default branch already has every change HEAD makes: merging HEAD into
+    /// it would leave its tree as it is. `false` when that branch is unknown, the merge
+    /// conflicts, or git predates `merge-tree --write-tree` (2.38).
+    fn is_merged_into_remote_default(wt_path: &Path) -> bool {
+        let Some(default_ref) = Self::remote_default_ref(wt_path) else {
+            return false;
+        };
+        let merged = Self::git_stdout(
+            wt_path,
+            &["merge-tree", "--write-tree", &default_ref, "HEAD"],
+        );
+        let default_tree =
+            Self::git_stdout(wt_path, &["rev-parse", &format!("{default_ref}^{{tree}}")]);
+        matches!(
+            (merged, default_tree),
+            (Some(merged), Some(tree)) if merged.lines().next() == Some(tree.as_str())
+        )
+    }
+
+    /// `origin`'s default branch as a remote-tracking ref, such as `refs/remotes/origin/main`.
+    fn remote_default_ref(wt_path: &Path) -> Option<String> {
+        Self::git_stdout(
+            wt_path,
+            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+        )
+        .into_iter()
+        .chain(REMOTE_DEFAULT_FALLBACKS.map(String::from))
+        .find(|candidate| {
+            let commit = format!("{candidate}^{{commit}}");
+            Self::git_stdout(wt_path, &["rev-parse", "--verify", "--quiet", &commit]).is_some()
+        })
+    }
+
+    /// Trimmed output of a git command that succeeded and printed something.
+    fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
+        let out = Self::run_git(dir, args)
+            .ok()
+            .filter(|out| out.status.success())?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!text.is_empty()).then_some(text)
     }
 
     fn remember_reclaimed_branch(&self, branch: &str, wt_path: &Path) -> Result<(), WorktreeError> {
@@ -460,6 +509,54 @@ mod tests {
         );
         assert!(wt_path.join("c.txt").exists());
         assert!(fx.mgr.reclaimed_branch_at(&wt.path).is_none());
+    }
+
+    /// Merges `branch` into `main` as one squash commit and pushes it, as a PR merge on GitHub does.
+    fn squash_merge_into_main(fx: &Fixture, branch: &str) {
+        git(&fx.repo, &["merge", "--squash", branch]);
+        git(&fx.repo, &["commit", "-m", "squash merge"]);
+        git(&fx.repo, &["push", "origin", "main"]);
+    }
+
+    #[test]
+    fn test_reclaim_frees_squash_merged_worktree_whose_branch_was_pruned() {
+        let fx = fixture("squash");
+        let wt = pushed_session_worktree(&fx, "session-1797000000006");
+        let wt_path = Path::new(&wt.path);
+        commit_file(wt_path, "c.txt", "c\n");
+        git(wt_path, &["push"]);
+        squash_merge_into_main(&fx, &wt.branch);
+        commit_file(&fx.repo, "d.txt", "d\n");
+        git(&fx.repo, &["push", "origin", "main"]);
+        // The PR branch is deleted on merge, which drops its remote-tracking branch too.
+        git(&fx.repo, &["push", "origin", "--delete", &wt.branch]);
+        git(&fx.repo, &["remote", "set-head", "origin", "main"]);
+        let head = git(wt_path, &["rev-parse", "HEAD"]);
+
+        assert_eq!(
+            fx.mgr.reclaim_worktree(&wt.path).unwrap(),
+            ReclaimOutcome::Reclaimed {
+                branch: Some(wt.branch.clone())
+            }
+        );
+        assert!(!wt_path.exists());
+        assert_eq!(git(&fx.repo, &["rev-parse", &wt.branch]), head);
+    }
+
+    #[test]
+    fn test_reclaim_keeps_commits_made_after_the_squash_merge() {
+        let fx = fixture("after-squash");
+        let wt = pushed_session_worktree(&fx, "session-1797000000007");
+        let wt_path = Path::new(&wt.path);
+        squash_merge_into_main(&fx, &wt.branch);
+        commit_file(wt_path, "c.txt", "c\n");
+        git(&fx.repo, &["push", "origin", "--delete", &wt.branch]);
+
+        assert_eq!(
+            fx.mgr.reclaim_worktree(&wt.path).unwrap(),
+            ReclaimOutcome::KeptUnpushed { commits: 2 }
+        );
+        assert!(wt_path.join("c.txt").exists());
     }
 
     #[test]
