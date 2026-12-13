@@ -554,11 +554,49 @@ impl DesktopAppState {
         }
     }
 
+    fn saved_session_approval_mode(&self, session_id: &str) -> Option<&'static str> {
+        let io_guard = lock_or_recover(&self.state_io_lock);
+        let repo = self.current_repo_path();
+        let parsed = self
+            .read_workspace_state_for_repo_cached(&io_guard, &repo)
+            .ok()
+            .flatten()
+            .map(|(_, parsed)| parsed)?;
+        drop(io_guard);
+
+        let find_in_items = |items: &[JsonValue]| -> Option<&'static str> {
+            items
+                .iter()
+                .find(|item| item.get("id").and_then(JsonValue::as_str) == Some(session_id))
+                .and_then(|item| item.get("approvalMode").and_then(JsonValue::as_str))
+                .and_then(Self::normalize_trusted_approval_mode)
+        };
+
+        if let Some(mode) = parsed
+            .get("quickSessions")
+            .and_then(JsonValue::as_array)
+            .and_then(find_in_items)
+        {
+            return Some(mode);
+        }
+
+        parsed
+            .get("epics")
+            .and_then(JsonValue::as_array)
+            .and_then(|epics| {
+                epics.iter().find_map(|epic| {
+                    epic.get("items")
+                        .and_then(JsonValue::as_array)
+                        .and_then(find_in_items)
+                })
+            })
+    }
+
     pub(crate) fn resolve_effective_approval_mode(
         &self,
         explicit: Option<&str>,
         session_id: Option<&str>,
-        cwd: Option<&str>,
+        _cwd: Option<&str>,
         orchestrator_approval: Option<&str>,
     ) -> String {
         if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
@@ -578,25 +616,8 @@ impl DesktopAppState {
             {
                 return mode.to_string();
             }
-            if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(task_md) = fs::read_to_string(Path::new(dir).join(".chiasma/task.md")) {
-                    let task_sid = task_md.lines().find_map(|line| {
-                        line.trim()
-                            .strip_prefix("- Session ID: `")
-                            .and_then(|rest| rest.strip_suffix('`'))
-                            .map(str::trim)
-                    });
-                    if task_sid == Some(sid) {
-                        if let Some(mode) = task_md.lines().find_map(|line| {
-                            line.trim()
-                                .strip_prefix("- Approval Mode: `")
-                                .and_then(|rest| rest.strip_suffix('`'))
-                                .and_then(Self::normalize_trusted_approval_mode)
-                        }) {
-                            return mode.to_string();
-                        }
-                    }
-                }
+            if let Some(mode) = self.saved_session_approval_mode(sid) {
+                return mode.to_string();
             }
         }
         let active_repo = self.current_repo_path();
