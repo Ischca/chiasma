@@ -390,7 +390,7 @@ impl AgentToolchainProbe {
                 short_label: "GPT-6.2 Sol".to_string(),
                 tier: "flagship".to_string(),
                 default_effort: "high".to_string(),
-                supported_efforts: codex_efforts,
+                supported_efforts: codex_efforts.clone(),
                 description: "Latest workhorse model for coding and everyday work".to_string(),
                 aliases: vec!["gpt-6.2-sol".to_string()],
                 resolved_cli_model: "gpt-6.2-sol".to_string(),
@@ -408,6 +408,20 @@ impl AgentToolchainProbe {
                 description: "Latest workhorse model for coding and everyday work (872k max ctx)".to_string(),
                 aliases: vec!["gpt-6.1-sol".to_string()],
                 resolved_cli_model: "gpt-6.1-sol".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
+                id: "gpt-6.1-terra".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-6.1 Terra".to_string(),
+                short_label: "GPT-6.1 Terra".to_string(),
+                tier: "balanced".to_string(),
+                default_effort: "medium".to_string(),
+                supported_efforts: codex_efforts,
+                description: "Efficient model that excels at visual understanding and computer use".to_string(),
+                aliases: vec!["gpt-6.1-terra".to_string()],
+                resolved_cli_model: "gpt-6.1-terra".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
             },
@@ -3260,6 +3274,21 @@ mod tests {
         assert!(entry.supported_efforts.iter().any(|e| e == "ultra"));
         let first_codex = catalog.iter().find(|e| e.agent == "codex").expect("codex entry");
         assert_eq!(first_codex.id, "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn master_model_catalog_lists_gpt_6_1_terra_without_persistent() {
+        let catalog = AgentToolchainProbe::master_model_catalog();
+        let entry = catalog
+            .iter()
+            .find(|e| e.id == "gpt-6.1-terra")
+            .expect("gpt-6.1-terra in master catalog");
+        assert_eq!(entry.agent, "codex");
+        assert_eq!(entry.tier, "balanced");
+        assert_eq!(entry.default_effort, "medium");
+        assert!(entry.supported_efforts.iter().any(|e| e == "ultra"));
+        assert!(!entry.supported_efforts.iter().any(|e| e == "persistent"));
+        assert_eq!(entry.resolved_cli_model, "gpt-6.1-terra");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   getModelSpecById,
+  MASTER_MODEL_CATALOG,
   syncEnvironmentModelCatalog,
   UNIFIED_MODEL_CATALOG,
 } from "../src/lib/modelCatalog";
@@ -134,6 +135,11 @@ test("syncEnvironmentModelCatalog preserves canonical 2026 Claude/Codex/Gemini I
   expect(getModelSpecById("claude-opus-4-6").id).toBe("claude-opus-5-5");
   expect(getModelSpecById("claude-haiku-4-5").id).toBe("claude-haiku-5-5");
   expect(UNIFIED_MODEL_CATALOG.find((m) => m.agent === "codex")?.id).toBe("gpt-6.3-astra");
+  const terra = MASTER_MODEL_CATALOG.find((m) => m.id === "gpt-6.1-terra");
+  expect(terra?.agent).toBe("codex");
+  expect(terra?.supportedEfforts).toContain("ultra");
+  expect(terra?.supportedEfforts).not.toContain("persistent");
+  expect(MASTER_MODEL_CATALOG.find((m) => m.agent === "codex")?.id).toBe("gpt-6.3-astra");
   expect(getModelSpecById("gpt-5.4").id).toBe("gpt-6.2-sol");
   expect(getModelSpecById("gpt-5.3-codex").id).toBe("gpt-6.2-astra");
 });

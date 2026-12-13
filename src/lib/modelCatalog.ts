@@ -198,6 +198,18 @@ export const MASTER_MODEL_CATALOG: AgentModelSpec[] = [
     description: "Latest workhorse model for coding and everyday work (872k max ctx)",
   },
   {
+    id: "gpt-6.1-terra",
+    agent: "codex",
+    label: "GPT-6.1 Terra",
+    shortLabel: "GPT-6.1 Terra",
+    tier: "balanced",
+    effortMechanismLabel: "Codex Reasoning Effort (-c model_reasoning_effort)",
+    defaultEffort: "medium",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    effortOptions: buildFiveStepEfforts("codex", "medium", true),
+    description: "Efficient model that excels at visual understanding and computer use",
+  },
+  {
     id: "gpt-6-astra",
     agent: "codex",
     label: "GPT-6 Astra",

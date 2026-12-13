@@ -1560,6 +1560,7 @@ impl LocalBridgeServer {
                     "gpt-6.2-sol" => format!("GPT-6.2-Sol · {}", effort),
                     "gpt-6-astra" => format!("GPT-6-Astra · {}", effort),
                     "gpt-6.1-sol" => format!("GPT-6.1-Sol · {}", effort),
+                    "gpt-6.1-terra" => format!("GPT-6.1-Terra · {}", effort),
                     "gpt-6-sol" => format!("GPT-6-Sol · {}", effort),
                     "gpt-6-luna" => format!("GPT-6-Luna · {}", effort),
                     "gpt-5.6-sol" => format!("GPT-5.6-Sol · {}", effort),

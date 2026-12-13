@@ -13,6 +13,8 @@ const CODEX_DISPLAY_MODEL_ALIASES: &[(&str, &str)] = &[
     ("GPT-6 Astra", "gpt-6-astra"),
     ("GPT-6.1-Sol", "gpt-6.1-sol"),
     ("GPT-6.1 Sol", "gpt-6.1-sol"),
+    ("GPT-6.1-Terra", "gpt-6.1-terra"),
+    ("GPT-6.1 Terra", "gpt-6.1-terra"),
     ("GPT-6-Sol", "gpt-6-sol"),
     ("GPT-6 Sol", "gpt-6-sol"),
     ("GPT-6-Luna", "gpt-6-luna"),
@@ -941,6 +943,24 @@ mod tests {
         let m = cmd.args.iter().position(|a| a == "-m").expect("-m flag");
         assert_eq!(cmd.args[m + 1], "gpt-6.3-astra");
         assert!(cmd.args.iter().any(|a| a == "model_reasoning_effort=\"xhigh\""));
+    }
+
+    #[test]
+    fn gpt_6_1_terra_display_name_and_variant_resolve_to_cli_args() {
+        assert_eq!(resolve_codex_cli_model("GPT-6.1 Terra"), Some("gpt-6.1-terra"));
+        assert_eq!(resolve_codex_cli_model("GPT-6.1-Terra"), Some("gpt-6.1-terra"));
+
+        let cmd = CodexAdapter::build_exec_json_command_with_launch_options(
+            "/tmp/wt",
+            "hi",
+            &SessionLaunchOptions {
+                model_variant: Some("gpt-6.1-terra@medium"),
+                ..Default::default()
+            },
+        );
+        let m = cmd.args.iter().position(|a| a == "-m").expect("-m flag");
+        assert_eq!(cmd.args[m + 1], "gpt-6.1-terra");
+        assert!(cmd.args.iter().any(|a| a == "model_reasoning_effort=\"medium\""));
     }
 
     #[test]
