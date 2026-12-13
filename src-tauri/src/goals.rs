@@ -3216,9 +3216,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"s
         let cwd = state.current_repo_path();
         fs::write(Path::new(&cwd).join("AGENTS.md"), "# Native rules\n").unwrap();
         let captured = root.join("captured_prompt.txt");
+        let captured_tmp = root.join("captured_prompt.txt.tmp");
         let mock_codex = root.join("mock_codex.py");
         let script = format!(
-            "#!/usr/bin/env python3\nimport json, sys\nopen({captured:?}, 'w').write(sys.argv[-1])\nprint(json.dumps({{'type': 'thread.started', 'thread_id': 't-1'}}))\nprint(json.dumps({{'type': 'turn.completed'}}))\n"
+            "#!/usr/bin/env python3\nimport json, os, sys\nwith open({captured_tmp:?}, 'w') as f:\n    f.write(sys.argv[-1])\nos.replace({captured_tmp:?}, {captured:?})\nprint(json.dumps({{'type': 'thread.started', 'thread_id': 't-1'}}))\nprint(json.dumps({{'type': 'turn.completed'}}))\n"
         );
         fs::write(&mock_codex, script).unwrap();
         fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o700)).unwrap();
