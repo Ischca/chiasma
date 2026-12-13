@@ -277,6 +277,7 @@ pub struct DesktopAppState {
     pub(crate) global_subagent_override: Mutex<Option<subagents::SubagentOverrides>>,
     last_direct_handoff_ts: Mutex<std::collections::HashMap<String, u64>>,
     direct_turn_ids: Mutex<std::collections::HashMap<String, String>>,
+    session_approval_modes: Mutex<std::collections::HashMap<String, String>>,
     direct_turns: Mutex<std::collections::VecDeque<((String, String), DirectTurnSlot)>>,
     recorded_direct_turns: Mutex<std::collections::HashMap<String, (u32, u64)>>,
     pub model_cooldowns: Mutex<std::collections::BTreeMap<String, ModelCooldownEntry>>,
@@ -532,6 +533,85 @@ impl DesktopAppState {
             .unwrap_or(43110)
     }
 
+    pub(crate) fn set_session_approval_mode(&self, session_id: &str, approval_mode: &str) {
+        let trimmed = approval_mode.trim();
+        if session_id.trim().is_empty() || trimmed.is_empty() {
+            return;
+        }
+        lock_or_recover(&self.session_approval_modes)
+            .insert(session_id.to_string(), trimmed.to_string());
+    }
+
+    fn normalize_trusted_approval_mode(raw: &str) -> Option<&'static str> {
+        match raw.trim() {
+            "ask_permission" => Some("ask_permission"),
+            "auto_approve" => Some("auto_approve"),
+            "full_auto" => Some("full_auto"),
+            "plan_only" => Some("plan_only"),
+            "read_only" => Some("read_only"),
+            "danger_full_access" => Some("danger_full_access"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve_effective_approval_mode(
+        &self,
+        explicit: Option<&str>,
+        session_id: Option<&str>,
+        cwd: Option<&str>,
+        orchestrator_approval: Option<&str>,
+    ) -> String {
+        if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::normalize_trusted_approval_mode(raw)
+                .unwrap_or("ask_permission")
+                .to_string();
+        }
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(mode) = lock_or_recover(&self.session_approval_modes)
+                .get(sid)
+                .and_then(|s| Self::normalize_trusted_approval_mode(s))
+            {
+                return mode.to_string();
+            }
+            if let Some(mode) = orchestrator_approval
+                .and_then(Self::normalize_trusted_approval_mode)
+            {
+                return mode.to_string();
+            }
+            if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(task_md) = fs::read_to_string(Path::new(dir).join(".chiasma/task.md")) {
+                    let task_sid = task_md.lines().find_map(|line| {
+                        line.trim()
+                            .strip_prefix("- Session ID: `")
+                            .and_then(|rest| rest.strip_suffix('`'))
+                            .map(str::trim)
+                    });
+                    if task_sid == Some(sid) {
+                        if let Some(mode) = task_md.lines().find_map(|line| {
+                            line.trim()
+                                .strip_prefix("- Approval Mode: `")
+                                .and_then(|rest| rest.strip_suffix('`'))
+                                .and_then(Self::normalize_trusted_approval_mode)
+                        }) {
+                            return mode.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        let active_repo = self.current_repo_path();
+        if let Some(mode) = lock_or_recover(&self.project_registry)
+            .projects
+            .iter()
+            .find(|p| p.primary_repo_path.as_deref() == Some(active_repo.as_str()))
+            .and_then(|p| p.default_approval_mode.as_deref())
+            .and_then(Self::normalize_trusted_approval_mode)
+        {
+            return mode.to_string();
+        }
+        "ask_permission".to_string()
+    }
+
     pub(crate) fn set_direct_turn_id(&self, session_id: &str, turn_id: &str) {
         let mut map = lock_or_recover(&self.direct_turn_ids);
         if turn_id.trim().is_empty() {
@@ -694,6 +774,7 @@ impl DesktopAppState {
             global_subagent_override: Mutex::new(None),
             last_direct_handoff_ts: Mutex::new(std::collections::HashMap::new()),
             direct_turn_ids: Mutex::new(std::collections::HashMap::new()),
+            session_approval_modes: Mutex::new(std::collections::HashMap::new()),
             direct_turns: Mutex::default(),
             recorded_direct_turns: Mutex::new(std::collections::HashMap::new()),
             model_cooldowns: Mutex::new(l1_cooldowns),
@@ -774,6 +855,7 @@ impl DesktopAppState {
             global_subagent_override: Mutex::new(None),
             last_direct_handoff_ts: Mutex::new(std::collections::HashMap::new()),
             direct_turn_ids: Mutex::new(std::collections::HashMap::new()),
+            session_approval_modes: Mutex::new(std::collections::HashMap::new()),
             direct_turns: Mutex::default(),
             recorded_direct_turns: Mutex::new(std::collections::HashMap::new()),
             model_cooldowns: Mutex::new(l1_cooldowns),
@@ -1861,6 +1943,7 @@ impl DesktopAppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("ask_permission");
+        self.set_session_approval_mode(session_id, effective_approval_mode);
         let md = format!(
             "# {}\n\n- Session ID: `{}`\n- Branch: `{}`\n- Agent: `{}`\n- Model Variant: `{}`\n- Approval Mode: `{}`\n- Worktree Mode: `{}`\n- Harness Mode: `{}`\n- Harness² Generation: `v{}`\n{}",
             title,

@@ -713,6 +713,7 @@ impl GoalStore {
         let subagent =
             SubagentOverrides::read(body, "subagent_agent", "subagent_model", "subagent_effort");
         subagent.validate()?;
+        let orchestrator_approval = state.orchestrator.latest_run_approval_for_session(sid);
         let mut inner = lock_or_recover(&self.inner);
         Self::ready_inner(&inner)?;
         if let Some(goal) = inner.records.iter_mut().find(|goal| goal.session_id == sid) {
@@ -855,6 +856,12 @@ impl GoalStore {
             .and_then(|s| s.external_session_id.clone())
             .unwrap_or_default();
 
+        let resolved_approval = state.resolve_effective_approval_mode(
+            Some(text(body, "approval_mode")),
+            Some(sid),
+            Some(&wt.path),
+            orchestrator_approval.as_deref(),
+        );
         let goal = Goal {
             id: format!("goal-{}-{}", now(), sid),
             session_id: sid.into(),
@@ -866,7 +873,7 @@ impl GoalStore {
             agent: kind.into(),
             model: text(body, "model_spec").into(),
             subagent,
-            approval: text(body, "approval_mode").into(),
+            approval: resolved_approval,
             harness_mode: HarnessMode::from_str_opt(Some(text(body, "harness_mode"))),
             limit_policy: {
                 let p = text(body, "limit_policy").trim();
@@ -1589,8 +1596,8 @@ fn launch(
 ) -> Result<u32, String> {
     let approval = if review {
         "plan_only"
-    } else if goal.approval.is_empty() {
-        "full_auto"
+    } else if goal.approval.trim().is_empty() {
+        "ask_permission"
     } else {
         goal.approval.as_str()
     };
@@ -2474,7 +2481,7 @@ emit({"type": "item.completed", "item": {"id": "answer", "type": "agent_message"
 
     fn create(state: &DesktopAppState) -> Goal {
         let body = J::parse(
-            r#"{"session_id":"qa-goal","title":"改善を続ける","prompt":"実装して検証が通るまで続ける","agent":"codex","model_spec":"default@high","base_branch":"main"}"#,
+            r#"{"session_id":"qa-goal","title":"改善を続ける","prompt":"実装して検証が通るまで続ける","agent":"codex","model_spec":"default@high","approval_mode":"full_auto","base_branch":"main"}"#,
         )
         .unwrap();
         Goal::read(&state.goals.create(state, &body).unwrap()).unwrap()
@@ -2567,7 +2574,7 @@ emit({"type": "item.completed", "item": {"id": "answer", "type": "agent_message"
             r#"{"quickSessions":[],"uiSessionState":{"executionConfig":{"subagent":{"agent":"codex","modelId":"gpt-6-sol","effort":"medium"}}}}"#,
         ).unwrap();
         let request = J::parse(
-            r#"{"session_id":"qa-goal","title":"Goal","prompt":"Work and verify","agent":"codex","model_spec":"gpt-6-astra@high","base_branch":"main","subagent_agent":"codex","subagent_model":"gpt-6-luna@low"}"#,
+            r#"{"session_id":"qa-goal","title":"Goal","prompt":"Work and verify","agent":"codex","model_spec":"gpt-6-astra@high","approval_mode":"full_auto","base_branch":"main","subagent_agent":"codex","subagent_model":"gpt-6-luna@low"}"#,
         ).unwrap();
         state.goals.create(&state, &request).unwrap();
         let done = pump(&state, |goal| goal.status == "complete");
