@@ -2520,6 +2520,28 @@ mod tests {
         assert!(context.contains("添付も確認しました"));
     }
 
+    /// テストは状態を何十回も作る。そのたびに見つけたエージェント CLI を起動すると、
+    /// 利用者のアカウントでサインインしてしまう（`agy` は起動のたびに Google へサインインする）。
+    #[test]
+    fn test_state_finds_no_host_agent_cli_in_tests() {
+        let repo = workspace_test_dir();
+        let state = DesktopAppState::new(repo.to_str().unwrap());
+        let demo = DesktopAppState::new_demo("/workspace/agent-kanban");
+        let pinned = agent_kanban_core::env_config::agent_bin_dir();
+        let probed = [state.get_toolchains(), state.refresh_toolchains(), demo.get_toolchains()];
+        for tc in probed.concat() {
+            let is_agent_cli = matches!(tc.id.as_str(), "claude_code" | "codex" | "antigravity");
+            if let (true, Some(bin)) = (is_agent_cli, &tc.binary_path) {
+                assert!(
+                    pinned.as_deref().is_some_and(|dir| Path::new(bin).starts_with(dir)),
+                    "テストがホストの {} を見つけた: {bin}",
+                    tc.id
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&repo);
+    }
+
     #[test]
     fn test_desktop_app_state_end_to_end() {
         let state = DesktopAppState::new_demo("/workspace/agent-kanban");

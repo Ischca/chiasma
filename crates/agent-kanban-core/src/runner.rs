@@ -9,8 +9,9 @@ use crate::lock_or_recover;
 use crate::models::{AgentKind, HarnessMode, SessionStatus, StructuredSessionEvent};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +28,13 @@ pub struct ToolchainStatus {
     pub version: Option<String>,
     pub available: bool,
 }
+
+/// Where the probe searches for agent CLIs until the app allows a host search: nothing can be placed under
+/// `/dev/null`, so it finds none.
+const NO_AGENT_CLI_DIR: &str = "/dev/null";
+
+/// Set by [`AgentToolchainProbe::allow_host_search`].
+static HOST_SEARCH_ALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// Probes the local system for installed agent CLIs (`claude`, `codex`, `antigravity-ide`/`agy`) and `git`/`gh`.
 pub struct AgentToolchainProbe;
@@ -103,8 +111,22 @@ impl AgentToolchainProbe {
         })
     }
 
+    /// Lets this process find the user's agent CLIs in the host's install paths. Only the app's `main` calls it.
+    ///
+    /// Tests never run `main`, so their probes find no agent CLI instead of launching the user's real ones.
+    /// Tests build the app state dozens of times per run, every probe launches the CLIs it finds, and `agy`
+    /// signs in to the user's Google account on each launch. Never call it from a test.
+    pub fn allow_host_search() {
+        HOST_SEARCH_ALLOWED.store(true, Ordering::Relaxed);
+    }
+
+    /// Probes git, gh, and the agent CLIs (`claude`, `codex`, `agy`). Agent CLIs are searched in
+    /// `CHIASMA_AGENT_BIN_DIR` when it is set, else on the host once [`Self::allow_host_search`] has run,
+    /// else nowhere.
     pub fn detect_all() -> Vec<ToolchainStatus> {
-        let pinned_dir = crate::env_config::agent_bin_dir();
+        let pinned_dir = crate::env_config::agent_bin_dir().or_else(|| {
+            (!HOST_SEARCH_ALLOWED.load(Ordering::Relaxed)).then(|| PathBuf::from(NO_AGENT_CLI_DIR))
+        });
         Self::detect_all_with_agent_bin_dir(pinned_dir.as_deref())
     }
 
@@ -3033,6 +3055,23 @@ mod tests {
         let git = toolchains.iter().find(|t| t.id == "git").unwrap();
         assert!(git.available);
         assert!(git.binary_path.is_some());
+    }
+
+    /// A probe launches every agent CLI it finds, and a real one signs in to the user's account:
+    /// `agy` does so on every launch.
+    #[test]
+    fn test_probe_finds_no_host_agent_cli_in_tests() {
+        let pinned = crate::env_config::agent_bin_dir();
+        for tc in AgentToolchainProbe::detect_all() {
+            let is_agent_cli = matches!(tc.id.as_str(), "claude_code" | "codex" | "antigravity");
+            if let (true, Some(bin)) = (is_agent_cli, &tc.binary_path) {
+                assert!(
+                    pinned.as_deref().is_some_and(|dir| Path::new(bin).starts_with(dir)),
+                    "a test found {} on the host: {bin}",
+                    tc.id
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
