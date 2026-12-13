@@ -85,8 +85,8 @@ function buildRecoveryHint(
     const isAuth = /authrequired|401|unauthorized|unauthenticated|auth|oauth|token|login|認証/i.test(text);
     if (isAuth) {
       return serviceName
-        ? `再認証: codex mcp login ${serviceName}（不要な場合は設定で無効化）`
-        : "認証が必要な MCP サーバーがあります（codex mcp list で対象を確認し再認証、または設定で無効化してください）";
+        ? `codex mcp list で ${serviceName} の登録を確認し、登録済みなら codex mcp login ${serviceName}（未登録の自動検出MCPは codex mcp add ${serviceName} --url <URL> 後に login、不要なら設定で無効化）`
+        : "codex mcp list で対象 MCP サーバーの登録・認証状態を確認し、登録済みなら codex mcp login <name>（未登録の自動検出MCPは codex mcp add 後に login、不要なら設定で無効化）";
     }
     return serviceName
       ? `${serviceName} の起動・接続を確認してください（不要な場合は設定で無効化）`
@@ -94,7 +94,7 @@ function buildRecoveryHint(
   }
   if (category === "config_warning") {
     if (/network_access/i.test(text)) {
-      return "config.toml の network_access は [sandbox_workspace_write] 配下へ移動してください";
+      return "config.toml の無効なトップレベル network_access は削除してください（通信を明示的に許可したい場合のみ [sandbox_workspace_write] 配下へ移動）";
     }
     if (/chronicle|under development/i.test(text)) {
       return "開発中フラグ (codex features list) の警告です。不要なら [features] から削除してください";
@@ -171,7 +171,9 @@ function isContinuationLine(text: string, prevText?: string): boolean {
     if (
       /^[A-Za-z0-9_.-]+\s*=\s*\S+/.test(trimmed) ||
       /^\[[A-Za-z0-9_.-]+\]$/.test(trimmed) ||
-      /^`?[A-Za-z0-9_.-]+`?$/.test(trimmed)
+      /^`?[A-Za-z0-9_.-]+`?$/.test(trimmed) ||
+      /^user\s+\([^)]*config\.toml\):/i.test(trimmed) ||
+      /^\d+\s*\|/.test(trimmed)
     ) {
       return true;
     }

@@ -63,12 +63,13 @@ describe("diagnostics classification and deduplication", () => {
       severity: "warning",
       category: "mcp_auth_or_startup",
       serviceName: "suno",
-      recoveryHint: "再認証: codex mcp login suno（不要な場合は設定で無効化）",
+      recoveryHint:
+        "codex mcp list で suno の登録を確認し、登録済みなら codex mcp login suno（未登録の自動検出MCPは codex mcp add suno --url <URL> 後に login、不要なら設定で無効化）",
     });
 
     expect(
       classifyDiagnostic("MCP client failed to start: AuthRequired").recoveryHint
-    ).not.toContain("codex mcp login ");
+    ).toContain("codex mcp list");
 
     expect(
       classifyDiagnostic("MCP server `storiiva` startup still pending; omitted from this turn")
@@ -84,7 +85,8 @@ describe("diagnostics classification and deduplication", () => {
     ).toMatchObject({
       severity: "warning",
       category: "config_warning",
-      recoveryHint: "config.toml の network_access は [sandbox_workspace_write] 配下へ移動してください",
+      recoveryHint:
+        "config.toml の無効なトップレベル network_access は削除してください（通信を明示的に許可したい場合のみ [sandbox_workspace_write] 配下へ移動）",
     });
 
     expect(
@@ -102,8 +104,8 @@ describe("diagnostics classification and deduplication", () => {
     });
   });
 
-  test("reproduces anonymized 16 trimmed stderr lines and collapses into 12 aggregated items", () => {
-    // Models Rust `spawn_stderr_reader` output after `.trim()` on each line.
+  test("reproduces anonymized 16-line real log with duplicates, trimmed config.toml lines, and wait notices", () => {
+    // Models Rust `spawn_stderr_reader` output after `.trim()` on each line from the user report.
     const entries: SessionLogEntry[] = [
       stderrEntry("d01", "Reading prompt from stdin..."),
       stderrEntry("d02", "WARNING: approval_policy=\"on-request\" is ignored in non-interactive exec."),
@@ -111,21 +113,21 @@ describe("diagnostics classification and deduplication", () => {
       stderrEntry("d04", "- To auto-approve inside worktree, pass auto_approve."),
       stderrEntry("d05", "- To run read-only, pass plan_only."),
       stderrEntry("d06", "WARNING: config.toml:2: unrecognized top-level key"),
-      stderrEntry("d07", "network_access = true"),
-      stderrEntry("d08", "WARNING: config.toml:339: feature `chronicle` is under development"),
-      stderrEntry("d09", "2026-12-14T00:40:01.100Z WARN MCP client for `notion` failed to start: AuthRequired"),
-      stderrEntry("d10", '2026-12-14T00:40:01.200Z WARN MCP server unavailable server_name="notion"'),
-      stderrEntry("d11", "2026-12-14T00:40:01.300Z WARN MCP client for `suno` failed to start: AuthRequired"),
-      stderrEntry("d12", '2026-12-14T00:40:01.400Z WARN MCP server unavailable server_name="suno"'),
-      stderrEntry("d13", "2026-12-14T00:40:01.500Z INFO MCP server `storiiva` startup still pending; omitted from this turn"),
-      stderrEntry("d14", "2026-12-14T00:40:01.600Z WARN MCP client for `unreal` failed to start: Broken pipe"),
-      stderrEntry("d15", "2026-12-14T00:40:01.700Z WARN MCP client for `tripo` failed to start: timed out after 5000ms"),
-      stderrEntry("d16", "2026-12-14T00:40:01.800Z WARN MCP client for `figma` failed to start: 401 Unauthorized"),
+      stderrEntry("d07", "user (/Users/example/.codex/config.toml): network_access = true is ignored."),
+      stderrEntry("d08", "network_access = true"),
+      stderrEntry("d09", "WARNING: config.toml:339: feature `chronicle` is under development"),
+      stderrEntry("d10", "2026-12-14T00:40:01.100Z WARN MCP client for `notion` failed to start: AuthRequired"),
+      stderrEntry("d11", "2026-12-14T00:40:01.150Z WARN MCP client for `notion` failed to start: AuthRequired"),
+      stderrEntry("d12", "2026-12-14T00:40:01.200Z WARN MCP client for `suno` failed to start: AuthRequired"),
+      stderrEntry("d13", "2026-12-14T00:40:01.250Z WARN MCP client for `suno` failed to start: AuthRequired"),
+      stderrEntry("d14", '2026-12-14T00:40:01.300Z WARN MCP server unavailable server_name="suno"'),
+      stderrEntry("d15", "2026-12-14T00:40:01.400Z INFO MCP server `storiiva` startup still pending; omitted from this turn"),
+      stderrEntry("d16", "2026-12-14T00:40:01.500Z INFO MCP server `unreal-mcp` startup still pending; omitted from this turn"),
     ];
     expect(entries.length).toBe(16);
 
     const aggregated = aggregateDiagnosticEntries(entries);
-    expect(aggregated.length).toBe(12);
+    expect(aggregated.length).toBe(9);
 
     expect(aggregated[0]?.classification.severity).toBe("info");
     expect(aggregated[0]?.classification.category).toBe("stdin_info");
@@ -134,30 +136,57 @@ describe("diagnostics classification and deduplication", () => {
     expect(aggregated[1]?.classification.category).toBe("approval_warning");
     expect(aggregated[1]?.details[0]).toContain("- To run read-only, pass plan_only.");
 
-    // Config warning + target key `network_access = true` coalesced into 1 item
+    // Config warning + trimmed `user (.../config.toml): ... is ignored.` + `network_access = true` coalesced into 1 item
     expect(aggregated[2]?.classification.category).toBe("config_warning");
+    expect(aggregated[2]?.details[0]).toContain("user (/Users/example/.codex/config.toml): network_access = true is ignored.");
     expect(aggregated[2]?.details[0]).toContain("network_access = true");
+    expect(aggregated[2]?.classification.recoveryHint).toContain("削除");
     expect(aggregated[2]?.classification.recoveryHint).toContain("[sandbox_workspace_write]");
 
-    // Notion / Suno / Storiiva / Unreal / Tripo / Figma remain distinct services, never "unavailable"
+    // Notion and Suno duplicate AuthRequired logs deduplicate separately, and `suno` unavailable stays distinct
     expect(aggregated.some((i) => i.classification.serviceName === "unavailable")).toBe(false);
-    expect(
-      aggregated.find((i) => i.classification.serviceName === "suno" && i.details[0]?.includes("AuthRequired"))
-        ?.classification.recoveryHint
-    ).toBe("再認証: codex mcp login suno（不要な場合は設定で無効化）");
+    const notionAuth = aggregated.find(
+      (i) => i.classification.serviceName === "notion" && i.details[0]?.includes("AuthRequired")
+    );
+    expect(notionAuth?.count).toBe(2);
+
+    const sunoAuth = aggregated.find(
+      (i) => i.classification.serviceName === "suno" && i.details[0]?.includes("AuthRequired")
+    );
+    expect(sunoAuth?.count).toBe(2);
+    expect(sunoAuth?.classification.recoveryHint).toContain("codex mcp list");
+    expect(sunoAuth?.classification.recoveryHint).toContain("codex mcp add suno");
+
+    const sunoUnavailable = aggregated.find(
+      (i) => i.classification.serviceName === "suno" && i.details[0]?.includes("unavailable")
+    );
+    expect(sunoUnavailable?.count).toBe(1);
+
+    // Storiiva and unreal-mcp startup pending notices classify as `mcp_wait`
     expect(
       aggregated.find((i) => i.classification.serviceName === "storiiva")?.classification.category
+    ).toBe("mcp_wait");
+    expect(
+      aggregated.find((i) => i.classification.serviceName === "unreal-mcp")?.classification.category
     ).toBe("mcp_wait");
 
     // Diagnostics alone never classify as execution failure
     expect(aggregated.every((item) => item.classification.severity !== "error")).toBe(true);
   });
 
-  test("never mis-aggregates different turns or different services", () => {
+  test("synthetic: never mis-aggregates different turns, different messages, or different services", () => {
     const notion = classifyDiagnostic("MCP:notion startup failed: 401 Unauthorized");
     const suno = classifyDiagnostic("MCP:suno startup failed: 401 Unauthorized");
     expect(normalizeDiagnosticKey("MCP:notion startup failed: 401 Unauthorized", notion)).not.toBe(
       normalizeDiagnosticKey("MCP:suno startup failed: 401 Unauthorized", suno)
+    );
+
+    const sunoAuth = classifyDiagnostic("MCP client for `suno` failed to start: AuthRequired");
+    const sunoUnavailable = classifyDiagnostic('MCP server unavailable server_name="suno"');
+    expect(
+      normalizeDiagnosticKey("MCP client for `suno` failed to start: AuthRequired", sunoAuth)
+    ).not.toBe(
+      normalizeDiagnosticKey('MCP server unavailable server_name="suno"', sunoUnavailable)
     );
 
     const turn1 = aggregateDiagnosticEntries([
