@@ -3,6 +3,12 @@
   align-items: center;
 }
 
+/* Long errors carry paths with no break points; without this they push the close button out. */
+.toast-bar > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .toast-dismiss {
   border: 0;
   background: transparent;

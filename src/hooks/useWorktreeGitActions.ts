@@ -414,28 +414,44 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
     return { mergedSub: undefined, mergedQuick };
   };
 
-  const applyMergedWorktreeUpdates = (opts: MergeInput) => {
-    const base = workspaceInfo.currentBranch || "main";
-    const { mergedSub, mergedQuick } = markWorktreeMergedInState(opts, base);
-    if (autoCleanMergedWorktree) {
-      const mergedPath = mergedSub?.worktreePath || mergedQuick?.worktreePath;
-      apiFetch(`${BRIDGE_BASE_URL}/api/worktree/remove`, {
+  /** マージした Worktree とブランチを消す。消せなかったときは理由を返す。 */
+  const removeMergedWorktree = async (
+    opts: MergeInput,
+    worktreePath: string | undefined
+  ): Promise<string | null> => {
+    try {
+      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/remove`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          worktree_path: mergedPath || undefined,
+          worktree_path: worktreePath || undefined,
           branch: opts.branch,
           card_id: opts.sessionId,
           delete_branch: true,
         }),
-      }).catch(() => {});
+      });
+      const data = await readJsonRecord(res);
+      if (res.ok && data?.["status"] === "ok") return null;
+      return asString(data?.["error"], `HTTP ${res.status}`);
+    } catch {
+      return "ブリッジに接続できませんでした";
     }
-    if (!autoSmartArchiveEnabled) return;
+  };
+
+  const applyMergedWorktreeUpdates = async (opts: MergeInput): Promise<string | null> => {
+    const base = workspaceInfo.currentBranch || "main";
+    const { mergedSub, mergedQuick } = markWorktreeMergedInState(opts, base);
+    // アーカイブも同じ Worktree を片付けに行くので、消し終えてから始める
+    const cleanupError = autoCleanMergedWorktree
+      ? await removeMergedWorktree(opts, mergedSub?.worktreePath || mergedQuick?.worktreePath)
+      : null;
+    if (!autoSmartArchiveEnabled) return cleanupError;
     if (opts.epicId && mergedSub) {
       handleCompressSubItem(opts.epicId, { ...mergedSub, stage: "done", health: "merged_unreleased" }, `${base} へマージ完了のため自動スマート圧縮`);
     } else if (mergedQuick) {
       handleCompressQuickSession({ ...mergedQuick, stage: "done", status: "done" }, `${base} へマージ完了のため自動スマート圧縮`);
     }
+    return cleanupError;
   };
 
   const handleMergeWorktreeToBase = async (
@@ -472,9 +488,14 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
         setToastMessage(`⚠ マージ競合またはエラー: ${asString(data?.["error"], "手動確認が必要です")}`);
         return;
       }
-      applyMergedWorktreeUpdates(opts);
+      const cleanupError = await applyMergedWorktreeUpdates(opts);
+      const merged = asString(data["message"], `${opts.branch} をマージしました`);
+      if (cleanupError !== null) {
+        setToastMessage(`⚠ ${merged}。Worktree の自動クリーンアップに失敗しました: ${cleanupError}`);
+        return;
+      }
       const cleanNote = autoCleanMergedWorktree ? "（Worktree自動クリーンアップ済）" : "";
-      setToastMessage(`✓ ${asString(data["message"], `${opts.branch} をマージしました`)}${cleanNote}`);
+      setToastMessage(`✓ ${merged}${cleanNote}`);
     } catch {
       setToastMessage("⚠ ブランチのマージに失敗しました");
     }

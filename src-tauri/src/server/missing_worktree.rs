@@ -1,6 +1,7 @@
 //! Worktree requests for a session whose worktree directory is gone, most often because
 //! `WorktreeManager::reclaim_worktree` freed it. They never fall back to the repository itself:
-//! the diff is that of the session's branch, and changes to files are refused.
+//! the diff is that of the session's branch, changes to files are refused, and removing the
+//! worktree deletes what is left of it.
 
 use super::LocalBridgeServer;
 use agent_kanban_core::json::{JsonObjectBuilder, JsonValue};
@@ -45,6 +46,26 @@ impl LocalBridgeServer {
             .str("status", "error")
             .str("error", &error)
             .build_string()
+    }
+
+    /// `/api/worktree/remove` for a worktree `reclaim_worktree` freed: there is no directory left
+    /// to remove, so it deletes the branch that was checked out there when `delete_branch` is set,
+    /// and the record of where it was. `None` when nothing reclaimed is recorded at that path.
+    pub(super) fn reclaimed_worktree_removal(
+        mgr: &WorktreeManager,
+        worktree_path: &str,
+        delete_branch: bool,
+    ) -> Option<String> {
+        let removed = match mgr.remove_reclaimed_worktree(worktree_path, delete_branch)? {
+            Ok(branch) => JsonObjectBuilder::new()
+                .str("status", "ok")
+                .str("branch", &branch)
+                .bool_val("worktree_missing", true),
+            Err(err) => JsonObjectBuilder::new()
+                .str("status", "error")
+                .str("error", &err.to_string()),
+        };
+        Some(removed.build_string())
     }
 
     /// `/api/worktree/diff` for a worktree path that no longer exists: the diff of the branch
@@ -314,5 +335,129 @@ mod tests {
         );
         assert_eq!(str_field(&unknown, "status"), "error");
         assert!(str_field(&unknown, "error").contains("見つかりません"));
+    }
+
+    /// The `branch.<name>.chiasmaReclaimedWorktree` records left in the repository.
+    fn reclaim_records(repo: &Path) -> String {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(repo)
+            .args(["config", "--get-regexp", "chiasmareclaimedworktree"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A session worktree whose branch adds `file`, pushed to `origin` when `push` is set.
+    fn session_worktree(fx: &Fixture, card_id: &str, file: &str, push: bool) -> WorktreeInfo {
+        let mgr = fx.state.current_worktree_mgr();
+        let wt = mgr
+            .ensure_worktree(&mgr.compute_worktree_spec(card_id, file, "main"))
+            .unwrap();
+        let wt_path = Path::new(&wt.path);
+        std::fs::write(wt_path.join(file), "session work\n").unwrap();
+        git(wt_path, &["add", "."]);
+        git(wt_path, &["commit", "-m", file]);
+        if push {
+            git(wt_path, &["push", "-u", "origin", &wt.branch]);
+        }
+        wt
+    }
+
+    /// What "baseへマージ" sends for `wt` while merged worktrees are cleaned up. The worktree path
+    /// is left out when the board has no such session, as for a quick session while an Epic exists.
+    fn merge_and_clean_up(
+        fx: &Fixture,
+        wt: &WorktreeInfo,
+        card_id: &str,
+        send_path: bool,
+    ) -> JsonValue {
+        let branch = format!(r#"{{"branch":"{}","base_branch":"main"}}"#, wt.branch);
+        let checked = fx.post("/api/worktree/merge-check", &branch);
+        assert_eq!(str_field(&checked, "status"), "ok", "{checked:?}");
+        let merged = fx.post("/api/worktree/merge", &branch);
+        assert_eq!(str_field(&merged, "status"), "ok", "{merged:?}");
+        let mut remove = JsonObjectBuilder::new()
+            .str("branch", &wt.branch)
+            .str("card_id", card_id)
+            .bool_val("delete_branch", true);
+        if send_path {
+            remove = remove.str("worktree_path", &wt.path);
+        }
+        fx.post("/api/worktree/remove", &remove.build_string())
+    }
+
+    #[test]
+    fn test_merging_a_reclaimed_worktree_deletes_its_branch_and_record_like_a_live_one() {
+        let fx = reclaimed_session("merge");
+        let live = session_worktree(&fx, "session-1797300000002", "live.txt", false);
+        let by_branch = session_worktree(&fx, "session-1797300000003", "by-branch.txt", true);
+        assert!(matches!(
+            fx.state
+                .current_worktree_mgr()
+                .reclaim_worktree(&by_branch.path)
+                .unwrap(),
+            ReclaimOutcome::Reclaimed { .. }
+        ));
+
+        for (wt, card_id, send_path) in [
+            (&live, "session-1797300000002", true),
+            (&fx.wt, "session-1797300000001", true),
+            (&by_branch, "session-1797300000003", false),
+        ] {
+            let removed = merge_and_clean_up(&fx, wt, card_id, send_path);
+            assert_eq!(str_field(&removed, "status"), "ok", "{}: {removed:?}", wt.branch);
+            assert!(!Path::new(&wt.path).exists(), "{}", wt.path);
+            assert_eq!(git(&fx.repo, &["branch", "--list", &wt.branch]), "", "{}", wt.branch);
+        }
+        assert_eq!(reclaim_records(&fx.repo), "");
+        let worktrees = git(&fx.repo, &["worktree", "list", "--porcelain"]);
+        assert_eq!(worktrees.matches("worktree ").count(), 1, "{worktrees}");
+        for file in ["feature.txt", "live.txt", "by-branch.txt"] {
+            assert!(fx.repo.join(file).exists(), "{file} is merged");
+        }
+        assert_eq!(
+            std::fs::read_to_string(fx.repo.join("README.md")).unwrap(),
+            "one\nmain checkout edit\n"
+        );
+    }
+
+    #[test]
+    fn test_removing_a_reclaimed_worktree_keeps_the_branch_when_asked() {
+        let fx = reclaimed_session("keep-branch");
+        let kept = fx.post(
+            "/api/worktree/remove",
+            &format!(
+                r#"{{"worktree_path":"{}","branch":"{}","keep_branch":true}}"#,
+                fx.worktree_json(),
+                fx.wt.branch
+            ),
+        );
+        assert_eq!(str_field(&kept, "status"), "ok", "{kept:?}");
+        assert_ne!(git(&fx.repo, &["branch", "--list", &fx.wt.branch]), "");
+        assert_eq!(reclaim_records(&fx.repo), "");
+    }
+
+    #[test]
+    fn test_removing_a_reclaimed_worktree_reports_a_branch_it_cannot_delete() {
+        let fx = reclaimed_session("in-use");
+        let elsewhere = fx.repo.join(".worktrees/checked-out-by-hand");
+        git(
+            &fx.repo,
+            &["worktree", "add", elsewhere.to_str().unwrap(), &fx.wt.branch],
+        );
+        let refused = fx.post(
+            "/api/worktree/remove",
+            &format!(
+                r#"{{"worktree_path":"{}","branch":"{}","delete_branch":true}}"#,
+                fx.worktree_json(),
+                fx.wt.branch
+            ),
+        );
+        assert_eq!(str_field(&refused, "status"), "error", "{refused:?}");
+        assert!(!str_field(&refused, "error").is_empty());
+        assert!(elsewhere.join("feature.txt").exists(), "the other worktree stays");
+        assert_ne!(git(&fx.repo, &["branch", "--list", &fx.wt.branch]), "");
     }
 }
