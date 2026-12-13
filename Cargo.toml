@@ -47,6 +47,10 @@ implicit_clone = "warn"
 
 [profile.dev]
 opt-level = 1
+# macOS の既定（unpacked）では、再ビルドのたびに .o が target/debug/deps に残り続ける。
+# packed で dSYM にまとめて消させ、dsymutil で遅くならないよう、デバッグ情報は行番号だけにする。
+split-debuginfo = "packed"
+debug = "line-tables-only"
 
 [profile.dev.package.agent-kanban-core]
 opt-level = 2
