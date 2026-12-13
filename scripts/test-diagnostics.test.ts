@@ -50,12 +50,33 @@ describe("diagnostics classification and deduplication", () => {
     });
 
     expect(
-      classifyDiagnostic("MCP:notion startup failed: 401 Unauthorized (auth required)")
+      classifyDiagnostic('MCP server unavailable server_name="notion"')
     ).toMatchObject({
       severity: "warning",
       category: "mcp_auth_or_startup",
       serviceName: "notion",
-      recoveryHint: "再認証: codex mcp login notion（不要な場合は設定で無効化）",
+    });
+
+    expect(
+      classifyDiagnostic("MCP client for `suno` failed to start: AuthRequired")
+    ).toMatchObject({
+      severity: "warning",
+      category: "mcp_auth_or_startup",
+      serviceName: "suno",
+      recoveryHint: "再認証: codex mcp login suno（不要な場合は設定で無効化）",
+    });
+
+    expect(
+      classifyDiagnostic("MCP client failed to start: AuthRequired").recoveryHint
+    ).not.toContain("codex mcp login ");
+
+    expect(
+      classifyDiagnostic("MCP server `storiiva` startup still pending; omitted from this turn")
+    ).toMatchObject({
+      severity: "info",
+      category: "mcp_wait",
+      label: "起動待ち",
+      serviceName: "storiiva",
     });
 
     expect(
@@ -81,50 +102,52 @@ describe("diagnostics classification and deduplication", () => {
     });
   });
 
-  test("reproduces 16 noisy diagnostics in one turn and collapses duplicates while preserving details", () => {
+  test("reproduces anonymized 16 trimmed stderr lines and collapses into 12 aggregated items", () => {
+    // Models Rust `spawn_stderr_reader` output after `.trim()` on each line.
     const entries: SessionLogEntry[] = [
-      stderrEntry("d1", "Reading prompt from stdin..."),
-      stderrEntry("d2", "WARNING: approval_policy=\"on-request\" is ignored in exec"),
-      stderrEntry("d3", "  Use ask_permission with app-server for interactive cards."),
-      // 7 repeated timestamped notion MCP auth failures
-      ...Array.from({ length: 7 }, (_, i) =>
-        stderrEntry(
-          `n-${i}`,
-          `2026-12-14T00:43:1${i}.123Z WARN MCP:notion auth failed (pid=${1000 + i}, 120ms): 401 Unauthorized`
-        )
-      ),
-      // 4 repeated suno MCP timeout warnings
-      ...Array.from({ length: 4 }, (_, i) =>
-        stderrEntry(
-          `s-${i}`,
-          `2026-12-14T00:43:2${i}.456Z WARN MCP:suno startup timed out after 5000ms`
-        )
-      ),
-      // 2 repeated config.toml warnings
-      stderrEntry("c-1", "2026-12-14T00:43:30.000Z config.toml: unknown key foo"),
-      stderrEntry("c-2", "2026-12-14T00:43:31.000Z config.toml: unknown key foo"),
+      stderrEntry("d01", "Reading prompt from stdin..."),
+      stderrEntry("d02", "WARNING: approval_policy=\"on-request\" is ignored in non-interactive exec."),
+      stderrEntry("d03", "- To approve commands interactively, use app-server."),
+      stderrEntry("d04", "- To auto-approve inside worktree, pass auto_approve."),
+      stderrEntry("d05", "- To run read-only, pass plan_only."),
+      stderrEntry("d06", "WARNING: config.toml:2: unrecognized top-level key"),
+      stderrEntry("d07", "network_access = true"),
+      stderrEntry("d08", "WARNING: config.toml:339: feature `chronicle` is under development"),
+      stderrEntry("d09", "2026-12-14T00:40:01.100Z WARN MCP client for `notion` failed to start: AuthRequired"),
+      stderrEntry("d10", '2026-12-14T00:40:01.200Z WARN MCP server unavailable server_name="notion"'),
+      stderrEntry("d11", "2026-12-14T00:40:01.300Z WARN MCP client for `suno` failed to start: AuthRequired"),
+      stderrEntry("d12", '2026-12-14T00:40:01.400Z WARN MCP server unavailable server_name="suno"'),
+      stderrEntry("d13", "2026-12-14T00:40:01.500Z INFO MCP server `storiiva` startup still pending; omitted from this turn"),
+      stderrEntry("d14", "2026-12-14T00:40:01.600Z WARN MCP client for `unreal` failed to start: Broken pipe"),
+      stderrEntry("d15", "2026-12-14T00:40:01.700Z WARN MCP client for `tripo` failed to start: timed out after 5000ms"),
+      stderrEntry("d16", "2026-12-14T00:40:01.800Z WARN MCP client for `figma` failed to start: 401 Unauthorized"),
     ];
     expect(entries.length).toBe(16);
 
     const aggregated = aggregateDiagnosticEntries(entries);
-    expect(aggregated.length).toBe(5);
+    expect(aggregated.length).toBe(12);
+
     expect(aggregated[0]?.classification.severity).toBe("info");
-    expect(aggregated[0]?.count).toBe(1);
+    expect(aggregated[0]?.classification.category).toBe("stdin_info");
 
-    // Multi-line approval warning coalesced into 1 item
+    // Approval warning + 3 `- To ...` lines coalesced into 1 item
     expect(aggregated[1]?.classification.category).toBe("approval_warning");
-    expect(aggregated[1]?.details[0]).toContain("Use ask_permission with app-server");
+    expect(aggregated[1]?.details[0]).toContain("- To run read-only, pass plan_only.");
 
-    // Notion and Suno are NOT merged together
-    expect(aggregated[2]?.classification.serviceName).toBe("notion");
-    expect(aggregated[2]?.count).toBe(7);
-    expect(aggregated[2]?.details.length).toBe(7);
+    // Config warning + target key `network_access = true` coalesced into 1 item
+    expect(aggregated[2]?.classification.category).toBe("config_warning");
+    expect(aggregated[2]?.details[0]).toContain("network_access = true");
+    expect(aggregated[2]?.classification.recoveryHint).toContain("[sandbox_workspace_write]");
 
-    expect(aggregated[3]?.classification.serviceName).toBe("suno");
-    expect(aggregated[3]?.count).toBe(4);
-
-    expect(aggregated[4]?.classification.category).toBe("config_warning");
-    expect(aggregated[4]?.count).toBe(2);
+    // Notion / Suno / Storiiva / Unreal / Tripo / Figma remain distinct services, never "unavailable"
+    expect(aggregated.some((i) => i.classification.serviceName === "unavailable")).toBe(false);
+    expect(
+      aggregated.find((i) => i.classification.serviceName === "suno" && i.details[0]?.includes("AuthRequired"))
+        ?.classification.recoveryHint
+    ).toBe("再認証: codex mcp login suno（不要な場合は設定で無効化）");
+    expect(
+      aggregated.find((i) => i.classification.serviceName === "storiiva")?.classification.category
+    ).toBe("mcp_wait");
 
     // Diagnostics alone never classify as execution failure
     expect(aggregated.every((item) => item.classification.severity !== "error")).toBe(true);

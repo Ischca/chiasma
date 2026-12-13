@@ -35,23 +35,43 @@ const APPROVAL_WARNING_RE =
 const CONFIG_WARNING_RE =
   /config\.toml|invalid optional setting|unrecognized|deprecated|deprecation|unknown\s+(?:key|field)|configwarning|model_reasoning_effort/i;
 const MCP_WAIT_RE =
-  /starting\s+mcp|waiting\s+for\s+mcp|connecting\s+to\s+mcp|initializing\s+mcp|reconnecting|起動待ち|接続待機/i;
+  /starting\s+mcp|waiting\s+for\s+mcp|connecting\s+to\s+mcp|initializing\s+mcp|reconnecting|startup\s+still\s+pending|omitted\s+from\s+this\s+turn|起動待ち|接続待機/i;
 const MCP_CONTEXT_RE = /\bmcp\b|mcp_servers|mcpServer|oauth|elicitation/i;
 const MCP_FAIL_RE =
-  /fail|error|timeout|timed\s*out|broken\s*pipe|401|unauthorized|unauthenticated|auth|token|handshake|closed|refused|起動失敗|認証/i;
+  /fail|error|timeout|timed\s*out|broken\s*pipe|401|unauthorized|unauthenticated|authrequired|auth|token|handshake|closed|refused|unavailable|起動失敗|認証/i;
+
+const SERVICE_STOPWORDS = new Set([
+  "unavailable",
+  "failed",
+  "error",
+  "startup",
+  "auth",
+  "not",
+  "client",
+  "for",
+  "is",
+  "status",
+  "server",
+]);
 
 const SERVICE_PATTERNS: RegExp[] = [
+  /\bserver_name=["'`]([A-Za-z0-9._-]+)["'`]/i,
+  /\bserver=["'`]([A-Za-z0-9._-]+)["'`]/i,
+  /\bMCP\s+client\s+for\s+["'`]([A-Za-z0-9._-]+)["'`]/i,
   /\bMCP:([A-Za-z0-9._-]+)/,
   /mcp_servers\.([A-Za-z0-9._-]+)/,
-  /MCP\s+server\s+['"`]?([A-Za-z0-9._-]+)['"`]?/i,
   /\[([A-Za-z0-9._-]+)\]\s*(?:MCP|auth|oauth|startup)/i,
+  /\bMCP\s+server\s+["'`]([A-Za-z0-9._-]+)["'`]/i,
+  /\bMCP\s+server\s+([A-Za-z0-9._-]+)/i,
 ];
 
 function extractServiceName(text: string): string | undefined {
   for (const re of SERVICE_PATTERNS) {
     const match = text.match(re);
     const name = match?.[1]?.trim();
-    if (name) return name;
+    if (name && !SERVICE_STOPWORDS.has(name.toLowerCase())) {
+      return name;
+    }
   }
   return undefined;
 }
@@ -62,10 +82,11 @@ function buildRecoveryHint(
   serviceName?: string
 ): string | undefined {
   if (category === "mcp_auth_or_startup") {
-    const isAuth = /401|unauthorized|unauthenticated|auth|oauth|token|login|認証/i.test(text);
+    const isAuth = /authrequired|401|unauthorized|unauthenticated|auth|oauth|token|login|認証/i.test(text);
     if (isAuth) {
-      const target = serviceName ?? "<サーバー名>";
-      return `再認証: codex mcp login ${target}（不要な場合は設定で無効化）`;
+      return serviceName
+        ? `再認証: codex mcp login ${serviceName}（不要な場合は設定で無効化）`
+        : "認証が必要な MCP サーバーがあります（codex mcp list で対象を確認し再認証、または設定で無効化してください）";
     }
     return serviceName
       ? `${serviceName} の起動・接続を確認してください（不要な場合は設定で無効化）`
@@ -141,8 +162,21 @@ export function normalizeDiagnosticKey(
   return `${classification.category}:${classification.serviceName ?? ""}:${normalized}`;
 }
 
-function isContinuationLine(text: string): boolean {
-  return /^(?:[ \t]{2,}|\||at\s+|Caused by:|Note:|Help:|-->)/i.test(text);
+function isContinuationLine(text: string, prevText?: string): boolean {
+  if (/^(?:[ \t]{2,}|\||at\s+|Caused by:|Note:|Help:|-->|-\s+)/i.test(text)) {
+    return true;
+  }
+  if (prevText && CONFIG_WARNING_RE.test(prevText)) {
+    const trimmed = text.trim();
+    if (
+      /^[A-Za-z0-9_.-]+\s*=\s*\S+/.test(trimmed) ||
+      /^\[[A-Za-z0-9_.-]+\]$/.test(trimmed) ||
+      /^`?[A-Za-z0-9_.-]+`?$/.test(trimmed)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function summarizeDiagnostic(text: string): string {
@@ -165,7 +199,7 @@ export function aggregateDiagnosticEntries(
     const raw = entry.content;
     if (!raw.trim()) continue;
     const prev = blocks[blocks.length - 1];
-    if (prev && isContinuationLine(raw)) {
+    if (prev && isContinuationLine(raw, prev.text)) {
       prev.text = `${prev.text}\n${raw}`;
     } else {
       blocks.push({ entry, text: raw });
