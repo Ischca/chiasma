@@ -48,6 +48,15 @@ test("syncEnvironmentModelCatalog preserves canonical 2026 Claude/Codex/Gemini I
       resolvedCliModel: "claude-haiku-5-5",
     },
     {
+      id: "gpt-6.3-astra",
+      label: "GPT-6.3 Astra",
+      shortLabel: "GPT-6.3 Astra",
+      agent: "codex",
+      efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+      defaultEffort: "xhigh",
+      supportedInEnv: true,
+    },
+    {
       id: "gpt-6.2-astra",
       label: "GPT-6.2 Astra",
       shortLabel: "GPT-6.2 Astra",
@@ -124,6 +133,7 @@ test("syncEnvironmentModelCatalog preserves canonical 2026 Claude/Codex/Gemini I
   expect(UNIFIED_MODEL_CATALOG.some((m) => m.id === "claude-opus-4-6")).toBe(false);
   expect(getModelSpecById("claude-opus-4-6").id).toBe("claude-opus-5-5");
   expect(getModelSpecById("claude-haiku-4-5").id).toBe("claude-haiku-5-5");
+  expect(UNIFIED_MODEL_CATALOG.find((m) => m.agent === "codex")?.id).toBe("gpt-6.3-astra");
   expect(getModelSpecById("gpt-5.4").id).toBe("gpt-6.2-sol");
   expect(getModelSpecById("gpt-5.3-codex").id).toBe("gpt-6.2-astra");
 });

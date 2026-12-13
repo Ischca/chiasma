@@ -150,6 +150,18 @@ export function buildGeminiEfforts(
 
 export const MASTER_MODEL_CATALOG: AgentModelSpec[] = [
   {
+    id: "gpt-6.3-astra",
+    agent: "codex",
+    label: "GPT-6.3 Astra",
+    shortLabel: "GPT-6.3 Astra",
+    tier: "flagship",
+    effortMechanismLabel: "Codex Reasoning Effort (-c model_reasoning_effort)",
+    defaultEffort: "xhigh",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    effortOptions: buildFiveStepEfforts("codex", "xhigh", true),
+    description: "Latest frontier intelligence for the most demanding work",
+  },
+  {
     id: "gpt-6.2-astra",
     agent: "codex",
     label: "GPT-6.2 Astra",
@@ -159,7 +171,7 @@ export const MASTER_MODEL_CATALOG: AgentModelSpec[] = [
     defaultEffort: "xhigh",
     supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
     effortOptions: buildFiveStepEfforts("codex", "xhigh", true),
-    description: "Latest frontier intelligence for the most demanding work",
+    description: "Previous generation frontier model for complex coding and professional work",
   },
   {
     id: "gpt-6.2-sol",

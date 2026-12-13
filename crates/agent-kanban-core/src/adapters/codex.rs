@@ -3,6 +3,8 @@ use crate::json::{escape_json_str, JsonValue};
 use crate::models::{AgentKind, HarnessMode, SessionMode, StructuredSessionEvent};
 
 const CODEX_DISPLAY_MODEL_ALIASES: &[(&str, &str)] = &[
+    ("GPT-6.3-Astra", "gpt-6.3-astra"),
+    ("GPT-6.3 Astra", "gpt-6.3-astra"),
     ("GPT-6.2-Astra", "gpt-6.2-astra"),
     ("GPT-6.2 Astra", "gpt-6.2-astra"),
     ("GPT-6.2-Sol", "gpt-6.2-sol"),
@@ -922,6 +924,24 @@ impl AgentAdapter for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_6_3_astra_display_name_and_variant_resolve_to_cli_args() {
+        assert_eq!(resolve_codex_cli_model("GPT-6.3 Astra"), Some("gpt-6.3-astra"));
+        assert_eq!(resolve_codex_cli_model("GPT-6.3-Astra"), Some("gpt-6.3-astra"));
+
+        let cmd = CodexAdapter::build_exec_json_command_with_launch_options(
+            "/tmp/wt",
+            "hi",
+            &SessionLaunchOptions {
+                model_variant: Some("gpt-6.3-astra@xhigh"),
+                ..Default::default()
+            },
+        );
+        let m = cmd.args.iter().position(|a| a == "-m").expect("-m flag");
+        assert_eq!(cmd.args[m + 1], "gpt-6.3-astra");
+        assert!(cmd.args.iter().any(|a| a == "model_reasoning_effort=\"xhigh\""));
+    }
 
     #[test]
     fn test_diagnostics_do_not_terminate_a_turn() {

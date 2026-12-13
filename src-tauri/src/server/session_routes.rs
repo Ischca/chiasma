@@ -1555,6 +1555,7 @@ impl LocalBridgeServer {
                     "claude-opus-4-7" => format!("Opus 4.7 · {}", effort),
                     "claude-sonnet-4-6" => format!("Sonnet 4.6 · {}", effort),
                     "claude-haiku-4-5" => format!("Haiku 4.5 · {}", effort),
+                    "gpt-6.3-astra" => format!("GPT-6.3-Astra · {}", effort),
                     "gpt-6.2-astra" => format!("GPT-6.2-Astra · {}", effort),
                     "gpt-6.2-sol" => format!("GPT-6.2-Sol · {}", effort),
                     "gpt-6-astra" => format!("GPT-6-Astra · {}", effort),

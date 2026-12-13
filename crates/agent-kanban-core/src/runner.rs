@@ -356,6 +356,20 @@ impl AgentToolchainProbe {
         ];
         vec![
             MasterModelCatalogEntry {
+                id: "gpt-6.3-astra".to_string(),
+                agent: "codex".to_string(),
+                label: "GPT-6.3 Astra".to_string(),
+                short_label: "GPT-6.3 Astra".to_string(),
+                tier: "flagship".to_string(),
+                default_effort: "xhigh".to_string(),
+                supported_efforts: codex_efforts.clone(),
+                description: "Latest frontier intelligence for the most demanding work".to_string(),
+                aliases: vec!["gpt-6.3-astra".to_string()],
+                resolved_cli_model: "gpt-6.3-astra".to_string(),
+                supported_in_env: true,
+                detected_source: "master".to_string(),
+            },
+            MasterModelCatalogEntry {
                 id: "gpt-6.2-astra".to_string(),
                 agent: "codex".to_string(),
                 label: "GPT-6.2 Astra".to_string(),
@@ -363,7 +377,7 @@ impl AgentToolchainProbe {
                 tier: "flagship".to_string(),
                 default_effort: "xhigh".to_string(),
                 supported_efforts: codex_efforts.clone(),
-                description: "Latest frontier intelligence for the most demanding work".to_string(),
+                description: "Previous generation frontier model for complex coding and professional work".to_string(),
                 aliases: vec!["gpt-6.2-astra".to_string()],
                 resolved_cli_model: "gpt-6.2-astra".to_string(),
                 supported_in_env: true,
@@ -3231,6 +3245,21 @@ mod tests {
             StructuredSessionEvent::AgentMessage { text }
             if text.contains("Approval received over stdin!")
         )));
+    }
+
+    #[test]
+    fn master_model_catalog_lists_gpt_6_3_astra_first_for_codex() {
+        let catalog = AgentToolchainProbe::master_model_catalog();
+        let entry = catalog
+            .iter()
+            .find(|e| e.id == "gpt-6.3-astra")
+            .expect("gpt-6.3-astra in master catalog");
+        assert_eq!(entry.agent, "codex");
+        assert_eq!(entry.tier, "flagship");
+        assert_eq!(entry.default_effort, "xhigh");
+        assert!(entry.supported_efforts.iter().any(|e| e == "ultra"));
+        let first_codex = catalog.iter().find(|e| e.agent == "codex").expect("codex entry");
+        assert_eq!(first_codex.id, "gpt-6.3-astra");
     }
 
     #[test]
