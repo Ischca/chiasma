@@ -1183,9 +1183,11 @@ impl LocalBridgeServer {
                     .unwrap_or(!keep_branch);
 
                 if path.is_empty() && !branch.is_empty() {
-                    if let Some(found) = mgr.inspect_worktree_by_branch_or_path(branch) {
-                        path = found.path;
-                    }
+                    path = mgr
+                        .inspect_worktree_by_branch_or_path(branch)
+                        .map(|found| found.path)
+                        .or_else(|| mgr.reclaimed_worktree_path(branch))
+                        .unwrap_or_default();
                 }
                 if path.is_empty() && !card_id.is_empty() {
                     // Exact per-card match only; the branch is kept because it was inferred, not specified.
@@ -1209,6 +1211,9 @@ impl LocalBridgeServer {
                 }
                 if path.is_empty() {
                     return Some(r#"{"status":"ok","note":"no worktree on disk"}"#.to_string());
+                }
+                if let Some(removed) = Self::reclaimed_worktree_removal(&mgr, &path, delete_branch) {
+                    return Some(removed);
                 }
                 match Self::resolve_confined_base_dir(state, &path) {
                     Ok(confined) => match mgr.remove_worktree_with_options(&confined, delete_branch) {

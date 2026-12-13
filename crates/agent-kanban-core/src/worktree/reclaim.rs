@@ -153,6 +153,47 @@ impl WorktreeManager {
         Some(self.restore_reclaimed_spec(&restored))
     }
 
+    /// Finishes removing the worktree `reclaim_worktree` freed at `worktree_path`, to the end
+    /// `remove_worktree_with_options` brings a live one to. Its directory is gone already, so this
+    /// deletes the branch that was checked out there when `delete_branch` is set, and the record of
+    /// where it was. Returns that branch, or `None` when nothing reclaimed is recorded there. When
+    /// git cannot delete the branch, as when another worktree has it checked out, the result is an
+    /// error and the record stays.
+    #[must_use]
+    pub fn remove_reclaimed_worktree(
+        &self,
+        worktree_path: &str,
+        delete_branch: bool,
+    ) -> Option<Result<String, WorktreeError>> {
+        let branch = self.recorded_reclaimed_branch(worktree_path)?;
+        Some(
+            self.drop_reclaimed_branch(&branch, delete_branch)
+                .map(|()| branch),
+        )
+    }
+
+    /// Where `reclaim_worktree` removed `branch`'s worktree from, while that path is still free.
+    #[must_use]
+    pub fn reclaimed_worktree_path(&self, branch: &str) -> Option<String> {
+        if !self.branch_exists(branch) {
+            return None;
+        }
+        let key = format!("branch.{branch}.{RECLAIMED_WORKTREE_KEY}");
+        Self::git_stdout(&self.repo_root, &["config", "--get", &key])
+            .filter(|path| !Path::new(path).exists())
+    }
+
+    fn drop_reclaimed_branch(&self, branch: &str, delete_branch: bool) -> Result<(), WorktreeError> {
+        if delete_branch && !matches!(branch, "main" | "master") {
+            let out = Self::run_git(&self.repo_root, &["branch", "-D", branch])?;
+            if !out.status.success() {
+                return Err(git_failure(&out));
+            }
+        }
+        self.forget_reclaimed_branch(branch);
+        Ok(())
+    }
+
     /// `spec` pointed at the branch `reclaim_worktree` removed from `spec.path`, when that path is
     /// free again and the branch still exists without being checked out anywhere else.
     pub(super) fn reclaimed_spec(&self, spec: &WorktreeInfo) -> Option<WorktreeInfo> {
@@ -634,6 +675,36 @@ mod tests {
             &["worktree", "add", elsewhere.to_str().unwrap(), &wt.branch],
         );
         assert!(fx.mgr.restore_reclaimed_worktree(&wt.path).is_none());
+    }
+
+    #[test]
+    fn test_remove_reclaimed_worktree_drops_the_record_and_the_branch_when_asked() {
+        let fx = fixture("remove");
+        let kept = pushed_session_worktree(&fx, "session-1797000000008");
+        let dropped = pushed_session_worktree(&fx, "session-1797000000009");
+        assert!(fx.mgr.remove_reclaimed_worktree(&kept.path, true).is_none());
+        for wt in [&kept, &dropped] {
+            assert!(matches!(
+                fx.mgr.reclaim_worktree(&wt.path).unwrap(),
+                ReclaimOutcome::Reclaimed { .. }
+            ));
+        }
+        let dropped_dir = Path::new(&dropped.path).file_name().unwrap();
+        assert!(fx
+            .mgr
+            .reclaimed_worktree_path(&dropped.branch)
+            .is_some_and(|path| Path::new(&path).ends_with(dropped_dir)));
+
+        let kept_branch = fx.mgr.remove_reclaimed_worktree(&kept.path, false);
+        assert_eq!(kept_branch.unwrap().unwrap(), kept.branch);
+        assert!(fx.mgr.branch_exists(&kept.branch));
+        assert!(fx.mgr.restore_reclaimed_worktree(&kept.path).is_none());
+
+        let dropped_branch = fx.mgr.remove_reclaimed_worktree(&dropped.path, true);
+        assert_eq!(dropped_branch.unwrap().unwrap(), dropped.branch);
+        assert!(!fx.mgr.branch_exists(&dropped.branch));
+        assert!(fx.mgr.reclaimed_worktree_path(&dropped.branch).is_none());
+        assert!(fx.mgr.remove_reclaimed_worktree(&dropped.path, true).is_none());
     }
 
     #[test]
