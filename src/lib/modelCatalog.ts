@@ -81,7 +81,8 @@ export const DEFAULT_HARNESS_COMPONENTS: HarnessComponentItem[] = [
 export function buildFiveStepEfforts(
   mechanism: "claude" | "codex",
   defaultId: ReasoningEffort,
-  includeUltra = false
+  includeUltra = false,
+  includePersistent = false
 ): ModelEffortOption[] {
   const formatFlag = (eff: string) =>
     mechanism === "claude"
@@ -105,6 +106,14 @@ export function buildFiveStepEfforts(
       label: "超最大",
       shortLabel: "Ultra",
       desc: "最深推論モード (ultra)",
+    });
+  }
+  if (includePersistent) {
+    steps.push({
+      id: "persistent",
+      label: "持続",
+      shortLabel: "Persistent",
+      desc: "長時間タスク向けの持続モード（最大 24 時間）",
     });
   }
   return steps.map((s) => ({
@@ -157,8 +166,8 @@ export const MASTER_MODEL_CATALOG: AgentModelSpec[] = [
     tier: "flagship",
     effortMechanismLabel: "Codex Reasoning Effort (-c model_reasoning_effort)",
     defaultEffort: "xhigh",
-    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    effortOptions: buildFiveStepEfforts("codex", "xhigh", true),
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    effortOptions: buildFiveStepEfforts("codex", "xhigh", true, true),
     description: "Latest frontier intelligence for the most demanding work",
   },
   {
@@ -581,6 +590,7 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
     case "xhigh":
     case "max":
     case "ultra":
+    case "persistent":
       return true;
     default:
       return false;
@@ -618,7 +628,8 @@ function buildDynamicEffortOptions(
       : buildFiveStepEfforts(
           agent === "codex" ? "codex" : "claude",
           defEff,
-          efforts.includes("ultra")
+          efforts.includes("ultra"),
+          efforts.includes("persistent")
         ).filter((opt) => efforts.includes(opt.id));
   return options.length > 0
     ? options

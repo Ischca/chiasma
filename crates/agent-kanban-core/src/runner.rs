@@ -354,6 +354,9 @@ impl AgentToolchainProbe {
             "max".to_string(),
             "ultra".to_string(),
         ];
+        // `persistent` is exclusive to GPT-6.3 Astra; do not add it to the shared `codex_efforts`.
+        let mut astra_efforts = codex_efforts.clone();
+        astra_efforts.push("persistent".to_string());
         vec![
             MasterModelCatalogEntry {
                 id: "gpt-6.3-astra".to_string(),
@@ -362,7 +365,7 @@ impl AgentToolchainProbe {
                 short_label: "GPT-6.3 Astra".to_string(),
                 tier: "flagship".to_string(),
                 default_effort: "xhigh".to_string(),
-                supported_efforts: codex_efforts.clone(),
+                supported_efforts: astra_efforts,
                 description: "Latest frontier intelligence for the most demanding work".to_string(),
                 aliases: vec!["gpt-6.3-astra".to_string()],
                 resolved_cli_model: "gpt-6.3-astra".to_string(),
@@ -3062,6 +3065,26 @@ impl LiveProcessRunner {
     }
 }
 
+/// `persistent` keeps a Codex turn running for up to 24 hours. Roles whose turns must end quickly
+/// (planner, reviewer, one-shot inference, lightweight helpers) cannot wait that long, so they get
+/// the closest bounded effort instead. Worker-style runs (Direct / Orchestrator / Goal / Subagent) are untouched.
+pub fn bound_effort_for_short_turn(effort: &str, lightweight: bool) -> &str {
+    if effort.trim() != "persistent" {
+        return effort;
+    }
+    if lightweight { "low" } else { "xhigh" }
+}
+
+/// Same as [`bound_effort_for_short_turn`], for a `model@effort` spec. Specs without `@` pass through.
+pub fn bound_model_spec_for_short_turn(spec: &str, lightweight: bool) -> String {
+    match spec.split_once('@') {
+        Some((model, effort)) => {
+            format!("{model}@{}", bound_effort_for_short_turn(effort, lightweight))
+        }
+        None => spec.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3274,6 +3297,35 @@ mod tests {
         assert!(entry.supported_efforts.iter().any(|e| e == "ultra"));
         let first_codex = catalog.iter().find(|e| e.agent == "codex").expect("codex entry");
         assert_eq!(first_codex.id, "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn only_gpt_6_3_astra_supports_persistent() {
+        let catalog = AgentToolchainProbe::master_model_catalog();
+        let with_persistent: Vec<&str> = catalog
+            .iter()
+            .filter(|e| e.supported_efforts.iter().any(|x| x == "persistent"))
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(with_persistent, vec!["gpt-6.3-astra"]);
+    }
+
+    #[test]
+    fn short_turn_roles_round_persistent_down() {
+        assert_eq!(bound_effort_for_short_turn("persistent", false), "xhigh");
+        assert_eq!(bound_effort_for_short_turn("persistent", true), "low");
+        assert_eq!(bound_effort_for_short_turn("ultra", false), "ultra");
+        assert_eq!(bound_effort_for_short_turn("", true), "");
+        assert_eq!(
+            bound_model_spec_for_short_turn("gpt-6.3-astra@persistent", false),
+            "gpt-6.3-astra@xhigh"
+        );
+        assert_eq!(
+            bound_model_spec_for_short_turn("gpt-6.3-astra@persistent", true),
+            "gpt-6.3-astra@low"
+        );
+        assert_eq!(bound_model_spec_for_short_turn("gpt-6.3-astra@high", false), "gpt-6.3-astra@high");
+        assert_eq!(bound_model_spec_for_short_turn("gpt-6.3-astra", false), "gpt-6.3-astra");
     }
 
     #[test]

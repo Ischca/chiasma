@@ -3,11 +3,12 @@ import type {
   AgentKind,
   LimitPolicy,
   ProviderAuthQuotaStatus,
+  ReasoningEffort,
 } from "../types/kanban";
 import { goalRequest, GOAL_UPDATE_REQUIRED } from "../lib/goalClient";
 import type { StreamRawEvent } from "../lib/sessionStream";
 import { isGenericExitError } from "../lib/executionError";
-import { MASTER_MODEL_CATALOG, UNIFIED_MODEL_CATALOG, getEffortShortLabel } from "../lib/modelCatalog";
+import { MASTER_MODEL_CATALOG, UNIFIED_MODEL_CATALOG, getEffortShortLabel, isReasoningEffort } from "../lib/modelCatalog";
 import { ExecutionError } from "./ExecutionError";
 
 export interface OrchestratorSubtask {
@@ -442,11 +443,8 @@ export function OrchestratorRunControls({
   );
 }
 
-function toReasoningEffort(raw: string): "low" | "medium" | "high" | "xhigh" | undefined {
-  if (raw === "low" || raw === "medium" || raw === "high" || raw === "xhigh") {
-    return raw;
-  }
-  return undefined;
+function toReasoningEffort(raw: string): ReasoningEffort | undefined {
+  return isReasoningEffort(raw) ? raw : undefined;
 }
 
 function formatRunModelLabel(rawModel: string, agent: AgentKind): string {

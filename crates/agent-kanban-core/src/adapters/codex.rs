@@ -219,6 +219,7 @@ impl CodexAdapter {
             "xhigh" | "極高" => Some("xhigh"),
             "max" => Some("max"),
             "ultra" => Some("ultra"),
+            "persistent" => Some("persistent"),
             _ => None,
         }
     }
@@ -943,6 +944,24 @@ mod tests {
         let m = cmd.args.iter().position(|a| a == "-m").expect("-m flag");
         assert_eq!(cmd.args[m + 1], "gpt-6.3-astra");
         assert!(cmd.args.iter().any(|a| a == "model_reasoning_effort=\"xhigh\""));
+    }
+
+    #[test]
+    fn persistent_effort_reaches_cli_and_native_subagent_config_unchanged() {
+        let cmd = CodexAdapter::build_exec_json_command_with_launch_options(
+            "/tmp/wt",
+            "hi",
+            &SessionLaunchOptions {
+                model_variant: Some("gpt-6.3-astra@persistent"),
+                ..Default::default()
+            },
+        );
+        assert!(cmd.args.iter().any(|a| a == "model_reasoning_effort=\"persistent\""));
+        // Native subagents are worker-style runs, so persistent is passed through, not rounded down.
+        let child = CodexAdapter::subagent_config_args("gpt-6.3-astra@persistent");
+        assert!(child
+            .iter()
+            .any(|a| a == "agents.default_subagent_reasoning_effort=\"persistent\""));
     }
 
     #[test]

@@ -243,6 +243,8 @@ impl DesktopAppState {
         } else {
             req.effort.trim()
         };
+        // One-shot calls are cut off after a short timeout; never let a 24h `persistent` through.
+        let effort = agent_kanban_core::runner::bound_effort_for_short_turn(effort, false);
         let tc_id = Self::oneshot_toolchain_id(raw_model);
         let normalized_model = subagents::normalize_model_spec(self, tc_id, raw_model)
             .unwrap_or_else(|| raw_model.to_string());

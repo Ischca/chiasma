@@ -975,7 +975,7 @@ impl OrchestratorRun {
         }
         let orch_model = text(body, "orchestrator_model");
         if !orch_model.is_empty() {
-            self.orchestrator_model = orch_model.into();
+            self.orchestrator_model = bound_planner_model(orch_model);
         }
         let overrides =
             SubagentOverrides::read(body, "worker_agent", "worker_model", "worker_effort");
@@ -1003,7 +1003,7 @@ impl OrchestratorRun {
             self.verifier_agent = ver_agent.into();
         }
         if body.get("verifier_model").is_some() {
-            self.verifier_model = text(body, "verifier_model").into();
+            self.verifier_model = bound_planner_model(text(body, "verifier_model"));
         }
         let model_spec = text(body, "model_spec");
         if !model_spec.is_empty() {
@@ -1704,7 +1704,7 @@ impl OrchestratorStore {
             cwd: wt.path,
             branch: wt.branch,
             orchestrator_agent: orch_agent.into(),
-            orchestrator_model: orch_model.into(),
+            orchestrator_model: bound_planner_model(orch_model),
             worker_agent: worker_agent.into(),
             worker_model: child.model,
             approval: {
@@ -1751,7 +1751,7 @@ impl OrchestratorStore {
                     String::new()
                 }
             },
-            verifier_model: text(body, "verifier_model").into(),
+            verifier_model: bound_planner_model(text(body, "verifier_model")),
             verification_gate_summary: String::new(),
             image_paths: if discussion_only { Vec::new() } else { image_paths },
             activity: Vec::new(),
@@ -2582,7 +2582,7 @@ impl OrchestratorStore {
             cwd,
             branch,
             orchestrator_agent: orch_agent,
-            orchestrator_model: orch_model,
+            orchestrator_model: bound_planner_model(&orch_model),
             worker_agent,
             worker_model,
             approval: {
@@ -3020,6 +3020,11 @@ fn plan_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
     append_user_context(&mut prompt, run, previous);
     append_recent_answers(&mut prompt, run);
     prompt
+}
+
+/// Planner and reviewer turns must end; `persistent` (up to 24h) is only meant for workers.
+fn bound_planner_model(spec: &str) -> String {
+    agent_kanban_core::runner::bound_model_spec_for_short_turn(spec, false)
 }
 
 fn resolve_planner_session_reuse(
@@ -4301,6 +4306,13 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
     #[test]
     fn orchestrator_plans_dispatches_worker_subagents_in_same_worktree_and_reviews_to_completion() {
         measure_orchestrator_input("codex", false, false, false);
+    }
+
+    #[test]
+    fn planner_and_reviewer_models_never_keep_persistent_effort() {
+        assert_eq!(bound_planner_model("gpt-6.3-astra@persistent"), "gpt-6.3-astra@xhigh");
+        assert_eq!(bound_planner_model("gpt-6.3-astra@high"), "gpt-6.3-astra@high");
+        assert_eq!(bound_planner_model(""), "");
     }
 
     #[test]
