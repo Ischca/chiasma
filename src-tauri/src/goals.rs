@@ -1456,13 +1456,15 @@ pub(crate) fn launch_agent_turn_with_harness(
             (
                 reg.is_enabled("kanban_mcp"),
                 reg.build_merged_mcp_json(existing_mcp, &cua_bin),
-                chiasma_mcp_only.then(|| reg.build_mcp_configs(&cua_bin).0),
+                chiasma_mcp_only.then(|| reg.build_chiasma_only_mcp_json()),
             )
         };
-        if kanban_mcp_enabled || harness_mode != HarnessMode::NativeFirst {
+        if kanban_mcp_enabled || harness_mode != HarnessMode::NativeFirst || chiasma_mcp_only {
             let chiasma_dir = cwd_path.join(".chiasma");
             if fs::create_dir_all(&chiasma_dir).is_ok() {
-                let _ = atomic_write_string(&chiasma_dir.join("mcp.json"), &merged_mcp_json);
+                if kanban_mcp_enabled || harness_mode != HarnessMode::NativeFirst {
+                    let _ = atomic_write_string(&chiasma_dir.join("mcp.json"), &merged_mcp_json);
+                }
                 if let Some(only_json) = chiasma_only_mcp_json.as_deref() {
                     let _ = atomic_write_string(&chiasma_dir.join("chiasma-only-mcp.json"), only_json);
                 }
@@ -1497,12 +1499,11 @@ pub(crate) fn launch_agent_turn_with_harness(
 
     let spawn_res = match kind {
         AgentKind::Codex => {
-            let mut command =
-                CodexAdapter::build_exec_json_command_with_launch_options(cwd, prompt, &opts);
-            command.program = binary;
-            state.runner.spawn_session_process_with_origin_and_env(
-                sid, kind, &command, &[], false, origin, &extra_env,
-            )
+            let mut plan = CodexAdapter::build_launch_plan_with_options(cwd, prompt, &opts);
+            plan.set_program(binary);
+            state
+                .runner
+                .spawn_codex_launch_plan(sid, &plan, origin, &extra_env)
         }
         AgentKind::ClaudeCode => {
             let mut command = ClaudeCodeAdapter.build_launch_command_with_launch_options(

@@ -1096,14 +1096,39 @@ impl AgentToolRegistry {
         }
     }
 
+    fn resolve_chiasma_mcp_bin() -> String {
+        std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|s| !s.contains("/deps/"))
+            .unwrap_or_else(|| "chiasma".to_string())
+    }
+
+    fn is_chiasma_mcp_enabled(&self) -> bool {
+        self.is_enabled("kanban_mcp")
+            || self.is_enabled("github_workflow")
+            || self.is_enabled("harness_verifier")
+    }
+
+    /// Generates a minimal `.chiasma/chiasma-only-mcp.json` containing only `chiasma-mcp`
+    /// (excluding `cua-driver` and all external MCP servers).
+    pub fn build_chiasma_only_mcp_json(&self) -> String {
+        if !self.is_chiasma_mcp_enabled() {
+            return "{\n  \"mcpServers\": {}\n}\n".to_string();
+        }
+        let escaped_self = escape_json_str(&Self::resolve_chiasma_mcp_bin());
+        format!(
+            "{{\n  \"mcpServers\": {{\n    \"chiasma-mcp\": {{\n      \"command\": \"{}\",\n      \"args\": [\"--mcp-stdio\"]\n    }}\n  }}\n}}\n",
+            escaped_self
+        )
+    }
+
     /// Generates `(.mcp.json, .codex/config.toml)` dynamically from all opted-in (`enabled == true`) MCP-backed tools & servers,
     /// preserving any discovered or user-specified `env` variables and remote `url` (SSE / Streamable HTTP) endpoints.
     pub fn build_mcp_configs(&self, cua_bin: &str) -> (String, String) {
         let browser_on = self.is_enabled("browser_use");
         let computer_on = self.is_enabled("computer_use");
-        let chiasma_mcp_on = self.is_enabled("kanban_mcp")
-            || self.is_enabled("github_workflow")
-            || self.is_enabled("harness_verifier");
+        let chiasma_mcp_on = self.is_chiasma_mcp_enabled();
 
         let mut mcp_servers_json = Vec::new();
         let mut codex_toml_blocks = Vec::new();
@@ -1127,11 +1152,7 @@ impl AgentToolRegistry {
         }
 
         if chiasma_mcp_on {
-            let self_bin = std::env::current_exe()
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-                .filter(|s| !s.contains("/deps/"))
-                .unwrap_or_else(|| "chiasma".to_string());
+            let self_bin = Self::resolve_chiasma_mcp_bin();
             let escaped_self = escape_json_str(&self_bin);
             mcp_servers_json.push(format!(
                 "    \"chiasma-mcp\": {{\n      \"command\": \"{}\",\n      \"args\": [\"--mcp-stdio\"]\n    }}",
@@ -2143,6 +2164,47 @@ mod tests {
         assert!(with_wt.contains(r#""status":"ok""#), "{with_wt}");
         assert!(with_wt.contains(r#""worktree_path":"/tmp/wt-feat""#), "{with_wt}");
         assert!(with_wt.contains(r#""session_id":"sess-1""#), "{with_wt}");
+    }
+
+    #[test]
+    fn test_build_chiasma_only_mcp_json_excludes_external_and_cua_servers() {
+        let mut reg = AgentToolRegistry::default_with_discovery(".", "/usr/local/bin/cua");
+        for ext in ["notion", "suno", "storiiva", "unreal"] {
+            reg.entries.push(AgentCapabilityEntry {
+                id: format!("mcp:{ext}"),
+                name: ext.to_string(),
+                category: "mcp_server".to_string(),
+                description: format!("{ext} external MCP"),
+                enabled: true,
+                default_enabled: false,
+                source: "user".to_string(),
+                tools: Vec::new(),
+                mcp_server_key: Some(ext.to_string()),
+                mcp_command: Some("npx".to_string()),
+                mcp_args: vec!["-y".to_string(), ext.to_string()],
+                skill_path: None,
+                settings_tab: None,
+                removable: true,
+            });
+        }
+
+        // Normal mode keeps user-enabled external MCPs + cua-driver + chiasma-mcp.
+        let (full_json, _) = reg.build_mcp_configs("/usr/local/bin/cua");
+        assert!(full_json.contains("\"chiasma-mcp\""));
+        assert!(full_json.contains("\"cua-driver\""));
+        for ext in ["notion", "suno", "storiiva", "unreal"] {
+            assert!(full_json.contains(&format!("\"{ext}\"")), "{full_json}");
+        }
+
+        // Chiasma-only mode emits ONLY chiasma-mcp.
+        let only_json = reg.build_chiasma_only_mcp_json();
+        let parsed = JsonValue::parse(&only_json).expect("valid chiasma-only JSON");
+        let servers = parsed
+            .get("mcpServers")
+            .and_then(JsonValue::as_object)
+            .expect("mcpServers object");
+        assert_eq!(servers.len(), 1);
+        assert!(servers.contains_key("chiasma-mcp"));
     }
 }
 

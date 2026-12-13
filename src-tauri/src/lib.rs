@@ -2049,6 +2049,48 @@ impl DesktopAppState {
             }
         }
 
+        if is_cli_available && matches!(agent, AgentKind::Codex) {
+            let mut plan = CodexAdapter::build_launch_plan_with_options(
+                &live_wt.path,
+                &effective_user_prompt,
+                &launch_opts,
+            );
+            if let Some(bin_path) = resolved_bin {
+                plan.set_program(bin_path);
+            }
+            let cmd_preview = format!(
+                "{} {}",
+                plan.command().program,
+                plan.command().args.join(" ")
+            );
+            let pid = self.runner.spawn_codex_launch_plan(
+                session_id,
+                &plan,
+                SessionOrigin::Direct,
+                &extra_env,
+            )?;
+            self.commit_launch_account(
+                session_id,
+                agent_slug,
+                &launch_account,
+                prior_external_session_id.as_deref(),
+            );
+            self.register_session_project_origin(session_id, &active_repo);
+            self.commit_spine_provider_sync(
+                session_id,
+                tc_id,
+                spine_target_seq,
+                spine_target_epic_rev,
+            );
+            return Ok((
+                session_id.to_string(),
+                pid,
+                live_wt,
+                cmd_preview,
+                harness_gen_version,
+            ));
+        }
+
         let (mut launch_cmd, initial_stdin) = if is_cli_available {
             match agent {
                 AgentKind::ClaudeCode => (
