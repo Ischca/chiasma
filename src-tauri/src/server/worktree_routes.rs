@@ -651,6 +651,11 @@ impl LocalBridgeServer {
             ("POST", "/api/worktree/diff") | ("POST", "/api/git/worktree-diff") => {
                 let mgr = state.current_worktree_mgr();
                 let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                if let Some(missing) =
+                    Self::missing_worktree_path(&parsed, &["path", "worktree_path"])
+                {
+                    return Some(Self::missing_worktree_diff(&mgr, missing, &parsed));
+                }
                 let branch_or_path = parsed
                     .get("path")
                     .or_else(|| parsed.get("worktree_path"))
@@ -849,6 +854,11 @@ impl LocalBridgeServer {
             ("POST", "/api/worktree/commit") => {
                 let mgr = state.current_worktree_mgr();
                 let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                if let Some(missing) =
+                    Self::missing_worktree_path(&parsed, &["worktree_path", "path"])
+                {
+                    return Some(Self::missing_worktree_error(&mgr, missing));
+                }
                 let branch_or_path = parsed
                     .get("worktree_path")
                     .or_else(|| parsed.get("path"))
@@ -898,6 +908,11 @@ impl LocalBridgeServer {
             ("POST", "/api/worktree/stage") => {
                 let mgr = state.current_worktree_mgr();
                 let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                if let Some(missing) =
+                    Self::missing_worktree_path(&parsed, &["worktree_path", "path"])
+                {
+                    return Some(Self::missing_worktree_error(&mgr, missing));
+                }
                 let branch_or_path = parsed
                     .get("worktree_path")
                     .or_else(|| parsed.get("path"))
@@ -1260,6 +1275,11 @@ impl LocalBridgeServer {
             ("POST", "/api/worktree/discard-file") => {
                 let mgr = state.current_worktree_mgr();
                 let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+                if let Some(missing) =
+                    Self::missing_worktree_path(&parsed, &["worktree_path", "path"])
+                {
+                    return Some(Self::missing_worktree_error(&mgr, missing));
+                }
                 let branch_or_path = parsed
                     .get("worktree_path")
                     .or_else(|| parsed.get("path"))
