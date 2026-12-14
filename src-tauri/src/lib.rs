@@ -2125,6 +2125,7 @@ impl DesktopAppState {
                     resume_recovery_prompt: (is_resume_turn && !recovery_context.is_empty())
                         .then(|| format!("{recovery_context}{prompt}{image_context}")),
                     harness_mode,
+                    unattended: approval_mode.is_some_and(acp::is_unattended_approval),
                 };
                 let (pid, acp_sid, reused) =
                     self.runner

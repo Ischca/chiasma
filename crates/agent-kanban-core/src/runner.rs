@@ -2794,7 +2794,8 @@ impl LiveProcessRunner {
                     if let Some(ref mut acp) = guard.acp {
                         acp.pending_permissions.clear();
                         acp.cancel_requested = false;
-                        acp.auto_allow_permissions = target_mode == "auto";
+                        acp.auto_allow_permissions =
+                            acp::auto_allows_permissions(target_mode, config.unattended);
                     }
                     guard.status = SessionStatus::Running;
                     guard.turn_seq = self
@@ -2926,7 +2927,7 @@ impl LiveProcessRunner {
                 last_model_id: None,
                 last_thought_level: None,
                 last_mode: None,
-                auto_allow_permissions: target_mode == "auto",
+                auto_allow_permissions: acp::auto_allows_permissions(target_mode, config.unattended),
                 pending_permissions: HashMap::new(),
                 pending_sync_rpc: HashMap::new(),
             }),
@@ -3883,6 +3884,7 @@ while True:
             resume_session_id: None,
             resume_recovery_prompt: None,
             harness_mode: HarnessMode::NativeFirst,
+            unattended: false,
         };
 
         // Cold Turn 1
@@ -4021,6 +4023,36 @@ while True:
             .iter()
             .any(|e| matches!(e, StructuredSessionEvent::ApprovalRequest { .. })));
         assert!(s_auto.events.iter().any(|e| matches!(
+            e,
+            StructuredSessionEvent::AgentDelta { text } if text == "PERM:opt-once"
+        )));
+
+        // A full-auto run's read-only phase stays in `plan` mode but answers permission requests
+        // the same way: no one watches for cards there, so a card would stall the run.
+        let unattended_plan_cfg = AcpPromptConfig {
+            approval_mode: Some("plan_only".to_string()),
+            unattended: true,
+            ..cfg("PERM")
+        };
+        runner
+            .run_acp_turn("acp-test", &launch_cmd, &unattended_plan_cfg)
+            .expect("unattended plan perm turn should reuse");
+        for _ in 0..80 {
+            if runner
+                .snapshot("acp-test")
+                .is_some_and(|s| s.status == SessionStatus::Completed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let s_plan = runner.snapshot("acp-test").unwrap();
+        assert_eq!(s_plan.status, SessionStatus::Completed);
+        assert!(!s_plan
+            .events
+            .iter()
+            .any(|e| matches!(e, StructuredSessionEvent::ApprovalRequest { .. })));
+        assert!(s_plan.events.iter().any(|e| matches!(
             e,
             StructuredSessionEvent::AgentDelta { text } if text == "PERM:opt-once"
         )));
