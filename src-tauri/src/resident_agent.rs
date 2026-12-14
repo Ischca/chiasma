@@ -932,11 +932,42 @@ fn evaluate_fix_turn_outcome(
     state: &DesktopAppState,
     primary_repo: &str,
     target: &SessionScanTarget,
+    pr_num: u64,
     pr_head_sha: &str,
+    last_action: &crate::resident_pr::PrLastAction,
 ) -> FixTurnOutcome {
+    if last_action.pr_number.is_some_and(|n| n != pr_num) {
+        return FixTurnOutcome::Interrupted {
+            reason: "対象 PR が修正開始時と一致しないため push を中止しました".to_string(),
+        };
+    }
+    if last_action
+        .repo_path
+        .as_deref()
+        .is_some_and(|rp| rp != primary_repo)
+    {
+        return FixTurnOutcome::Interrupted {
+            reason: "対象リポジトリが修正開始時と一致しないため push を中止しました".to_string(),
+        };
+    }
     let Some(snap) = state.runner.snapshot(&target.session_id) else {
-        return FixTurnOutcome::Interrupted;
+        return FixTurnOutcome::Interrupted {
+            reason: "再起動等により修正ターンの実行履歴が失われたため push を中止しました".to_string(),
+        };
     };
+    let Some(expected_seq) = last_action.turn_seq else {
+        return FixTurnOutcome::Interrupted {
+            reason: "修正ターンの識別子が未記録のため push を中止しました".to_string(),
+        };
+    };
+    if snap.turn_seq != expected_seq {
+        return FixTurnOutcome::Interrupted {
+            reason: format!(
+                "修正ターン後に別ターンが実行されたため push を中止しました (expected={expected_seq}, actual={})",
+                snap.turn_seq
+            ),
+        };
+    }
     match snap.status {
         SessionStatus::Running | SessionStatus::AwaitingApproval => return FixTurnOutcome::InProgress,
         SessionStatus::Failed => {
@@ -944,36 +975,72 @@ fn evaluate_fix_turn_outcome(
                 .unwrap_or_else(|| "修正ターンが失敗しました".to_string());
             return FixTurnOutcome::Failed { reason };
         }
-        SessionStatus::Idle => return FixTurnOutcome::Interrupted,
+        SessionStatus::Idle => {
+            return FixTurnOutcome::Interrupted {
+                reason: "修正ターンが中断されたため push を中止しました".to_string(),
+            };
+        }
         SessionStatus::Completed => {}
     }
     if let Some(err) = last_turn_failed_reason(&snap.events) {
         return FixTurnOutcome::Failed { reason: err };
     }
     if target.manually_stopped || target.has_pending_approval {
-        return FixTurnOutcome::Interrupted;
+        return FixTurnOutcome::Interrupted {
+            reason: "手動停止または承認待ちのため push を中止しました".to_string(),
+        };
     }
-    if !target.stop_reason.is_empty() && !matches!(target.stop_reason.as_str(), "none" | "completed") {
+    if !target.stop_reason.is_empty()
+        && !matches!(
+            target.stop_reason.as_str(),
+            "none" | "completed" | "ci_or_conflict"
+        )
+    {
         return FixTurnOutcome::Failed {
             reason: target.stop_reason.clone(),
         };
     }
     let Some(ref wt_path) = target.worktree_path else {
-        return FixTurnOutcome::Interrupted;
+        return FixTurnOutcome::Interrupted {
+            reason: "ワークツリー経路が不明のため push を中止しました".to_string(),
+        };
     };
     let Some(ref wt_branch) = target.worktree_branch else {
-        return FixTurnOutcome::Interrupted;
+        return FixTurnOutcome::Interrupted {
+            reason: "ワークツリーブランチが不明のため push を中止しました".to_string(),
+        };
     };
     let wt = Path::new(wt_path);
     let Ok(head_out) = WorktreeManager::run_git(wt, &["rev-parse", "HEAD"]) else {
-        return FixTurnOutcome::Interrupted;
+        return FixTurnOutcome::Interrupted {
+            reason: "ローカル HEAD を取得できないため push を中止しました".to_string(),
+        };
     };
     if !head_out.status.success() {
-        return FixTurnOutcome::Interrupted;
+        return FixTurnOutcome::Interrupted {
+            reason: "ローカル HEAD を取得できないため push を中止しました".to_string(),
+        };
     }
     let local_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
     if local_head == pr_head_sha {
         return FixTurnOutcome::NoChanges;
+    }
+    if let Some(ref base_sha) = last_action.local_head_sha {
+        if local_head == *base_sha {
+            return FixTurnOutcome::Interrupted {
+                reason: "この修正ターンで新規コミットが生成されなかったため（既存の未Pushコミットのみ）push を中止しました".to_string(),
+            };
+        }
+        let anc_ok = WorktreeManager::run_git(
+            wt,
+            &["merge-base", "--is-ancestor", base_sha, "HEAD"],
+        )
+        .is_ok_and(|o| o.status.success());
+        if !anc_ok {
+            return FixTurnOutcome::Interrupted {
+                reason: "修正開始時 HEAD からの派生コミットが確認できないため push を中止しました".to_string(),
+            };
+        }
     }
     let mgr = WorktreeManager::new(primary_repo, format!("{primary_repo}/.worktrees"));
     let repo_name = Path::new(primary_repo)
@@ -1000,7 +1067,9 @@ fn evaluate_fix_turn_outcome(
             .unwrap_or_else(|| "ワークツリー検証に失敗しました".to_string());
         return FixTurnOutcome::Failed { reason: detail };
     }
-    FixTurnOutcome::Succeeded
+    FixTurnOutcome::Succeeded {
+        verified_head_sha: local_head,
+    }
 }
 
 fn patch_session_json_in_workspace<F>(
@@ -1188,6 +1257,35 @@ fn patch_pr_autopilot_state(
             return false;
         }
         pa_obj.insert("state".to_string(), state_val.clone());
+        obj.insert("prAutopilot".to_string(), JsonValue::Object(pa_obj));
+        true
+    })
+}
+
+fn clear_pr_last_action_in_workspace(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+) -> Result<bool, String> {
+    patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
+        let Some(mut pa_obj) = obj
+            .get("prAutopilot")
+            .and_then(JsonValue::as_object)
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(mut st_obj) = pa_obj
+            .get("state")
+            .and_then(JsonValue::as_object)
+            .cloned()
+        else {
+            return false;
+        };
+        if st_obj.remove("lastAction").is_none() {
+            return false;
+        }
+        pa_obj.insert("state".to_string(), JsonValue::Object(st_obj));
         obj.insert("prAutopilot".to_string(), JsonValue::Object(pa_obj));
         true
     })
@@ -1773,14 +1871,13 @@ fn sync_single_pr_for_target(
         target.pr_autopilot_state_json.as_ref(),
         today,
     );
-    let fix_outcome = if prev_pa
-        .last_action
-        .as_ref()
-        .is_some_and(|la| la.kind == "enqueue_fix" && la.head_sha == pr_head_sha)
-    {
-        evaluate_fix_turn_outcome(state, primary, target, pr_head_sha)
-    } else {
-        FixTurnOutcome::Interrupted
+    let fix_outcome = match prev_pa.last_action.as_ref() {
+        Some(la) if la.kind == "enqueue_fix" && la.head_sha == pr_head_sha => {
+            evaluate_fix_turn_outcome(state, primary, target, pr_num, pr_head_sha, la)
+        }
+        _ => FixTurnOutcome::Interrupted {
+            reason: "修正ターンの記録が見つからないため push を中止しました".to_string(),
+        },
     };
     let plan = plan_resident_pr_action(
         &pr_json,
@@ -1790,6 +1887,39 @@ fn sync_single_pr_for_target(
         &[],
         &fix_outcome,
     );
+    execute_resident_pr_plan(
+        state,
+        proj,
+        storage_root,
+        primary,
+        target,
+        pr_num,
+        pr_url,
+        &pr_json,
+        &prev_pa,
+        can_act,
+        plan,
+        pr_attention_items,
+        action_summary,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "PRアクション計画の実行に必要なコンテキストを明示的に渡すため")]
+fn execute_resident_pr_plan(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_url: Option<String>,
+    pr_json: &JsonValue,
+    prev_pa: &PrAutopilotStateDoc,
+    can_act: bool,
+    plan: ResidentPrPlan,
+    pr_attention_items: &mut Vec<ResidentAttentionItem>,
+    action_summary: &mut Option<String>,
+) -> Result<(), String> {
     match plan {
         ResidentPrPlan::None { next_state, .. } => {
             if can_act {
@@ -1799,6 +1929,8 @@ fn sync_single_pr_for_target(
                     &target.session_id,
                     &next_state,
                 )?;
+            } else if prev_pa.last_action.is_some() && next_state.last_action.is_none() {
+                let _ = clear_pr_last_action_in_workspace(state, storage_root, &target.session_id);
             }
             let merge_state = pr_json
                 .get("mergeStateStatus")
@@ -1831,6 +1963,7 @@ fn sync_single_pr_for_target(
         }
         ResidentPrPlan::Push {
             head_sha,
+            verified_head_sha,
             next_state,
         } => {
             if confirm_execution_allowed(
@@ -1842,6 +1975,18 @@ fn sync_single_pr_for_target(
             )
             .is_none()
             {
+                let _ = clear_pr_last_action_in_workspace(state, storage_root, &target.session_id);
+                pr_attention_items.push(make_pr_attention_item(
+                    proj,
+                    target,
+                    pr_num,
+                    pr_url,
+                    "ci_or_conflict",
+                    "実行直前確認で push を中止".to_string(),
+                    format!("PR #{pr_num}: 権限・停止状態・未消化ターン確認により push を中止しました"),
+                    Some("自動 push 中止".to_string()),
+                    10_000,
+                ));
                 return Ok(());
             }
             if !patch_pr_autopilot_state(
@@ -1853,11 +1998,17 @@ fn sync_single_pr_for_target(
                 return Ok(());
             }
             if let (Some(wt), Some(br)) = (&target.worktree_path, &target.worktree_branch) {
+                let local_base = prev_pa
+                    .last_action
+                    .as_ref()
+                    .and_then(|la| la.local_head_sha.as_deref());
                 let after = execute_resident_pr_push(
                     Some(Path::new(primary)),
                     Path::new(wt),
                     br,
                     &head_sha,
+                    local_base,
+                    Some(verified_head_sha.as_str()),
                     &next_state,
                 );
                 let _ = patch_pr_autopilot_state(
@@ -1868,13 +2019,25 @@ fn sync_single_pr_for_target(
                 )?;
                 if after.status.contains("push 済み") {
                     *action_summary = Some(format!("PR #{pr_num} 修正を push"));
+                } else {
+                    pr_attention_items.push(make_pr_attention_item(
+                        proj,
+                        target,
+                        pr_num,
+                        pr_url,
+                        "ci_or_conflict",
+                        after.status.clone(),
+                        format!("PR #{pr_num}: {}", after.status),
+                        Some("自動 push 中止".to_string()),
+                        10_000,
+                    ));
                 }
             }
         }
         ResidentPrPlan::Fix {
             prompt,
             summary,
-            next_state,
+            mut next_state,
             ..
         } => {
             let Some(fresh_proj) = confirm_execution_allowed(
@@ -1886,6 +2049,22 @@ fn sync_single_pr_for_target(
             ) else {
                 return Ok(());
             };
+            let pre_local_head = target.worktree_path.as_deref().and_then(|wt| {
+                let out = WorktreeManager::run_git(Path::new(wt), &["rev-parse", "HEAD"]).ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            });
+            let pre_turn_seq = state
+                .runner
+                .snapshot(&target.session_id)
+                .map_or(0, |s| s.turn_seq);
+            if let Some(ref mut la) = next_state.last_action {
+                la.local_head_sha = pre_local_head;
+                la.pr_number = Some(pr_num);
+                la.repo_path = Some(primary.to_string());
+                la.turn_seq = Some(pre_turn_seq + 1);
+            }
             if !patch_pr_autopilot_state(
                 state,
                 storage_root,
@@ -1935,6 +2114,19 @@ fn sync_single_pr_for_target(
                 }
                 return Err(err);
             }
+            if let Some(actual_seq) = state.runner.snapshot(&target.session_id).map(|s| s.turn_seq) {
+                if actual_seq != pre_turn_seq + 1 {
+                    if let Some(ref mut la) = next_state.last_action {
+                        la.turn_seq = Some(actual_seq);
+                    }
+                    let _ = patch_pr_autopilot_state(
+                        state,
+                        storage_root,
+                        &target.session_id,
+                        &next_state,
+                    );
+                }
+            }
             *action_summary = Some(summary);
         }
         ResidentPrPlan::Escalate {
@@ -1949,8 +2141,10 @@ fn sync_single_pr_for_target(
                     &target.session_id,
                     &next_state,
                 )?;
+            } else if prev_pa.last_action.is_some() && next_state.last_action.is_none() {
+                let _ = clear_pr_last_action_in_workspace(state, storage_root, &target.session_id);
             }
-            let last_action_text = (!prev_pa.status.is_empty()).then_some(prev_pa.status);
+            let last_action_text = (!prev_pa.status.is_empty()).then_some(prev_pa.status.clone());
             pr_attention_items.push(make_pr_attention_item(
                 proj,
                 target,
@@ -2722,11 +2916,61 @@ mod tests {
             blocked_work_count: 0,
         };
 
-        // ランナー履歴なし（再起動後など）は Interrupted として扱い push しない
-        assert_eq!(
-            evaluate_fix_turn_outcome(&state, &repo.to_string_lossy(), &target, &sha1),
-            FixTurnOutcome::Interrupted
-        );
+        let la = crate::resident_pr::PrLastAction {
+            kind: "enqueue_fix".to_string(),
+            trigger: "ci_failure".to_string(),
+            head_sha: sha1.clone(),
+            at_epoch: 1000,
+            local_head_sha: Some(sha1.clone()),
+            pr_number: Some(10),
+            repo_path: Some(repo.to_string_lossy().to_string()),
+            turn_seq: Some(1),
+        };
+
+        // 1. ランナー履歴なし（再起動後など）は Interrupted として扱い push しない
+        assert!(matches!(
+            evaluate_fix_turn_outcome(&state, &repo.to_string_lossy(), &target, 10, &sha1, &la),
+            FixTurnOutcome::Interrupted { .. }
+        ));
+
+        // 2. 既存の未Pushコミットがある場合も、修正ターンで新規コミットが増えていなければ Interrupted
+        fs::write(repo.join("f.txt"), "preexisting\n").expect("write");
+        assert!(WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["commit", "-m", "preexisting"]).expect("commit").status.success());
+        let sha_pre = String::from_utf8_lossy(
+            &WorktreeManager::run_git(&repo, &["rev-parse", "HEAD"]).expect("sha_pre").stdout,
+        )
+        .trim()
+        .to_string();
+        let mut la_pre = la.clone();
+        la_pre.local_head_sha = Some(sha_pre.clone());
+        let mut target_pre = target.clone();
+        target_pre.stop_reason = "ci_or_conflict".to_string(); // draft_ci_failed / draft_conflict 残存ケース
+
+        // ランナーに同一ターン完了がなければ Interrupted
+        assert!(matches!(
+            evaluate_fix_turn_outcome(&state, &repo.to_string_lossy(), &target_pre, 10, &sha1, &la_pre),
+            FixTurnOutcome::Interrupted { .. }
+        ));
+
+        // 3. clear_pr_last_action_in_workspace は watch モードでも lastAction を破棄し、再有効化で復活しない
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-fix","title":"Fix","agent":"codex","status":"in_progress","prAutopilot":{"mode":"watch","state":{"status":"監視中","lastAction":{"kind":"enqueue_fix","trigger":"ci_failure","headSha":"sha1","at":1000}}}}
+            ]}"#,
+        )
+        .expect("write");
+        let state2 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        assert!(clear_pr_last_action_in_workspace(&state2, &repo.to_string_lossy(), "s-fix").expect("clear"));
+        let raw_after = fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let parsed_after = JsonValue::parse(&raw_after).expect("parse");
+        let pa_after = parsed_after
+            .pointer("/quickSessions/0/prAutopilot")
+            .expect("pa");
+        assert_eq!(pa_after.get("mode").and_then(JsonValue::as_str), Some("watch"));
+        assert!(pa_after.get("state").and_then(|s| s.get("lastAction")).is_none());
+
         let _ = fs::remove_dir_all(&root);
     }
 

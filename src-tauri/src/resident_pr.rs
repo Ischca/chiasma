@@ -138,6 +138,10 @@ pub struct PrLastAction {
     pub trigger: String,
     pub head_sha: String,
     pub at_epoch: u64,
+    pub local_head_sha: Option<String>,
+    pub pr_number: Option<u64>,
+    pub repo_path: Option<String>,
+    pub turn_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -150,9 +154,9 @@ pub struct PrEscalation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixTurnOutcome {
     InProgress,
-    Succeeded,
+    Succeeded { verified_head_sha: String },
     Failed { reason: String },
-    Interrupted,
+    Interrupted { reason: String },
     NoChanges,
 }
 
@@ -206,11 +210,29 @@ impl PrAutopilotStateDoc {
                 let trigger = la.get("trigger").and_then(JsonValue::as_str).unwrap_or("").to_string();
                 let head_sha = la.get("headSha").and_then(JsonValue::as_str).unwrap_or("").to_string();
                 let at_ms = la.get("at").and_then(JsonValue::as_u64).unwrap_or(0);
+                let local_head_sha = la
+                    .get("localHeadSha")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let pr_number = la.get("prNumber").and_then(JsonValue::as_u64).filter(|&n| n > 0);
+                let repo_path = la
+                    .get("repoPath")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let turn_seq = la.get("turnSeq").and_then(JsonValue::as_u64).filter(|&n| n > 0);
                 Some(PrLastAction {
                     kind,
                     trigger,
                     head_sha,
                     at_epoch: at_ms / 1000,
+                    local_head_sha,
+                    pr_number,
+                    repo_path,
+                    turn_seq,
                 })
             }),
             escalation: v.get("escalation").and_then(|es| {
@@ -258,15 +280,24 @@ impl PrAutopilotStateDoc {
             .str("lastHeadSha", &self.last_head_sha)
             .str("status", &self.status);
         if let Some(ref la) = self.last_action {
-            b = b.val(
-                "lastAction",
-                JsonObjectBuilder::new()
-                    .str("kind", &la.kind)
-                    .str("trigger", &la.trigger)
-                    .str("headSha", &la.head_sha)
-                    .num_u64("at", la.at_epoch.saturating_mul(1000))
-                    .build(),
-            );
+            let mut la_b = JsonObjectBuilder::new()
+                .str("kind", &la.kind)
+                .str("trigger", &la.trigger)
+                .str("headSha", &la.head_sha)
+                .num_u64("at", la.at_epoch.saturating_mul(1000));
+            if let Some(ref lh) = la.local_head_sha {
+                la_b = la_b.str("localHeadSha", lh);
+            }
+            if let Some(pr_num) = la.pr_number {
+                la_b = la_b.num_u64("prNumber", pr_num);
+            }
+            if let Some(ref rp) = la.repo_path {
+                la_b = la_b.str("repoPath", rp);
+            }
+            if let Some(seq) = la.turn_seq {
+                la_b = la_b.num_u64("turnSeq", seq);
+            }
+            b = b.val("lastAction", la_b.build());
         }
         if let Some(ref es) = self.escalation {
             b = b.val(
@@ -310,6 +341,7 @@ pub enum ResidentPrPlan {
     },
     Push {
         head_sha: String,
+        verified_head_sha: String,
         next_state: PrAutopilotStateDoc,
     },
     Fix {
@@ -363,6 +395,10 @@ fn check_pr_guards(
             trigger: trigger.to_string(),
             head_sha: head_sha.to_string(),
             at_epoch: now_epoch,
+            local_head_sha: None,
+            pr_number: None,
+            repo_path: None,
+            turn_seq: None,
         });
         next.status = format!("要対応: {r}");
         (r, next)
@@ -397,6 +433,10 @@ fn record_pr_attempt(
         trigger: trigger.to_string(),
         head_sha: head_sha.to_string(),
         at_epoch: now_epoch,
+        local_head_sha: None,
+        pr_number: None,
+        repo_path: None,
+        turn_seq: None,
     });
     next.status = status.to_string();
     next
@@ -468,9 +508,11 @@ fn resolve_pr_last_action(
     }
     if !can_act {
         settled.last_action = None;
-        settled.status = "権限変更のため自動 push を中止しました".to_string();
-        return Some(ResidentPrPlan::None {
-            status: settled.status.clone(),
+        let msg = "権限変更のため自動 push を中止しました".to_string();
+        settled.status = msg.clone();
+        return Some(ResidentPrPlan::Escalate {
+            trigger: la.trigger,
+            reason: msg,
             next_state: settled.clone(),
         });
     }
@@ -497,9 +539,9 @@ fn resolve_pr_last_action(
                 next_state: settled.clone(),
             })
         }
-        FixTurnOutcome::Interrupted => {
+        FixTurnOutcome::Interrupted { reason } => {
             settled.last_action = None;
-            let msg = "修正ターンが中断・未完了のため push を中止しました（再確認待ち）".to_string();
+            let msg = reason.clone();
             settled.status = msg.clone();
             Some(ResidentPrPlan::Escalate {
                 trigger: la.trigger,
@@ -507,17 +549,22 @@ fn resolve_pr_last_action(
                 next_state: settled.clone(),
             })
         }
-        FixTurnOutcome::Succeeded => {
+        FixTurnOutcome::Succeeded { verified_head_sha } => {
             let mut next = settled.clone();
             next.last_action = Some(PrLastAction {
                 kind: "push".to_string(),
                 trigger: la.trigger,
                 head_sha: head_sha.to_string(),
                 at_epoch: now_epoch,
+                local_head_sha: la.local_head_sha,
+                pr_number: la.pr_number,
+                repo_path: la.repo_path,
+                turn_seq: la.turn_seq,
             });
             next.status = format!("PR #{pr_num} の修正を push しています");
             Some(ResidentPrPlan::Push {
                 head_sha: head_sha.to_string(),
+                verified_head_sha: verified_head_sha.clone(),
                 next_state: next,
             })
         }
@@ -691,6 +738,8 @@ fn verify_pre_push_git_state(
     worktree_path: &Path,
     branch: &str,
     expected_head_sha: &str,
+    expected_local_base_sha: Option<&str>,
+    expected_verified_head_sha: Option<&str>,
 ) -> Result<(), String> {
     if let Some(repo) = repo_path {
         let wt_common = canonical_git_common_dir(worktree_path)
@@ -722,6 +771,19 @@ fn verify_pre_push_git_state(
     {
         return Err("PR head から派生した新規コミットが確認できません".to_string());
     }
+    if let Some(base_sha) = expected_local_base_sha.filter(|s| !s.trim().is_empty()) {
+        if local_head == base_sha {
+            return Err("修正ターンで生成された新規コミットがありません".to_string());
+        }
+        if git_stdout(worktree_path, &["merge-base", "--is-ancestor", base_sha, "HEAD"]).is_err() {
+            return Err("修正開始時 HEAD から派生したコミットが確認できません".to_string());
+        }
+    }
+    if let Some(verified_sha) = expected_verified_head_sha.filter(|s| !s.trim().is_empty()) {
+        if local_head != verified_sha {
+            return Err("検証後に HEAD が変更されたため push を中止しました".to_string());
+        }
+    }
     Ok(())
 }
 
@@ -730,10 +792,19 @@ pub fn execute_resident_pr_push(
     worktree_path: &Path,
     branch: &str,
     expected_head_sha: &str,
+    expected_local_base_sha: Option<&str>,
+    expected_verified_head_sha: Option<&str>,
     state: &PrAutopilotStateDoc,
 ) -> PrAutopilotStateDoc {
     let mut next = state.clone();
-    if let Err(reason) = verify_pre_push_git_state(repo_path, worktree_path, branch, expected_head_sha) {
+    if let Err(reason) = verify_pre_push_git_state(
+        repo_path,
+        worktree_path,
+        branch,
+        expected_head_sha,
+        expected_local_base_sha,
+        expected_verified_head_sha,
+    ) {
         next.last_action = None;
         next.status = if reason == "新規コミットなし" {
             "新規コミットなし（push スキップ）".to_string()
@@ -816,7 +887,10 @@ mod tests {
 
         let pr = sample_pr_json("success", "CLEAN", "sha1", JsonValue::Array(vec![untrusted, trusted]));
         let state = PrAutopilotStateDoc::from_json(None, "2026-12-14");
-        let plan = plan_resident_pr_action(&pr, &state, true, 1000, &[], &FixTurnOutcome::Succeeded);
+        let ok_outcome = FixTurnOutcome::Succeeded {
+            verified_head_sha: "v1".to_string(),
+        };
+        let plan = plan_resident_pr_action(&pr, &state, true, 1000, &[], &ok_outcome);
         let ResidentPrPlan::Fix { trigger, prompt, next_state, .. } = plan else {
             panic!("expected Fix plan for trusted review");
         };
@@ -829,7 +903,7 @@ mod tests {
         // 重複イベント: 同じコメントIDは再度起動しない
         let mut after_push = next_state;
         after_push.last_action = None;
-        let plan2 = plan_resident_pr_action(&pr, &after_push, true, 1200, &[], &FixTurnOutcome::Succeeded);
+        let plan2 = plan_resident_pr_action(&pr, &after_push, true, 1200, &[], &ok_outcome);
         assert!(matches!(plan2, ResidentPrPlan::None { .. }));
 
         // 同一スレッドへ追加コメントが来たら再拾得する
@@ -864,7 +938,7 @@ mod tests {
             true,
             1300,
             &[],
-            &FixTurnOutcome::Succeeded,
+            &ok_outcome,
         );
         let ResidentPrPlan::Fix { prompt: p3, next_state: s3, .. } = plan3 else {
             panic!("expected Fix plan for follow-up comment in same thread");
@@ -877,7 +951,10 @@ mod tests {
     fn test_observe_only_permission_escalates_instead_of_fixing() {
         let pr = sample_pr_json("failure", "CLEAN", "sha1", JsonValue::Array(vec![]));
         let state = PrAutopilotStateDoc::from_json(None, "2026-12-14");
-        let plan = plan_resident_pr_action(&pr, &state, false, 1000, &[], &FixTurnOutcome::Succeeded);
+        let ok_outcome = FixTurnOutcome::Succeeded {
+            verified_head_sha: "v1".to_string(),
+        };
+        let plan = plan_resident_pr_action(&pr, &state, false, 1000, &[], &ok_outcome);
         assert!(matches!(plan, ResidentPrPlan::Escalate { trigger, .. } if trigger == "ci_failure"));
     }
 
@@ -886,7 +963,10 @@ mod tests {
         let pr = sample_pr_json("failure", "CLEAN", "sha-same", JsonValue::Array(vec![]));
         let mut state = PrAutopilotStateDoc::from_json(None, "2026-12-14");
         state.attempts_by_key.insert("ci_failure@sha-same".to_string(), MAX_ATTEMPTS_PER_KEY);
-        let plan = plan_resident_pr_action(&pr, &state, true, 1000, &[], &FixTurnOutcome::Succeeded);
+        let ok_outcome = FixTurnOutcome::Succeeded {
+            verified_head_sha: "v1".to_string(),
+        };
+        let plan = plan_resident_pr_action(&pr, &state, true, 1000, &[], &ok_outcome);
         let ResidentPrPlan::Escalate { trigger, next_state, .. } = plan else {
             panic!("expected Escalate when attempt cap reached");
         };
@@ -908,7 +988,11 @@ mod tests {
             trigger: "ci_failure".to_string(),
             head_sha: "sha1".to_string(),
             at_epoch: 900,
+            ..Default::default()
         });
+        let ok_outcome = FixTurnOutcome::Succeeded {
+            verified_head_sha: "v1".to_string(),
+        };
 
         // 実行中は push せず enqueue_fix を維持
         let plan_busy = plan_resident_pr_action(&pr, &state, true, 1000, &[], &FixTurnOutcome::InProgress);
@@ -935,7 +1019,7 @@ mod tests {
             true,
             1050,
             &[],
-            &FixTurnOutcome::Succeeded,
+            &ok_outcome,
         );
         assert!(!matches!(plan_after_fail, ResidentPrPlan::Push { .. }));
     }
@@ -949,9 +1033,18 @@ mod tests {
             trigger: "ci_failure".to_string(),
             head_sha: "sha1".to_string(),
             at_epoch: 900,
+            ..Default::default()
         });
+        let ok_outcome = FixTurnOutcome::Succeeded {
+            verified_head_sha: "v1".to_string(),
+        };
 
-        for outcome in [FixTurnOutcome::Interrupted, FixTurnOutcome::NoChanges] {
+        for outcome in [
+            FixTurnOutcome::Interrupted {
+                reason: "interrupted".to_string(),
+            },
+            FixTurnOutcome::NoChanges,
+        ] {
             let p = plan_resident_pr_action(&pr, &state, true, 1000, &[], &outcome);
             let next_state = match p {
                 ResidentPrPlan::Escalate { next_state, .. } | ResidentPrPlan::None { next_state, .. } => next_state,
@@ -959,14 +1052,14 @@ mod tests {
             };
             assert!(next_state.last_action.is_none());
         }
-        let plan_perm = plan_resident_pr_action(&pr, &state, false, 1000, &[], &FixTurnOutcome::Succeeded);
-        assert!(matches!(plan_perm, ResidentPrPlan::None { next_state, .. } if next_state.last_action.is_none()));
+        let plan_perm = plan_resident_pr_action(&pr, &state, false, 1000, &[], &ok_outcome);
+        assert!(matches!(plan_perm, ResidentPrPlan::Escalate { next_state, .. } if next_state.last_action.is_none()));
 
-        let plan = plan_resident_pr_action(&pr, &state, true, 1000, &[], &FixTurnOutcome::Succeeded);
-        assert!(matches!(plan, ResidentPrPlan::Push { head_sha, .. } if head_sha == "sha1"));
+        let plan = plan_resident_pr_action(&pr, &state, true, 1000, &[], &ok_outcome);
+        assert!(matches!(plan, ResidentPrPlan::Push { head_sha, verified_head_sha, .. } if head_sha == "sha1" && verified_head_sha == "v1"));
 
         let pr_moved = sample_pr_json("success", "CLEAN", "sha2", JsonValue::Array(vec![]));
-        let plan_moved = plan_resident_pr_action(&pr_moved, &state, true, 1000, &[], &FixTurnOutcome::Succeeded);
+        let plan_moved = plan_resident_pr_action(&pr_moved, &state, true, 1000, &[], &ok_outcome);
         assert!(matches!(plan_moved, ResidentPrPlan::None { .. }));
     }
 
@@ -1004,31 +1097,68 @@ mod tests {
             trigger: "ci_failure".to_string(),
             head_sha: sha1.clone(),
             at_epoch: 1000,
+            ..Default::default()
         });
 
-        let skipped = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, &pa);
+        let skipped = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, None, None, &pa);
         assert!(skipped.last_action.is_none());
         assert!(skipped.status.contains("新規コミットなし"));
 
         std::fs::write(repo.join("a.txt"), "v2\n").expect("write v2");
         assert!(WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
         assert!(WorktreeManager::run_git(&repo, &["commit", "-m", "fix"]).expect("commit").status.success());
+        let sha2 = git_stdout(&repo, &["rev-parse", "HEAD"]).expect("sha2");
 
-        let wrong_repo = execute_resident_pr_push(Some(&other_repo), &repo, "feat/test", &sha1, &pa);
+        let wrong_repo = execute_resident_pr_push(Some(&other_repo), &repo, "feat/test", &sha1, Some(&sha1), Some(&sha2), &pa);
         assert!(wrong_repo.last_action.is_none());
         assert!(wrong_repo.status.contains("一致しません"));
 
-        let wrong_branch = execute_resident_pr_push(Some(&repo), &repo, "feat/other", &sha1, &pa);
+        let wrong_branch = execute_resident_pr_push(Some(&repo), &repo, "feat/other", &sha1, Some(&sha1), Some(&sha2), &pa);
         assert!(wrong_branch.last_action.is_none());
         assert!(wrong_branch.status.contains("一致しません"));
 
-        let pushed = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, &pa);
+        let pushed = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, Some(&sha1), Some(&sha2), &pa);
         assert!(pushed.last_action.is_some());
         assert!(pushed.status.contains("push 済み"));
         assert_eq!(
             git_stdout(&bare, &["rev-parse", "refs/heads/feat/test"]).expect("remote head"),
             git_stdout(&repo, &["rev-parse", "HEAD"]).expect("local head")
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_execute_resident_pr_push_blocks_preexisting_or_post_verify_moved_head() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("chiasma-res-pr-pre-{uniq}"));
+        let repo = root.join("repo");
+        init_test_git_repo(&repo, "feat/test", "a.txt", "v1\n");
+        let sha1 = git_stdout(&repo, &["rev-parse", "HEAD"]).expect("sha1");
+        std::fs::write(repo.join("a.txt"), "v2\n").expect("write v2");
+        assert!(WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["commit", "-m", "pre"]).expect("commit").status.success());
+        let sha2 = git_stdout(&repo, &["rev-parse", "HEAD"]).expect("sha2");
+
+        let mut pa = PrAutopilotStateDoc::from_json(None, "2026-12-14");
+        pa.last_action = Some(PrLastAction {
+            kind: "push".to_string(),
+            trigger: "ci_failure".to_string(),
+            head_sha: sha1.clone(),
+            at_epoch: 1000,
+            ..Default::default()
+        });
+
+        let preexisting = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, Some(&sha2), Some(&sha2), &pa);
+        assert!(preexisting.last_action.is_none());
+        assert!(preexisting.status.contains("新規コミットがありません"));
+
+        let moved_after_verify = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, Some(&sha1), Some("deadbeef"), &pa);
+        assert!(moved_after_verify.last_action.is_none());
+        assert!(moved_after_verify.status.contains("検証後に HEAD が変更"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
