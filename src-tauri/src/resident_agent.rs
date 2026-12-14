@@ -441,7 +441,7 @@ fn open_issue_numbers_from_session(session: &JsonValue) -> Vec<u64> {
     out
 }
 
-fn is_manual_stop_session(session: &JsonValue) -> bool {
+pub(crate) fn is_manual_stop_session(session: &JsonValue) -> bool {
     if session
         .get("manuallyStopped")
         .and_then(JsonValue::as_bool)
@@ -4138,6 +4138,50 @@ mod tests {
         let q_man = find_session_in_workspace(&parsed, "q-man").expect("q-man");
         assert_eq!(q_man.get("manuallyStopped").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(q_man.get("stopReason").and_then(JsonValue::as_str), Some("stopped"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_save_workspace_state_respects_real_ui_manual_stop_and_epic_running_in_worktree() {
+        let root = make_temp_dir("chiasma-resident-ui-stop-run");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[{"id":"ep1","title":"E","items":[
+                {"id":"e-stop","title":"ES","assignedAgent":"codex","health":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","stateSummary":"接続を確認中","autoResumeState":{"dateKey":"2026-12-14","countToday":2,"lastAttemptAt":2000,"lastStopReason":"disconnected","pendingTurnSeq":4}},
+                {"id":"e-run","title":"ER","assignedAgent":"codex","health":"ready_for_review","finalStatus":"completed","stateSummary":"自動再開で完了","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":""}}
+            ]}],"quickSessions":[
+                {"id":"q-stop","title":"QS","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続を確認中","autoResumeState":{"dateKey":"2026-12-14","countToday":2,"lastAttemptAt":2000,"lastStopReason":"disconnected","pendingTurnSeq":3}}
+            ]}"#,
+        )
+        .expect("write");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        // App.tsx:7338-7380 の実際の手動停止形式と App.tsx:5917 の Epic running_in_worktree 形式を保存
+        let ui_save = r#"{"workspaceSaveVersion":999999999999,"epics":[{"id":"ep1","title":"E","items":[
+            {"id":"e-stop","title":"ES","assignedAgent":"codex","health":"ready_for_review","stateSummary":"実行停止 — 再開または指示待ち","pulseDigest":{"blockerReason":"手動停止済み"},"autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":1000,"pendingTurnSeq":1}},
+            {"id":"e-run","title":"ER","assignedAgent":"codex","health":"running_in_worktree","stateSummary":"実行中","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000}}
+        ]}],"quickSessions":[
+            {"id":"q-stop","title":"QS","agent":"codex","status":"idle","summary":"実行停止 — 再開または指示待ち","pulseDigest":{"blockerReason":"手動停止済み"},"autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":1000,"pendingTurnSeq":1}}
+        ]}"#;
+        assert!(state.save_workspace_state_json(ui_save).expect("save"));
+
+        let parsed = JsonValue::parse(&state.load_workspace_state_json().expect("reload")).expect("parse");
+        let e_stop = find_session_in_workspace(&parsed, "e-stop").expect("e-stop");
+        assert_eq!(e_stop.get("stateSummary").and_then(JsonValue::as_str), Some("実行停止 — 再開または指示待ち"));
+        assert_eq!(e_stop.pointer("/pulseDigest/blockerReason").and_then(JsonValue::as_str), Some("手動停止済み"));
+        assert!(e_stop.pointer("/autoResumeState/pendingTurnSeq").is_none());
+
+        let q_stop = find_session_in_workspace(&parsed, "q-stop").expect("q-stop");
+        assert_eq!(q_stop.get("summary").and_then(JsonValue::as_str), Some("実行停止 — 再開または指示待ち"));
+        assert_eq!(q_stop.pointer("/pulseDigest/blockerReason").and_then(JsonValue::as_str), Some("手動停止済み"));
+        assert!(q_stop.pointer("/autoResumeState/pendingTurnSeq").is_none());
+
+        let e_run = find_session_in_workspace(&parsed, "e-run").expect("e-run");
+        assert_eq!(e_run.get("health").and_then(JsonValue::as_str), Some("running_in_worktree"));
+        assert_eq!(e_run.get("stateSummary").and_then(JsonValue::as_str), Some("実行中"));
 
         let _ = fs::remove_dir_all(&root);
     }

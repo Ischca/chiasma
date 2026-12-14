@@ -1293,6 +1293,9 @@ impl DesktopAppState {
         inc_obj: &mut std::collections::BTreeMap<String, JsonValue>,
         saved_obj: &std::collections::BTreeMap<String, JsonValue>,
     ) -> bool {
+        if crate::resident_agent::is_manual_stop_session(&JsonValue::Object(inc_obj.clone())) {
+            return false;
+        }
         let Some(JsonValue::Object(inc_pa)) = inc_obj.get_mut("prAutopilot") else {
             return false;
         };
@@ -1346,11 +1349,12 @@ impl DesktopAppState {
     }
 
     fn is_user_override_for_auto_resume(inc_obj: &std::collections::BTreeMap<String, JsonValue>) -> bool {
-        if inc_obj.get("manuallyStopped").and_then(JsonValue::as_bool).unwrap_or(false) {
+        let inc_val = JsonValue::Object(inc_obj.clone());
+        if crate::resident_agent::is_manual_stop_session(&inc_val) {
             return true;
         }
         let stop = inc_obj.get("stopReason").and_then(JsonValue::as_str).unwrap_or("");
-        if matches!(stop, "stopped" | "cancelled" | "approval_wait") {
+        if stop == "approval_wait" {
             return true;
         }
         let has_approval = inc_obj.get("pendingApproval").is_some_and(|pa| {
@@ -1366,7 +1370,10 @@ impl DesktopAppState {
         let has_manual_done = inc_obj
             .get("manualCompletion")
             .is_some_and(|v| !matches!(v, JsonValue::Null));
-        matches!(status, "running" | "done") || health == "done" || stage == "done" || has_manual_done
+        matches!(status, "running" | "done")
+            || matches!(health, "running_in_worktree" | "running" | "done")
+            || stage == "done"
+            || has_manual_done
     }
 
     fn sync_session_outcome_from_saved(
@@ -1402,6 +1409,12 @@ impl DesktopAppState {
         inc_obj: &mut std::collections::BTreeMap<String, JsonValue>,
         saved_obj: &std::collections::BTreeMap<String, JsonValue>,
     ) -> bool {
+        if crate::resident_agent::is_manual_stop_session(&JsonValue::Object(inc_obj.clone())) {
+            if let Some(JsonValue::Object(ref mut ar)) = inc_obj.get_mut("autoResumeState") {
+                return ar.remove("pendingTurnSeq").is_some();
+            }
+            return false;
+        }
         if Self::is_user_override_for_auto_resume(inc_obj) {
             return false;
         }
