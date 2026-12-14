@@ -1216,6 +1216,16 @@ impl DesktopAppState {
                 }
             }
         }
+        if let Some(saved_doc) = just_read.or_else(|| {
+            self.read_workspace_state_for_repo_cached(&io_guard, &repository)
+                .ok()
+                .flatten()
+                .map(|(_, p)| p)
+        }) {
+            if Self::preserve_backend_resident_metadata(&mut parsed, &saved_doc) {
+                mutated_for_disk = true;
+            }
+        }
         if self.externalize_workspace_session_logs(&repository, &mut parsed) {
             mutated_for_disk = true;
         }
@@ -1244,5 +1254,161 @@ impl DesktopAppState {
             }
         }
         Ok(true)
+    }
+
+    fn collect_sessions_by_id<'a>(
+        doc: &'a JsonValue,
+        out: &mut std::collections::HashMap<String, &'a std::collections::BTreeMap<String, JsonValue>>,
+    ) {
+        for key in ["quickSessions"] {
+            if let Some(arr) = doc.get(key).and_then(JsonValue::as_array) {
+                for s in arr {
+                    if let (Some(id), Some(obj)) = (s.get("id").and_then(JsonValue::as_str), s.as_object()) {
+                        out.insert(id.to_string(), obj);
+                    }
+                }
+            }
+        }
+        if let Some(epics) = doc.get("epics").and_then(JsonValue::as_array) {
+            for ep in epics {
+                if let Some(items) = ep.get("items").and_then(JsonValue::as_array) {
+                    for s in items {
+                        if let (Some(id), Some(obj)) = (s.get("id").and_then(JsonValue::as_str), s.as_object()) {
+                            out.insert(id.to_string(), obj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_backend_action_meta(la: &std::collections::BTreeMap<String, JsonValue>) -> bool {
+        la.contains_key("localHeadSha")
+            || la.contains_key("prNumber")
+            || la.contains_key("repoPath")
+            || la.contains_key("turnSeq")
+    }
+
+    fn merge_pr_autopilot_backend_meta(
+        inc_obj: &mut std::collections::BTreeMap<String, JsonValue>,
+        saved_obj: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> bool {
+        let Some(JsonValue::Object(inc_pa)) = inc_obj.get_mut("prAutopilot") else {
+            return false;
+        };
+        let Some(saved_pa) = saved_obj.get("prAutopilot").and_then(JsonValue::as_object) else {
+            return false;
+        };
+        let inc_mode = inc_pa.get("mode").and_then(JsonValue::as_str).unwrap_or("off");
+        let saved_mode = saved_pa.get("mode").and_then(JsonValue::as_str).unwrap_or("off");
+        if !matches!(inc_mode, "auto_fix" | "auto_fix_merge")
+            || !matches!(saved_mode, "auto_fix" | "auto_fix_merge")
+        {
+            return false;
+        }
+        let Some(saved_state) = saved_pa.get("state").and_then(JsonValue::as_object) else {
+            return false;
+        };
+        let Some(saved_la) = saved_state.get("lastAction").and_then(JsonValue::as_object) else {
+            return false;
+        };
+        if !Self::has_backend_action_meta(saved_la) {
+            return false;
+        }
+        let saved_at = saved_la.get("at").and_then(JsonValue::as_u64).unwrap_or(0);
+        let inc_state = inc_pa.get_mut("state").and_then(JsonValue::as_object_mut);
+        let inc_at = inc_state
+            .as_ref()
+            .and_then(|s| s.get("lastAction"))
+            .and_then(JsonValue::as_object)
+            .and_then(|la| la.get("at"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        if inc_at < saved_at {
+            inc_pa.insert("state".to_string(), JsonValue::Object(saved_state.clone()));
+            return true;
+        }
+        if inc_at == saved_at {
+            if let Some(JsonValue::Object(ref mut inc_la)) = inc_state.and_then(|s| s.get_mut("lastAction")) {
+                let mut changed = false;
+                for k in ["localHeadSha", "prNumber", "repoPath", "turnSeq"] {
+                    if !inc_la.contains_key(k) {
+                        if let Some(v) = saved_la.get(k) {
+                            inc_la.insert(k.to_string(), v.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                return changed;
+            }
+        }
+        false
+    }
+
+    fn merge_auto_resume_backend_meta(
+        inc_obj: &mut std::collections::BTreeMap<String, JsonValue>,
+        saved_obj: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> bool {
+        let not_done = inc_obj.get("finalStatus").and_then(JsonValue::as_str) != Some("completed");
+        let Some(saved_ar) = saved_obj.get("autoResumeState").and_then(JsonValue::as_object) else {
+            return false;
+        };
+        let Some(pending) = saved_ar.get("pendingTurnSeq") else {
+            return false;
+        };
+        let Some(JsonValue::Object(ref mut inc_ar)) = inc_obj.get_mut("autoResumeState") else {
+            return false;
+        };
+        if inc_ar.contains_key("pendingTurnSeq") {
+            return false;
+        }
+        let same_attempt = inc_ar.get("lastAttemptAt") == saved_ar.get("lastAttemptAt");
+        if same_attempt && not_done {
+            inc_ar.insert("pendingTurnSeq".to_string(), pending.clone());
+            return true;
+        }
+        false
+    }
+
+    fn preserve_backend_resident_metadata(incoming: &mut JsonValue, saved: &JsonValue) -> bool {
+        let mut saved_map = std::collections::HashMap::new();
+        Self::collect_sessions_by_id(saved, &mut saved_map);
+        if saved_map.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut visit = |arr: &mut Vec<JsonValue>| {
+            for item in arr.iter_mut() {
+                let Some(id) = item.get("id").and_then(JsonValue::as_str).map(ToString::to_string) else {
+                    continue;
+                };
+                let Some(saved_obj) = saved_map.get(&id).copied() else {
+                    continue;
+                };
+                if let Some(inc_obj) = item.as_object_mut() {
+                    if Self::merge_pr_autopilot_backend_meta(inc_obj, saved_obj) {
+                        changed = true;
+                    }
+                    if Self::merge_auto_resume_backend_meta(inc_obj, saved_obj) {
+                        changed = true;
+                    }
+                }
+            }
+        };
+        if let JsonValue::Object(ref mut root) = incoming {
+            if let Some(JsonValue::Array(ref mut quicks)) = root.get_mut("quickSessions") {
+                visit(quicks);
+            }
+            if let Some(JsonValue::Array(ref mut epics)) = root.get_mut("epics") {
+                for ep in epics.iter_mut() {
+                    if let Some(JsonValue::Array(ref mut items)) =
+                        ep.as_object_mut().and_then(|o| o.get_mut("items"))
+                    {
+                        visit(items);
+                    }
+                }
+            }
+        }
+        changed
     }
 }

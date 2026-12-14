@@ -421,6 +421,7 @@ export interface AutoResumeState {
   lastStopReason?: string | undefined;
   escalatedToHuman?: boolean | undefined;
   probeFailures?: number | undefined;
+  pendingTurnSeq?: number | undefined;
 }
 
 /** PR 自動対応のモード。既定は off。 */
@@ -443,6 +444,10 @@ export interface PrAutopilotLastAction {
   /** 行動を決めた時点の PR head SHA。 */
   headSha: string;
   at: number;
+  localHeadSha?: string | undefined;
+  prNumber?: number | undefined;
+  repoPath?: string | undefined;
+  turnSeq?: number | undefined;
 }
 
 export interface PrAutopilotEscalation {

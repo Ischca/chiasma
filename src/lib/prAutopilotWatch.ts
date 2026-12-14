@@ -198,11 +198,32 @@ function parseAttempts(v: unknown): Record<string, number> {
   return out;
 }
 
+function parseOptionalNonEmptyString(v: unknown): string | undefined {
+  return typeof v === "string" && v.trim().length > 0 ? v : undefined;
+}
+
+function parseOptionalSafeNonNegInt(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+}
+
 function parseLastAction(v: unknown): PrAutopilotLastAction | undefined {
   if (!isRecord(v)) return undefined;
   const kind = ACTION_KINDS.find((k) => k === v["kind"]);
   if (!kind || typeof v["headSha"] !== "string" || typeof v["at"] !== "number") return undefined;
-  return { kind, trigger: parseTrigger(v["trigger"]), headSha: v["headSha"], at: v["at"] };
+  const localHeadSha = parseOptionalNonEmptyString(v["localHeadSha"]);
+  const prNumber = parseOptionalSafeNonNegInt(v["prNumber"]);
+  const repoPath = parseOptionalNonEmptyString(v["repoPath"]);
+  const turnSeq = parseOptionalSafeNonNegInt(v["turnSeq"]);
+  return {
+    kind,
+    trigger: parseTrigger(v["trigger"]),
+    headSha: v["headSha"],
+    at: v["at"],
+    ...(localHeadSha !== undefined ? { localHeadSha } : {}),
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(repoPath !== undefined ? { repoPath } : {}),
+    ...(turnSeq !== undefined ? { turnSeq } : {}),
+  };
 }
 
 function parseEscalation(v: unknown): PrAutopilotEscalation | undefined {
