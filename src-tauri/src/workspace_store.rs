@@ -1345,29 +1345,108 @@ impl DesktopAppState {
         false
     }
 
+    fn is_user_override_for_auto_resume(inc_obj: &std::collections::BTreeMap<String, JsonValue>) -> bool {
+        if inc_obj.get("manuallyStopped").and_then(JsonValue::as_bool).unwrap_or(false) {
+            return true;
+        }
+        let stop = inc_obj.get("stopReason").and_then(JsonValue::as_str).unwrap_or("");
+        if matches!(stop, "stopped" | "cancelled" | "approval_wait") {
+            return true;
+        }
+        let has_approval = inc_obj.get("pendingApproval").is_some_and(|pa| {
+            !matches!(pa, JsonValue::Null)
+                && !pa.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
+        });
+        if has_approval {
+            return true;
+        }
+        let status = inc_obj.get("status").and_then(JsonValue::as_str).unwrap_or("");
+        let health = inc_obj.get("health").and_then(JsonValue::as_str).unwrap_or("");
+        let stage = inc_obj.get("stage").and_then(JsonValue::as_str).unwrap_or("");
+        let has_manual_done = inc_obj
+            .get("manualCompletion")
+            .is_some_and(|v| !matches!(v, JsonValue::Null));
+        matches!(status, "running" | "done") || health == "done" || stage == "done" || has_manual_done
+    }
+
+    fn sync_session_outcome_from_saved(
+        inc_obj: &mut std::collections::BTreeMap<String, JsonValue>,
+        saved_obj: &std::collections::BTreeMap<String, JsonValue>,
+    ) {
+        for key in [
+            "finalStatus",
+            "status",
+            "health",
+            "summary",
+            "stateSummary",
+            "pulseDigest",
+            "externalSessionId",
+        ] {
+            if let Some(val) = saved_obj.get(key) {
+                inc_obj.insert(key.to_string(), val.clone());
+            }
+        }
+        if let Some(sr) = saved_obj.get("stopReason") {
+            inc_obj.insert("stopReason".to_string(), sr.clone());
+        } else {
+            inc_obj.remove("stopReason");
+        }
+        if saved_obj.get("finalStatus").and_then(JsonValue::as_str) == Some("completed")
+            && !saved_obj.contains_key("stateSummary")
+        {
+            inc_obj.remove("stateSummary");
+        }
+    }
+
     fn merge_auto_resume_backend_meta(
         inc_obj: &mut std::collections::BTreeMap<String, JsonValue>,
         saved_obj: &std::collections::BTreeMap<String, JsonValue>,
     ) -> bool {
-        let not_done = inc_obj.get("finalStatus").and_then(JsonValue::as_str) != Some("completed");
-        let Some(saved_ar) = saved_obj.get("autoResumeState").and_then(JsonValue::as_object) else {
-            return false;
-        };
-        let Some(pending) = saved_ar.get("pendingTurnSeq") else {
-            return false;
-        };
-        let Some(JsonValue::Object(ref mut inc_ar)) = inc_obj.get_mut("autoResumeState") else {
-            return false;
-        };
-        if inc_ar.contains_key("pendingTurnSeq") {
+        if Self::is_user_override_for_auto_resume(inc_obj) {
             return false;
         }
-        let same_attempt = inc_ar.get("lastAttemptAt") == saved_ar.get("lastAttemptAt");
-        if same_attempt && not_done {
-            inc_ar.insert("pendingTurnSeq".to_string(), pending.clone());
+        let saved_ar = saved_obj.get("autoResumeState").and_then(JsonValue::as_object);
+        let saved_completed =
+            saved_obj.get("finalStatus").and_then(JsonValue::as_str) == Some("completed");
+        if saved_ar.is_none() && !saved_completed {
+            return false;
+        }
+        let inc_completed =
+            inc_obj.get("finalStatus").and_then(JsonValue::as_str) == Some("completed");
+        if saved_completed && !inc_completed {
+            if let Some(sar) = saved_ar {
+                inc_obj.insert("autoResumeState".to_string(), JsonValue::Object(sar.clone()));
+            }
+            Self::sync_session_outcome_from_saved(inc_obj, saved_obj);
             return true;
         }
-        false
+        let Some(sar) = saved_ar else {
+            return false;
+        };
+        let saved_attempt = sar.get("lastAttemptAt").and_then(JsonValue::as_u64).unwrap_or(0);
+        let inc_ar = inc_obj.get("autoResumeState").and_then(JsonValue::as_object);
+        let inc_attempt = inc_ar
+            .and_then(|a| a.get("lastAttemptAt"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let saved_has_pending = sar.contains_key("pendingTurnSeq");
+        let inc_has_pending = inc_ar.is_some_and(|a| a.contains_key("pendingTurnSeq"));
+        let saved_failed =
+            saved_obj.get("finalStatus").and_then(JsonValue::as_str) == Some("failed");
+        let inc_failed = inc_obj.get("finalStatus").and_then(JsonValue::as_str) == Some("failed");
+        let backend_is_newer = inc_attempt < saved_attempt
+            || (inc_attempt == saved_attempt && saved_has_pending && !inc_has_pending)
+            || (inc_attempt == saved_attempt && saved_failed && !inc_failed);
+        if !backend_is_newer {
+            return false;
+        }
+        inc_obj.insert("autoResumeState".to_string(), JsonValue::Object(sar.clone()));
+        if inc_attempt < saved_attempt || saved_failed {
+            Self::sync_session_outcome_from_saved(inc_obj, saved_obj);
+        } else if let Some(ext) = saved_obj.get("externalSessionId") {
+            inc_obj.insert("externalSessionId".to_string(), ext.clone());
+        }
+        true
     }
 
     fn preserve_backend_resident_metadata(incoming: &mut JsonValue, saved: &JsonValue) -> bool {

@@ -4088,4 +4088,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn test_save_workspace_state_protects_auto_resume_across_quick_and_epic() {
+        let root = make_temp_dir("chiasma-resident-ar-protect");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[{"id":"ep1","title":"E","items":[
+                {"id":"e-unset","title":"EU","assignedAgent":"codex","health":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":2,"lastAttemptAt":2000,"lastStopReason":"rate_limit","pendingTurnSeq":4}},
+                {"id":"e-done","title":"ED","assignedAgent":"codex","health":"ready_for_review","finalStatus":"completed","stateSummary":"自動再開で完了","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":"","escalatedToHuman":false}}
+            ]}],"quickSessions":[
+                {"id":"q-prev","title":"QP","agent":"codex","status":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":2,"lastAttemptAt":2000,"lastStopReason":"rate_limit","pendingTurnSeq":3}},
+                {"id":"q-done","title":"QD","agent":"codex","status":"idle","finalStatus":"completed","summary":"自動再開で完了","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":"","escalatedToHuman":false}},
+                {"id":"q-man","title":"QM","agent":"codex","status":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"pendingTurnSeq":5}}
+            ]}"#,
+        )
+        .expect("write");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let stale_ui_save = r#"{"workspaceSaveVersion":999999999999,"epics":[{"id":"ep1","title":"E","items":[
+            {"id":"e-unset","title":"EU","assignedAgent":"codex","health":"needs_decision"},
+            {"id":"e-done","title":"ED","assignedAgent":"codex","health":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","stateSummary":"接続を確認中","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":"disconnected","pendingTurnSeq":2}}
+        ]}],"quickSessions":[
+            {"id":"q-prev","title":"QP","agent":"codex","status":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":1000,"lastStopReason":"disconnected"}},
+            {"id":"q-done","title":"QD","assignedAgent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続を確認中","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":"disconnected","pendingTurnSeq":3}},
+            {"id":"q-man","title":"QM","assignedAgent":"codex","status":"needs_decision","manuallyStopped":true,"stopReason":"stopped"}
+        ]}"#;
+        assert!(state.save_workspace_state_json(stale_ui_save).expect("save"));
+
+        let parsed = JsonValue::parse(&state.load_workspace_state_json().expect("reload")).expect("parse");
+        let e_unset = find_session_in_workspace(&parsed, "e-unset").expect("e-unset");
+        assert_eq!(e_unset.pointer("/autoResumeState/pendingTurnSeq").and_then(JsonValue::as_u64), Some(4));
+        assert_eq!(e_unset.pointer("/autoResumeState/countToday").and_then(JsonValue::as_u64), Some(2));
+
+        let q_prev = find_session_in_workspace(&parsed, "q-prev").expect("q-prev");
+        assert_eq!(q_prev.pointer("/autoResumeState/pendingTurnSeq").and_then(JsonValue::as_u64), Some(3));
+        assert_eq!(q_prev.pointer("/autoResumeState/lastStopReason").and_then(JsonValue::as_str), Some("rate_limit"));
+
+        let e_done = find_session_in_workspace(&parsed, "e-done").expect("e-done");
+        assert!(e_done.pointer("/autoResumeState/pendingTurnSeq").is_none());
+        assert_eq!(e_done.get("health").and_then(JsonValue::as_str), Some("ready_for_review"));
+
+        let q_done = find_session_in_workspace(&parsed, "q-done").expect("q-done");
+        assert!(q_done.pointer("/autoResumeState/pendingTurnSeq").is_none());
+        assert_eq!(q_done.get("status").and_then(JsonValue::as_str), Some("idle"));
+
+        let q_man = find_session_in_workspace(&parsed, "q-man").expect("q-man");
+        assert_eq!(q_man.get("manuallyStopped").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(q_man.get("stopReason").and_then(JsonValue::as_str), Some("stopped"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
