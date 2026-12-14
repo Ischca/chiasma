@@ -1874,6 +1874,7 @@ impl DesktopAppState {
                     resume_session_id: prior_external_session_id.clone(),
                     resume_recovery_prompt: None,
                     harness_mode,
+                    unattended: effective_approval.is_some_and(acp::is_unattended_approval),
                 };
                 let (pid, _acp_sid, _reused) =
                     self.runner.run_acp_turn(session_id, &launch_cmd, &acp_cfg)?;
