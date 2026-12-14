@@ -39,6 +39,7 @@ import {
   IconXCircle,
 } from "./Icons";
 import { GoalPanel, type ContinuousGoal, type GoalSessionConfig } from "./GoalPanel";
+import { GoalApprovalCards } from "./GoalApprovalCards";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { ReplyPolishBadge } from "./ReplyPolishBadge";
 import { useReplyPolish } from "../hooks/useReplyPolish";
@@ -1002,6 +1003,10 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
     [goalSession, providerStatuses, onSwitchModelAndRetry]
   );
   const goalProgress = goalActivity?.reduce((count, item) => count + item.events.length, 0);
+  const goalPendingRequestsKey = goal?.pending_requests
+    ?.filter((item) => !item.resolved)
+    .map((item) => item.request_id)
+    .join(",") ?? "";
   const orchestratorProgress = orchRuns.map((run) =>
     [run.id, run.status, ...(run.activity ?? []).map((item) => item.events.length),
       ...(run.submissions ?? []).map((entry) => entry.reply.length)].join(":")
@@ -1010,8 +1015,19 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
   const { autoFollow, jumpToBottom, preserveScrollOnPrepend } = useStickToBottom({
     contentRef: scrollRef,
     containerSelector: ".center-scroll-content",
-    followDependencies: [orderedLogs, orchestratorProgress, goalProgress, isRunning],
+    followDependencies: [orderedLogs, orchestratorProgress, goalProgress, goalPendingRequestsKey, isRunning],
   });
+  const handleGoalRequestResolved = useCallback((requestId: string) => {
+    setGoal((current) => {
+      if (!current) return current;
+      return {
+        ...current,
+        pending_requests: current.pending_requests?.filter(
+          (item) => item.request_id !== requestId
+        ),
+      };
+    });
+  }, []);
 
   const callbacksRef = useRef({
     onCopyText,
@@ -1725,6 +1741,13 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
               )}
             </span>
           </div>
+        )}
+
+        {goal && (
+          <GoalApprovalCards
+            goal={goal}
+            onRequestResolved={handleGoalRequestResolved}
+          />
         )}
 
         {extraTrailingContent}
