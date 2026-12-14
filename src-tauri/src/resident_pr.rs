@@ -740,7 +740,7 @@ fn verify_pre_push_git_state(
     expected_head_sha: &str,
     expected_local_base_sha: Option<&str>,
     expected_verified_head_sha: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if let Some(repo) = repo_path {
         let wt_common = canonical_git_common_dir(worktree_path)
             .map_err(|e| format!("対象ワークツリー確認失敗: {e}"))?;
@@ -759,32 +759,49 @@ fn verify_pre_push_git_state(
     }
     let local_head = git_stdout(worktree_path, &["rev-parse", "HEAD"])
         .map_err(|e| format!("HEAD 取得失敗: {e}"))?;
-    if local_head == expected_head_sha {
+    let expected_pr_head = expected_head_sha.trim();
+    if local_head == expected_pr_head {
         return Err("新規コミットなし".to_string());
     }
-    if !expected_head_sha.trim().is_empty()
-        && git_stdout(
-            worktree_path,
-            &["merge-base", "--is-ancestor", expected_head_sha, "HEAD"],
-        )
-        .is_err()
+    if expected_pr_head.is_empty() {
+        return Err("PR head SHA が未記録のため push を中止しました".to_string());
+    }
+    if git_stdout(
+        worktree_path,
+        &["merge-base", "--is-ancestor", expected_pr_head, "HEAD"],
+    )
+    .is_err()
     {
         return Err("PR head から派生した新規コミットが確認できません".to_string());
     }
-    if let Some(base_sha) = expected_local_base_sha.filter(|s| !s.trim().is_empty()) {
-        if local_head == base_sha {
-            return Err("修正ターンで生成された新規コミットがありません".to_string());
-        }
-        if git_stdout(worktree_path, &["merge-base", "--is-ancestor", base_sha, "HEAD"]).is_err() {
-            return Err("修正開始時 HEAD から派生したコミットが確認できません".to_string());
-        }
+    let Some(base_sha) = expected_local_base_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("修正開始時 HEAD が未記録のため push を中止しました".to_string());
+    };
+    if local_head == base_sha {
+        return Err("修正ターンで生成された新規コミットがありません".to_string());
     }
-    if let Some(verified_sha) = expected_verified_head_sha.filter(|s| !s.trim().is_empty()) {
-        if local_head != verified_sha {
-            return Err("検証後に HEAD が変更されたため push を中止しました".to_string());
-        }
+    if base_sha != expected_pr_head {
+        return Err(
+            "修正開始時 HEAD と PR head が一致しないため（既存の未Pushコミットを含む可能性）push を中止しました"
+                .to_string(),
+        );
     }
-    Ok(())
+    if git_stdout(worktree_path, &["merge-base", "--is-ancestor", base_sha, "HEAD"]).is_err() {
+        return Err("修正開始時 HEAD から派生したコミットが確認できません".to_string());
+    }
+    let Some(verified_sha) = expected_verified_head_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("検証済みコミット SHA が未記録のため push を中止しました".to_string());
+    };
+    if local_head != verified_sha {
+        return Err("検証後に HEAD が変更されたため push を中止しました".to_string());
+    }
+    Ok(verified_sha.to_string())
 }
 
 pub fn execute_resident_pr_push(
@@ -797,7 +814,7 @@ pub fn execute_resident_pr_push(
     state: &PrAutopilotStateDoc,
 ) -> PrAutopilotStateDoc {
     let mut next = state.clone();
-    if let Err(reason) = verify_pre_push_git_state(
+    let verified_sha = match verify_pre_push_git_state(
         repo_path,
         worktree_path,
         branch,
@@ -805,15 +822,18 @@ pub fn execute_resident_pr_push(
         expected_local_base_sha,
         expected_verified_head_sha,
     ) {
-        next.last_action = None;
-        next.status = if reason == "新規コミットなし" {
-            "新規コミットなし（push スキップ）".to_string()
-        } else {
-            format!("push 中止: {reason}")
-        };
-        return next;
-    }
-    match WorktreeManager::push_branch(worktree_path, branch, false) {
+        Ok(sha) => sha,
+        Err(reason) => {
+            next.last_action = None;
+            next.status = if reason == "新規コミットなし" {
+                "新規コミットなし（push スキップ）".to_string()
+            } else {
+                format!("push 中止: {reason}")
+            };
+            return next;
+        }
+    };
+    match WorktreeManager::push_commit(worktree_path, &verified_sha, branch) {
         Ok(PushOutcome::Pushed) => {
             next.status = "push 済み（head 反映待ち）".to_string();
         }
@@ -1159,6 +1179,64 @@ mod tests {
         let moved_after_verify = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, Some(&sha1), Some("deadbeef"), &pa);
         assert!(moved_after_verify.last_action.is_none());
         assert!(moved_after_verify.status.contains("検証後に HEAD が変更"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn commit_test_file(dir: &Path, file: &str, content: &str, msg: &str) -> String {
+        std::fs::write(dir.join(file), content).expect("write");
+        assert!(WorktreeManager::run_git(dir, &["add", file]).expect("add").status.success());
+        assert!(WorktreeManager::run_git(dir, &["commit", "-m", msg]).expect("commit").status.success());
+        git_stdout(dir, &["rev-parse", "HEAD"]).expect("sha")
+    }
+
+    #[test]
+    fn test_execute_resident_pr_push_blocks_unpushed_b_plus_bot_c_and_missing_base_while_allowing_a_to_c() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("chiasma-res-pr-abc-{uniq}"));
+        let bare = root.join("bare.git");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        assert!(WorktreeManager::run_git(&bare, &["init", "--bare"]).expect("bare init").status.success());
+        init_test_git_repo(&repo, "feat/test", "a.txt", "A\n");
+        assert!(WorktreeManager::run_git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]).expect("remote").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["push", "-u", "origin", "feat/test"]).expect("push A").status.success());
+        let sha_a = git_stdout(&repo, &["rev-parse", "HEAD"]).expect("sha A");
+
+        let sha_b = commit_test_file(&repo, "b.txt", "B\n", "unpushed B");
+        let sha_c = commit_test_file(&repo, "c.txt", "C\n", "bot fix C");
+
+        let mut pa = PrAutopilotStateDoc::from_json(None, "2026-12-14");
+        pa.last_action = Some(PrLastAction {
+            kind: "push".to_string(),
+            trigger: "ci_failure".to_string(),
+            head_sha: sha_a.clone(),
+            at_epoch: 1000,
+            ..Default::default()
+        });
+
+        // 1. 開始時 HEAD 不明 (None) は push しない
+        let missing_base = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha_a, None, Some(&sha_c), &pa);
+        assert!(missing_base.last_action.is_none());
+        assert!(missing_base.status.contains("修正開始時 HEAD が未記録"));
+        assert_eq!(git_stdout(&bare, &["rev-parse", "refs/heads/feat/test"]).expect("remote A"), sha_a);
+
+        // 2. 開始時 HEAD (B) != PR head (A) の状態で Bot が C を積んでも B と C は push されない
+        let mismatch = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha_a, Some(&sha_b), Some(&sha_c), &pa);
+        assert!(mismatch.last_action.is_none());
+        assert!(mismatch.status.contains("一致しない"));
+        assert_eq!(git_stdout(&bare, &["rev-parse", "refs/heads/feat/test"]).expect("remote still A"), sha_a);
+
+        // 3. 通常の A -> C（ローカル HEAD を A に戻して Bot 修正 C' を積む）は成功する
+        assert!(WorktreeManager::run_git(&repo, &["reset", "--hard", &sha_a]).expect("reset A").status.success());
+        let sha_c2 = commit_test_file(&repo, "c2.txt", "C2\n", "bot fix C2");
+
+        let ok_push = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha_a, Some(&sha_a), Some(&sha_c2), &pa);
+        assert!(ok_push.status.contains("push 済み"));
+        assert_eq!(git_stdout(&bare, &["rev-parse", "refs/heads/feat/test"]).expect("remote C2"), sha_c2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

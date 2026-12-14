@@ -1094,22 +1094,35 @@ fn evaluate_fix_turn_outcome(
     if local_head == pr_head_sha {
         return FixTurnOutcome::NoChanges;
     }
-    if let Some(ref base_sha) = last_action.local_head_sha {
-        if local_head == *base_sha {
-            return FixTurnOutcome::Interrupted {
-                reason: "この修正ターンで新規コミットが生成されなかったため（既存の未Pushコミットのみ）push を中止しました".to_string(),
-            };
-        }
-        let anc_ok = WorktreeManager::run_git(
-            wt,
-            &["merge-base", "--is-ancestor", base_sha, "HEAD"],
-        )
-        .is_ok_and(|o| o.status.success());
-        if !anc_ok {
-            return FixTurnOutcome::Interrupted {
-                reason: "修正開始時 HEAD からの派生コミットが確認できないため push を中止しました".to_string(),
-            };
-        }
+    let Some(base_sha) = last_action
+        .local_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return FixTurnOutcome::Interrupted {
+            reason: "修正開始時のローカル HEAD が未記録のため push を中止しました".to_string(),
+        };
+    };
+    if local_head == base_sha {
+        return FixTurnOutcome::Interrupted {
+            reason: "この修正ターンで新規コミットが生成されなかったため（既存の未Pushコミットのみ）push を中止しました".to_string(),
+        };
+    }
+    if !pr_head_sha.trim().is_empty() && base_sha != pr_head_sha.trim() {
+        return FixTurnOutcome::Interrupted {
+            reason: "修正開始時のローカル HEAD と PR head が一致しないため（既存の未Pushコミットを含む可能性）push を中止しました".to_string(),
+        };
+    }
+    let anc_ok = WorktreeManager::run_git(
+        wt,
+        &["merge-base", "--is-ancestor", base_sha, "HEAD"],
+    )
+    .is_ok_and(|o| o.status.success());
+    if !anc_ok {
+        return FixTurnOutcome::Interrupted {
+            reason: "修正開始時 HEAD からの派生コミットが確認できないため push を中止しました".to_string(),
+        };
     }
     let mgr = WorktreeManager::new(primary_repo, format!("{primary_repo}/.worktrees"));
     let repo_name = Path::new(primary_repo)
@@ -2320,97 +2333,25 @@ fn execute_resident_pr_plan(
         ResidentPrPlan::Fix {
             prompt,
             summary,
-            mut next_state,
+            next_state,
             ..
         } => {
-            let Some(fresh_proj) = confirm_execution_allowed(
+            execute_resident_pr_fix_plan(
                 state,
-                &proj.id,
+                proj,
                 storage_root,
-                &target.session_id,
-                ResidentPermission::AutoFix,
-            ) else {
-                return Ok(());
-            };
-            let pre_local_head = target.worktree_path.as_deref().and_then(|wt| {
-                let out = WorktreeManager::run_git(Path::new(wt), &["rev-parse", "HEAD"]).ok()?;
-                out.status
-                    .success()
-                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            });
-            let pre_turn_seq = state
-                .runner
-                .snapshot(&target.session_id)
-                .map_or(0, |s| s.turn_seq);
-            if let Some(ref mut la) = next_state.last_action {
-                la.local_head_sha = pre_local_head;
-                la.pr_number = Some(pr_num);
-                la.repo_path = Some(primary.to_string());
-                la.turn_seq = Some(pre_turn_seq + 1);
-            }
-            if !patch_pr_autopilot_state(
-                state,
-                storage_root,
-                &target.session_id,
-                &next_state,
-            )? {
-                return Err("prAutopilot 状態の永続化に失敗したため修正起動を中止しました".to_string());
-            }
-            let agent = parse_agent_kind(&target.agent_slug);
-            if let Err(err) = state.spawn_direct_worktree_session_for_project(
-                storage_root,
-                &fresh_proj,
-                &target.session_id,
-                target.epic_id.as_deref(),
-                &target.title,
-                &target.base_branch,
-                agent,
+                primary,
+                target,
+                pr_num,
+                pr_url,
+                pr_json,
+                prev_pa,
                 &prompt,
-                target.model_variant.as_deref(),
-                target.approval_mode.as_deref(),
-                target.external_session_id.as_deref(),
-                HarnessMode::NativeFirst,
-                target.worktree_mode.as_deref(),
-                target.worktree_path.as_deref(),
-            ) {
-                let mut rollback = next_state;
-                rollback.last_action = None;
-                rollback.status = format!("修正起動失敗: {err}");
-                let _ = patch_pr_autopilot_state(
-                    state,
-                    storage_root,
-                    &target.session_id,
-                    &rollback,
-                );
-                if err.contains("利用できない") || err.contains("モックが見つからない") {
-                    pr_attention_items.push(make_pr_attention_item(
-                        proj,
-                        target,
-                        pr_num,
-                        pr_url,
-                        "cli_error",
-                        "エージェント CLI 未検出".to_string(),
-                        err.clone(),
-                        None,
-                        20_000,
-                    ));
-                }
-                return Err(err);
-            }
-            if let Some(actual_seq) = state.runner.snapshot(&target.session_id).map(|s| s.turn_seq) {
-                if actual_seq != pre_turn_seq + 1 {
-                    if let Some(ref mut la) = next_state.last_action {
-                        la.turn_seq = Some(actual_seq);
-                    }
-                    let _ = patch_pr_autopilot_state(
-                        state,
-                        storage_root,
-                        &target.session_id,
-                        &next_state,
-                    );
-                }
-            }
-            *action_summary = Some(summary);
+                summary,
+                next_state,
+                pr_attention_items,
+                action_summary,
+            )?;
         }
         ResidentPrPlan::Escalate {
             reason,
@@ -2441,6 +2382,134 @@ fn execute_resident_pr_plan(
             ));
         }
     }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "PR修正プランの開始前検証と起動に必要なコンテキストを渡すため")]
+fn execute_resident_pr_fix_plan(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_url: Option<String>,
+    pr_json: &JsonValue,
+    prev_pa: &PrAutopilotStateDoc,
+    prompt: &str,
+    summary: String,
+    mut next_state: PrAutopilotStateDoc,
+    pr_attention_items: &mut Vec<ResidentAttentionItem>,
+    action_summary: &mut Option<String>,
+) -> Result<(), String> {
+    let Some(fresh_proj) = confirm_execution_allowed(
+        state,
+        &proj.id,
+        storage_root,
+        &target.session_id,
+        ResidentPermission::AutoFix,
+    ) else {
+        return Ok(());
+    };
+    let pr_head_sha = pr_json
+        .get("headRefOid")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let pre_local_head = target.worktree_path.as_deref().and_then(|wt| {
+        let out = WorktreeManager::run_git(Path::new(wt), &["rev-parse", "HEAD"]).ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let abort_reason = match pre_local_head.as_deref() {
+        None => Some("ローカル HEAD を取得できないため自動修正・push を中止しました".to_string()),
+        Some(_) if pr_head_sha.is_empty() => {
+            Some("PR の head SHA を取得できないため自動修正・push を中止しました".to_string())
+        }
+        Some(local_head) if local_head != pr_head_sha => Some(
+            "修正開始時のローカル HEAD と PR head が一致しないため（既存の未Pushコミットを含む可能性）自動修正・push を中止しました"
+                .to_string(),
+        ),
+        _ => None,
+    };
+    if let Some(reason) = abort_reason {
+        let mut paused = prev_pa.clone();
+        paused.last_action = None;
+        paused.status = reason.clone();
+        let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &paused)?;
+        pr_attention_items.push(make_pr_attention_item(
+            proj,
+            target,
+            pr_num,
+            pr_url,
+            "ci_or_conflict",
+            "自動修正・push を中止".to_string(),
+            format!("PR #{pr_num}: {reason}"),
+            Some("要手動確認".to_string()),
+            10_000,
+        ));
+        return Ok(());
+    }
+    let pre_turn_seq = state
+        .runner
+        .snapshot(&target.session_id)
+        .map_or(0, |s| s.turn_seq);
+    if let Some(ref mut la) = next_state.last_action {
+        la.local_head_sha = pre_local_head;
+        la.pr_number = Some(pr_num);
+        la.repo_path = Some(primary.to_string());
+        la.turn_seq = Some(pre_turn_seq + 1);
+    }
+    if !patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state)? {
+        return Err("prAutopilot 状態の永続化に失敗したため修正起動を中止しました".to_string());
+    }
+    let agent = parse_agent_kind(&target.agent_slug);
+    if let Err(err) = state.spawn_direct_worktree_session_for_project(
+        storage_root,
+        &fresh_proj,
+        &target.session_id,
+        target.epic_id.as_deref(),
+        &target.title,
+        &target.base_branch,
+        agent,
+        prompt,
+        target.model_variant.as_deref(),
+        target.approval_mode.as_deref(),
+        target.external_session_id.as_deref(),
+        HarnessMode::NativeFirst,
+        target.worktree_mode.as_deref(),
+        target.worktree_path.as_deref(),
+    ) {
+        let mut rollback = next_state;
+        rollback.last_action = None;
+        rollback.status = format!("修正起動失敗: {err}");
+        let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &rollback);
+        if err.contains("利用できない") || err.contains("モックが見つからない") {
+            pr_attention_items.push(make_pr_attention_item(
+                proj,
+                target,
+                pr_num,
+                pr_url,
+                "cli_error",
+                "エージェント CLI 未検出".to_string(),
+                err.clone(),
+                None,
+                20_000,
+            ));
+        }
+        return Err(err);
+    }
+    if let Some(actual_seq) = state.runner.snapshot(&target.session_id).map(|s| s.turn_seq) {
+        if actual_seq != pre_turn_seq + 1 {
+            if let Some(ref mut la) = next_state.last_action {
+                la.turn_seq = Some(actual_seq);
+            }
+            let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+        }
+    }
+    *action_summary = Some(summary);
     Ok(())
 }
 
@@ -3600,6 +3669,218 @@ mod tests {
                 .map(<[JsonValue]>::len),
             Some(0)
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn commit_test_file_and_sha(dir: &Path, file: &str, content: &str, msg: &str) -> String {
+        fs::write(dir.join(file), content).expect("write");
+        assert!(WorktreeManager::run_git(dir, &["add", file]).expect("add").status.success());
+        assert!(WorktreeManager::run_git(dir, &["commit", "-m", msg]).expect("commit").status.success());
+        String::from_utf8_lossy(&WorktreeManager::run_git(dir, &["rev-parse", "HEAD"]).expect("sha").stdout)
+            .trim()
+            .to_string()
+    }
+
+    fn git_ref_sha(dir: &Path, rev: &str) -> String {
+        String::from_utf8_lossy(&WorktreeManager::run_git(dir, &["rev-parse", rev]).expect("rev-parse").stdout)
+            .trim()
+            .to_string()
+    }
+
+    fn setup_abc_pr_fixture(
+        name: &str,
+    ) -> (PathBuf, PathBuf, PathBuf, String, String, DesktopAppState, ProjectRecord, SessionScanTarget) {
+        let root = make_temp_dir(name);
+        let bare = root.join("bare.git");
+        let repo = root.join("repo");
+        fs::create_dir_all(&bare).expect("mkdir bare");
+        assert!(WorktreeManager::run_git(&bare, &["init", "--bare"]).expect("bare init").status.success());
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir repo");
+        assert!(WorktreeManager::run_git(&repo, &["init", "-b", "feat/abc"]).expect("init").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["config", "user.name", "Test"]).expect("cfg").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["config", "user.email", "t@example.com"]).expect("cfg").status.success());
+        let sha_a = commit_test_file_and_sha(&repo, "a.txt", "A\n", "commit A");
+        assert!(WorktreeManager::run_git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]).expect("remote").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["push", "-u", "origin", "feat/abc"]).expect("push A").status.success());
+        let sha_b = commit_test_file_and_sha(&repo, "b.txt", "B\n", "unpushed B");
+        let repo_esc = repo.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            format!(
+                r#"{{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                    {{"id":"q-abc","title":"ABC","agent":"codex","status":"in_progress","worktreeMode":"worktree","worktreeBranch":"feat/abc","worktreePath":"{repo_esc}","prAutopilot":{{"mode":"auto_fix","state":{{"status":"監視中"}}}}}}
+                ]}}"#
+            ),
+        )
+        .expect("write ws");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let entry = reg.find_by_id_mut(&pid).expect("entry");
+            entry.resident_agent.enabled = true;
+            entry.resident_agent.permission = ResidentPermission::AutoFix;
+        }
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+        let target = SessionScanTarget {
+            session_id: "q-abc".to_string(),
+            kind: "quick".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "ABC".to_string(),
+            agent_slug: "codex".to_string(),
+            model_variant: None,
+            approval_mode: None,
+            external_session_id: None,
+            worktree_path: Some(repo.to_string_lossy().to_string()),
+            worktree_branch: Some("feat/abc".to_string()),
+            worktree_mode: Some("worktree".to_string()),
+            base_branch: "main".to_string(),
+            pr_number: Some(42),
+            pr_url: Some("https://github.com/o/r/pull/42".to_string()),
+            open_prs: vec![(42, Some("https://github.com/o/r/pull/42".to_string()))],
+            open_issue_numbers: Vec::new(),
+            pr_autopilot_mode: "auto_fix".to_string(),
+            pr_autopilot_state_json: None,
+            stop_reason: String::new(),
+            manually_stopped: false,
+            has_pending_approval: false,
+            question_summary: String::new(),
+            has_queued_turn: false,
+            auto_resume_count_today: 0,
+            auto_resume_date_key: String::new(),
+            auto_resume_last_reason: String::new(),
+            auto_resume_last_attempt_ms: 0,
+            auto_resume_escalated: false,
+            blocked_work_count: 0,
+        };
+        (root, bare, repo, sha_a, sha_b, state, proj, target)
+    }
+
+    #[test]
+    fn test_resident_pr_plan_prevents_preexisting_unpushed_commits_and_allows_clean_a_to_c() {
+        let (root, bare, repo, sha_a, sha_b, state, proj, target) =
+            setup_abc_pr_fixture("chiasma-resident-unpushed-abc");
+        let pr_json = JsonObjectBuilder::new()
+            .num_u64("number", 42)
+            .str("state", "OPEN")
+            .str("headRefOid", &sha_a)
+            .str("headRefName", "feat/abc")
+            .build();
+        let prev_pa = PrAutopilotStateDoc::from_json(None, "2026-12-14");
+
+        // 1. PR head A に対しローカル HEAD が B のまま ResidentPrPlan::Fix を実行すると中止され要対応キューに入る
+        let mut att_fix = Vec::new();
+        let mut sum_fix = None;
+        execute_resident_pr_plan(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &repo.to_string_lossy(),
+            &target,
+            42,
+            Some("https://github.com/o/r/pull/42".to_string()),
+            &pr_json,
+            &prev_pa,
+            true,
+            ResidentPrPlan::Fix {
+                trigger: "ci_failure".to_string(),
+                prompt: "fix".to_string(),
+                summary: "fix".to_string(),
+                next_state: prev_pa.clone(),
+            },
+            &mut att_fix,
+            &mut sum_fix,
+        )
+        .expect("abort fix");
+        assert!(sum_fix.is_none());
+        assert_eq!(att_fix.len(), 1);
+        assert!(att_fix[0].question_summary.contains("既存の未Pushコミット"));
+        assert_eq!(git_ref_sha(&bare, "refs/heads/feat/abc"), sha_a);
+
+        // 2. Bot 修正 C を積んだ状態で ResidentPrPlan::Push が呼ばれても、開始時 HEAD が B (!= A) なら B/C は push されない
+        let sha_c = commit_test_file_and_sha(&repo, "c.txt", "C\n", "bot fix C");
+        let mut prev_mismatch = prev_pa.clone();
+        prev_mismatch.last_action = Some(crate::resident_pr::PrLastAction {
+            kind: "enqueue_fix".to_string(),
+            trigger: "ci_failure".to_string(),
+            head_sha: sha_a.clone(),
+            at_epoch: 1000,
+            local_head_sha: Some(sha_b),
+            pr_number: Some(42),
+            repo_path: Some(repo.to_string_lossy().to_string()),
+            turn_seq: Some(1),
+        });
+        let mut att_push_block = Vec::new();
+        let mut sum_push_block = None;
+        execute_resident_pr_plan(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &repo.to_string_lossy(),
+            &target,
+            42,
+            Some("https://github.com/o/r/pull/42".to_string()),
+            &pr_json,
+            &prev_mismatch,
+            true,
+            ResidentPrPlan::Push {
+                head_sha: sha_a.clone(),
+                verified_head_sha: sha_c,
+                next_state: prev_mismatch.clone(),
+            },
+            &mut att_push_block,
+            &mut sum_push_block,
+        )
+        .expect("block push");
+        assert!(sum_push_block.is_none());
+        assert_eq!(att_push_block.len(), 1);
+        assert!(att_push_block[0].question_summary.contains("一致しない"));
+        assert_eq!(git_ref_sha(&bare, "refs/heads/feat/abc"), sha_a);
+
+        // 3. 通常の A -> C は成功して bare リモートが C に更新される
+        assert!(WorktreeManager::run_git(&repo, &["reset", "--hard", &sha_a]).expect("reset A").status.success());
+        let sha_c_clean = commit_test_file_and_sha(&repo, "c_clean.txt", "C_CLEAN\n", "bot fix C clean");
+        let mut prev_clean = prev_pa;
+        prev_clean.last_action = Some(crate::resident_pr::PrLastAction {
+            kind: "enqueue_fix".to_string(),
+            trigger: "ci_failure".to_string(),
+            head_sha: sha_a.clone(),
+            at_epoch: 1000,
+            local_head_sha: Some(sha_a.clone()),
+            pr_number: Some(42),
+            repo_path: Some(repo.to_string_lossy().to_string()),
+            turn_seq: Some(1),
+        });
+        let mut att_ok = Vec::new();
+        let mut sum_ok = None;
+        execute_resident_pr_plan(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &repo.to_string_lossy(),
+            &target,
+            42,
+            Some("https://github.com/o/r/pull/42".to_string()),
+            &pr_json,
+            &prev_clean,
+            true,
+            ResidentPrPlan::Push {
+                head_sha: sha_a,
+                verified_head_sha: sha_c_clean.clone(),
+                next_state: prev_clean.clone(),
+            },
+            &mut att_ok,
+            &mut sum_ok,
+        )
+        .expect("ok push");
+        assert!(att_ok.is_empty(), "att_ok={att_ok:?}");
+        assert!(sum_ok.as_deref().is_some_and(|s| s.contains("push")));
+        assert_eq!(git_ref_sha(&bare, "refs/heads/feat/abc"), sha_c_clean);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

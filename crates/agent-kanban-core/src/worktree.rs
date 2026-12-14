@@ -2076,22 +2076,8 @@ impl WorktreeManager {
         }
     }
 
-    /// Pushes `branch` to `origin` (never forced). With `set_upstream` it also sets the tracking branch.
-    pub fn push_branch(
-        dir: &Path,
-        branch: &str,
-        set_upstream: bool,
-    ) -> Result<PushOutcome, PushError> {
-        if branch.trim().is_empty() || branch.starts_with('-') {
-            return Err(PushError::Failed("ブランチ名が不正です".to_string()));
-        }
-        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-        let mut args = vec!["push"];
-        if set_upstream {
-            args.push("-u");
-        }
-        args.extend(["origin", &refspec]);
-        let out = Self::run_git(dir, &args)
+    fn run_git_push(dir: &Path, args: &[&str]) -> Result<PushOutcome, PushError> {
+        let out = Self::run_git(dir, args)
             .map_err(|e| PushError::Failed(format!("git push 起動失敗: {}", e)))?;
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if out.status.success() {
@@ -2108,6 +2094,43 @@ impl WorktreeManager {
             return Err(PushError::NonFastForward(stderr));
         }
         Err(PushError::Failed(stderr))
+    }
+
+    /// Pushes `branch` to `origin` (never forced). With `set_upstream` it also sets the tracking branch.
+    pub fn push_branch(
+        dir: &Path,
+        branch: &str,
+        set_upstream: bool,
+    ) -> Result<PushOutcome, PushError> {
+        if branch.trim().is_empty() || branch.starts_with('-') {
+            return Err(PushError::Failed("ブランチ名が不正です".to_string()));
+        }
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        let mut args = vec!["push"];
+        if set_upstream {
+            args.push("-u");
+        }
+        args.extend(["origin", &refspec]);
+        Self::run_git_push(dir, &args)
+    }
+
+    /// Pushes a specific verified commit SHA to `origin`'s `refs/heads/<branch>` (never forced).
+    pub fn push_commit(
+        dir: &Path,
+        commit_sha: &str,
+        branch: &str,
+    ) -> Result<PushOutcome, PushError> {
+        if commit_sha.trim().is_empty()
+            || commit_sha.starts_with('-')
+            || branch.trim().is_empty()
+            || branch.starts_with('-')
+        {
+            return Err(PushError::Failed(
+                "コミット SHA またはブランチ名が不正です".to_string(),
+            ));
+        }
+        let refspec = format!("{commit_sha}:refs/heads/{branch}");
+        Self::run_git_push(dir, &["push", "origin", &refspec])
     }
 
     /// Pushes `branch` to `origin` and creates a GitHub Pull Request via `gh pr create`.
