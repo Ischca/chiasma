@@ -5,7 +5,6 @@ import type {
   LimitPolicy,
   ProviderAuthQuotaStatus,
 } from "../types/kanban";
-import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import { goalRequest, GOAL_UPDATE_REQUIRED } from "../lib/goalClient";
 import { UNIFIED_MODEL_CATALOG } from "../lib/modelCatalog";
 import { ExecutionError } from "./ExecutionError";
@@ -73,10 +72,6 @@ export interface GoalSessionConfig {
   onState?: (goal: ContinuousGoal | undefined) => void;
   providerStatuses?: ProviderAuthQuotaStatus[] | undefined;
   onSwitchModelAndRetry?: ((agent: AgentKind, modelId: string) => void) | undefined;
-}
-
-function isGoalRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 // eslint-disable-next-line complexity -- 大規模既存ゴールパネルコンポーネントのため段階的に分割予定
@@ -211,52 +206,6 @@ export function GoalPanel({
       if (!["paused", "needs_input", "complete"].includes(data.goal.status)) {
         setPollKick((k) => k + 1);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "接続を確認してください");
-    } finally {
-      pendingRef.current = false;
-      setBusy(false);
-    }
-  };
-
-  const respondApproval = async (
-    request: ContinuousGoalPendingRequest,
-    approved: boolean
-  ) => {
-    if (!goal || pendingRef.current) return;
-    pendingRef.current = true;
-    setBusy(true);
-    setError("");
-    try {
-      const response = await apiFetch(`${BRIDGE_BASE_URL}/api/session/approval`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: goal.reviewer_session_id,
-          request_id: request.request_id,
-          command_or_tool: request.command_or_tool,
-          approved,
-        }),
-      });
-      const raw: unknown = await response.json().catch(() => ({}));
-      const data = isGoalRecord(raw) ? raw : {};
-      if (!response.ok || data["status"] !== "ok") {
-        const msg =
-          typeof data["error"] === "string" && data["error"]
-            ? data["error"]
-            : "回答を送信できませんでした";
-        throw new Error(msg);
-      }
-      setGoal((current) =>
-        current
-          ? {
-              ...current,
-              pending_requests: current.pending_requests?.filter(
-                (item) => item.request_id !== request.request_id
-              ),
-            }
-          : current
-      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "接続を確認してください");
     } finally {
@@ -495,35 +444,6 @@ export function GoalPanel({
             </button>
           </form>
         )}
-        {goal.pending_requests?.map((request) => (
-          <div
-            key={request.request_id}
-            className="goal-question"
-            role="region"
-            aria-label="確認依頼"
-          >
-            <p>
-              確認依頼: <code>{request.command_or_tool}</code>
-              {request.reason ? ` — ${request.reason}` : ""}
-            </p>
-            <div className="goal-approval-actions">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void respondApproval(request, true)}
-              >
-                許可する
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void respondApproval(request, false)}
-              >
-                拒否
-              </button>
-            </div>
-          </div>
-        ))}
         {goal.last_error && !(goal.status === "needs_input" && goal.question.includes(goal.last_error)) && (
           <ExecutionError
             error={goal.last_error}
