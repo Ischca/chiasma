@@ -10439,7 +10439,9 @@ export function App() {
                 handleUndoDeltaReflection={handleUndoDeltaReflection}
                 summarizeSessionWithLightweightModel={summarizeSessionWithLightweightModel}
                 setToastMessage={setToastMessage}
-                handleRespondInteractiveApproval={handleRespondInteractiveApproval}
+                handleRespondInteractiveApproval={(params) =>
+                  void handleRespondInteractiveApproval({ ...params, epicId: activeEpic.id })
+                }
                 getLogsForSession={getLogsForSession}
                 getEffectiveAgentForItem={getEffectiveAgentForItem}
                 subagentPaneHost={subagentPaneHost}
