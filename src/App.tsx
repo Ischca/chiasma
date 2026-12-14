@@ -7,6 +7,7 @@ import { AttentionQueuePanel } from "./components/AttentionQueuePanel";
 import {
   fetchResidentAttention,
   fetchResidentStatus,
+  mergeResidentAttentionItems,
   setResidentPaused,
   type ResidentAttentionItem,
   type ResidentStatusResponse,
@@ -23,7 +24,6 @@ import {
   type AttentionQueueItem,
   type AutoResumeTracker,
   type DisconnectedProbeOutcome,
-  type SupervisorStopReason,
 } from "./lib/sessionSupervisor";
 import {
   MANAGED_DECISION_STATUSES,
@@ -6803,75 +6803,7 @@ export function App() {
       projectId: activeProject?.id,
       projectName: activeProject?.name,
     }));
-    const toAgent = (raw: string): AgentKind =>
-      raw === "claude_code" || raw === "antigravity" ? raw : "codex";
-    const toStopReason = (raw: string): SupervisorStopReason => {
-      switch (raw) {
-        case "disconnected":
-        case "rate_limit":
-        case "cli_error":
-        case "auth_required":
-        case "no_diff_confirm":
-        case "needs_input":
-        case "approval_wait":
-        case "ci_or_conflict":
-        case "idle_timeout":
-          return raw;
-        default:
-          return "needs_input";
-      }
-    };
-    const merged: AttentionQueueItem[] = [...localItems];
-    const indexByKey = new Map<string, number>();
-    merged.forEach((item, idx) => indexByKey.set(`${item.projectId ?? ""}:${item.id}`, idx));
-    for (const r of residentAttention) {
-      const key = `${r.projectId}:${r.id}`;
-      const existingIdx = indexByKey.get(key);
-      if (existingIdx !== undefined) {
-        const existing = merged[existingIdx];
-        if (existing) {
-          const preferResidentReason =
-            r.stopReason === "ci_or_conflict" || r.stopReason === "no_diff_confirm";
-          merged[existingIdx] = {
-            ...existing,
-            prNumber: existing.prNumber ?? r.prNumber,
-            prUrl: existing.prUrl ?? r.prUrl,
-            lastActionText: existing.lastActionText ?? r.lastActionText,
-            ...(preferResidentReason
-              ? {
-                  reasonLabel: r.reasonLabel || existing.reasonLabel,
-                  questionSummary: r.questionSummary || existing.questionSummary,
-                  nextActionText: r.questionSummary || existing.nextActionText,
-                }
-              : {}),
-          };
-        }
-        continue;
-      }
-      indexByKey.set(key, merged.length);
-      merged.push({
-        id: r.id,
-        projectId: r.projectId,
-        projectName: r.projectName,
-        kind: r.kind,
-        epicId: r.epicId,
-        epicName: r.epicName,
-        title: r.title,
-        agent: toAgent(r.agent),
-        stopReason: toStopReason(r.stopReason),
-        reasonLabel: r.reasonLabel,
-        questionSummary: r.questionSummary,
-        lastActionText: r.lastActionText,
-        nextActionText: r.questionSummary,
-        prNumber: r.prNumber,
-        prUrl: r.prUrl,
-        options: [],
-        waitingMs: r.waitingMs,
-        blockedWorkCount: r.blockedWorkCount,
-        priorityScore: r.priorityScore,
-      });
-    }
-    return merged.sort((a, b) => b.priorityScore - a.priorityScore);
+    return mergeResidentAttentionItems(localItems, residentAttention);
   }, [
     epics,
     quickSessions,

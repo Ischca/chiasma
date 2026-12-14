@@ -354,6 +354,37 @@ fn is_session_done(session: &JsonValue) -> bool {
         )
 }
 
+fn merged_prs_from_session(session: &JsonValue) -> Vec<(u64, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_pr = |pr: &JsonValue| {
+        let state = pr.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        if !state.eq_ignore_ascii_case("MERGED") {
+            return;
+        }
+        if let Some(num) = pr.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0) {
+            if seen.insert(num) {
+                let url = pr
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                out.push((num, url));
+            }
+        }
+    };
+    if let Some(arr) = session.get("linkedPrs").and_then(JsonValue::as_array) {
+        for pr in arr {
+            push_pr(pr);
+        }
+    }
+    if let Some(pr) = session.get("linkedPr") {
+        push_pr(pr);
+    }
+    out
+}
+
 fn open_prs_from_session(session: &JsonValue) -> Vec<(u64, Option<String>)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -665,8 +696,15 @@ fn scan_one_session(
     }
     scan.incomplete_count += 1;
     let open_prs = open_prs_from_session(session);
-    let pr_number = open_prs.first().map(|(n, _)| *n);
-    let pr_url = open_prs.first().and_then(|(_, u)| u.clone());
+    let merged_prs = merged_prs_from_session(session);
+    let pr_number = open_prs
+        .first()
+        .or_else(|| merged_prs.first())
+        .map(|(n, _)| *n);
+    let pr_url = open_prs
+        .first()
+        .or_else(|| merged_prs.first())
+        .and_then(|(_, u)| u.clone());
     scan.watched_pr_count += open_prs.len() as u32;
     let open_issue_numbers = open_issue_numbers_from_session(session);
     let issue_count = open_issue_numbers.len() as u32;
@@ -677,7 +715,7 @@ fn scan_one_session(
         scan.interrupted_count += 1;
     }
 
-    if open_prs.is_empty() && issue_count == 0 && stop_reason == "none" {
+    if open_prs.is_empty() && merged_prs.is_empty() && issue_count == 0 && stop_reason == "none" {
         return;
     }
 
@@ -733,6 +771,30 @@ fn scan_one_session(
             waiting_ms: 0,
             blocked_work_count,
             priority_score: (blocked_work_count as u64) * 300_000,
+        });
+    }
+
+    for (m_num, m_url) in &merged_prs {
+        scan.attention_items.push(ResidentAttentionItem {
+            project_id: proj.id.clone(),
+            project_name: proj.name.clone(),
+            session_id: sid.to_string(),
+            kind: kind.to_string(),
+            epic_id: epic_id.map(ToString::to_string),
+            epic_name: epic_name.map(ToString::to_string),
+            title: title.clone(),
+            agent: agent_slug.clone(),
+            stop_reason: "no_diff_confirm".to_string(),
+            reason_label: "PR マージ済み（確認待ち）".to_string(),
+            question_summary: format!(
+                "PR #{m_num} がマージされました。完了処理・後続確認を行ってください"
+            ),
+            last_action_text: Some(format!("PR #{m_num} のマージを検出")),
+            pr_number: Some(*m_num),
+            pr_url: m_url.clone(),
+            waiting_ms: 0,
+            blocked_work_count,
+            priority_score: (blocked_work_count as u64) * 300_000 + 8_000,
         });
     }
 
@@ -1151,14 +1213,14 @@ fn sync_linked_pr_in_workspace(
     pr_number: u64,
     pr_state: &str,
     pr_url: Option<&str>,
-) {
+) -> Result<bool, String> {
     let update_entry = |obj: &mut BTreeMap<String, JsonValue>| {
         obj.insert("state".to_string(), JsonValue::Str(pr_state.to_string()));
         if let Some(url) = pr_url.filter(|u| !u.trim().is_empty()) {
             obj.insert("url".to_string(), JsonValue::Str(url.to_string()));
         }
     };
-    let _ = patch_session_json_in_workspace(state, storage_root, session_id, |sess| {
+    patch_session_json_in_workspace(state, storage_root, session_id, |sess| {
         let mut changed = false;
         if let Some(JsonValue::Array(ref mut prs)) = sess.get_mut("linkedPrs") {
             for pr in prs.iter_mut() {
@@ -1177,7 +1239,7 @@ fn sync_linked_pr_in_workspace(
             }
         }
         changed
-    });
+    })
 }
 
 fn sync_linked_issue_in_workspace(
@@ -1187,14 +1249,14 @@ fn sync_linked_issue_in_workspace(
     issue_number: u64,
     issue_state: &str,
     issue_url: Option<&str>,
-) {
+) -> Result<bool, String> {
     let update_entry = |obj: &mut BTreeMap<String, JsonValue>| {
         obj.insert("state".to_string(), JsonValue::Str(issue_state.to_string()));
         if let Some(url) = issue_url.filter(|u| !u.trim().is_empty()) {
             obj.insert("url".to_string(), JsonValue::Str(url.to_string()));
         }
     };
-    let _ = patch_session_json_in_workspace(state, storage_root, session_id, |sess| {
+    patch_session_json_in_workspace(state, storage_root, session_id, |sess| {
         let mut changed = false;
         if let Some(JsonValue::Array(ref mut issues)) = sess.get_mut("linkedIssues") {
             for iss in issues.iter_mut() {
@@ -1213,7 +1275,7 @@ fn sync_linked_issue_in_workspace(
             }
         }
         changed
-    });
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "autoResumeState の各フィールドを明示して永続化するため")]
@@ -1592,10 +1654,11 @@ fn merge_pr_attention_items(
     pr_attention_items: &[ResidentAttentionItem],
 ) {
     for pr_item in pr_attention_items {
-        if !attention_items
-            .iter()
-            .any(|a| a.session_id == pr_item.session_id && a.stop_reason == pr_item.stop_reason)
-        {
+        if !attention_items.iter().any(|a| {
+            a.session_id == pr_item.session_id
+                && a.pr_number == pr_item.pr_number
+                && a.stop_reason == pr_item.stop_reason
+        }) {
             attention_items.push(pr_item.clone());
         }
     }
@@ -1805,7 +1868,7 @@ fn sync_target_issues(
             issue_num,
             iss_state,
             iss_url,
-        );
+        )?;
     }
     Ok(())
 }
@@ -2043,7 +2106,7 @@ fn sync_single_pr_for_target(
         pr_num,
         pr_state,
         pr_url.as_deref(),
-    );
+    )?;
     if pr_state.eq_ignore_ascii_case("MERGED") {
         pr_attention_items.push(make_pr_attention_item(
             proj,
@@ -3283,6 +3346,117 @@ mod tests {
     }
 
     #[test]
+    fn test_merged_pr_persists_across_ticks_restart_and_clears_when_done_and_multi_pr_distinct() {
+        let root = make_temp_dir("chiasma-resident-merged-multi");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-merged-only","title":"Merged Only","agent":"codex","status":"ready_for_review","linkedPrs":[{"number":91,"state":"MERGED","url":"https://github.com/o/r/pull/91"}]},
+                {"id":"q-two-prs","title":"Two PRs","agent":"codex","status":"in_progress","linkedPrs":[{"number":92,"state":"OPEN","url":"https://github.com/o/r/pull/92"},{"number":93,"state":"OPEN","url":"https://github.com/o/r/pull/93"}]}
+            ]}"#,
+        )
+        .expect("write");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::Observe,
+                auto_worktree_reclaim: false,
+            };
+        }
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+
+        let now = crate::now_epoch_secs();
+        let (_, att1, _) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            now,
+            &ResidentProjectPersisted {
+                last_pr_poll_epoch: now - 10,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert!(att1
+            .iter()
+            .any(|a| a.session_id == "q-merged-only" && a.pr_number == Some(91) && a.stop_reason == "no_diff_confirm"));
+
+        let state_restarted = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let (_, att_restart, _) = evaluate_single_project(
+            &state_restarted,
+            &proj,
+            &repo.to_string_lossy(),
+            now + 30,
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        assert!(att_restart
+            .iter()
+            .any(|a| a.session_id == "q-merged-only" && a.pr_number == Some(91)));
+
+        let mut att_multi = att1.clone();
+        let pr92_item = ResidentAttentionItem {
+            project_id: pid.clone(),
+            project_name: proj.name.clone(),
+            session_id: "q-two-prs".to_string(),
+            kind: "quick_session".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "Two PRs".to_string(),
+            agent: "codex".to_string(),
+            stop_reason: "ci_or_conflict".to_string(),
+            reason_label: "CI 失敗".to_string(),
+            question_summary: "PR #92: CI 失敗".to_string(),
+            last_action_text: None,
+            pr_number: Some(92),
+            pr_url: Some("https://github.com/o/r/pull/92".to_string()),
+            waiting_ms: 0,
+            blocked_work_count: 1,
+            priority_score: 310_000,
+        };
+        let pr93_item = ResidentAttentionItem {
+            pr_number: Some(93),
+            pr_url: Some("https://github.com/o/r/pull/93".to_string()),
+            reason_label: "PR 停滞（確認待ち）".to_string(),
+            question_summary: "PR #93: BLOCKED".to_string(),
+            ..pr92_item.clone()
+        };
+        merge_pr_attention_items(&mut att_multi, &[pr92_item, pr93_item]);
+        assert!(att_multi.iter().any(|a| a.session_id == "q-two-prs" && a.pr_number == Some(92)));
+        assert!(att_multi.iter().any(|a| a.session_id == "q-two-prs" && a.pr_number == Some(93)));
+
+        assert!(patch_session_json_in_workspace(&state, &repo.to_string_lossy(), "q-merged-only", |obj| {
+            obj.insert("status".to_string(), JsonValue::Str("done".to_string()));
+            true
+        })
+        .expect("mark done"));
+        let (_, att_done, _) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            now + 60,
+            &ResidentProjectPersisted {
+                last_pr_poll_epoch: now,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert!(!att_done.iter().any(|a| a.session_id == "q-merged-only"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn test_multi_pr_issue_sync_noop_write_prevention_and_attention_carry_forward() {
         let root = make_temp_dir("chiasma-resident-gh-sync");
         let repo = root.join("repo");
@@ -3326,22 +3500,24 @@ mod tests {
         assert_eq!(scan.targets[0].open_prs.len(), 2);
         assert_eq!(scan.targets[0].open_issue_numbers, vec![20]);
 
-        sync_linked_pr_in_workspace(
+        assert!(sync_linked_pr_in_workspace(
             &state,
             &repo.to_string_lossy(),
             "q-multi",
             11,
             "MERGED",
             Some("https://github.com/o/r/pull/11"),
-        );
-        sync_linked_issue_in_workspace(
+        )
+        .expect("sync pr"));
+        assert!(sync_linked_issue_in_workspace(
             &state,
             &repo.to_string_lossy(),
             "q-multi",
             20,
             "CLOSED",
             Some("https://github.com/o/r/issues/20"),
-        );
+        )
+        .expect("sync issue"));
         let after_sync_raw =
             fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
         let after_sync = JsonValue::parse(&after_sync_raw).expect("parse");
@@ -3352,14 +3528,15 @@ mod tests {
         assert_eq!(ver_after_sync, 7);
 
         // 変更がない同一値の同期では workspaceSaveVersion を増やさない（反復書き込み防止）
-        sync_linked_pr_in_workspace(
+        assert!(!sync_linked_pr_in_workspace(
             &state,
             &repo.to_string_lossy(),
             "q-multi",
             11,
             "MERGED",
             Some("https://github.com/o/r/pull/11"),
-        );
+        )
+        .expect("noop sync pr"));
         let after_noop_raw =
             fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
         let after_noop = JsonValue::parse(&after_noop_raw).expect("parse");

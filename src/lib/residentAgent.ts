@@ -1,5 +1,7 @@
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
+import type { AttentionQueueItem, SupervisorStopReason } from "./sessionSupervisor";
 import { isJsonRecord, readJsonRecord } from "./workspaceGuards";
+import type { AgentKind } from "../types/kanban";
 
 export type ResidentPermission = "observe" | "auto_resume" | "auto_fix";
 
@@ -150,4 +152,92 @@ export async function fetchResidentAttention(): Promise<ResidentAttentionItem[]>
   const data = await readJsonRecord(res);
   if (!data || data["status"] !== "ok" || !Array.isArray(data["items"])) return [];
   return data["items"].map(parseAttentionItem).filter((i): i is ResidentAttentionItem => i !== null);
+}
+
+function toAgentKind(raw: string): AgentKind {
+  return raw === "claude_code" || raw === "antigravity" ? raw : "codex";
+}
+
+function toSupervisorStopReason(raw: string): SupervisorStopReason {
+  switch (raw) {
+    case "disconnected":
+    case "rate_limit":
+    case "cli_error":
+    case "auth_required":
+    case "no_diff_confirm":
+    case "needs_input":
+    case "approval_wait":
+    case "ci_or_conflict":
+    case "idle_timeout":
+      return raw;
+    default:
+      return "needs_input";
+  }
+}
+
+function enrichExistingAttentionItem(
+  existing: AttentionQueueItem,
+  r: ResidentAttentionItem,
+): AttentionQueueItem {
+  const preferResidentReason =
+    r.stopReason === "ci_or_conflict" || r.stopReason === "no_diff_confirm";
+  return {
+    ...existing,
+    prNumber: existing.prNumber ?? r.prNumber,
+    prUrl: existing.prUrl ?? r.prUrl,
+    lastActionText: existing.lastActionText ?? r.lastActionText,
+    ...(preferResidentReason
+      ? {
+          stopReason: toSupervisorStopReason(r.stopReason),
+          reasonLabel: r.reasonLabel || existing.reasonLabel,
+          questionSummary: r.questionSummary || existing.questionSummary,
+          nextActionText: r.questionSummary || existing.nextActionText,
+        }
+      : {}),
+  };
+}
+
+export function mergeResidentAttentionItems(
+  localItems: AttentionQueueItem[],
+  residentAttention: ResidentAttentionItem[],
+): AttentionQueueItem[] {
+  const merged: AttentionQueueItem[] = [...localItems];
+  const indexBySession = new Map<string, number>();
+  merged.forEach((item, idx) => indexBySession.set(`${item.projectId ?? ""}:${item.id}`, idx));
+  const seenResidentKeys = new Set<string>();
+  for (const r of residentAttention) {
+    const residentKey = `${r.projectId}:${r.id}:${r.prNumber ?? ""}:${r.stopReason}`;
+    if (seenResidentKeys.has(residentKey)) continue;
+    seenResidentKeys.add(residentKey);
+    const existingIdx = indexBySession.get(`${r.projectId}:${r.id}`);
+    if (existingIdx !== undefined) {
+      const existing = merged[existingIdx];
+      if (existing && (existing.prNumber === undefined || existing.prNumber === r.prNumber)) {
+        merged[existingIdx] = enrichExistingAttentionItem(existing, r);
+        continue;
+      }
+    }
+    merged.push({
+      id: r.id,
+      projectId: r.projectId,
+      projectName: r.projectName,
+      kind: r.kind,
+      epicId: r.epicId,
+      epicName: r.epicName,
+      title: r.title,
+      agent: toAgentKind(r.agent),
+      stopReason: toSupervisorStopReason(r.stopReason),
+      reasonLabel: r.reasonLabel,
+      questionSummary: r.questionSummary,
+      lastActionText: r.lastActionText,
+      nextActionText: r.questionSummary,
+      prNumber: r.prNumber,
+      prUrl: r.prUrl,
+      options: [],
+      waitingMs: r.waitingMs,
+      blockedWorkCount: r.blockedWorkCount,
+      priorityScore: r.priorityScore,
+    });
+  }
+  return merged.sort((a, b) => b.priorityScore - a.priorityScore);
 }

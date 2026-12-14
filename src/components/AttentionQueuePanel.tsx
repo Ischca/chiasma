@@ -90,7 +90,10 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
       ) : (
         <div className="attention-queue-list">
           {items.map((item) => (
-            <article key={`${item.projectId ?? "active"}:${item.id}`} className="attention-queue-card">
+            <article
+              key={`${item.projectId ?? "active"}:${item.id}:${item.prNumber ?? "none"}:${item.stopReason}`}
+              className="attention-queue-card"
+            >
               <div className="attention-queue-card-top">
                 <div className="attention-queue-meta">
                   {item.projectName && (
