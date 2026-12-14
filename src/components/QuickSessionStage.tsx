@@ -14,16 +14,13 @@ import type {
 } from "../types/kanban";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import { ChatTimeline } from "./ChatTimeline";
+import { usePendingApprovalSlot, type InteractiveApprovalCardProps } from "./InteractiveApprovalCard";
 import { SessionProposalCards } from "./SessionProposalCards";
 import type { SessionProposalHandlers } from "../hooks/useSessionProposals";
 import {
-  IconApproval,
-  IconCheck,
   IconChevronDown,
   IconChevronRight,
-  IconClose,
   IconLightbulb,
-  IconPlusCircle,
   IconSparkles,
 } from "./Icons";
 
@@ -135,79 +132,6 @@ const QuickSessionDigestCard = React.memo<QuickDigestCardProps>((props) => {
   );
 });
 
-interface QuickApprovalCardProps {
-  sessionId: string;
-  approval: NonNullable<QuickStandaloneSession["pendingApproval"]>;
-  onRespond: (params: {
-    sessionId: string;
-    requestId: string;
-    commandOrTool: string;
-    approved: boolean;
-    persistRuleToHarness?: boolean | undefined;
-  }) => void;
-}
-
-const QuickApprovalCard = React.memo<QuickApprovalCardProps>(({ sessionId, approval, onRespond }) => (
-  <div className="interactive-approval-card">
-    <div className="interactive-approval-header">
-      <span className="interactive-approval-badge">
-        <IconApproval /> 実行承認リクエスト (ask_permission)
-      </span>
-      <code className="interactive-approval-cmd">{approval.commandOrTool}</code>
-    </div>
-    <p className="interactive-approval-reason">{approval.reason}</p>
-    <div className="interactive-approval-actions">
-      <button
-        type="button"
-        className="interactive-approval-btn approve"
-        onClick={() =>
-          onRespond({
-            sessionId,
-            requestId: approval.requestId,
-            commandOrTool: approval.commandOrTool,
-            approved: true,
-            persistRuleToHarness: false,
-          })
-        }
-      >
-        <IconCheck />
-        <span>承認して実行</span>
-      </button>
-      <button
-        type="button"
-        className="interactive-approval-btn persist"
-        onClick={() =>
-          onRespond({
-            sessionId,
-            requestId: approval.requestId,
-            commandOrTool: approval.commandOrTool,
-            approved: true,
-            persistRuleToHarness: true,
-          })
-        }
-      >
-        <IconPlusCircle />
-        <span>承認＋Harness² Permissions恒久登録</span>
-      </button>
-      <button
-        type="button"
-        className="interactive-approval-btn reject"
-        onClick={() =>
-          onRespond({
-            sessionId,
-            requestId: approval.requestId,
-            commandOrTool: approval.commandOrTool,
-            approved: false,
-          })
-        }
-      >
-        <IconClose />
-        <span>拒否</span>
-      </button>
-    </div>
-  </div>
-));
-
 export interface QuickSessionStageProps {
   session: QuickStandaloneSession;
   managedStatus?: string | undefined;
@@ -226,7 +150,7 @@ export interface QuickSessionStageProps {
     deletions: number;
   }) => Promise<{ summarizedBy: string } | null>;
   setToastMessage: React.Dispatch<React.SetStateAction<string | null>>;
-  handleRespondInteractiveApproval: QuickApprovalCardProps["onRespond"];
+  handleRespondInteractiveApproval: InteractiveApprovalCardProps["onRespond"];
   getLogsForSession: (
     sessionId: string,
     title: string,
@@ -345,6 +269,11 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
     session.sessionLogs
   );
   const lastErr = findLastErrorEntry(quickLogs);
+  const approvalSlot = usePendingApprovalSlot(
+    session.id,
+    session.pendingApproval,
+    props.handleRespondInteractiveApproval
+  );
 
   return (
     <div className="codex-chat-stage">
@@ -383,13 +312,6 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           latestDeltaNotice={props.latestDeltaNotice}
           onUndoDeltaReflection={props.handleUndoDeltaReflection}
         />
-        {session.pendingApproval && !session.pendingApproval.resolved && (
-          <QuickApprovalCard
-            sessionId={session.id}
-            approval={session.pendingApproval}
-            onRespond={props.handleRespondInteractiveApproval}
-          />
-        )}
         <ChatTimeline
           key={session.id}
           logs={quickLogs}
@@ -415,6 +337,7 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           onCopyText={props.handleTimelineCopyText}
           onFeedback={props.handleQuickFeedback}
           onA2UIAction={props.handleTimelineA2UIAction}
+          extraTrailingContent={approvalSlot}
         />
         <SessionProposalCards
           ownerSessionId={session.id}

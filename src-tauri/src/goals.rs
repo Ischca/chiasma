@@ -713,6 +713,7 @@ impl GoalStore {
         let subagent =
             SubagentOverrides::read(body, "subagent_agent", "subagent_model", "subagent_effort");
         subagent.validate()?;
+        let orchestrator_approval = state.orchestrator.latest_run_approval_for_session(sid);
         let mut inner = lock_or_recover(&self.inner);
         Self::ready_inner(&inner)?;
         if let Some(goal) = inner.records.iter_mut().find(|goal| goal.session_id == sid) {
@@ -855,6 +856,12 @@ impl GoalStore {
             .and_then(|s| s.external_session_id.clone())
             .unwrap_or_default();
 
+        let resolved_approval = state.resolve_effective_approval_mode(
+            Some(text(body, "approval_mode")),
+            Some(sid),
+            Some(&wt.path),
+            orchestrator_approval.as_deref(),
+        );
         let goal = Goal {
             id: format!("goal-{}-{}", now(), sid),
             session_id: sid.into(),
@@ -866,7 +873,7 @@ impl GoalStore {
             agent: kind.into(),
             model: text(body, "model_spec").into(),
             subagent,
-            approval: text(body, "approval_mode").into(),
+            approval: resolved_approval,
             harness_mode: HarnessMode::from_str_opt(Some(text(body, "harness_mode"))),
             limit_policy: {
                 let p = text(body, "limit_policy").trim();
@@ -1372,7 +1379,7 @@ pub(crate) fn launch_agent_turn(
     cwd: &str,
     sid: &str,
     prompt: &str,
-    approval: &str,
+    approval: LaunchApproval<'_>,
     resume_id: Option<String>,
     image_paths: &[String],
     subagent_model: Option<&str>,
@@ -1397,6 +1404,15 @@ pub(crate) fn launch_agent_turn(
     )
 }
 
+/// Approval for one agent turn. `mode` may be narrowed for the phase (`plan_only` for planners,
+/// researchers and reviewers), while `unattended` says the whole run is full auto, so a
+/// permission prompt from that read-only phase has no one to answer it.
+#[derive(Clone, Copy)]
+pub(crate) struct LaunchApproval<'a> {
+    pub(crate) mode: &'a str,
+    pub(crate) unattended: bool,
+}
+
 #[expect(clippy::too_many_arguments, reason = "既存オーケストレーター・ゴール共通起動関数")]
 pub(crate) fn launch_agent_turn_with_harness(
     state: &DesktopAppState,
@@ -1405,7 +1421,7 @@ pub(crate) fn launch_agent_turn_with_harness(
     cwd: &str,
     sid: &str,
     prompt: &str,
-    approval: &str,
+    approval: LaunchApproval<'_>,
     resume_id: Option<String>,
     image_paths: &[String],
     subagent_model: Option<&str>,
@@ -1414,6 +1430,7 @@ pub(crate) fn launch_agent_turn_with_harness(
     harness_mode: HarnessMode,
     chiasma_mcp_only: bool,
 ) -> Result<u32, String> {
+    let LaunchApproval { mode: approval, unattended } = approval;
     let kind = agent(agent_id);
     let binary = lock_or_recover(&state.toolchains)
         .iter()
@@ -1456,13 +1473,15 @@ pub(crate) fn launch_agent_turn_with_harness(
             (
                 reg.is_enabled("kanban_mcp"),
                 reg.build_merged_mcp_json(existing_mcp, &cua_bin),
-                chiasma_mcp_only.then(|| reg.build_mcp_configs(&cua_bin).0),
+                chiasma_mcp_only.then(|| reg.build_chiasma_only_mcp_json()),
             )
         };
-        if kanban_mcp_enabled || harness_mode != HarnessMode::NativeFirst {
+        if kanban_mcp_enabled || harness_mode != HarnessMode::NativeFirst || chiasma_mcp_only {
             let chiasma_dir = cwd_path.join(".chiasma");
             if fs::create_dir_all(&chiasma_dir).is_ok() {
-                let _ = atomic_write_string(&chiasma_dir.join("mcp.json"), &merged_mcp_json);
+                if kanban_mcp_enabled || harness_mode != HarnessMode::NativeFirst {
+                    let _ = atomic_write_string(&chiasma_dir.join("mcp.json"), &merged_mcp_json);
+                }
                 if let Some(only_json) = chiasma_only_mcp_json.as_deref() {
                     let _ = atomic_write_string(&chiasma_dir.join("chiasma-only-mcp.json"), only_json);
                 }
@@ -1497,12 +1516,11 @@ pub(crate) fn launch_agent_turn_with_harness(
 
     let spawn_res = match kind {
         AgentKind::Codex => {
-            let mut command =
-                CodexAdapter::build_exec_json_command_with_launch_options(cwd, prompt, &opts);
-            command.program = binary;
-            state.runner.spawn_session_process_with_origin_and_env(
-                sid, kind, &command, &[], false, origin, &extra_env,
-            )
+            let mut plan = CodexAdapter::build_launch_plan_with_options(cwd, prompt, &opts);
+            plan.set_program(binary);
+            state
+                .runner
+                .spawn_codex_launch_plan(sid, &plan, origin, &extra_env)
         }
         AgentKind::ClaudeCode => {
             let mut command = ClaudeCodeAdapter.build_launch_command_with_launch_options(
@@ -1553,6 +1571,7 @@ pub(crate) fn launch_agent_turn_with_harness(
                     resume_session_id: resume_id,
                     resume_recovery_prompt: None,
                     harness_mode,
+                    unattended,
                 };
                 state
                     .runner
@@ -1588,8 +1607,8 @@ fn launch(
 ) -> Result<u32, String> {
     let approval = if review {
         "plan_only"
-    } else if goal.approval.is_empty() {
-        "full_auto"
+    } else if goal.approval.trim().is_empty() {
+        "ask_permission"
     } else {
         goal.approval.as_str()
     };
@@ -1626,7 +1645,10 @@ fn launch(
         &goal.cwd,
         sid,
         prompt,
-        approval,
+        LaunchApproval {
+            mode: approval,
+            unattended: acp::is_unattended_approval(&goal.approval),
+        },
         resume_id,
         &goal.image_paths,
         native_model.as_deref(),
@@ -2473,7 +2495,7 @@ emit({"type": "item.completed", "item": {"id": "answer", "type": "agent_message"
 
     fn create(state: &DesktopAppState) -> Goal {
         let body = J::parse(
-            r#"{"session_id":"qa-goal","title":"改善を続ける","prompt":"実装して検証が通るまで続ける","agent":"codex","model_spec":"default@high","base_branch":"main"}"#,
+            r#"{"session_id":"qa-goal","title":"改善を続ける","prompt":"実装して検証が通るまで続ける","agent":"codex","model_spec":"default@high","approval_mode":"full_auto","base_branch":"main"}"#,
         )
         .unwrap();
         Goal::read(&state.goals.create(state, &body).unwrap()).unwrap()
@@ -2566,7 +2588,7 @@ emit({"type": "item.completed", "item": {"id": "answer", "type": "agent_message"
             r#"{"quickSessions":[],"uiSessionState":{"executionConfig":{"subagent":{"agent":"codex","modelId":"gpt-6-sol","effort":"medium"}}}}"#,
         ).unwrap();
         let request = J::parse(
-            r#"{"session_id":"qa-goal","title":"Goal","prompt":"Work and verify","agent":"codex","model_spec":"gpt-6-astra@high","base_branch":"main","subagent_agent":"codex","subagent_model":"gpt-6-luna@low"}"#,
+            r#"{"session_id":"qa-goal","title":"Goal","prompt":"Work and verify","agent":"codex","model_spec":"gpt-6-astra@high","approval_mode":"full_auto","base_branch":"main","subagent_agent":"codex","subagent_model":"gpt-6-luna@low"}"#,
         ).unwrap();
         state.goals.create(&state, &request).unwrap();
         let done = pump(&state, |goal| goal.status == "complete");
@@ -3208,9 +3230,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"s
         let cwd = state.current_repo_path();
         fs::write(Path::new(&cwd).join("AGENTS.md"), "# Native rules\n").unwrap();
         let captured = root.join("captured_prompt.txt");
+        let captured_tmp = root.join("captured_prompt.txt.tmp");
         let mock_codex = root.join("mock_codex.py");
         let script = format!(
-            "#!/usr/bin/env python3\nimport json, sys\nopen({captured:?}, 'w').write(sys.argv[-1])\nprint(json.dumps({{'type': 'thread.started', 'thread_id': 't-1'}}))\nprint(json.dumps({{'type': 'turn.completed'}}))\n"
+            "#!/usr/bin/env python3\nimport json, os, sys\nwith open({captured_tmp:?}, 'w') as f:\n    f.write(sys.argv[-1])\nos.replace({captured_tmp:?}, {captured:?})\nprint(json.dumps({{'type': 'thread.started', 'thread_id': 't-1'}}))\nprint(json.dumps({{'type': 'turn.completed'}}))\n"
         );
         fs::write(&mock_codex, script).unwrap();
         fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o700)).unwrap();
@@ -3229,7 +3252,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"s
             &cwd,
             "goal-native-first-test",
             "実装を進めてください",
-            "full_auto",
+            LaunchApproval { mode: "full_auto", unattended: true },
             None,
             &[],
             None,

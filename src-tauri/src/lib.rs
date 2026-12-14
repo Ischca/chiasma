@@ -279,6 +279,7 @@ pub struct DesktopAppState {
     pub(crate) global_subagent_override: Mutex<Option<subagents::SubagentOverrides>>,
     last_direct_handoff_ts: Mutex<std::collections::HashMap<String, u64>>,
     direct_turn_ids: Mutex<std::collections::HashMap<String, String>>,
+    session_approval_modes: Mutex<std::collections::HashMap<String, String>>,
     direct_turns: Mutex<std::collections::VecDeque<((String, String), DirectTurnSlot)>>,
     recorded_direct_turns: Mutex<std::collections::HashMap<String, (u32, u64)>>,
     pub model_cooldowns: Mutex<std::collections::BTreeMap<String, ModelCooldownEntry>>,
@@ -535,6 +536,106 @@ impl DesktopAppState {
             .unwrap_or(43110)
     }
 
+    pub(crate) fn set_session_approval_mode(&self, session_id: &str, approval_mode: &str) {
+        let trimmed = approval_mode.trim();
+        if session_id.trim().is_empty() || trimmed.is_empty() {
+            return;
+        }
+        lock_or_recover(&self.session_approval_modes)
+            .insert(session_id.to_string(), trimmed.to_string());
+    }
+
+    fn normalize_trusted_approval_mode(raw: &str) -> Option<&'static str> {
+        match raw.trim() {
+            "ask_permission" => Some("ask_permission"),
+            "auto_approve" => Some("auto_approve"),
+            "full_auto" => Some("full_auto"),
+            "plan_only" => Some("plan_only"),
+            "read_only" => Some("read_only"),
+            "danger_full_access" => Some("danger_full_access"),
+            _ => None,
+        }
+    }
+
+    fn saved_session_approval_mode(&self, session_id: &str) -> Option<&'static str> {
+        let io_guard = lock_or_recover(&self.state_io_lock);
+        let repo = self.current_repo_path();
+        let parsed = self
+            .read_workspace_state_for_repo_cached(&io_guard, &repo)
+            .ok()
+            .flatten()
+            .map(|(_, parsed)| parsed)?;
+        drop(io_guard);
+
+        let find_in_items = |items: &[JsonValue]| -> Option<&'static str> {
+            items
+                .iter()
+                .find(|item| item.get("id").and_then(JsonValue::as_str) == Some(session_id))
+                .and_then(|item| item.get("approvalMode").and_then(JsonValue::as_str))
+                .and_then(Self::normalize_trusted_approval_mode)
+        };
+
+        if let Some(mode) = parsed
+            .get("quickSessions")
+            .and_then(JsonValue::as_array)
+            .and_then(find_in_items)
+        {
+            return Some(mode);
+        }
+
+        parsed
+            .get("epics")
+            .and_then(JsonValue::as_array)
+            .and_then(|epics| {
+                epics.iter().find_map(|epic| {
+                    epic.get("items")
+                        .and_then(JsonValue::as_array)
+                        .and_then(find_in_items)
+                })
+            })
+    }
+
+    pub(crate) fn resolve_effective_approval_mode(
+        &self,
+        explicit: Option<&str>,
+        session_id: Option<&str>,
+        _cwd: Option<&str>,
+        orchestrator_approval: Option<&str>,
+    ) -> String {
+        if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::normalize_trusted_approval_mode(raw)
+                .unwrap_or("ask_permission")
+                .to_string();
+        }
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(mode) = lock_or_recover(&self.session_approval_modes)
+                .get(sid)
+                .and_then(|s| Self::normalize_trusted_approval_mode(s))
+            {
+                return mode.to_string();
+            }
+            if let Some(mode) = orchestrator_approval
+                .and_then(Self::normalize_trusted_approval_mode)
+            {
+                return mode.to_string();
+            }
+            if let Some(mode) = self.saved_session_approval_mode(sid) {
+                return mode.to_string();
+            }
+        }
+        let active_repo = self.current_repo_path();
+        if let Some(mode) = lock_or_recover(&self.project_registry)
+            .projects
+            .iter()
+            .find(|p| p.primary_repo_path.as_deref() == Some(active_repo.as_str()))
+            .and_then(|p| p.default_approval_mode.as_deref())
+            .and_then(Self::normalize_trusted_approval_mode)
+        {
+            return mode.to_string();
+        }
+        "ask_permission".to_string()
+    }
+
     pub(crate) fn set_direct_turn_id(&self, session_id: &str, turn_id: &str) {
         let mut map = lock_or_recover(&self.direct_turn_ids);
         if turn_id.trim().is_empty() {
@@ -698,6 +799,7 @@ impl DesktopAppState {
             global_subagent_override: Mutex::new(None),
             last_direct_handoff_ts: Mutex::new(std::collections::HashMap::new()),
             direct_turn_ids: Mutex::new(std::collections::HashMap::new()),
+            session_approval_modes: Mutex::new(std::collections::HashMap::new()),
             direct_turns: Mutex::default(),
             recorded_direct_turns: Mutex::new(std::collections::HashMap::new()),
             model_cooldowns: Mutex::new(l1_cooldowns),
@@ -779,6 +881,7 @@ impl DesktopAppState {
             global_subagent_override: Mutex::new(None),
             last_direct_handoff_ts: Mutex::new(std::collections::HashMap::new()),
             direct_turn_ids: Mutex::new(std::collections::HashMap::new()),
+            session_approval_modes: Mutex::new(std::collections::HashMap::new()),
             direct_turns: Mutex::default(),
             recorded_direct_turns: Mutex::new(std::collections::HashMap::new()),
             model_cooldowns: Mutex::new(l1_cooldowns),
@@ -2135,6 +2238,11 @@ impl DesktopAppState {
             })
         };
 
+        let effective_approval_mode = approval_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ask_permission");
+        self.set_session_approval_mode(session_id, effective_approval_mode);
         let md = format!(
             "# {}\n\n- Session ID: `{}`\n- Branch: `{}`\n- Agent: `{}`\n- Model Variant: `{}`\n- Approval Mode: `{}`\n- Worktree Mode: `{}`\n- Harness Mode: `{}`\n- Harness² Generation: `v{}`\n{}",
             title,
@@ -2142,7 +2250,7 @@ impl DesktopAppState {
             live_wt.branch,
             agent.display_name(),
             model_variant.unwrap_or("default"),
-            approval_mode.unwrap_or("ask_permission"),
+            effective_approval_mode,
             worktree_mode.unwrap_or("worktree"),
             harness_mode.as_slug(),
             harness_gen_version,
@@ -2236,7 +2344,7 @@ impl DesktopAppState {
         let launch_opts = SessionLaunchOptions {
             resume_session_id: resume_id_ref,
             model_variant: effective_variant_ref,
-            approval_mode,
+            approval_mode: Some(effective_approval_mode),
             image_paths: &valid_images,
             harness_mode,
             append_system_prompt: outer_context.as_deref(),
@@ -2295,6 +2403,7 @@ impl DesktopAppState {
                     resume_recovery_prompt: (is_resume_turn && !recovery_context.is_empty())
                         .then(|| format!("{recovery_context}{prompt}{image_context}")),
                     harness_mode,
+                    unattended: approval_mode.is_some_and(acp::is_unattended_approval),
                 };
                 let (pid, acp_sid, reused) =
                     self.runner
@@ -2325,6 +2434,48 @@ impl DesktopAppState {
                     harness_gen_version,
                 ));
             }
+        }
+
+        if is_cli_available && matches!(agent, AgentKind::Codex) {
+            let mut plan = CodexAdapter::build_launch_plan_with_options(
+                &live_wt.path,
+                &effective_user_prompt,
+                &launch_opts,
+            );
+            if let Some(bin_path) = resolved_bin {
+                plan.set_program(bin_path);
+            }
+            let cmd_preview = format!(
+                "{} {}",
+                plan.command().program,
+                plan.command().args.join(" ")
+            );
+            let pid = self.runner.spawn_codex_launch_plan(
+                session_id,
+                &plan,
+                SessionOrigin::Direct,
+                &extra_env,
+            )?;
+            self.commit_launch_account(
+                session_id,
+                agent_slug,
+                &launch_account,
+                prior_external_session_id.as_deref(),
+            );
+            self.register_session_project_origin(session_id, &active_repo);
+            self.commit_spine_provider_sync(
+                session_id,
+                tc_id,
+                spine_target_seq,
+                spine_target_epic_rev,
+            );
+            return Ok((
+                session_id.to_string(),
+                pid,
+                live_wt,
+                cmd_preview,
+                harness_gen_version,
+            ));
         }
 
         let (mut launch_cmd, initial_stdin) = if is_cli_available {

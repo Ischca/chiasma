@@ -49,6 +49,23 @@ fn resolve_claude_cli_model(model_label: &str) -> Option<&str> {
 pub struct ClaudeCodeAdapter;
 
 impl ClaudeCodeAdapter {
+    fn resolve_chiasma_only_mcp_arg(
+        chiasma_only_mcp: &std::path::Path,
+        chiasma_mcp: &std::path::Path,
+    ) -> String {
+        if chiasma_only_mcp.exists() {
+            return chiasma_only_mcp.to_string_lossy().to_string();
+        }
+        if let Ok(raw) = std::fs::read_to_string(chiasma_mcp) {
+            if let Ok(parsed) = crate::json::JsonValue::parse(&raw) {
+                if let Some(srv) = parsed.pointer("/mcpServers/chiasma-mcp") {
+                    return format!(r#"{{"mcpServers":{{"chiasma-mcp":{}}}}}"#, srv.to_json_string());
+                }
+            }
+        }
+        r#"{"mcpServers":{}}"#.to_string()
+    }
+
     fn apply_approval_and_tool_guards(
         args: &mut Vec<String>,
         mode: &SessionMode,
@@ -268,33 +285,19 @@ impl ClaudeCodeAdapter {
         let chiasma_mcp = std::path::Path::new(worktree_path).join(".chiasma/mcp.json");
         let worktree_mcp = std::path::Path::new(worktree_path).join(".mcp.json");
         match opts.harness_mode {
-            HarnessMode::NativeFirst if opts.chiasma_mcp_only => {
+            HarnessMode::NativeFirst | HarnessMode::Coexist if opts.chiasma_mcp_only => {
                 args.push("--strict-mcp-config".to_string());
                 args.push("--mcp-config".to_string());
-                if chiasma_only_mcp.exists() {
-                    args.push(chiasma_only_mcp.to_string_lossy().to_string());
-                } else if chiasma_mcp.exists() {
-                    args.push(chiasma_mcp.to_string_lossy().to_string());
-                } else {
-                    args.push(r#"{"mcpServers":{}}"#.to_string());
-                }
+                args.push(Self::resolve_chiasma_only_mcp_arg(
+                    &chiasma_only_mcp,
+                    &chiasma_mcp,
+                ));
             }
             HarnessMode::NativeFirst => {
                 // Leave user/project hooks, skills, plugins, and OAuth plan intact; still wire Chiasma MCP if present.
                 if chiasma_mcp.exists() {
                     args.push("--mcp-config".to_string());
                     args.push(chiasma_mcp.to_string_lossy().to_string());
-                }
-            }
-            HarnessMode::Coexist if opts.chiasma_mcp_only => {
-                args.push("--strict-mcp-config".to_string());
-                args.push("--mcp-config".to_string());
-                if chiasma_only_mcp.exists() {
-                    args.push(chiasma_only_mcp.to_string_lossy().to_string());
-                } else if chiasma_mcp.exists() {
-                    args.push(chiasma_mcp.to_string_lossy().to_string());
-                } else {
-                    args.push(r#"{"mcpServers":{}}"#.to_string());
                 }
             }
             HarnessMode::Coexist => {
@@ -311,10 +314,13 @@ impl ClaudeCodeAdapter {
                 args.push("--setting-sources".to_string());
                 args.push("project".to_string());
                 args.push("--disable-slash-commands".to_string());
-                if opts.chiasma_mcp_only && chiasma_only_mcp.exists() {
+                if opts.chiasma_mcp_only {
                     args.push("--strict-mcp-config".to_string());
                     args.push("--mcp-config".to_string());
-                    args.push(chiasma_only_mcp.to_string_lossy().to_string());
+                    args.push(Self::resolve_chiasma_only_mcp_arg(
+                        &chiasma_only_mcp,
+                        &chiasma_mcp,
+                    ));
                 } else if chiasma_mcp.exists() {
                     args.push("--strict-mcp-config".to_string());
                     args.push("--mcp-config".to_string());

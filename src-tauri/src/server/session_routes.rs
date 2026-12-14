@@ -203,7 +203,12 @@ impl LocalBridgeServer {
                     (None, Some(e)) if !e.is_empty() => Some(format!("default@{}", e)),
                     _ => None,
                 };
-                let approval_mode = parsed.get("approval_mode").and_then(|v| v.as_str());
+                let approval_mode = parsed
+                    .get("approval_mode")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(Some("ask_permission"));
                 let worktree_mode = parsed.get("worktree_mode").and_then(|v| v.as_str());
                 let resume_external_session_id = parsed
                     .get("resume_external_session_id")
@@ -925,7 +930,15 @@ impl LocalBridgeServer {
                         child.agent
                     ));
                 }
-                let approval_mode = parsed.get("approval_mode").and_then(|v| v.as_str());
+                // The MCP tool has no approval_mode, so a full-auto parent must hand its mode down;
+                // falling back to ask_permission turned every codex child command into a card.
+                let resolved_approval = state.resolve_effective_approval_mode(
+                    parsed.get("approval_mode").and_then(|v| v.as_str()),
+                    (!parent_session_id.is_empty()).then_some(parent_session_id),
+                    None,
+                    None,
+                );
+                let approval_mode = Some(resolved_approval.as_str());
 
                 // Check if a matching custom subagent definition (`agents/*.md`) exists in AgentToolRegistry
                 let mut resolved_profile_md = String::new();

@@ -220,7 +220,7 @@ export const IconExternalIde: React.FC = () => (
 );
 
 export const IconApproval: React.FC = () => (
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <circle cx="8" cy="8" r="5.5" />
     <path d="M5.7 8.1L7.3 9.7L10.5 6.5" />
   </svg>

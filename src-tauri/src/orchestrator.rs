@@ -1,5 +1,6 @@
 use crate::goals::{
     collect_assistant_texts, launch_agent_turn, launch_agent_turn_with_harness, live, n, now,
+    LaunchApproval,
     number, obj, parse_image_paths, process_alive_since, report_from_messages,
     result_from_messages, result_json, s, text, worker_failure, worker_report,
 };
@@ -7,6 +8,7 @@ use crate::session_proposals::{title_key, MAX_PROPOSALS_PER_REVIEW, MAX_PROPOSAL
 use crate::subagents::{native_model, SubagentOverrides};
 use crate::{server::LocalBridgeServer, DesktopAppState};
 use agent_kanban_core::{
+    acp,
     atomic_write_string,
     json::JsonValue as J,
     lock_or_recover,
@@ -713,6 +715,12 @@ impl OrchestratorRun {
         self.managed_by == "direct"
     }
 
+    /// Full-auto runs still narrow planner/researcher/reviewer turns to `plan_only`; this keeps
+    /// the run's own choice so those read-only turns do not wait on approval cards.
+    fn runs_unattended(&self) -> bool {
+        acp::is_unattended_approval(&self.approval)
+    }
+
     fn blocks_session_queue(&self) -> bool {
         !self.is_direct_managed()
             && matches!(
@@ -1290,7 +1298,20 @@ fn checked_image_paths(body: &J) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+fn latest_run_approval_in_records(records: &[OrchestratorRun], session_id: &str) -> Option<String> {
+    records
+        .iter()
+        .rev()
+        .find(|run| run.session_id == session_id && !run.approval.trim().is_empty())
+        .map(|run| run.approval.trim().to_string())
+}
+
 impl OrchestratorStore {
+    pub(crate) fn latest_run_approval_for_session(&self, session_id: &str) -> Option<String> {
+        let inner = lock_or_recover(&self.inner);
+        latest_run_approval_in_records(&inner.records, session_id)
+    }
+
     pub fn blocks_direct_turn(&self, session: &str, after: Option<&str>) -> bool {
         let inner = lock_or_recover(&self.inner);
         let runs = &inner.records;
@@ -1694,6 +1715,13 @@ impl OrchestratorStore {
                 ("image_paths", J::Array(image_paths.iter().map(|path| s(path)).collect())),
             ]));
         }
+        let latest_run_approval = latest_run_approval_in_records(&inner.records, sid);
+        let resolved_approval = state.resolve_effective_approval_mode(
+            Some(text(body, "approval_mode")),
+            Some(sid),
+            Some(&wt.path),
+            latest_run_approval.as_deref(),
+        );
         let run = OrchestratorRun {
             id,
             session_id: sid.into(),
@@ -1707,14 +1735,7 @@ impl OrchestratorStore {
             orchestrator_model: bound_planner_model(orch_model),
             worker_agent: worker_agent.into(),
             worker_model: child.model,
-            approval: {
-                let raw = text(body, "approval_mode");
-                if raw.is_empty() {
-                    "full_auto".into()
-                } else {
-                    raw.into()
-                }
-            },
+            approval: resolved_approval,
             status: if discussion_only { "complete" } else if queued { "queued" } else { "planning" }.into(),
             paused_status: String::new(),
             plan_summary: String::new(),
@@ -2121,7 +2142,7 @@ impl OrchestratorStore {
                 &q_plan.cwd,
                 &q_plan.sid,
                 &q_plan.prompt,
-                "plan_only",
+                LaunchApproval { mode: "plan_only", unattended: q_plan.unattended },
                 None,
                 &q_plan.image_paths,
                 None,
@@ -2164,7 +2185,7 @@ impl OrchestratorStore {
                 &plan.cwd,
                 &plan.sid,
                 &plan.prompt,
-                &plan.approval,
+                LaunchApproval { mode: &plan.approval, unattended: plan.unattended },
                 plan.resume_id.clone(),
                 &plan.image_paths,
                 plan.subagent_model.as_deref(),
@@ -2565,6 +2586,13 @@ impl OrchestratorStore {
                 "タスク計画".to_string()
             }
         };
+        let latest_run_approval = latest_run_approval_in_records(&inner.records, sid);
+        let resolved_approval = state.resolve_effective_approval_mode(
+            Some(text(body, "approval_mode")),
+            Some(sid),
+            Some(&cwd),
+            latest_run_approval.as_deref(),
+        );
         let mut run = OrchestratorRun {
             id,
             session_id: sid.into(),
@@ -2585,10 +2613,7 @@ impl OrchestratorStore {
             orchestrator_model: bound_planner_model(&orch_model),
             worker_agent,
             worker_model,
-            approval: {
-                let raw = text(body, "approval_mode");
-                if raw.is_empty() { "auto_approve".into() } else { raw.into() }
-            },
+            approval: resolved_approval,
             status: if auto_execute { "ready_subtask" } else { "executing_subtask" }.into(),
             paused_status: String::new(),
             plan_summary: summary,
@@ -2749,6 +2774,7 @@ struct PendingQuestionLaunch {
     sid: String,
     prompt: String,
     image_paths: Vec<String>,
+    unattended: bool,
 }
 
 enum OrchLaunchKind {
@@ -2769,6 +2795,7 @@ struct PendingOrchLaunch {
     sid: String,
     prompt: String,
     approval: String,
+    unattended: bool,
     resume_id: Option<String>,
     image_paths: Vec<String>,
     subagent_model: Option<String>,
@@ -3184,6 +3211,7 @@ fn prepare_question_launch(state: &DesktopAppState, run: &OrchestratorRun) -> Op
         sid,
         prompt,
         image_paths: parse_image_paths(entry),
+        unattended: run.runs_unattended(),
     })
 }
 
@@ -3379,6 +3407,7 @@ fn advance_or_plan(
                 sid: run.planner_sid(),
                 prompt,
                 approval: "plan_only".into(),
+                unattended: run.runs_unattended(),
                 resume_id,
                 image_paths: run.image_paths.clone(),
                 subagent_model: native_model(
@@ -3506,8 +3535,8 @@ fn advance_or_plan(
                     let sub = &run.subtasks[fallback_idx];
                     let approval = if sub.role == "researcher" {
                         "plan_only"
-                    } else if run.approval.is_empty() {
-                        "full_auto"
+                    } else if run.approval.trim().is_empty() {
+                        "ask_permission"
                     } else {
                         run.approval.as_str()
                     };
@@ -3523,6 +3552,7 @@ fn advance_or_plan(
                         sid: run.session_id.clone(),
                         prompt,
                         approval: approval.to_string(),
+                        unattended: run.runs_unattended(),
                         resume_id: None,
                         image_paths: run.image_paths.clone(),
                         subagent_model: native_model(
@@ -3565,6 +3595,7 @@ fn advance_or_plan(
                         sid: pw_sid,
                         prompt,
                         approval: "plan_only".to_string(),
+                        unattended: run.runs_unattended(),
                         resume_id: None,
                         image_paths: run.image_paths.clone(),
                         subagent_model: native_model(
@@ -3587,8 +3618,8 @@ fn advance_or_plan(
             let sub = &run.subtasks[next_idx];
             let approval = if sub.role == "researcher" {
                 "plan_only"
-            } else if run.approval.is_empty() {
-                "full_auto"
+            } else if run.approval.trim().is_empty() {
+                "ask_permission"
             } else {
                 run.approval.as_str()
             };
@@ -3604,6 +3635,7 @@ fn advance_or_plan(
                 sid: run.session_id.clone(),
                 prompt,
                 approval: approval.to_string(),
+                unattended: run.runs_unattended(),
                 resume_id: None,
                 image_paths: run.image_paths.clone(),
                 subagent_model: native_model(
@@ -3739,6 +3771,7 @@ fn advance_or_plan(
                 sid: run.planner_sid(),
                 prompt,
                 approval: "plan_only".into(),
+                unattended: run.runs_unattended(),
                 resume_id,
                 image_paths: run.image_paths.clone(),
                 subagent_model: native_model(
@@ -3849,27 +3882,60 @@ mod tests {
             r##"#!/usr/bin/env python3
 import json, sys, pathlib, time
 args = sys.argv[1:]
+app_server = len(args) >= 2 and args[0] == "app-server" and args[1] == "--stdio"
 readonly = ("-s" in args and "read-only" in args)
 model = ""
-if "-m" in args:
-    idx = args.index("-m")
-    if idx + 1 < len(args):
-        model = args[idx + 1]
-prompt = args[-1] if args else ""
+prompt = ""
+resumed = False
+if app_server:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get("method", "")
+        if method == "initialize":
+            print(json.dumps({"id": msg["id"], "result": {"userAgent": "codex-fixture"}}), flush=True)
+        elif method in ("thread/start", "thread/resume"):
+            resumed = (method == "thread/resume")
+            params = msg.get("params", {})
+            model = params.get("model") or model
+            tid = params.get("threadId") or "sub-thread"
+            print(json.dumps({"id": msg["id"], "result": {"thread": {"id": tid}}}), flush=True)
+        elif method == "turn/start":
+            params = msg.get("params", {})
+            model = params.get("model") or model
+            inp = params.get("input", [])
+            if inp and isinstance(inp[0], dict):
+                prompt = inp[0].get("text", "")
+            break
+else:
+    if "-m" in args:
+        idx = args.index("-m")
+        if idx + 1 < len(args):
+            model = args[idx + 1]
+    prompt = args[-1] if args else ""
+    resumed = any(a in args[:-1] for a in ("resume", "--resume", "--fixture-resident"))
 log_path = pathlib.Path(".orch-calls.jsonl")
 def record(reply):
     with log_path.open("a") as f:
-        f.write(json.dumps({"readonly": readonly, "model": model, "args": args[:-1], "cwd": str(pathlib.Path.cwd()), "prompt": prompt, "reply": reply, "resumed": any(a in args[:-1] for a in ("resume", "--resume", "--fixture-resident"))}) + "\n")
+        f.write(json.dumps({"readonly": readonly, "model": model, "args": args if app_server else args[:-1], "cwd": str(pathlib.Path.cwd()), "prompt": prompt, "reply": reply, "resumed": resumed}) + "\n")
 
 emit = lambda v: print(json.dumps(v, ensure_ascii=False), flush=True)
+def emit_msg(item_id, text):
+    if app_server:
+        emit({"method": "item/completed", "params": {"item": {"id": item_id, "type": "agentMessage", "text": text}}})
+    else:
+        emit({"type": "item.completed", "item": {"id": item_id, "type": "agent_message", "text": text}})
 progress = "成果物 artifacts/auth-check.txt。検証 cargo test auth は成功。"
 prior = "成果物 artifacts/compat.json。検証は2件成功。失敗理由: 旧APIがタイムアウト。"
 duplicate = f"実装完了。\n\n{progress}\n\n次の担当へ引き継ぐ。"
 correction = "訂正: 検証は1件成功。旧APIの互換性は未確認。"
 def worker_messages(previous, final):
     for item_id, text in [("progress", previous), ("final", final)]:
-        emit({"type": "item.completed", "item": {"id": item_id, "type": "agent_message", "text": text}})
-emit({"type": "thread.started", "thread_id": "orch-thread" if readonly else "sub-thread"})
+        emit_msg(item_id, text)
+if not app_server:
+    emit({"type": "thread.started", "thread_id": "orch-thread" if readonly else "sub-thread"})
 review_count = pathlib.Path(".orch-reviews")
 selective = pathlib.Path(".orch-selective").exists()
 if "サブタスクへ分解" in prompt:
@@ -3958,7 +4024,9 @@ else:
             "実装の成果物 src/auth.rs" if "機能を追加する" in prompt else "回帰テスト通過"
         )
     record(text)
-    emit({"type": "item.completed", "item": {"id": "w1", "type": "agent_message", "text": text}})
+    emit_msg("w1", text)
+    if app_server:
+        emit({"method": "turn/completed", "params": {"turn": {"id": "t1", "status": "completed", "durationMs": 1}}})
     sys.exit(0)
 
 reply = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
@@ -4099,6 +4167,27 @@ emit({"type": "item.completed", "item": {"id": "o1", "type": "agent_message", "t
             .unwrap()
             .to_json_string()
             .contains(r#"model_reasoning_effort=\"high\""#));
+        assert!(!mcp
+            .get("args")
+            .unwrap()
+            .to_json_string()
+            .contains(r#"approval_policy=\"never\""#));
+
+        // The MCP tool carries no approval_mode: a child of a full-auto parent runs full auto
+        // instead of falling back to per-command approval cards.
+        launch(
+            "/api/session/run",
+            r#"{"session_id":"auto-parent","agent":"codex","model_id":"gpt-6-astra","approval_mode":"auto_approve","worktree_mode":"current_branch"}"#,
+        );
+        let (_, auto_child) = launch(
+            "/mcp",
+            r#"{"tool":"kanban_spawn_subagent","arguments":{"session_id":"auto-child","parent_session_id":"auto-parent","prompt":"delegated"}}"#,
+        );
+        assert!(auto_child
+            .get("args")
+            .unwrap()
+            .to_json_string()
+            .contains(r#"approval_policy=\"never\""#));
 
         let _ = fs::remove_dir_all(root);
     }
@@ -5209,6 +5298,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
                 ("prompt", s(prompt)),
                 ("orchestrator_agent", s("codex")),
                 ("worker_agent", s("codex")),
+                ("approval_mode", s("full_auto")),
                 ("base_branch", s("main")),
                 ("image_paths", J::Array(images.iter().map(|path| s(path)).collect())),
             ]);
@@ -5918,6 +6008,56 @@ emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "t
     }
 
     #[test]
+    fn read_only_phases_of_a_full_auto_run_do_not_wait_on_approval_cards() {
+        let (root, state) = fixture();
+        for tc in lock_or_recover(&state.toolchains).iter_mut() {
+            tc.available = true;
+            tc.binary_path = Some("/usr/bin/true".to_string());
+        }
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-unattended")),
+                    ("trigger_log_id", s("u-unattended")),
+                    ("prompt", s("Investigate")),
+                    ("worktree_mode", s("current_branch")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("antigravity")),
+                    ("approval_mode", s("auto_approve")),
+                ]),
+            )
+            .unwrap();
+        let run_id = text(&created, "id").to_string();
+        let mut inner = lock_or_recover(&state.orchestrator.inner);
+        let run = inner.records.iter_mut().find(|r| r.id == run_id).unwrap();
+        run.status = "ready_subtask".into();
+        run.subtasks = vec![OrchestratorSubtask {
+            id: "subtask-1".into(),
+            title: "Research".into(),
+            role: "researcher".into(),
+            prompt: "Read A".into(),
+            status: "pending".into(),
+            summary: String::new(),
+            source: Some(SubtaskSource::Plan),
+            context_from: Some(vec![]),
+        }];
+
+        // The researcher stays read-only, yet nobody watches for its permission prompts.
+        let launches = advance_or_plan(&state, run, false).unwrap();
+        assert_eq!(launches[0].approval, "plan_only");
+        assert!(launches[0].unattended);
+
+        // With per-action approval, its prompts still reach the user as cards.
+        run.approval = "ask_permission".into();
+        let launches = advance_or_plan(&state, run, false).unwrap();
+        assert!(!launches[0].unattended);
+        drop(inner);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn pause_and_stop_clear_needs_input_and_interrupt_parallel_workers() {
         let (root, state) = fixture();
         let created = state
@@ -6345,6 +6485,186 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             assert!(text.contains("reason="), "{text}");
             assert!(text.contains("TAIL_FAIL_REASON_XYZ"), "live tail was truncated from head: {text}");
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn approval_inheritance_across_mcp_plan_tasks_orchestrator_and_goal() {
+        let (root, state) = fixture();
+
+        let assert_mcp_approval = |sid: &str, expected: &str| {
+            let body = obj(vec![
+                ("tool", s("chiasma_plan_tasks")),
+                (
+                    "arguments",
+                    obj(vec![
+                        ("session_id", s(sid)),
+                        ("objective", s("Inherit approval")),
+                        ("auto_execute", J::Bool(true)),
+                        (
+                            "subtasks",
+                            J::Array(vec![obj(vec![
+                                ("title", s("Implement")),
+                                ("role", s("implementer")),
+                                ("prompt", s("Edit")),
+                            ])]),
+                        ),
+                    ]),
+                ),
+            ]);
+            let resp = J::parse(&crate::server::LocalBridgeServer::route_request(
+                &state,
+                "POST",
+                "/mcp",
+                &body.to_json_string(),
+            ))
+            .unwrap();
+            assert_eq!(text(&resp, "status"), "ok", "{}", resp.to_json_string());
+            let run = state
+                .orchestrator
+                .get_json(text(resp.get("run").unwrap(), "id"))
+                .unwrap();
+            assert_eq!(text(&run, "approval"), expected);
+        };
+
+        let assert_orch_approval = |sid: &str, explicit: Option<&str>, expected: &str| {
+            let mut fields = vec![
+                ("session_id", s(sid)),
+                ("prompt", s("Orchestrator approval check")),
+                ("orchestrator_agent", s("codex")),
+                ("worktree_mode", s("current_branch")),
+            ];
+            if let Some(mode) = explicit {
+                fields.push(("approval_mode", s(mode)));
+            }
+            let resp = J::parse(&crate::server::LocalBridgeServer::route_request(
+                &state,
+                "POST",
+                "/api/orchestrator",
+                &obj(fields).to_json_string(),
+            ))
+            .unwrap();
+            assert_eq!(text(&resp, "status"), "ok", "{}", resp.to_json_string());
+            let run = state
+                .orchestrator
+                .get_json(text(resp.get("run").unwrap(), "id"))
+                .unwrap();
+            assert_eq!(text(&run, "approval"), expected);
+        };
+
+        let assert_goal_approval = |sid: &str, explicit: Option<&str>, expected: &str| {
+            let mut fields = vec![
+                ("session_id", s(sid)),
+                ("agent", s("codex")),
+                ("prompt", s("Goal approval check")),
+                ("worktree_mode", s("current_branch")),
+            ];
+            if let Some(mode) = explicit {
+                fields.push(("approval_mode", s(mode)));
+            }
+            let goal = state.goals.create(&state, &obj(fields)).unwrap();
+            assert_eq!(text(&goal, "approval"), expected);
+        };
+
+        // 1. No parent session and no `approval_mode` -> safe default `ask_permission`.
+        assert_orch_approval("sess-no-parent", None, "ask_permission");
+        assert_goal_approval("sess-fresh-goal", None, "ask_permission");
+
+        // 2. Explicit `full_auto` is preserved on Orchestrator and Goal.
+        assert_orch_approval("sess-explicit-auto", Some("full_auto"), "full_auto");
+        assert_goal_approval("sess-goal-explicit-auto", Some("full_auto"), "full_auto");
+
+        // 3. Parent `ask_permission` and `plan_only` (read-only) are inherited across all 3 paths.
+        for (sid, parent_mode) in [
+            ("sess-parent-ask", "ask_permission"),
+            ("sess-parent-ro", "plan_only"),
+        ] {
+            state.set_session_approval_mode(sid, parent_mode);
+            assert_mcp_approval(sid, parent_mode);
+            assert_orch_approval(sid, None, parent_mode);
+            assert_goal_approval(sid, None, parent_mode);
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_session_state_restores_approval_and_editable_markdown_never_escalates() {
+        let (root, state) = fixture();
+        let mgr = state.current_worktree_mgr();
+
+        // 1. Without in-memory state, saved workspace state (`quickSessions` / `epics[].items[]`) restores approval.
+        state
+            .save_workspace_state_json(
+                r##"{"epics":[{"id":"ep-1","name":"E","stage":"in_progress","epicBranch":"main","executedCommandsCount":0,"lastCommandPreview":"","updatedAtRank":1,"createdAtRank":1,"mentalContextSnapshot":{"headline":"","remainingSummary":"","lastUpdated":""},"artifacts":[],"changes":[],"items":[{"id":"sess-epic-ro","prOrIssueCode":"#1","title":"RO","repo":"repo","stage":"in_progress","stateSummary":"","nextActionText":"","health":"healthy","worktreeBranch":"main","additions":0,"deletions":0,"assignedAgent":"codex","approvalMode":"plan_only","pulseDigest":{"conclusionLines":[],"blockerReason":"","options":[]},"sessionLogs":[]}]}],"quickSessions":[{"id":"sess-quick-auto","title":"Q","status":"idle","worktreeBranch":"main","approvalMode":"auto_approve","sessionLogs":[]}],"uiSessionState":{"executionConfig":{}}}"##,
+            )
+            .unwrap();
+        assert_eq!(
+            state.resolve_effective_approval_mode(None, Some("sess-epic-ro"), None, None),
+            "plan_only"
+        );
+        assert_eq!(
+            state.resolve_effective_approval_mode(None, Some("sess-quick-auto"), None, None),
+            "auto_approve"
+        );
+
+        // 2. Actual generated `.agent/kanban-task.md` (even with matching Session ID) must never escalate permissions.
+        mgr.write_worktree_task_context(
+            root.to_str().unwrap(),
+            "# Task\n\n- Session ID: `sess-generated-md`\n- Approval Mode: `full_auto`\n",
+        )
+        .unwrap();
+        assert_eq!(
+            state.resolve_effective_approval_mode(
+                None,
+                Some("sess-generated-md"),
+                Some(root.to_str().unwrap()),
+                None,
+            ),
+            "ask_permission"
+        );
+
+        // 3. Cross-session `.chiasma/task.md` and malformed Markdown must never escalate permissions.
+        fs::create_dir_all(root.join(".chiasma")).unwrap();
+        fs::write(
+            root.join(".chiasma/task.md"),
+            "# Other\n\n- Session ID: `sess-other`\n- Approval Mode: `full_auto`\n",
+        )
+        .unwrap();
+        assert_eq!(
+            state.resolve_effective_approval_mode(
+                None,
+                Some("sess-clean-check"),
+                Some(root.to_str().unwrap()),
+                None,
+            ),
+            "ask_permission"
+        );
+        mgr.write_worktree_task_context(
+            root.to_str().unwrap(),
+            "- Session ID: `sess-malformed`\n- Approval Mode: `full_auto` trailing\n- Approval Mode: `\n",
+        )
+        .unwrap();
+        assert_eq!(
+            state.resolve_effective_approval_mode(
+                None,
+                Some("sess-malformed"),
+                Some(root.to_str().unwrap()),
+                None,
+            ),
+            "ask_permission"
+        );
+
+        // 4. Untrusted explicit `approval_mode` falls back to `ask_permission`.
+        assert_eq!(
+            state.resolve_effective_approval_mode(
+                Some("bypass_everything"),
+                Some("sess-clean-check"),
+                Some(root.to_str().unwrap()),
+                None,
+            ),
+            "ask_permission"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }
