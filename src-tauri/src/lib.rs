@@ -1599,10 +1599,14 @@ impl DesktopAppState {
         storage_root: &str,
         proj: &projects::ProjectRecord,
         session_id: &str,
+        epic_id: Option<&str>,
         title: &str,
         base_branch: &str,
         agent: AgentKind,
         prompt: &str,
+        model_variant: Option<&str>,
+        approval_mode: Option<&str>,
+        resume_external_session_id: Option<&str>,
         harness_mode: HarnessMode,
         worktree_mode: Option<&str>,
         requested_worktree_path: Option<&str>,
@@ -1655,40 +1659,72 @@ impl DesktopAppState {
         let is_cli_available = matched_tc.map(|t| t.available).unwrap_or(false);
         let resolved_bin = matched_tc.and_then(|t| t.binary_path.clone());
         if !is_cli_available {
-            if let Some(bin_dir) = agent_kanban_core::env_config::agent_bin_dir() {
-                return Err(format!(
-                    "隔離モード (CHIASMA_AGENT_BIN_DIR={}) でエージェント CLI ({}) のモックが見つからないため起動を停止しました",
-                    bin_dir.display(),
-                    tc_id
-                ));
-            }
+            return Err(format!(
+                "エージェント CLI ({tc_id}) が利用できないため起動を停止しました"
+            ));
         }
 
         let agent_slug = Self::agent_kind_slug(&agent);
         let launch_account = self.resolve_launch_account(agent_slug);
+        let prior_snapshot = self.runner.snapshot(session_id);
+        let direct_snapshot = prior_snapshot
+            .as_ref()
+            .filter(|snap| snap.origin == SessionOrigin::Direct && snap.agent == agent);
+        let prior_external_session_id = resume_external_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                direct_snapshot
+                    .filter(|snap| snap.status == SessionStatus::Completed)
+                    .and_then(|snap| snap.external_session_id.clone())
+            })
+            .filter(|id| self.resume_allowed(session_id, agent_slug, &launch_account, id));
+        let is_resume_turn = prior_external_session_id.is_some();
+
         let (spine_delta_capsule, spine_target_seq, spine_target_epic_rev) =
-            self.peek_spine_delta_capsule(session_id, tc_id, false, &live_wt.path);
+            self.peek_spine_delta_capsule_for_storage(
+                storage_root,
+                &active_repo,
+                epic_id,
+                session_id,
+                tc_id,
+                is_resume_turn,
+                &live_wt.path,
+            );
         let effective_user_prompt = if spine_delta_capsule.is_empty() {
             prompt.to_string()
         } else {
             format!("{}\n\n{}", spine_delta_capsule, prompt)
         };
-        let project_ctx = proj.to_prompt_context();
-        let repo_name = Path::new(&active_repo)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("project");
-        let repo_profile = HarnessProfile::auto_profile_repo(Path::new(&active_repo), repo_name);
-        let outer_context = HarnessCrossCompiler::build_provider_system_append_with_project(
-            Path::new(&active_repo),
-            &agent,
-            harness_mode,
-            &repo_profile,
-            session_id,
-            &live_wt.branch,
-            &live_wt.path,
-            Some(&project_ctx),
-        );
+        let outer_context: Option<String> = if is_resume_turn {
+            None
+        } else {
+            let project_ctx = proj.to_prompt_context();
+            let repo_name = Path::new(&active_repo)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project");
+            let repo_profile = HarnessProfile::auto_profile_repo(Path::new(&active_repo), repo_name);
+            Some(HarnessCrossCompiler::build_provider_system_append_with_project(
+                Path::new(&active_repo),
+                &agent,
+                harness_mode,
+                &repo_profile,
+                session_id,
+                &live_wt.branch,
+                &live_wt.path,
+                Some(&project_ctx),
+            ))
+        };
+
+        let normalized_model_variant =
+            model_variant.and_then(|spec| subagents::normalize_model_spec(self, tc_id, spec));
+        let effective_variant_ref = normalized_model_variant.as_deref();
+        let effective_approval = approval_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(proj.default_approval_mode.as_deref());
 
         let bridge_port = self.bridge_port_number();
         let bridge_url = format!("http://127.0.0.1:{}", bridge_port);
@@ -1701,55 +1737,100 @@ impl DesktopAppState {
             ("CHIASMA_PORT".to_string(), bridge_port.to_string()),
         ]);
 
+        let cua_bin = self.cua_binary_path();
+        if matches!(agent, AgentKind::Antigravity) {
+            let agy_bin = resolved_bin
+                .clone()
+                .unwrap_or_else(AntigravityAdapter::resolve_binary);
+            if !agy_bin.ends_with("antigravity-ide") {
+                let acp_mcp_servers = if let Ok(exe_path) = std::env::current_exe() {
+                    let exe_str = exe_path.to_string_lossy().to_string();
+                    let mut reg = lock_or_recover(&self.tool_registry);
+                    reg.rescan_workspace_skills(&active_repo);
+                    reg.build_acp_mcp_servers(&cua_bin, &exe_str, &extra_env)
+                } else {
+                    Vec::new()
+                };
+                let (acp_model_id, acp_thought_level) =
+                    acp::split_antigravity_model_and_thought(effective_variant_ref);
+                let launch_cmd = acp::build_agy_acp_launch_command(
+                    &agy_bin,
+                    &live_wt.path,
+                    harness_mode,
+                    &[],
+                );
+                let acp_cfg = AcpPromptConfig {
+                    cwd: live_wt.path.clone(),
+                    prompt: effective_user_prompt.clone(),
+                    image_paths: Vec::new(),
+                    model_id: acp_model_id,
+                    thought_level: acp_thought_level,
+                    approval_mode: effective_approval.map(ToString::to_string),
+                    system_prompt_append: outer_context.clone(),
+                    mcp_servers: acp_mcp_servers,
+                    resume_session_id: prior_external_session_id.clone(),
+                    resume_recovery_prompt: None,
+                    harness_mode,
+                };
+                let (pid, _acp_sid, _reused) =
+                    self.runner.run_acp_turn(session_id, &launch_cmd, &acp_cfg)?;
+                self.commit_launch_account(
+                    session_id,
+                    agent_slug,
+                    &launch_account,
+                    prior_external_session_id.as_deref(),
+                );
+                self.register_session_project_origin_explicit(
+                    session_id,
+                    &proj.id,
+                    &proj.space_id,
+                    storage_root,
+                    &active_repo,
+                );
+                self.commit_spine_provider_sync_for_storage(
+                    storage_root,
+                    session_id,
+                    tc_id,
+                    spine_target_seq,
+                    spine_target_epic_rev,
+                );
+                return Ok((session_id.to_string(), pid, live_wt));
+            }
+        }
+
         let launch_opts = SessionLaunchOptions {
-            resume_session_id: None,
-            model_variant: None,
-            approval_mode: proj.default_approval_mode.as_deref(),
+            resume_session_id: prior_external_session_id.as_deref(),
+            model_variant: effective_variant_ref,
+            approval_mode: effective_approval,
             image_paths: &[],
             harness_mode,
-            append_system_prompt: Some(&outer_context),
+            append_system_prompt: outer_context.as_deref(),
             subagent_model: None,
             chiasma_mcp_only: false,
         };
-        let mut launch_cmd = if is_cli_available {
-            match agent {
-                AgentKind::ClaudeCode => ClaudeCodeAdapter.build_launch_command_with_launch_options(
+        let mut launch_cmd = match agent {
+            AgentKind::ClaudeCode => ClaudeCodeAdapter.build_launch_command_with_launch_options(
+                &live_wt.path,
+                &effective_user_prompt,
+                SessionMode::StructuredStream,
+                &launch_opts,
+            ),
+            AgentKind::Codex => CodexAdapter::build_exec_json_command_with_launch_options(
+                &live_wt.path,
+                &effective_user_prompt,
+                &launch_opts,
+            ),
+            AgentKind::Antigravity | AgentKind::Custom(_) => {
+                AntigravityAdapter.build_launch_command_with_launch_options(
                     &live_wt.path,
                     &effective_user_prompt,
                     SessionMode::StructuredStream,
                     &launch_opts,
-                ),
-                AgentKind::Codex => CodexAdapter::build_exec_json_command_with_launch_options(
-                    &live_wt.path,
-                    &effective_user_prompt,
-                    &launch_opts,
-                ),
-                AgentKind::Antigravity | AgentKind::Custom(_) => {
-                    AntigravityAdapter.build_launch_command_with_launch_options(
-                        &live_wt.path,
-                        &effective_user_prompt,
-                        SessionMode::StructuredStream,
-                        &launch_opts,
-                    )
-                }
-            }
-        } else {
-            AgentLaunchCommand {
-                program: "/bin/sh".to_string(),
-                args: vec![
-                    "-c".to_string(),
-                    "printf '[Resident] %s\\n' \"$1\"".to_string(),
-                    "chiasma-resident".to_string(),
-                    prompt.to_string(),
-                ],
-                cwd: live_wt.path.clone(),
-                mode: SessionMode::StructuredStream,
+                )
             }
         };
-        if is_cli_available {
-            if let Some(bin_path) = resolved_bin {
-                launch_cmd.program = bin_path;
-            }
+        if let Some(bin_path) = resolved_bin {
+            launch_cmd.program = bin_path;
         }
 
         let pid = self.runner.spawn_session_process_with_origin_and_env(
@@ -1761,7 +1842,12 @@ impl DesktopAppState {
             SessionOrigin::Direct,
             &extra_env,
         )?;
-        self.commit_launch_account(session_id, agent_slug, &launch_account, None);
+        self.commit_launch_account(
+            session_id,
+            agent_slug,
+            &launch_account,
+            prior_external_session_id.as_deref(),
+        );
         self.register_session_project_origin_explicit(
             session_id,
             &proj.id,
@@ -1769,7 +1855,8 @@ impl DesktopAppState {
             storage_root,
             &active_repo,
         );
-        self.commit_spine_provider_sync(
+        self.commit_spine_provider_sync_for_storage(
+            storage_root,
             session_id,
             tc_id,
             spine_target_seq,

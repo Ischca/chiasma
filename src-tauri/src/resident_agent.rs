@@ -261,7 +261,7 @@ impl ResidentAgentManager {
             .values()
             .flat_map(|v| v.iter())
             .collect();
-        all.sort_by(|a, b| b.priority_score.cmp(&a.priority_score));
+        all.sort_by_key(|item| std::cmp::Reverse(item.priority_score));
         let arr = all.into_iter().map(ResidentAttentionItem::to_json_value).collect();
         JsonObjectBuilder::new()
             .str("status", "ok")
@@ -278,6 +278,9 @@ struct SessionScanTarget {
     epic_name: Option<String>,
     title: String,
     agent_slug: String,
+    model_variant: Option<String>,
+    approval_mode: Option<String>,
+    external_session_id: Option<String>,
     worktree_path: Option<String>,
     worktree_branch: Option<String>,
     worktree_mode: Option<String>,
@@ -293,6 +296,7 @@ struct SessionScanTarget {
     auto_resume_count_today: u64,
     auto_resume_date_key: String,
     auto_resume_last_reason: String,
+    auto_resume_last_attempt_ms: u64,
     auto_resume_escalated: bool,
     blocked_work_count: u32,
 }
@@ -308,6 +312,11 @@ struct ProjectScanResult {
 }
 
 fn is_session_done(session: &JsonValue) -> bool {
+    let stage = session
+        .get("stage")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_lowercase();
     let status = session
         .get("status")
         .and_then(JsonValue::as_str)
@@ -318,10 +327,12 @@ fn is_session_done(session: &JsonValue) -> bool {
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_lowercase();
-    matches!(
-        status.as_str(),
-        "done" | "completed" | "archived"
-    ) || matches!(health.as_str(), "done" | "completed" | "merged" | "archived")
+    stage == "done"
+        || matches!(status.as_str(), "done" | "completed" | "archived")
+        || matches!(
+            health.as_str(),
+            "done" | "completed" | "merged" | "merged_unreleased" | "archived"
+        )
 }
 
 fn open_pr_number(session: &JsonValue) -> Option<u64> {
@@ -362,7 +373,67 @@ fn open_issue_count(session: &JsonValue) -> u32 {
     count
 }
 
+fn is_manual_stop_session(session: &JsonValue) -> bool {
+    if session
+        .get("manuallyStopped")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let blocker = session
+        .get("pulseDigest")
+        .and_then(|d| d.get("blockerReason"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let summary = session
+        .get("stateSummary")
+        .or_else(|| session.get("summary"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if blocker == "手動停止済み" || summary.contains("実行停止") {
+        return true;
+    }
+    let stop = session
+        .get("stopReason")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    matches!(stop, "stopped" | "cancelled")
+}
+
+fn classify_error_log_tail(session: &JsonValue) -> Option<(&'static str, &'static str)> {
+    let logs = session.get("sessionLogs").and_then(JsonValue::as_array)?;
+    for entry in logs.iter().rev().take(6) {
+        let kind = entry.get("eventKind").and_then(JsonValue::as_str).unwrap_or("");
+        let is_err = entry.get("isError").and_then(JsonValue::as_bool).unwrap_or(false);
+        if kind != "turn_failed" && !is_err {
+            continue;
+        }
+        let lower = entry
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if lower.contains("rate limit")
+            || lower.contains("429")
+            || lower.contains("quota")
+            || lower.contains("overloaded")
+            || lower.contains("usage limit")
+        {
+            return Some(("rate_limit", "レート制限・クォータ"));
+        }
+        if lower.contains("auth") || lower.contains("login") || lower.contains("unauthorized") {
+            return Some(("auth_required", "認証待ち"));
+        }
+        return Some(("cli_error", "CLIエラー"));
+    }
+    None
+}
+
 fn classify_session_stop(session: &JsonValue) -> (&'static str, &'static str) {
+    if is_manual_stop_session(session) {
+        return ("stopped", "手動停止済み");
+    }
     if let Some(pa) = session.get("pendingApproval") {
         if !pa.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
             && !matches!(pa, JsonValue::Null)
@@ -372,6 +443,30 @@ fn classify_session_stop(session: &JsonValue) -> (&'static str, &'static str) {
     }
     let health = session.get("health").and_then(JsonValue::as_str).unwrap_or("");
     let status = session.get("status").and_then(JsonValue::as_str).unwrap_or("");
+    if matches!(health, "draft_conflict") {
+        return ("ci_or_conflict", "コンフリクト");
+    }
+    if matches!(health, "draft_ci_failed") {
+        return ("ci_or_conflict", "CI失敗");
+    }
+    let final_status = session.get("finalStatus").and_then(JsonValue::as_str).unwrap_or("");
+    let summary = session
+        .get("stateSummary")
+        .or_else(|| session.get("summary"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let blocker = session
+        .get("pulseDigest")
+        .and_then(|d| d.get("blockerReason"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if matches!(final_status, "disconnected" | "not_found")
+        || summary.contains("接続を確認")
+        || summary.contains("接続確認")
+        || blocker == "接続切れ"
+    {
+        return ("disconnected", "接続切れ");
+    }
     let stop = session
         .get("stopReason")
         .and_then(JsonValue::as_str)
@@ -386,8 +481,11 @@ fn classify_session_stop(session: &JsonValue) -> (&'static str, &'static str) {
         "error" => return ("cli_error", "CLIエラー"),
         _ => {}
     }
-    if matches!(health, "draft_conflict" | "draft_ci_failed") {
-        return ("ci_or_conflict", "CI失敗 / コンフリクト");
+    if let Some(err) = classify_error_log_tail(session) {
+        return err;
+    }
+    if final_status == "failed" {
+        return ("cli_error", "CLIエラー");
     }
     if health == "needs_decision" || status == "needs_decision" {
         return ("needs_input", "要確認");
@@ -405,6 +503,105 @@ fn has_pending_queued_turn(session: &JsonValue) -> bool {
                     && !l.get("cancelledBeforeStart").and_then(JsonValue::as_bool).unwrap_or(false)
             })
         })
+}
+
+fn is_broken_resume_log(logs: &[JsonValue], ext_id: &str) -> bool {
+    if logs.is_empty() || ext_id.is_empty() {
+        return false;
+    }
+    let start = logs.len().saturating_sub(24);
+    let recent = &logs[start..];
+    for (idx, entry) in recent.iter().enumerate() {
+        if entry.get("managedRun").and_then(JsonValue::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let kind = entry.get("eventKind").and_then(JsonValue::as_str).unwrap_or("");
+        let is_err = entry.get("isError").and_then(JsonValue::as_bool).unwrap_or(false)
+            || matches!(kind, "stderr_line" | "turn_failed");
+        if !is_err {
+            continue;
+        }
+        let content = entry.get("content").and_then(JsonValue::as_str).unwrap_or("");
+        let lower = content.to_lowercase();
+        let not_found = lower.contains("no conversation found with session id")
+            || lower.contains("no rollout found for thread id")
+            || lower.contains("no session found")
+            || lower.contains("thread/resume failed")
+            || lower.contains("session not found");
+        if !not_found {
+            continue;
+        }
+        if content.contains(ext_id) {
+            return true;
+        }
+        let prev_cmd_match = recent[..idx]
+            .iter()
+            .rev()
+            .take_while(|p| p.get("role").and_then(JsonValue::as_str) != Some("user"))
+            .any(|p| {
+                p.get("eventKind").and_then(JsonValue::as_str) == Some("tool_call")
+                    && p.get("toolCommand")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|c| c.contains(ext_id))
+            });
+        if prev_cmd_match {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_external_session_id_for_agent(session: &JsonValue, target_agent: &str) -> Option<String> {
+    let logs = session
+        .get("sessionLogs")
+        .and_then(JsonValue::as_array)
+        .unwrap_or(&[]);
+    let last_user_turn = logs
+        .iter()
+        .rev()
+        .find(|e| e.get("role").and_then(JsonValue::as_str) == Some("user"));
+    let after_managed = last_user_turn.is_some_and(|e| {
+        let managed_run = e.get("managedRun").and_then(JsonValue::as_bool).unwrap_or(false);
+        let id = e.get("id").and_then(JsonValue::as_str).unwrap_or("");
+        managed_run || id.contains("-orch-") || id.contains("-goal-")
+    });
+    if after_managed
+        && !last_user_turn
+            .and_then(|e| e.get("managedRun"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    if let Some(scoped) = session
+        .get("externalSessionIds")
+        .and_then(|m| m.get(target_agent))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (!is_broken_resume_log(logs, scoped)).then(|| scoped.to_string());
+    }
+    if after_managed {
+        return None;
+    }
+    let legacy = session
+        .get("externalSessionId")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let owner = session
+        .get("externalSessionAgent")
+        .or_else(|| session.get("agent"))
+        .or_else(|| session.get("assignedAgent"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if owner != target_agent || is_broken_resume_log(logs, legacy) {
+        None
+    } else {
+        Some(legacy.to_string())
+    }
 }
 
 fn scan_one_session(
@@ -488,15 +685,32 @@ fn scan_one_session(
         .unwrap_or("off")
         .to_string();
     let pa_state_json = pa_cfg.and_then(|c| c.get("state")).cloned();
-    let manually_stopped = session
-        .get("manuallyStopped")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false)
-        || matches!(stop_reason, "stopped" | "cancelled");
+    let manually_stopped = is_manual_stop_session(session);
     let has_pending_approval = session.get("pendingApproval").is_some_and(|pa| {
         !matches!(pa, JsonValue::Null)
             && !pa.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
     });
+    let model_id = session
+        .get("modelId")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort = session
+        .get("effort")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model_variant = model_id.map(|m| match effort {
+        Some(e) if !m.contains('@') => format!("{m}@{e}"),
+        _ => m.to_string(),
+    });
+    let approval_mode = session
+        .get("approvalMode")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let external_session_id = resolve_external_session_id_for_agent(session, &agent_slug);
 
     let ar = session.get("autoResumeState");
     scan.targets.push(SessionScanTarget {
@@ -506,6 +720,9 @@ fn scan_one_session(
         epic_name: epic_name.map(ToString::to_string),
         title,
         agent_slug,
+        model_variant,
+        approval_mode,
+        external_session_id,
         worktree_path: session.get("worktreePath").and_then(JsonValue::as_str).map(ToString::to_string),
         worktree_branch: session.get("worktreeBranch").and_then(JsonValue::as_str).map(ToString::to_string),
         worktree_mode: session.get("worktreeMode").and_then(JsonValue::as_str).map(ToString::to_string),
@@ -533,6 +750,10 @@ fn scan_one_session(
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_string(),
+        auto_resume_last_attempt_ms: ar
+            .and_then(|x| x.get("lastAttemptAt"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
         auto_resume_escalated: ar
             .and_then(|x| x.get("escalatedToHuman"))
             .and_then(JsonValue::as_bool)
@@ -581,6 +802,22 @@ fn backoff_secs(consecutive_failures: u32) -> u64 {
     (30u64.saturating_mul(1u64 << exp)).min(MAX_BACKOFF_SECS)
 }
 
+fn has_active_orch_run(
+    orch: &crate::orchestrator::OrchestratorStore,
+    state: &DesktopAppState,
+    session_id: &str,
+) -> bool {
+    let Ok(runs) = orch.list(state, Some(session_id)) else {
+        return false;
+    };
+    runs.as_array().is_some_and(|arr| {
+        arr.iter().any(|r| {
+            let st = r.get("status").and_then(JsonValue::as_str).unwrap_or("");
+            !matches!(st, "completed" | "complete" | "failed" | "stopped" | "cancelled")
+        })
+    })
+}
+
 fn is_session_busy_in_app(state: &DesktopAppState, session_id: &str) -> bool {
     if let Some(snap) = state.runner.snapshot(session_id) {
         if matches!(snap.status, SessionStatus::Running | SessionStatus::AwaitingApproval) {
@@ -590,17 +827,24 @@ fn is_session_busy_in_app(state: &DesktopAppState, session_id: &str) -> bool {
     if state.goals.has_active_run_in(Some(session_id)) {
         return true;
     }
-    if let Ok(runs) = state.orchestrator.list(state, Some(session_id)) {
-        if let Some(arr) = runs.as_array() {
-            if arr.iter().any(|r| {
-                let st = r.get("status").and_then(JsonValue::as_str).unwrap_or("");
-                !matches!(st, "completed" | "complete" | "failed" | "stopped" | "cancelled")
-            }) {
-                return true;
-            }
-        }
+    let bg_goals: Vec<std::sync::Arc<crate::goals::GoalStore>> = lock_or_recover(&state.background_goals)
+        .values()
+        .cloned()
+        .collect();
+    if bg_goals.iter().any(|g| g.has_active_run_in(Some(session_id))) {
+        return true;
     }
-    false
+    if has_active_orch_run(&state.orchestrator, state, session_id) {
+        return true;
+    }
+    let bg_orchs: Vec<std::sync::Arc<crate::orchestrator::OrchestratorStore>> =
+        lock_or_recover(&state.background_orchestrators)
+            .values()
+            .cloned()
+            .collect();
+    bg_orchs
+        .iter()
+        .any(|o| has_active_orch_run(o, state, session_id))
 }
 
 fn parse_agent_kind(slug: &str) -> AgentKind {
@@ -780,11 +1024,15 @@ fn confirm_execution_allowed(
     if is_session_busy_in_app(state, session_id) {
         return None;
     }
-    let io_guard = lock_or_recover(&state.state_io_lock);
-    let Ok(Some((_, parsed))) = state.read_workspace_state_for_repo_cached(&io_guard, storage_root)
-    else {
-        return None;
+    let mut parsed = {
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        let Ok(Some((_, v))) = state.read_workspace_state_for_repo_cached(&io_guard, storage_root)
+        else {
+            return None;
+        };
+        v
     };
+    DesktopAppState::hydrate_session_logs_value(storage_root, &mut parsed, false);
     let sess = find_session_in_workspace(&parsed, session_id)?;
     if is_session_done(sess) || has_pending_queued_turn(sess) {
         return None;
@@ -834,7 +1082,7 @@ fn evaluate_single_project(
     let mut next_rt = prev_runtime.clone();
     next_rt.last_tick_epoch = now_epoch;
 
-    let parsed = {
+    let mut parsed = {
         let io_guard = lock_or_recover(&state.state_io_lock);
         match state.read_workspace_state_for_repo_cached(&io_guard, storage_root) {
             Ok(Some((_, v))) => v,
@@ -853,6 +1101,7 @@ fn evaluate_single_project(
             }
         }
     };
+    DesktopAppState::hydrate_session_logs_value(storage_root, &mut parsed, false);
 
     let mut scan = scan_project_workspace_state(proj, &parsed);
     next_rt.watched_pr_count = scan.watched_pr_count;
@@ -960,6 +1209,13 @@ fn process_target_session(
         } else {
             0
         };
+        let backoff_ms = 15_000u64.saturating_mul(1u64 << count_today.min(10));
+        let now_ms = now_epoch.saturating_mul(1000);
+        if target.auto_resume_last_attempt_ms > 0
+            && now_ms.saturating_sub(target.auto_resume_last_attempt_ms) < backoff_ms
+        {
+            return Ok(());
+        }
         let same_reason = target.auto_resume_last_reason == target.stop_reason;
         if target.auto_resume_escalated || count_today >= MAX_AUTO_RESUMES_PER_DAY || same_reason {
             patch_auto_resume_state(
@@ -1005,18 +1261,42 @@ fn process_target_session(
             "レート制限解除後に自動再開しました。前回の続きから作業を進めてください。"
         };
         let agent = parse_agent_kind(&target.agent_slug);
-        state.spawn_direct_worktree_session_for_project(
+        if let Err(err) = state.spawn_direct_worktree_session_for_project(
             storage_root,
             &fresh_proj,
             &target.session_id,
+            target.epic_id.as_deref(),
             &target.title,
             &target.base_branch,
             agent,
             prompt,
+            target.model_variant.as_deref(),
+            target.approval_mode.as_deref(),
+            target.external_session_id.as_deref(),
             HarnessMode::NativeFirst,
             target.worktree_mode.as_deref(),
             target.worktree_path.as_deref(),
-        )?;
+        ) {
+            if err.contains("利用できない") || err.contains("モックが見つからない") {
+                attention_items.push(ResidentAttentionItem {
+                    project_id: proj.id.clone(),
+                    project_name: proj.name.clone(),
+                    session_id: target.session_id.clone(),
+                    kind: target.kind.clone(),
+                    epic_id: target.epic_id.clone(),
+                    epic_name: target.epic_name.clone(),
+                    title: target.title.clone(),
+                    agent: target.agent_slug.clone(),
+                    stop_reason: "cli_error".to_string(),
+                    reason_label: "エージェント CLI 未検出".to_string(),
+                    question_summary: err.clone(),
+                    waiting_ms: 0,
+                    blocked_work_count: target.blocked_work_count,
+                    priority_score: (target.blocked_work_count as u64) * 300_000 + 20_000,
+                });
+            }
+            return Err(err);
+        }
         patch_auto_resume_state(
             state,
             storage_root,
@@ -1107,18 +1387,42 @@ fn process_target_session(
                             return Ok(());
                         };
                         let agent = parse_agent_kind(&target.agent_slug);
-                        state.spawn_direct_worktree_session_for_project(
+                        if let Err(err) = state.spawn_direct_worktree_session_for_project(
                             storage_root,
                             &fresh_proj,
                             &target.session_id,
+                            target.epic_id.as_deref(),
                             &target.title,
                             &target.base_branch,
                             agent,
                             &prompt,
+                            target.model_variant.as_deref(),
+                            target.approval_mode.as_deref(),
+                            target.external_session_id.as_deref(),
                             HarnessMode::NativeFirst,
                             target.worktree_mode.as_deref(),
                             target.worktree_path.as_deref(),
-                        )?;
+                        ) {
+                            if err.contains("利用できない") || err.contains("モックが見つからない") {
+                                attention_items.push(ResidentAttentionItem {
+                                    project_id: proj.id.clone(),
+                                    project_name: proj.name.clone(),
+                                    session_id: target.session_id.clone(),
+                                    kind: target.kind.clone(),
+                                    epic_id: target.epic_id.clone(),
+                                    epic_name: target.epic_name.clone(),
+                                    title: target.title.clone(),
+                                    agent: target.agent_slug.clone(),
+                                    stop_reason: "cli_error".to_string(),
+                                    reason_label: "エージェント CLI 未検出".to_string(),
+                                    question_summary: err.clone(),
+                                    waiting_ms: 0,
+                                    blocked_work_count: target.blocked_work_count,
+                                    priority_score: (target.blocked_work_count as u64) * 300_000 + 20_000,
+                                });
+                            }
+                            return Err(err);
+                        }
                         patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
                         *action_summary = Some(summary);
                     }
@@ -1590,6 +1894,169 @@ mod tests {
         }
         assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-ok", ResidentPermission::AutoFix).is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_real_saved_format_external_logs_and_manual_stop_classification() {
+        let root = make_temp_dir("chiasma-resident-real-format");
+        let repo = root.join("repo");
+        let ext_log_path = DesktopAppState::session_logs_file_path(&repo.to_string_lossy(), "q-ext-rate");
+        fs::create_dir_all(ext_log_path.parent().expect("parent")).expect("mkdir logs");
+        fs::write(
+            &ext_log_path,
+            r#"[{"id":"l1","role":"assistant","eventKind":"turn_failed","isError":true,"content":"API error: 429 rate limit exceeded"}]"#,
+        )
+        .expect("write external log");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[{"id":"ep1","name":"E1","items":[
+                {"id":"ep-disc","title":"Disc","assignedAgent":"claude_code","stage":"in_progress","health":"needs_decision","finalStatus":"disconnected","stateSummary":"接続を確認中"},
+                {"id":"ep-manual","title":"Manual","assignedAgent":"antigravity","stage":"in_progress","health":"ready_for_review","stateSummary":"実行停止 — 再開または指示待ち","pulseDigest":{"blockerReason":"手動停止済み"}}
+            ]}],"quickSessions":[
+                {"id":"q-ext-rate","title":"Rate","agent":"codex","status":"needs_decision","externalizedLogCount":1,"logsLoaded":false,"sessionLogs":[]}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        let (_, mut parsed) = state
+            .read_workspace_state_for_repo_cached(&io_guard, &repo.to_string_lossy())
+            .expect("read")
+            .expect("some");
+        drop(io_guard);
+        DesktopAppState::hydrate_session_logs_value(&repo.to_string_lossy(), &mut parsed, false);
+
+        let proj = ProjectRecord {
+            id: "p1".to_string(),
+            space_id: "work".to_string(),
+            name: "P1".to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(repo.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: None,
+            default_model: None,
+            default_approval_mode: None,
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 0,
+            active_epic_count: 1,
+            active_session_count: 1,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: false,
+            },
+        };
+        let scan = scan_project_workspace_state(&proj, &parsed);
+        let ep_disc = scan.targets.iter().find(|t| t.session_id == "ep-disc").expect("ep-disc");
+        let ep_manual = scan.targets.iter().find(|t| t.session_id == "ep-manual").expect("ep-manual");
+        let q_rate = scan.targets.iter().find(|t| t.session_id == "q-ext-rate").expect("q-ext-rate");
+
+        assert_eq!(ep_disc.stop_reason, "disconnected");
+        assert_eq!(ep_manual.stop_reason, "stopped");
+        assert!(ep_manual.manually_stopped);
+        assert_eq!(q_rate.stop_reason, "rate_limit");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_unavailable_cli_escalates_to_attention_without_pseudo_success() {
+        let root = make_temp_dir("chiasma-resident-no-cli");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-nocli","title":"NoCLI","agent":"claude_code","status":"needs_decision","finalStatus":"disconnected","worktreeMode":"current_branch"}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            for tc in tcs.iter_mut() {
+                tc.available = false;
+                tc.binary_path = None;
+            }
+        }
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: false,
+            };
+        }
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+        let (rt, attention) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            crate::now_epoch_secs(),
+            &ResidentProjectPersisted::default(),
+        );
+        assert_eq!(rt.last_outcome, "error_backoff");
+        assert!(attention.iter().any(|a| a.session_id == "q-nocli" && a.stop_reason == "cli_error"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_background_spine_isolation_across_projects_and_providers() {
+        let root = make_temp_dir("chiasma-resident-spine-iso");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        fs::create_dir_all(repo_a.join(".chiasma")).expect("mkdir a");
+        fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir b");
+
+        // repo_a（非アクティブ側）の ContextSpine に EpicSharedBoard と TurnDigest を保存
+        let mut spine_a = crate::ContextSpineStore::load_from_repo(&repo_a.to_string_lossy());
+        let mut board_a = agent_kanban_core::context_spine::EpicSharedBoardRecord::new("ep-a", "", "");
+        board_a.upsert("intent", "k1", "A-only-intent", "", "s-a");
+        spine_a.epics.insert("ep-a".to_string(), board_a);
+        let mut ledger_a = agent_kanban_core::context_spine::SessionContextLedger::new();
+        ledger_a.append_digest("codex", "", "turn", "A intent", "A digest", Vec::new(), "completed");
+        spine_a.sessions.insert("s-a".to_string(), ledger_a);
+        spine_a.save_to_repo(&repo_a.to_string_lossy()).expect("save a");
+
+        // repo_b をアクティブとして起動
+        let state = DesktopAppState::with_workspace_override(&repo_b.to_string_lossy(), true);
+
+        for provider in ["claude_code", "codex", "antigravity"] {
+            let (cap, seq, rev) = state.peek_spine_delta_capsule_for_storage(
+                &repo_a.to_string_lossy(),
+                &repo_a.to_string_lossy(),
+                Some("ep-a"),
+                "s-a",
+                provider,
+                false,
+                "",
+            );
+            assert!(cap.contains("A-only-intent"), "provider {provider} must see inactive project's L3 intent");
+            assert!(rev > 0);
+            state.commit_spine_provider_sync_for_storage(
+                &repo_a.to_string_lossy(),
+                "s-a",
+                provider,
+                seq,
+                rev,
+            );
+        }
+
+        // アクティブ側の repo_b には repo_a の情報が混入していないこと
+        let (cap_b, _, _) = state.peek_spine_delta_capsule("s-a", "claude_code", false, "");
+        assert!(!cap_b.contains("A-only-intent"));
         let _ = fs::remove_dir_all(&root);
     }
 }
