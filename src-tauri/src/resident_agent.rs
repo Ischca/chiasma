@@ -3,7 +3,7 @@
 //! Runs inside the Rust background tick loop independently of UI visibility,
 //! focus, React component mounts, or the currently selected project.
 
-use crate::projects::{ProjectRecord, ProjectRegistryStore};
+use crate::projects::{ProjectRecord, ProjectRegistryStore, ResidentPermission};
 use crate::resident_pr::{
     execute_resident_pr_push, plan_resident_pr_action, PrAutopilotStateDoc, ResidentPrPlan,
 };
@@ -485,14 +485,14 @@ fn scan_one_session(
     let pa_mode = pa_cfg
         .and_then(|c| c.get("mode"))
         .and_then(JsonValue::as_str)
-        .unwrap_or("default")
+        .unwrap_or("off")
         .to_string();
     let pa_state_json = pa_cfg.and_then(|c| c.get("state")).cloned();
     let manually_stopped = session
         .get("manuallyStopped")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false)
-        || stop_reason == "stopped";
+        || matches!(stop_reason, "stopped" | "cancelled");
     let has_pending_approval = session.get("pendingApproval").is_some_and(|pa| {
         !matches!(pa, JsonValue::Null)
             && !pa.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
@@ -706,18 +706,122 @@ fn patch_pr_autopilot_state(
 ) {
     let state_val = next_state.to_json_value();
     patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
-        let mut pa_obj = obj
+        let Some(mut pa_obj) = obj
             .get("prAutopilot")
             .and_then(JsonValue::as_object)
             .cloned()
-            .unwrap_or_default();
-        if !pa_obj.contains_key("mode") {
-            pa_obj.insert("mode".to_string(), JsonValue::Str("watch".to_string()));
+        else {
+            return false;
+        };
+        let mode = pa_obj.get("mode").and_then(JsonValue::as_str).unwrap_or("off");
+        if !matches!(mode, "auto_fix" | "auto_fix_merge") {
+            return false;
         }
         pa_obj.insert("state".to_string(), state_val.clone());
         obj.insert("prAutopilot".to_string(), JsonValue::Object(pa_obj));
         true
     });
+}
+
+fn find_session_in_workspace<'a>(parsed: &'a JsonValue, session_id: &str) -> Option<&'a JsonValue> {
+    if let Some(quicks) = parsed.get("quickSessions").and_then(JsonValue::as_array) {
+        if let Some(found) = quicks
+            .iter()
+            .find(|s| s.get("id").and_then(JsonValue::as_str) == Some(session_id))
+        {
+            return Some(found);
+        }
+    }
+    if let Some(epics) = parsed.get("epics").and_then(JsonValue::as_array) {
+        for ep in epics {
+            if let Some(items) = ep.get("items").and_then(JsonValue::as_array) {
+                if let Some(found) = items
+                    .iter()
+                    .find(|s| s.get("id").and_then(JsonValue::as_str) == Some(session_id))
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn confirm_execution_allowed(
+    state: &DesktopAppState,
+    project_id: &str,
+    storage_root: &str,
+    session_id: &str,
+    required_perm: ResidentPermission,
+) -> Option<ProjectRecord> {
+    if lock_or_recover(&state.resident_agent).runtime.global_paused {
+        return None;
+    }
+    let proj = {
+        let registry = lock_or_recover(&state.project_registry);
+        registry.find_by_id(project_id).cloned()?
+    };
+    if proj.archived || !proj.resident_agent.enabled {
+        return None;
+    }
+    let perm_ok = match required_perm {
+        ResidentPermission::Observe => true,
+        ResidentPermission::AutoResume => proj.resident_agent.permission.allows_auto_resume(),
+        ResidentPermission::AutoFix => proj.resident_agent.permission.allows_auto_fix(),
+    };
+    if !perm_ok {
+        return None;
+    }
+    if let Some(ref primary) = proj.primary_repo_path {
+        if !Path::new(primary).is_dir() {
+            return None;
+        }
+    }
+    if is_session_busy_in_app(state, session_id) {
+        return None;
+    }
+    let io_guard = lock_or_recover(&state.state_io_lock);
+    let Ok(Some((_, parsed))) = state.read_workspace_state_for_repo_cached(&io_guard, storage_root)
+    else {
+        return None;
+    };
+    let sess = find_session_in_workspace(&parsed, session_id)?;
+    if is_session_done(sess) || has_pending_queued_turn(sess) {
+        return None;
+    }
+    let manually_stopped = sess
+        .get("manuallyStopped")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let (stop_reason, _) = classify_session_stop(sess);
+    if manually_stopped
+        || matches!(
+            stop_reason,
+            "stopped" | "cancelled" | "approval_wait" | "needs_input" | "auth_required"
+        )
+    {
+        return None;
+    }
+    if required_perm == ResidentPermission::AutoFix {
+        let pa_mode = sess
+            .get("prAutopilot")
+            .and_then(|c| c.get("mode"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("off");
+        let wt_mode = sess.get("worktreeMode").and_then(JsonValue::as_str);
+        let wt_path = sess
+            .get("worktreePath")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !matches!(pa_mode, "auto_fix" | "auto_fix_merge")
+            || wt_mode == Some("current_branch")
+            || wt_path.is_none()
+        {
+            return None;
+        }
+    }
+    Some(proj)
 }
 
 fn evaluate_single_project(
@@ -836,7 +940,10 @@ fn process_target_session(
     attention_items: &mut Vec<ResidentAttentionItem>,
     action_summary: &mut Option<String>,
 ) -> Result<(), String> {
-    if target.manually_stopped || target.has_pending_approval {
+    if target.manually_stopped
+        || target.has_pending_approval
+        || matches!(target.stop_reason.as_str(), "needs_input" | "auth_required")
+    {
         return Ok(());
     }
 
@@ -883,6 +990,15 @@ fn process_target_session(
             });
             return Ok(());
         }
+        let Some(fresh_proj) = confirm_execution_allowed(
+            state,
+            &proj.id,
+            storage_root,
+            &target.session_id,
+            ResidentPermission::AutoResume,
+        ) else {
+            return Ok(());
+        };
         let prompt = if target.stop_reason == "disconnected" {
             "接続が切断されたため、前回の作業の続きから再開してください。"
         } else {
@@ -891,7 +1007,7 @@ fn process_target_session(
         let agent = parse_agent_kind(&target.agent_slug);
         state.spawn_direct_worktree_session_for_project(
             storage_root,
-            proj,
+            &fresh_proj,
             &target.session_id,
             &target.title,
             &target.base_branch,
@@ -932,10 +1048,17 @@ fn process_target_session(
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
                 let own_branch = target.worktree_branch.as_deref() == Some(head_ref) && !head_ref.is_empty();
+                let session_allows_fix =
+                    matches!(target.pr_autopilot_mode.as_str(), "auto_fix" | "auto_fix_merge");
+                let has_worktree = target
+                    .worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
                 let can_act = proj.resident_agent.permission.allows_auto_fix()
-                    && target.pr_autopilot_mode != "off"
+                    && session_allows_fix
                     && target.worktree_mode.as_deref() != Some("current_branch")
-                    && target.worktree_path.is_some()
+                    && has_worktree
                     && !is_cross_repo
                     && own_branch;
                 let prev_pa = PrAutopilotStateDoc::from_json(
@@ -945,9 +1068,22 @@ fn process_target_session(
                 let plan = plan_resident_pr_action(&pr_json, &prev_pa, can_act, now_epoch, &[]);
                 match plan {
                     ResidentPrPlan::None { next_state, .. } => {
-                        patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+                        if can_act {
+                            patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+                        }
                     }
                     ResidentPrPlan::Push { next_state, .. } => {
+                        if confirm_execution_allowed(
+                            state,
+                            &proj.id,
+                            storage_root,
+                            &target.session_id,
+                            ResidentPermission::AutoFix,
+                        )
+                        .is_none()
+                        {
+                            return Ok(());
+                        }
                         patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
                         if let (Some(wt), Some(br)) = (&target.worktree_path, &target.worktree_branch) {
                             let after = execute_resident_pr_push(Path::new(wt), br, &next_state);
@@ -961,10 +1097,19 @@ fn process_target_session(
                         next_state,
                         ..
                     } => {
+                        let Some(fresh_proj) = confirm_execution_allowed(
+                            state,
+                            &proj.id,
+                            storage_root,
+                            &target.session_id,
+                            ResidentPermission::AutoFix,
+                        ) else {
+                            return Ok(());
+                        };
                         let agent = parse_agent_kind(&target.agent_slug);
                         state.spawn_direct_worktree_session_for_project(
                             storage_root,
-                            proj,
+                            &fresh_proj,
                             &target.session_id,
                             &target.title,
                             &target.base_branch,
@@ -982,7 +1127,9 @@ fn process_target_session(
                         next_state,
                         ..
                     } => {
-                        patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+                        if can_act {
+                            patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+                        }
                         attention_items.push(ResidentAttentionItem {
                             project_id: proj.id.clone(),
                             project_name: proj.name.clone(),
@@ -1344,6 +1491,105 @@ mod tests {
         // いずれも保護されて自動再開が起動しない（last_action_summary が None）
         assert_eq!(rt.last_outcome, "ok");
         assert!(rt.last_action_summary.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pr_autopilot_mode_watch_off_unset_and_observe_immutability() {
+        let root = make_temp_dir("chiasma-resident-pr-immutability");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-unset","title":"Unset","agent":"codex","status":"needs_decision","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/a","linkedPrs":[{"number":1,"state":"OPEN"}]},
+                {"id":"q-watch","title":"Watch","agent":"codex","status":"needs_decision","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/b","linkedPrs":[{"number":2,"state":"OPEN"}],"prAutopilot":{"mode":"watch","state":{"status":"監視中"}}},
+                {"id":"q-off","title":"Off","agent":"codex","status":"needs_decision","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/c","linkedPrs":[{"number":3,"state":"OPEN"}],"prAutopilot":{"mode":"off","state":{"status":"オフ"}}}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let next_pa = PrAutopilotStateDoc {
+            status: "書き換えテスト".to_string(),
+            ..Default::default()
+        };
+        patch_pr_autopilot_state(&state, &repo.to_string_lossy(), "q-unset", &next_pa);
+        patch_pr_autopilot_state(&state, &repo.to_string_lossy(), "q-watch", &next_pa);
+        patch_pr_autopilot_state(&state, &repo.to_string_lossy(), "q-off", &next_pa);
+
+        let after_raw = fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let after = JsonValue::parse(&after_raw).expect("parse");
+        let quicks = after.get("quickSessions").and_then(JsonValue::as_array).expect("quicks");
+        assert!(quicks[0].get("prAutopilot").is_none(), "unset prAutopilot must not be created");
+        assert_eq!(
+            quicks[1].get("prAutopilot").and_then(|p| p.get("mode")).and_then(JsonValue::as_str),
+            Some("watch")
+        );
+        assert_eq!(
+            quicks[1].get("prAutopilot").and_then(|p| p.get("state")).and_then(|s| s.get("status")).and_then(JsonValue::as_str),
+            Some("監視中")
+        );
+        assert_eq!(
+            quicks[2].get("prAutopilot").and_then(|p| p.get("state")).and_then(|s| s.get("status")).and_then(JsonValue::as_str),
+            Some("オフ")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_confirm_execution_allowed_blocks_mid_watch_pause_disable_and_states() {
+        let root = make_temp_dir("chiasma-resident-recheck");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-ok","title":"OK","agent":"codex","status":"in_progress","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/ok","prAutopilot":{"mode":"auto_fix","state":{}}},
+                {"id":"q-reply","title":"Reply","agent":"codex","status":"needs_decision","stopReason":"needs_input","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/r","prAutopilot":{"mode":"auto_fix","state":{}}},
+                {"id":"q-done","title":"Done","agent":"codex","status":"done","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/d","prAutopilot":{"mode":"auto_fix","state":{}}}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoFix,
+                auto_worktree_reclaim: false,
+            };
+        }
+
+        // 許可状態なら q-ok のみ通過し、返答待ち(q-reply)・完了済み(q-done)は拒否される
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-ok", ResidentPermission::AutoFix).is_some());
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-reply", ResidentPermission::AutoFix).is_none());
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-done", ResidentPermission::AutoFix).is_none());
+
+        // 監視途中の停止(global_paused = true)でブロック
+        lock_or_recover(&state.resident_agent).runtime.global_paused = true;
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-ok", ResidentPermission::AutoFix).is_none());
+        lock_or_recover(&state.resident_agent).runtime.global_paused = false;
+
+        // 監視途中の権限引き下げ(Observe)で AutoFix がブロック
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.find_by_id_mut(&pid).expect("proj").resident_agent.permission = ResidentPermission::Observe;
+        }
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-ok", ResidentPermission::AutoFix).is_none());
+
+        // 監視途中のプロジェクト無効化(enabled = false)でブロック
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent.permission = ResidentPermission::AutoFix;
+            p.resident_agent.enabled = false;
+        }
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-ok", ResidentPermission::AutoFix).is_none());
+
         let _ = fs::remove_dir_all(&root);
     }
 }
