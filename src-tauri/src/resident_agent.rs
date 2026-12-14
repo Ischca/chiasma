@@ -168,6 +168,9 @@ pub struct ResidentAttentionItem {
     pub stop_reason: String,
     pub reason_label: String,
     pub question_summary: String,
+    pub last_action_text: Option<String>,
+    pub pr_number: Option<u64>,
+    pub pr_url: Option<String>,
     pub waiting_ms: u64,
     pub blocked_work_count: u32,
     pub priority_score: u64,
@@ -194,6 +197,15 @@ impl ResidentAttentionItem {
         if let Some(ref ename) = self.epic_name {
             b = b.str("epicName", ename);
         }
+        if let Some(ref act) = self.last_action_text {
+            b = b.str("lastActionText", act);
+        }
+        if let Some(num) = self.pr_number {
+            b = b.num_u64("prNumber", num);
+        }
+        if let Some(ref url) = self.pr_url {
+            b = b.str("prUrl", url);
+        }
         b.build()
     }
 }
@@ -204,6 +216,7 @@ pub struct ResidentAgentManager {
     pub in_flight_projects: HashSet<String>,
     pub in_flight_sessions: HashSet<String>,
     pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
+    pub pr_attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub notified_keys: HashSet<String>,
 }
 
@@ -289,6 +302,9 @@ struct SessionScanTarget {
     worktree_mode: Option<String>,
     base_branch: String,
     pr_number: Option<u64>,
+    pr_url: Option<String>,
+    open_prs: Vec<(u64, Option<String>)>,
+    open_issue_numbers: Vec<u64>,
     pr_autopilot_mode: String,
     pr_autopilot_state_json: Option<JsonValue>,
     stop_reason: String,
@@ -338,42 +354,60 @@ fn is_session_done(session: &JsonValue) -> bool {
         )
 }
 
-fn open_pr_number(session: &JsonValue) -> Option<u64> {
+fn open_prs_from_session(session: &JsonValue) -> Vec<(u64, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_pr = |pr: &JsonValue| {
+        let state = pr.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        if state.eq_ignore_ascii_case("MERGED") || state.eq_ignore_ascii_case("CLOSED") {
+            return;
+        }
+        if let Some(num) = pr.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0) {
+            if seen.insert(num) {
+                let url = pr
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                out.push((num, url));
+            }
+        }
+    };
     if let Some(arr) = session.get("linkedPrs").and_then(JsonValue::as_array) {
         for pr in arr {
-            let state = pr.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
-            if !state.eq_ignore_ascii_case("MERGED") && !state.eq_ignore_ascii_case("CLOSED") {
-                if let Some(num) = pr.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0) {
-                    return Some(num);
-                }
-            }
+            push_pr(pr);
         }
     }
     if let Some(pr) = session.get("linkedPr") {
-        let state = pr.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
-        if !state.eq_ignore_ascii_case("MERGED") && !state.eq_ignore_ascii_case("CLOSED") {
-            return pr.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0);
-        }
+        push_pr(pr);
     }
-    None
+    out
 }
 
-fn open_issue_count(session: &JsonValue) -> u32 {
-    let mut count = 0u32;
-    if let Some(arr) = session.get("linkedIssues").and_then(JsonValue::as_array) {
-        for iss in arr {
-            let state = iss.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
-            if !state.eq_ignore_ascii_case("closed") {
-                count += 1;
+fn open_issue_numbers_from_session(session: &JsonValue) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_issue = |iss: &JsonValue| {
+        let state = iss.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        if state.eq_ignore_ascii_case("closed") {
+            return;
+        }
+        if let Some(num) = iss.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0) {
+            if seen.insert(num) {
+                out.push(num);
             }
         }
-    } else if let Some(iss) = session.get("linkedIssue") {
-        let state = iss.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
-        if !state.eq_ignore_ascii_case("closed") && iss.get("number").and_then(JsonValue::as_u64).is_some() {
-            count += 1;
+    };
+    if let Some(arr) = session.get("linkedIssues").and_then(JsonValue::as_array) {
+        for iss in arr {
+            push_issue(iss);
         }
     }
-    count
+    if let Some(iss) = session.get("linkedIssue") {
+        push_issue(iss);
+    }
+    out
 }
 
 fn is_manual_stop_session(session: &JsonValue) -> bool {
@@ -623,11 +657,12 @@ fn scan_one_session(
         return;
     }
     scan.incomplete_count += 1;
-    let pr_number = open_pr_number(session);
-    if pr_number.is_some() {
-        scan.watched_pr_count += 1;
-    }
-    let issue_count = open_issue_count(session);
+    let open_prs = open_prs_from_session(session);
+    let pr_number = open_prs.first().map(|(n, _)| *n);
+    let pr_url = open_prs.first().and_then(|(_, u)| u.clone());
+    scan.watched_pr_count += open_prs.len() as u32;
+    let open_issue_numbers = open_issue_numbers_from_session(session);
+    let issue_count = open_issue_numbers.len() as u32;
     scan.watched_issue_count += issue_count;
 
     let (stop_reason, reason_label) = classify_session_stop(session);
@@ -635,7 +670,7 @@ fn scan_one_session(
         scan.interrupted_count += 1;
     }
 
-    if pr_number.is_none() && issue_count == 0 && stop_reason == "none" {
+    if open_prs.is_empty() && issue_count == 0 && stop_reason == "none" {
         return;
     }
 
@@ -659,10 +694,20 @@ fn scan_one_session(
         .unwrap_or(reason_label)
         .to_string();
 
+    let ar = session.get("autoResumeState");
+    let ar_count_today = ar
+        .and_then(|x| x.get("countToday"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
     if stop_reason != "none"
         && (!proj.resident_agent.permission.allows_auto_resume()
             || !matches!(stop_reason, "disconnected" | "rate_limit"))
     {
+        let last_action_text = if ar_count_today > 0 {
+            Some(format!("自動再開を {ar_count_today} 回試行済み"))
+        } else {
+            None
+        };
         scan.attention_items.push(ResidentAttentionItem {
             project_id: proj.id.clone(),
             project_name: proj.name.clone(),
@@ -675,6 +720,9 @@ fn scan_one_session(
             stop_reason: stop_reason.to_string(),
             reason_label: reason_label.to_string(),
             question_summary: question_summary.clone(),
+            last_action_text,
+            pr_number,
+            pr_url: pr_url.clone(),
             waiting_ms: 0,
             blocked_work_count,
             priority_score: (blocked_work_count as u64) * 300_000,
@@ -715,7 +763,6 @@ fn scan_one_session(
         .map(ToString::to_string);
     let external_session_id = resolve_external_session_id_for_agent(session, &agent_slug);
 
-    let ar = session.get("autoResumeState");
     scan.targets.push(SessionScanTarget {
         session_id: sid.to_string(),
         kind: kind.to_string(),
@@ -735,6 +782,9 @@ fn scan_one_session(
             .unwrap_or("main")
             .to_string(),
         pr_number,
+        pr_url,
+        open_prs,
+        open_issue_numbers,
         pr_autopilot_mode: pa_mode,
         pr_autopilot_state_json: pa_state_json,
         stop_reason: stop_reason.to_string(),
@@ -971,8 +1021,12 @@ where
         for item in arr.iter_mut() {
             if item.get("id").and_then(JsonValue::as_str) == Some(session_id) {
                 if let JsonValue::Object(ref mut obj) = item {
+                    let before = JsonValue::Object(obj.clone()).to_json_string();
                     if mutate(obj) {
-                        updated = true;
+                        let after = JsonValue::Object(obj.clone()).to_json_string();
+                        if before != after {
+                            updated = true;
+                        }
                     }
                 }
             }
@@ -1008,7 +1062,82 @@ where
     atomic_write_string(Path::new(&path_str), &serialized).map_err(|e| e.to_string())?;
     state.store_workspace_state_cache_locked(storage_root, &serialized, &parsed);
     state.update_workspace_metadata_locked(storage_root, Some(&parsed), None);
+    if storage_root == state.current_repo_path() {
+        state.sync_harness_from_parsed(&parsed);
+    }
     Ok(true)
+}
+
+fn sync_linked_pr_in_workspace(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    pr_number: u64,
+    pr_state: &str,
+    pr_url: Option<&str>,
+) {
+    let update_entry = |obj: &mut BTreeMap<String, JsonValue>| {
+        obj.insert("state".to_string(), JsonValue::Str(pr_state.to_string()));
+        if let Some(url) = pr_url.filter(|u| !u.trim().is_empty()) {
+            obj.insert("url".to_string(), JsonValue::Str(url.to_string()));
+        }
+    };
+    let _ = patch_session_json_in_workspace(state, storage_root, session_id, |sess| {
+        let mut changed = false;
+        if let Some(JsonValue::Array(ref mut prs)) = sess.get_mut("linkedPrs") {
+            for pr in prs.iter_mut() {
+                if pr.get("number").and_then(JsonValue::as_u64) == Some(pr_number) {
+                    if let JsonValue::Object(ref mut obj) = pr {
+                        update_entry(obj);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(JsonValue::Object(ref mut pr_obj)) = sess.get_mut("linkedPr") {
+            if pr_obj.get("number").and_then(JsonValue::as_u64) == Some(pr_number) {
+                update_entry(pr_obj);
+                changed = true;
+            }
+        }
+        changed
+    });
+}
+
+fn sync_linked_issue_in_workspace(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    issue_number: u64,
+    issue_state: &str,
+    issue_url: Option<&str>,
+) {
+    let update_entry = |obj: &mut BTreeMap<String, JsonValue>| {
+        obj.insert("state".to_string(), JsonValue::Str(issue_state.to_string()));
+        if let Some(url) = issue_url.filter(|u| !u.trim().is_empty()) {
+            obj.insert("url".to_string(), JsonValue::Str(url.to_string()));
+        }
+    };
+    let _ = patch_session_json_in_workspace(state, storage_root, session_id, |sess| {
+        let mut changed = false;
+        if let Some(JsonValue::Array(ref mut issues)) = sess.get_mut("linkedIssues") {
+            for iss in issues.iter_mut() {
+                if iss.get("number").and_then(JsonValue::as_u64) == Some(issue_number) {
+                    if let JsonValue::Object(ref mut obj) = iss {
+                        update_entry(obj);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(JsonValue::Object(ref mut iss_obj)) = sess.get_mut("linkedIssue") {
+            if iss_obj.get("number").and_then(JsonValue::as_u64) == Some(issue_number) {
+                update_entry(iss_obj);
+                changed = true;
+            }
+        }
+        changed
+    });
 }
 
 #[expect(clippy::too_many_arguments, reason = "autoResumeState の各フィールドを明示して永続化するため")]
@@ -1169,13 +1298,40 @@ fn confirm_execution_allowed(
     Some(proj)
 }
 
+fn carry_forward_session_pr_attention(
+    session_id: &str,
+    prev_pr_attention: &[ResidentAttentionItem],
+    pr_attention_out: &mut Vec<ResidentAttentionItem>,
+) {
+    for item in prev_pr_attention {
+        if item.session_id == session_id {
+            pr_attention_out.push(item.clone());
+        }
+    }
+}
+
+fn merge_pr_attention_items(
+    attention_items: &mut Vec<ResidentAttentionItem>,
+    pr_attention_items: &[ResidentAttentionItem],
+) {
+    for pr_item in pr_attention_items {
+        if !attention_items
+            .iter()
+            .any(|a| a.session_id == pr_item.session_id && a.stop_reason == pr_item.stop_reason)
+        {
+            attention_items.push(pr_item.clone());
+        }
+    }
+}
+
 fn evaluate_single_project(
     state: &DesktopAppState,
     proj: &ProjectRecord,
     storage_root: &str,
     now_epoch: u64,
     prev_runtime: &ResidentProjectPersisted,
-) -> (ResidentProjectPersisted, Vec<ResidentAttentionItem>) {
+    prev_pr_attention: &[ResidentAttentionItem],
+) -> (ResidentProjectPersisted, Vec<ResidentAttentionItem>, Vec<ResidentAttentionItem>) {
     let mut next_rt = prev_runtime.clone();
     next_rt.last_tick_epoch = now_epoch;
 
@@ -1187,14 +1343,14 @@ fn evaluate_single_project(
                 next_rt.last_outcome = "idle_no_state".to_string();
                 next_rt.last_error = None;
                 next_rt.consecutive_failures = 0;
-                return (next_rt, Vec::new());
+                return (next_rt, Vec::new(), Vec::new());
             }
             Err(e) => {
                 next_rt.consecutive_failures += 1;
                 next_rt.next_allowed_tick_epoch = now_epoch + backoff_secs(next_rt.consecutive_failures);
                 next_rt.last_outcome = "error".to_string();
                 next_rt.last_error = Some(e);
-                return (next_rt, Vec::new());
+                return (next_rt, prev_pr_attention.to_vec(), prev_pr_attention.to_vec());
             }
         }
     };
@@ -1210,7 +1366,7 @@ fn evaluate_single_project(
         next_rt.last_outcome = "idle_no_targets".to_string();
         next_rt.last_error = None;
         next_rt.consecutive_failures = 0;
-        return (next_rt, scan.attention_items);
+        return (next_rt, scan.attention_items, Vec::new());
     }
 
     let today = utc_date_key(now_epoch);
@@ -1218,17 +1374,29 @@ fn evaluate_single_project(
     let mut last_err_msg: Option<String> = None;
     let mut action_summary: Option<String> = None;
     let should_poll_pr = now_epoch.saturating_sub(prev_runtime.last_pr_poll_epoch) >= PR_POLL_INTERVAL_SECS;
+    let mut next_pr_attention: Vec<ResidentAttentionItem> = Vec::new();
 
     for target in &scan.targets {
         if target.has_queued_turn || is_session_busy_in_app(state, &target.session_id) {
+            carry_forward_session_pr_attention(
+                &target.session_id,
+                prev_pr_attention,
+                &mut next_pr_attention,
+            );
             continue;
         }
         {
             let mut mgr = lock_or_recover(&state.resident_agent);
             if !mgr.in_flight_sessions.insert(target.session_id.clone()) {
+                carry_forward_session_pr_attention(
+                    &target.session_id,
+                    prev_pr_attention,
+                    &mut next_pr_attention,
+                );
                 continue;
             }
         }
+        let mut session_pr_att = Vec::new();
         let session_result = process_target_session(
             state,
             proj,
@@ -1238,18 +1406,39 @@ fn evaluate_single_project(
             now_epoch,
             should_poll_pr,
             &mut scan.attention_items,
+            &mut session_pr_att,
             &mut action_summary,
         );
         lock_or_recover(&state.resident_agent)
             .in_flight_sessions
             .remove(&target.session_id);
-        if let Err(err) = session_result {
-            had_error = true;
-            last_err_msg = Some(err);
+        match session_result {
+            Ok(()) => {
+                if should_poll_pr {
+                    next_pr_attention.extend(session_pr_att);
+                } else {
+                    carry_forward_session_pr_attention(
+                        &target.session_id,
+                        prev_pr_attention,
+                        &mut next_pr_attention,
+                    );
+                }
+            }
+            Err(err) => {
+                had_error = true;
+                last_err_msg = Some(err);
+                carry_forward_session_pr_attention(
+                    &target.session_id,
+                    prev_pr_attention,
+                    &mut next_pr_attention,
+                );
+            }
         }
     }
 
-    if should_poll_pr && scan.watched_pr_count > 0 {
+    merge_pr_attention_items(&mut scan.attention_items, &next_pr_attention);
+
+    if should_poll_pr && !had_error && (scan.watched_pr_count > 0 || scan.watched_issue_count > 0) {
         next_rt.last_pr_poll_epoch = now_epoch;
     }
 
@@ -1271,7 +1460,69 @@ fn evaluate_single_project(
             next_rt.last_action_summary = action_summary;
         }
     }
-    (next_rt, scan.attention_items)
+    (next_rt, scan.attention_items, next_pr_attention)
+}
+
+#[expect(clippy::too_many_arguments, reason = "要対応項目の構築に必要なセッションメタデータを明示的に渡すため")]
+fn make_pr_attention_item(
+    proj: &ProjectRecord,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_url: Option<String>,
+    stop_reason: &str,
+    reason_label: String,
+    question_summary: String,
+    last_action_text: Option<String>,
+    priority_bonus: u64,
+) -> ResidentAttentionItem {
+    ResidentAttentionItem {
+        project_id: proj.id.clone(),
+        project_name: proj.name.clone(),
+        session_id: target.session_id.clone(),
+        kind: target.kind.clone(),
+        epic_id: target.epic_id.clone(),
+        epic_name: target.epic_name.clone(),
+        title: target.title.clone(),
+        agent: target.agent_slug.clone(),
+        stop_reason: stop_reason.to_string(),
+        reason_label,
+        question_summary,
+        last_action_text,
+        pr_number: Some(pr_num),
+        pr_url,
+        waiting_ms: 0,
+        blocked_work_count: target.blocked_work_count,
+        priority_score: (target.blocked_work_count as u64) * 300_000 + priority_bonus,
+    }
+}
+
+fn sync_target_issues(
+    state: &DesktopAppState,
+    storage_root: &str,
+    primary: &str,
+    target: &SessionScanTarget,
+) -> Result<(), String> {
+    for &issue_num in &target.open_issue_numbers {
+        let iss_json = crate::server::pr_watch_routes::fetch_issue_snapshot_for_repo(
+            Path::new(primary),
+            issue_num,
+        )
+        .map_err(|(_, msg)| msg)?;
+        let iss_state = iss_json
+            .get("state")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("OPEN");
+        let iss_url = iss_json.get("url").and_then(JsonValue::as_str);
+        sync_linked_issue_in_workspace(
+            state,
+            storage_root,
+            &target.session_id,
+            issue_num,
+            iss_state,
+            iss_url,
+        );
+    }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments, reason = "セッション評価の文脈を明示的に渡すため")]
@@ -1284,6 +1535,7 @@ fn process_target_session(
     now_epoch: u64,
     should_poll_pr: bool,
     attention_items: &mut Vec<ResidentAttentionItem>,
+    pr_attention_items: &mut Vec<ResidentAttentionItem>,
     action_summary: &mut Option<String>,
 ) -> Result<(), String> {
     if target.manually_stopped
@@ -1337,6 +1589,9 @@ fn process_target_session(
                 stop_reason: target.stop_reason.clone(),
                 reason_label: "自動再開上限到達（要確認）".to_string(),
                 question_summary: target.question_summary.clone(),
+                last_action_text: Some(format!("自動再開を {count_today} 回試行済み")),
+                pr_number: target.pr_number,
+                pr_url: target.pr_url.clone(),
                 waiting_ms: 0,
                 blocked_work_count: target.blocked_work_count,
                 priority_score: (target.blocked_work_count as u64) * 300_000,
@@ -1387,6 +1642,9 @@ fn process_target_session(
                     stop_reason: "cli_error".to_string(),
                     reason_label: "エージェント CLI 未検出".to_string(),
                     question_summary: err.clone(),
+                    last_action_text: None,
+                    pr_number: target.pr_number,
+                    pr_url: target.pr_url.clone(),
                     waiting_ms: 0,
                     blocked_work_count: target.blocked_work_count,
                     priority_score: (target.blocked_work_count as u64) * 300_000 + 20_000,
@@ -1409,223 +1667,342 @@ fn process_target_session(
     }
 
     if should_poll_pr {
-        if let Some(pr_num) = target.pr_number {
-            if let Some(ref primary) = proj.primary_repo_path {
-                let pr_json = crate::server::pr_watch_routes::fetch_pr_snapshot_for_repo(
-                    Path::new(primary),
-                    pr_num,
-                )
-                .map_err(|(_, msg)| msg)?;
-                let head_ref = pr_json
-                    .get("headRefName")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                let pr_head_sha = pr_json
-                    .get("headRefOid")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                let is_cross_repo = pr_json
-                    .get("isCrossRepository")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
-                let own_branch = target.worktree_branch.as_deref() == Some(head_ref) && !head_ref.is_empty();
-                let session_allows_fix =
-                    matches!(target.pr_autopilot_mode.as_str(), "auto_fix" | "auto_fix_merge");
-                let has_worktree = target
-                    .worktree_path
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
-                let can_act = proj.resident_agent.permission.allows_auto_fix()
-                    && session_allows_fix
-                    && target.worktree_mode.as_deref() != Some("current_branch")
-                    && has_worktree
-                    && !is_cross_repo
-                    && own_branch;
-                let prev_pa = PrAutopilotStateDoc::from_json(
-                    target.pr_autopilot_state_json.as_ref(),
+        if let Some(ref primary) = proj.primary_repo_path {
+            for (pr_num, pr_url_hint) in &target.open_prs {
+                sync_single_pr_for_target(
+                    state,
+                    proj,
+                    storage_root,
+                    primary,
+                    target,
+                    *pr_num,
+                    pr_url_hint.as_deref(),
                     today,
-                );
-                let fix_outcome = if prev_pa
-                    .last_action
-                    .as_ref()
-                    .is_some_and(|la| la.kind == "enqueue_fix" && la.head_sha == pr_head_sha)
-                {
-                    evaluate_fix_turn_outcome(state, primary, target, pr_head_sha)
-                } else {
-                    FixTurnOutcome::Interrupted
-                };
-                let plan = plan_resident_pr_action(
-                    &pr_json,
-                    &prev_pa,
-                    can_act,
                     now_epoch,
-                    &[],
-                    &fix_outcome,
-                );
-                match plan {
-                    ResidentPrPlan::None { next_state, .. } => {
-                        if can_act {
-                            let _ = patch_pr_autopilot_state(
-                                state,
-                                storage_root,
-                                &target.session_id,
-                                &next_state,
-                            )?;
-                        }
-                    }
-                    ResidentPrPlan::Push {
-                        head_sha,
-                        next_state,
-                    } => {
-                        if confirm_execution_allowed(
-                            state,
-                            &proj.id,
-                            storage_root,
-                            &target.session_id,
-                            ResidentPermission::AutoFix,
-                        )
-                        .is_none()
-                        {
-                            return Ok(());
-                        }
-                        if !patch_pr_autopilot_state(
-                            state,
-                            storage_root,
-                            &target.session_id,
-                            &next_state,
-                        )? {
-                            return Ok(());
-                        }
-                        if let (Some(wt), Some(br)) = (&target.worktree_path, &target.worktree_branch) {
-                            let after = execute_resident_pr_push(
-                                Some(Path::new(primary)),
-                                Path::new(wt),
-                                br,
-                                &head_sha,
-                                &next_state,
-                            );
-                            let _ = patch_pr_autopilot_state(
-                                state,
-                                storage_root,
-                                &target.session_id,
-                                &after,
-                            )?;
-                            if after.status.contains("push 済み") {
-                                *action_summary = Some(format!("PR #{pr_num} 修正を push"));
-                            }
-                        }
-                    }
-                    ResidentPrPlan::Fix {
-                        prompt,
-                        summary,
-                        next_state,
-                        ..
-                    } => {
-                        let Some(fresh_proj) = confirm_execution_allowed(
-                            state,
-                            &proj.id,
-                            storage_root,
-                            &target.session_id,
-                            ResidentPermission::AutoFix,
-                        ) else {
-                            return Ok(());
-                        };
-                        if !patch_pr_autopilot_state(
-                            state,
-                            storage_root,
-                            &target.session_id,
-                            &next_state,
-                        )? {
-                            return Err("prAutopilot 状態の永続化に失敗したため修正起動を中止しました".to_string());
-                        }
-                        let agent = parse_agent_kind(&target.agent_slug);
-                        if let Err(err) = state.spawn_direct_worktree_session_for_project(
-                            storage_root,
-                            &fresh_proj,
-                            &target.session_id,
-                            target.epic_id.as_deref(),
-                            &target.title,
-                            &target.base_branch,
-                            agent,
-                            &prompt,
-                            target.model_variant.as_deref(),
-                            target.approval_mode.as_deref(),
-                            target.external_session_id.as_deref(),
-                            HarnessMode::NativeFirst,
-                            target.worktree_mode.as_deref(),
-                            target.worktree_path.as_deref(),
-                        ) {
-                            let mut rollback = next_state;
-                            rollback.last_action = None;
-                            rollback.status = format!("修正起動失敗: {err}");
-                            let _ = patch_pr_autopilot_state(
-                                state,
-                                storage_root,
-                                &target.session_id,
-                                &rollback,
-                            );
-                            if err.contains("利用できない") || err.contains("モックが見つからない") {
-                                attention_items.push(ResidentAttentionItem {
-                                    project_id: proj.id.clone(),
-                                    project_name: proj.name.clone(),
-                                    session_id: target.session_id.clone(),
-                                    kind: target.kind.clone(),
-                                    epic_id: target.epic_id.clone(),
-                                    epic_name: target.epic_name.clone(),
-                                    title: target.title.clone(),
-                                    agent: target.agent_slug.clone(),
-                                    stop_reason: "cli_error".to_string(),
-                                    reason_label: "エージェント CLI 未検出".to_string(),
-                                    question_summary: err.clone(),
-                                    waiting_ms: 0,
-                                    blocked_work_count: target.blocked_work_count,
-                                    priority_score: (target.blocked_work_count as u64) * 300_000 + 20_000,
-                                });
-                            }
-                            return Err(err);
-                        }
-                        *action_summary = Some(summary);
-                    }
-                    ResidentPrPlan::Escalate {
-                        reason,
-                        next_state,
-                        ..
-                    } => {
-                        if can_act {
-                            let _ = patch_pr_autopilot_state(
-                                state,
-                                storage_root,
-                                &target.session_id,
-                                &next_state,
-                            )?;
-                        }
-                        attention_items.push(ResidentAttentionItem {
-                            project_id: proj.id.clone(),
-                            project_name: proj.name.clone(),
-                            session_id: target.session_id.clone(),
-                            kind: target.kind.clone(),
-                            epic_id: target.epic_id.clone(),
-                            epic_name: target.epic_name.clone(),
-                            title: target.title.clone(),
-                            agent: target.agent_slug.clone(),
-                            stop_reason: "ci_or_conflict".to_string(),
-                            reason_label: reason.clone(),
-                            question_summary: format!("PR #{pr_num}: {reason}"),
-                            waiting_ms: 0,
-                            blocked_work_count: target.blocked_work_count,
-                            priority_score: (target.blocked_work_count as u64) * 300_000 + 10_000,
-                        });
-                    }
-                }
+                    pr_attention_items,
+                    action_summary,
+                )?;
+            }
+            if !target.open_issue_numbers.is_empty() {
+                sync_target_issues(state, storage_root, primary, target)?;
             }
         }
     }
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments, reason = "単一PRの同期・自動対応・要対応項目生成に全コンテキストが必要なため")]
+fn sync_single_pr_for_target(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_url_hint: Option<&str>,
+    today: &str,
+    now_epoch: u64,
+    pr_attention_items: &mut Vec<ResidentAttentionItem>,
+    action_summary: &mut Option<String>,
+) -> Result<(), String> {
+    let pr_json = crate::server::pr_watch_routes::fetch_pr_snapshot_for_repo(
+        Path::new(primary),
+        pr_num,
+    )
+    .map_err(|(_, msg)| msg)?;
+    let pr_state = pr_json.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+    let pr_url = pr_json
+        .get("url")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| pr_url_hint.map(ToString::to_string));
+    sync_linked_pr_in_workspace(
+        state,
+        storage_root,
+        &target.session_id,
+        pr_num,
+        pr_state,
+        pr_url.as_deref(),
+    );
+    if pr_state.eq_ignore_ascii_case("MERGED") {
+        pr_attention_items.push(make_pr_attention_item(
+            proj,
+            target,
+            pr_num,
+            pr_url,
+            "no_diff_confirm",
+            "PR マージ済み（確認待ち）".to_string(),
+            format!("PR #{pr_num} がマージされました。完了処理・後続確認を行ってください"),
+            Some(format!("PR #{pr_num} のマージを検出")),
+            8_000,
+        ));
+        return Ok(());
+    }
+    if pr_state.eq_ignore_ascii_case("CLOSED") {
+        return Ok(());
+    }
+    let head_ref = pr_json
+        .get("headRefName")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let pr_head_sha = pr_json
+        .get("headRefOid")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let is_cross_repo = pr_json
+        .get("isCrossRepository")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let own_branch = target.worktree_branch.as_deref() == Some(head_ref) && !head_ref.is_empty();
+    let session_allows_fix =
+        matches!(target.pr_autopilot_mode.as_str(), "auto_fix" | "auto_fix_merge");
+    let has_worktree = target
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let can_act = proj.resident_agent.permission.allows_auto_fix()
+        && session_allows_fix
+        && target.worktree_mode.as_deref() != Some("current_branch")
+        && has_worktree
+        && !is_cross_repo
+        && own_branch;
+    let prev_pa = PrAutopilotStateDoc::from_json(
+        target.pr_autopilot_state_json.as_ref(),
+        today,
+    );
+    let fix_outcome = if prev_pa
+        .last_action
+        .as_ref()
+        .is_some_and(|la| la.kind == "enqueue_fix" && la.head_sha == pr_head_sha)
+    {
+        evaluate_fix_turn_outcome(state, primary, target, pr_head_sha)
+    } else {
+        FixTurnOutcome::Interrupted
+    };
+    let plan = plan_resident_pr_action(
+        &pr_json,
+        &prev_pa,
+        can_act,
+        now_epoch,
+        &[],
+        &fix_outcome,
+    );
+    match plan {
+        ResidentPrPlan::None { next_state, .. } => {
+            if can_act {
+                let _ = patch_pr_autopilot_state(
+                    state,
+                    storage_root,
+                    &target.session_id,
+                    &next_state,
+                )?;
+            }
+            let merge_state = pr_json
+                .get("mergeStateStatus")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let review_decision = pr_json
+                .get("reviewDecision")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if matches!(merge_state, "BLOCKED" | "BEHIND" | "UNSTABLE")
+                || review_decision == "CHANGES_REQUESTED"
+            {
+                let label = if review_decision == "CHANGES_REQUESTED" {
+                    "変更要求あり（確認待ち）"
+                } else {
+                    "PR 停滞（確認待ち）"
+                };
+                pr_attention_items.push(make_pr_attention_item(
+                    proj,
+                    target,
+                    pr_num,
+                    pr_url,
+                    "ci_or_conflict",
+                    label.to_string(),
+                    format!("PR #{pr_num} が {merge_state} 状態です。状態を確認してください"),
+                    (!next_state.status.is_empty()).then_some(next_state.status),
+                    6_000,
+                ));
+            }
+        }
+        ResidentPrPlan::Push {
+            head_sha,
+            next_state,
+        } => {
+            if confirm_execution_allowed(
+                state,
+                &proj.id,
+                storage_root,
+                &target.session_id,
+                ResidentPermission::AutoFix,
+            )
+            .is_none()
+            {
+                return Ok(());
+            }
+            if !patch_pr_autopilot_state(
+                state,
+                storage_root,
+                &target.session_id,
+                &next_state,
+            )? {
+                return Ok(());
+            }
+            if let (Some(wt), Some(br)) = (&target.worktree_path, &target.worktree_branch) {
+                let after = execute_resident_pr_push(
+                    Some(Path::new(primary)),
+                    Path::new(wt),
+                    br,
+                    &head_sha,
+                    &next_state,
+                );
+                let _ = patch_pr_autopilot_state(
+                    state,
+                    storage_root,
+                    &target.session_id,
+                    &after,
+                )?;
+                if after.status.contains("push 済み") {
+                    *action_summary = Some(format!("PR #{pr_num} 修正を push"));
+                }
+            }
+        }
+        ResidentPrPlan::Fix {
+            prompt,
+            summary,
+            next_state,
+            ..
+        } => {
+            let Some(fresh_proj) = confirm_execution_allowed(
+                state,
+                &proj.id,
+                storage_root,
+                &target.session_id,
+                ResidentPermission::AutoFix,
+            ) else {
+                return Ok(());
+            };
+            if !patch_pr_autopilot_state(
+                state,
+                storage_root,
+                &target.session_id,
+                &next_state,
+            )? {
+                return Err("prAutopilot 状態の永続化に失敗したため修正起動を中止しました".to_string());
+            }
+            let agent = parse_agent_kind(&target.agent_slug);
+            if let Err(err) = state.spawn_direct_worktree_session_for_project(
+                storage_root,
+                &fresh_proj,
+                &target.session_id,
+                target.epic_id.as_deref(),
+                &target.title,
+                &target.base_branch,
+                agent,
+                &prompt,
+                target.model_variant.as_deref(),
+                target.approval_mode.as_deref(),
+                target.external_session_id.as_deref(),
+                HarnessMode::NativeFirst,
+                target.worktree_mode.as_deref(),
+                target.worktree_path.as_deref(),
+            ) {
+                let mut rollback = next_state;
+                rollback.last_action = None;
+                rollback.status = format!("修正起動失敗: {err}");
+                let _ = patch_pr_autopilot_state(
+                    state,
+                    storage_root,
+                    &target.session_id,
+                    &rollback,
+                );
+                if err.contains("利用できない") || err.contains("モックが見つからない") {
+                    pr_attention_items.push(make_pr_attention_item(
+                        proj,
+                        target,
+                        pr_num,
+                        pr_url,
+                        "cli_error",
+                        "エージェント CLI 未検出".to_string(),
+                        err.clone(),
+                        None,
+                        20_000,
+                    ));
+                }
+                return Err(err);
+            }
+            *action_summary = Some(summary);
+        }
+        ResidentPrPlan::Escalate {
+            reason,
+            next_state,
+            ..
+        } => {
+            if can_act {
+                let _ = patch_pr_autopilot_state(
+                    state,
+                    storage_root,
+                    &target.session_id,
+                    &next_state,
+                )?;
+            }
+            let last_action_text = (!prev_pa.status.is_empty()).then_some(prev_pa.status);
+            pr_attention_items.push(make_pr_attention_item(
+                proj,
+                target,
+                pr_num,
+                pr_url,
+                "ci_or_conflict",
+                reason.clone(),
+                format!("PR #{pr_num}: {reason}"),
+                last_action_text,
+                10_000,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_resident_project_tick(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    chiasma_home: &Path,
+    now_epoch: u64,
+    prev_rt: &ResidentProjectPersisted,
+    prev_pr_att: &[ResidentAttentionItem],
+) {
+    let (next_rt, attention, next_pr_att) = evaluate_single_project(
+        state,
+        proj,
+        storage_root,
+        now_epoch,
+        prev_rt,
+        prev_pr_att,
+    );
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    mgr.in_flight_projects.remove(&proj.id);
+    mgr.runtime.projects.insert(proj.id.clone(), next_rt);
+    mgr.attention_by_project.insert(proj.id.clone(), attention);
+    mgr.pr_attention_by_project
+        .insert(proj.id.clone(), next_pr_att);
+    let _ = mgr.runtime.save(chiasma_home);
+}
+
 impl DesktopAppState {
     pub fn tick_resident_agents(&self) {
+        self.tick_resident_agents_inner(None);
+    }
+
+    pub fn tick_resident_agents_async(state: &std::sync::Arc<Self>) {
+        state.tick_resident_agents_inner(Some(std::sync::Arc::clone(state)));
+    }
+
+    fn tick_resident_agents_inner(&self, async_arc: Option<std::sync::Arc<Self>>) {
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
         let enabled_projects: Vec<(ProjectRecord, String)> = {
@@ -1640,17 +2017,20 @@ impl DesktopAppState {
                 })
                 .collect()
         };
-        if enabled_projects.is_empty() {
-            return;
-        }
+        let enabled_ids: HashSet<String> =
+            enabled_projects.iter().map(|(p, _)| p.id.clone()).collect();
         {
-            let mgr = lock_or_recover(&self.resident_agent);
-            if mgr.runtime.global_paused {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            mgr.attention_by_project
+                .retain(|pid, _| enabled_ids.contains(pid));
+            mgr.pr_attention_by_project
+                .retain(|pid, _| enabled_ids.contains(pid));
+            if enabled_projects.is_empty() || mgr.runtime.global_paused {
                 return;
             }
         }
         for (proj, storage_root) in enabled_projects {
-            let prev_rt = {
+            let (prev_rt, prev_pr_att) = {
                 let mut mgr = lock_or_recover(&self.resident_agent);
                 let rt = mgr.runtime.projects.get(&proj.id).cloned().unwrap_or_default();
                 if now_epoch.saturating_sub(rt.last_tick_epoch) < DEFAULT_TICK_INTERVAL_SECS {
@@ -1662,17 +2042,49 @@ impl DesktopAppState {
                 if !mgr.in_flight_projects.insert(proj.id.clone()) {
                     continue;
                 }
-                rt
+                let pr_att = mgr
+                    .pr_attention_by_project
+                    .get(&proj.id)
+                    .cloned()
+                    .unwrap_or_default();
+                (rt, pr_att)
             };
 
-            let (next_rt, attention) =
-                evaluate_single_project(self, &proj, &storage_root, now_epoch, &prev_rt);
-
-            let mut mgr = lock_or_recover(&self.resident_agent);
-            mgr.in_flight_projects.remove(&proj.id);
-            mgr.runtime.projects.insert(proj.id.clone(), next_rt);
-            mgr.attention_by_project.insert(proj.id.clone(), attention);
-            let _ = mgr.runtime.save(&chiasma_home);
+            if let Some(ref bg_arc) = async_arc {
+                let bg_state = std::sync::Arc::clone(bg_arc);
+                let bg_home = chiasma_home.clone();
+                let proj_id = proj.id.clone();
+                let thread_name = format!("chiasma-resident-{proj_id}");
+                if std::thread::Builder::new()
+                    .name(thread_name)
+                    .spawn(move || {
+                        run_resident_project_tick(
+                            &bg_state,
+                            &proj,
+                            &storage_root,
+                            &bg_home,
+                            now_epoch,
+                            &prev_rt,
+                            &prev_pr_att,
+                        );
+                    })
+                    .is_err()
+                {
+                    lock_or_recover(&self.resident_agent)
+                        .in_flight_projects
+                        .remove(&proj_id);
+                }
+            } else {
+                run_resident_project_tick(
+                    self,
+                    &proj,
+                    &storage_root,
+                    &chiasma_home,
+                    now_epoch,
+                    &prev_rt,
+                    &prev_pr_att,
+                );
+            }
         }
     }
 }
@@ -1872,12 +2284,13 @@ mod tests {
             },
         };
         let state2 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
-        let (rt2, attention) = evaluate_single_project(
+        let (rt2, attention, _) = evaluate_single_project(
             &state2,
             &proj,
             &repo.to_string_lossy(),
             crate::now_epoch_secs(),
             &ResidentProjectPersisted::default(),
+            &[],
         );
         assert_eq!(rt2.last_outcome, "ok");
         assert_eq!(attention.len(), 1);
@@ -1951,12 +2364,13 @@ mod tests {
                 auto_worktree_reclaim: false,
             },
         };
-        let (rt, _) = evaluate_single_project(
+        let (rt, _, _) = evaluate_single_project(
             &state,
             &proj,
             &repo.to_string_lossy(),
             now,
             &ResidentProjectPersisted::default(),
+            &[],
         );
         // いずれも保護されて自動再開が起動しない（last_action_summary が None）
         assert_eq!(rt.last_outcome, "ok");
@@ -2166,12 +2580,13 @@ mod tests {
             .find_by_id(&pid)
             .expect("proj")
             .clone();
-        let (rt, attention) = evaluate_single_project(
+        let (rt, attention, _) = evaluate_single_project(
             &state,
             &proj,
             &repo.to_string_lossy(),
             crate::now_epoch_secs(),
             &ResidentProjectPersisted::default(),
+            &[],
         );
         assert_eq!(rt.last_outcome, "error_backoff");
         assert!(attention.iter().any(|a| a.session_id == "q-nocli" && a.stop_reason == "cli_error"));
@@ -2289,6 +2704,9 @@ mod tests {
             worktree_mode: Some("worktree".to_string()),
             base_branch: "main".to_string(),
             pr_number: Some(10),
+            pr_url: None,
+            open_prs: vec![(10, None)],
+            open_issue_numbers: Vec::new(),
             pr_autopilot_mode: "auto_fix".to_string(),
             pr_autopilot_state_json: None,
             stop_reason: String::new(),
@@ -2308,6 +2726,150 @@ mod tests {
         assert_eq!(
             evaluate_fix_turn_outcome(&state, &repo.to_string_lossy(), &target, &sha1),
             FixTurnOutcome::Interrupted
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_multi_pr_issue_sync_noop_write_prevention_and_attention_carry_forward() {
+        let root = make_temp_dir("chiasma-resident-gh-sync");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":5,"epics":[],"quickSessions":[
+                {"id":"q-multi","title":"Multi PR","agent":"codex","status":"in_progress",
+                 "linkedPrs":[{"number":10,"state":"OPEN"},{"number":11,"state":"OPEN"}],
+                 "linkedIssues":[{"number":20,"state":"OPEN"},{"number":21,"state":"CLOSED"}]}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::Observe,
+                auto_worktree_reclaim: false,
+            };
+        }
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+
+        // 1. 複数 PR / Issue の抽出と状態同期
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        let (_, parsed) = state
+            .read_workspace_state_for_repo_cached(&io_guard, &repo.to_string_lossy())
+            .expect("read")
+            .expect("some");
+        drop(io_guard);
+        let scan = scan_project_workspace_state(&proj, &parsed);
+        assert_eq!(scan.watched_pr_count, 2);
+        assert_eq!(scan.watched_issue_count, 1);
+        assert_eq!(scan.targets[0].open_prs.len(), 2);
+        assert_eq!(scan.targets[0].open_issue_numbers, vec![20]);
+
+        sync_linked_pr_in_workspace(
+            &state,
+            &repo.to_string_lossy(),
+            "q-multi",
+            11,
+            "MERGED",
+            Some("https://github.com/o/r/pull/11"),
+        );
+        sync_linked_issue_in_workspace(
+            &state,
+            &repo.to_string_lossy(),
+            "q-multi",
+            20,
+            "CLOSED",
+            Some("https://github.com/o/r/issues/20"),
+        );
+        let after_sync_raw =
+            fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let after_sync = JsonValue::parse(&after_sync_raw).expect("parse");
+        let ver_after_sync = after_sync
+            .get("workspaceSaveVersion")
+            .and_then(JsonValue::as_u64)
+            .expect("ver");
+        assert_eq!(ver_after_sync, 7);
+
+        // 変更がない同一値の同期では workspaceSaveVersion を増やさない（反復書き込み防止）
+        sync_linked_pr_in_workspace(
+            &state,
+            &repo.to_string_lossy(),
+            "q-multi",
+            11,
+            "MERGED",
+            Some("https://github.com/o/r/pull/11"),
+        );
+        let after_noop_raw =
+            fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let after_noop = JsonValue::parse(&after_noop_raw).expect("parse");
+        assert_eq!(
+            after_noop.get("workspaceSaveVersion").and_then(JsonValue::as_u64),
+            Some(7)
+        );
+
+        // 2. PR 監視周期外（should_poll_pr = false）でも要対応項目が消滅しない
+        let pr_att = ResidentAttentionItem {
+            project_id: pid.clone(),
+            project_name: proj.name.clone(),
+            session_id: "q-multi".to_string(),
+            kind: "quick_session".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "Multi PR".to_string(),
+            agent: "codex".to_string(),
+            stop_reason: "ci_or_conflict".to_string(),
+            reason_label: "CI 失敗".to_string(),
+            question_summary: "PR #10: CI 失敗".to_string(),
+            last_action_text: Some("CI 失敗を検出".to_string()),
+            pr_number: Some(10),
+            pr_url: Some("https://github.com/o/r/pull/10".to_string()),
+            waiting_ms: 0,
+            blocked_work_count: 1,
+            priority_score: 310_000,
+        };
+        let now = crate::now_epoch_secs();
+        let prev_rt = ResidentProjectPersisted {
+            last_pr_poll_epoch: now - 10,
+            ..Default::default()
+        };
+        let (_, total_att, carried_pr_att) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            now,
+            &prev_rt,
+            &[pr_att],
+        );
+        assert_eq!(carried_pr_att.len(), 1);
+        assert!(total_att.iter().any(|a| a.pr_number == Some(10) && a.pr_url.is_some()));
+
+        // 3. プロジェクト無効化で要対応項目がクリアされる
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.find_by_id_mut(&pid).expect("proj").resident_agent.enabled = false;
+        }
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.attention_by_project.insert(pid.clone(), total_att);
+        }
+        state.tick_resident_agents();
+        let att_after_disable = LocalBridgeServer::route_request(&state, "GET", "/api/resident/attention", "");
+        let att_json = JsonValue::parse(&att_after_disable).expect("att json");
+        assert_eq!(
+            att_json
+                .get("items")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(0)
         );
         let _ = fs::remove_dir_all(&root);
     }

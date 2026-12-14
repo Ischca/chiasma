@@ -607,7 +607,7 @@ impl DesktopAppState {
         map.into_values().collect()
     }
 
-    pub fn tick_background_engines(&self) {
+    pub fn tick_background_engines(self: &std::sync::Arc<Self>) {
         let bg_goals: Vec<std::sync::Arc<goals::GoalStore>> = {
             lock_or_recover(&self.background_goals)
                 .values()
@@ -626,7 +626,7 @@ impl DesktopAppState {
         for store in bg_orchs {
             store.tick(self);
         }
-        self.tick_resident_agents();
+        DesktopAppState::tick_resident_agents_async(self);
     }
 
     #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]

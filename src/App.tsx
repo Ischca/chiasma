@@ -6803,7 +6803,6 @@ export function App() {
       projectId: activeProject?.id,
       projectName: activeProject?.name,
     }));
-    const seen = new Set(localItems.map((i) => `${i.projectId ?? ""}:${i.id}`));
     const toAgent = (raw: string): AgentKind =>
       raw === "claude_code" || raw === "antigravity" ? raw : "codex";
     const toStopReason = (raw: string): SupervisorStopReason => {
@@ -6823,10 +6822,33 @@ export function App() {
       }
     };
     const merged: AttentionQueueItem[] = [...localItems];
+    const indexByKey = new Map<string, number>();
+    merged.forEach((item, idx) => indexByKey.set(`${item.projectId ?? ""}:${item.id}`, idx));
     for (const r of residentAttention) {
       const key = `${r.projectId}:${r.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const existingIdx = indexByKey.get(key);
+      if (existingIdx !== undefined) {
+        const existing = merged[existingIdx];
+        if (existing) {
+          const preferResidentReason =
+            r.stopReason === "ci_or_conflict" || r.stopReason === "no_diff_confirm";
+          merged[existingIdx] = {
+            ...existing,
+            prNumber: existing.prNumber ?? r.prNumber,
+            prUrl: existing.prUrl ?? r.prUrl,
+            lastActionText: existing.lastActionText ?? r.lastActionText,
+            ...(preferResidentReason
+              ? {
+                  reasonLabel: r.reasonLabel || existing.reasonLabel,
+                  questionSummary: r.questionSummary || existing.questionSummary,
+                  nextActionText: r.questionSummary || existing.nextActionText,
+                }
+              : {}),
+          };
+        }
+        continue;
+      }
+      indexByKey.set(key, merged.length);
       merged.push({
         id: r.id,
         projectId: r.projectId,
@@ -6839,7 +6861,10 @@ export function App() {
         stopReason: toStopReason(r.stopReason),
         reasonLabel: r.reasonLabel,
         questionSummary: r.questionSummary,
+        lastActionText: r.lastActionText,
         nextActionText: r.questionSummary,
+        prNumber: r.prNumber,
+        prUrl: r.prUrl,
         options: [],
         waitingMs: r.waitingMs,
         blockedWorkCount: r.blockedWorkCount,

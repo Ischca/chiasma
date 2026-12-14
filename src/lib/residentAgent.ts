@@ -47,6 +47,9 @@ export interface ResidentAttentionItem {
   stopReason: string;
   reasonLabel: string;
   questionSummary: string;
+  lastActionText?: string | undefined;
+  prNumber?: number | undefined;
+  prUrl?: string | undefined;
   waitingMs: number;
   blockedWorkCount: number;
   priorityScore: number;
@@ -110,6 +113,9 @@ function parseAttentionItem(raw: unknown): ResidentAttentionItem | null {
     stopReason: strOr(raw, "stopReason"),
     reasonLabel: strOr(raw, "reasonLabel"),
     questionSummary: strOr(raw, "questionSummary"),
+    lastActionText: typeof raw["lastActionText"] === "string" ? raw["lastActionText"] : undefined,
+    prNumber: typeof raw["prNumber"] === "number" ? raw["prNumber"] : undefined,
+    prUrl: typeof raw["prUrl"] === "string" ? raw["prUrl"] : undefined,
     waitingMs: numOr(raw, "waitingMs"),
     blockedWorkCount: numOr(raw, "blockedWorkCount", 1),
     priorityScore: numOr(raw, "priorityScore"),
