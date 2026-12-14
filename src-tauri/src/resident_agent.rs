@@ -442,7 +442,11 @@ fn classify_error_log_tail(session: &JsonValue) -> Option<(&'static str, &'stati
     let logs = session.get("sessionLogs").and_then(JsonValue::as_array)?;
     for entry in logs.iter().rev().take(6) {
         let kind = entry.get("eventKind").and_then(JsonValue::as_str).unwrap_or("");
+        let role = entry.get("role").and_then(JsonValue::as_str).unwrap_or("");
         let is_err = entry.get("isError").and_then(JsonValue::as_bool).unwrap_or(false);
+        if !is_err && (kind == "turn_completed" || role == "assistant") {
+            return None;
+        }
         if kind != "turn_failed" && !is_err {
             continue;
         }
@@ -517,6 +521,9 @@ fn classify_session_stop(session: &JsonValue) -> (&'static str, &'static str) {
         "approval_wait" => return ("approval_wait", "承認待ち"),
         "error" => return ("cli_error", "CLIエラー"),
         _ => {}
+    }
+    if final_status == "completed" {
+        return ("none", "");
     }
     if let Some(err) = classify_error_log_tail(session) {
         return err;
@@ -1219,14 +1226,18 @@ fn patch_auto_resume_state(
     stop_reason: &str,
     escalated: bool,
     now_epoch: u64,
+    pending_turn_seq: Option<u64>,
 ) -> Result<(), String> {
-    let ar_val = JsonObjectBuilder::new()
+    let mut b = JsonObjectBuilder::new()
         .str("dateKey", date_key)
         .num_u64("countToday", count_today)
         .num_u64("lastAttemptAt", now_epoch.saturating_mul(1000))
         .str("lastStopReason", stop_reason)
-        .bool_val("escalatedToHuman", escalated)
-        .build();
+        .bool_val("escalatedToHuman", escalated);
+    if let Some(seq) = pending_turn_seq {
+        b = b.num_u64("pendingTurnSeq", seq);
+    }
+    let ar_val = b.build();
     let saved = patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
         obj.insert("autoResumeState".to_string(), ar_val.clone());
         true
@@ -1235,6 +1246,174 @@ fn patch_auto_resume_state(
         return Err(format!("セッション {session_id} の autoResumeState 保存先が見つかりません"));
     }
     Ok(())
+}
+
+fn classify_failure_reason(err: &str) -> (&'static str, &'static str) {
+    let lower = err.to_lowercase();
+    if lower.contains("rate limit")
+        || lower.contains("429")
+        || lower.contains("quota")
+        || lower.contains("overloaded")
+        || lower.contains("usage limit")
+    {
+        ("rate_limit", "レート制限・クォータ")
+    } else if lower.contains("auth") || lower.contains("login") || lower.contains("unauthorized") {
+        ("auth_required", "認証待ち")
+    } else if lower.contains("disconnect") || lower.contains("network") || lower.contains("timeout") {
+        ("disconnected", "接続切れ")
+    } else {
+        ("cli_error", "CLIエラー")
+    }
+}
+
+fn collect_pending_auto_resume_sessions(parsed: &JsonValue) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut push_from = |s: &JsonValue| {
+        let Some(sid) = s.get("id").and_then(JsonValue::as_str) else {
+            return;
+        };
+        if let Some(seq) = s
+            .get("autoResumeState")
+            .and_then(|ar| ar.get("pendingTurnSeq"))
+            .and_then(JsonValue::as_u64)
+            .filter(|&n| n > 0)
+        {
+            out.push((sid.to_string(), seq));
+        }
+    };
+    if let Some(quicks) = parsed.get("quickSessions").and_then(JsonValue::as_array) {
+        for q in quicks {
+            push_from(q);
+        }
+    }
+    if let Some(epics) = parsed.get("epics").and_then(JsonValue::as_array) {
+        for ep in epics {
+            if let Some(items) = ep.get("items").and_then(JsonValue::as_array) {
+                for item in items {
+                    push_from(item);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn apply_auto_resume_reconcile_to_session(
+    obj: &mut BTreeMap<String, JsonValue>,
+    succeeded: bool,
+    err_reason: Option<&str>,
+    ext_id: Option<&str>,
+    restarted_lost: bool,
+) -> bool {
+    if let Some(eid) = ext_id.filter(|s| !s.trim().is_empty()) {
+        obj.insert("externalSessionId".to_string(), JsonValue::Str(eid.to_string()));
+    }
+    if let Some(JsonValue::Object(ref mut ar)) = obj.get_mut("autoResumeState") {
+        ar.remove("pendingTurnSeq");
+        if succeeded {
+            ar.insert("lastStopReason".to_string(), JsonValue::Str(String::new()));
+            ar.insert("escalatedToHuman".to_string(), JsonValue::Bool(false));
+        } else if restarted_lost {
+            ar.insert("escalatedToHuman".to_string(), JsonValue::Bool(true));
+        }
+    }
+    if succeeded {
+        obj.insert("finalStatus".to_string(), JsonValue::Str("completed".to_string()));
+        obj.remove("stopReason");
+        let status = obj.get("status").and_then(JsonValue::as_str).unwrap_or("");
+        if matches!(status, "needs_decision" | "in_progress" | "") {
+            obj.insert("status".to_string(), JsonValue::Str("ready_for_review".to_string()));
+        }
+        let health = obj.get("health").and_then(JsonValue::as_str).unwrap_or("");
+        if matches!(health, "needs_decision" | "blocked") {
+            obj.insert("health".to_string(), JsonValue::Str("ready_for_review".to_string()));
+        }
+        obj.insert(
+            "stateSummary".to_string(),
+            JsonValue::Str("自動再開で完了".to_string()),
+        );
+        if let Some(JsonValue::Object(ref mut pd)) = obj.get_mut("pulseDigest") {
+            pd.remove("blockerReason");
+            pd.remove("stopReason");
+        }
+        return true;
+    }
+    if restarted_lost {
+        obj.insert(
+            "stateSummary".to_string(),
+            JsonValue::Str("再起動により自動再開の結果が未確認".to_string()),
+        );
+        return true;
+    }
+    if let Some(err) = err_reason {
+        let (new_stop, _) = classify_failure_reason(err);
+        obj.insert("finalStatus".to_string(), JsonValue::Str("failed".to_string()));
+        obj.insert("stopReason".to_string(), JsonValue::Str(new_stop.to_string()));
+        obj.insert("status".to_string(), JsonValue::Str("needs_decision".to_string()));
+        obj.insert("stateSummary".to_string(), JsonValue::Str(err.to_string()));
+        if let Some(JsonValue::Object(ref mut pd)) = obj.get_mut("pulseDigest") {
+            pd.insert("blockerReason".to_string(), JsonValue::Str(err.to_string()));
+            pd.insert("stopReason".to_string(), JsonValue::Str(new_stop.to_string()));
+        }
+        return true;
+    }
+    true
+}
+
+fn reconcile_pending_auto_resumes_for_project(
+    state: &DesktopAppState,
+    storage_root: &str,
+    parsed: &JsonValue,
+) -> bool {
+    let pending = collect_pending_auto_resume_sessions(parsed);
+    if pending.is_empty() {
+        return false;
+    }
+    let mut any_updated = false;
+    for (sid, expected_seq) in pending {
+        let Some(snap_seq) = state.runner.snapshot_with_seq(&sid) else {
+            let _ = patch_session_json_in_workspace(state, storage_root, &sid, |obj| {
+                apply_auto_resume_reconcile_to_session(obj, false, None, None, true)
+            });
+            any_updated = true;
+            continue;
+        };
+        let snap = &snap_seq.snapshot;
+        if snap.turn_seq == expected_seq
+            && matches!(snap.status, SessionStatus::Running | SessionStatus::AwaitingApproval)
+        {
+            continue;
+        }
+        state.reconcile_direct_turn_spine(&sid, snap, snap_seq.base_event_seq);
+        if snap.turn_seq != expected_seq {
+            let _ = patch_session_json_in_workspace(state, storage_root, &sid, |obj| {
+                apply_auto_resume_reconcile_to_session(obj, false, None, snap.external_session_id.as_deref(), true)
+            });
+            any_updated = true;
+            continue;
+        }
+        let failed_reason = if snap.status == SessionStatus::Failed {
+            Some(
+                last_turn_failed_reason(&snap.events)
+                    .unwrap_or_else(|| "自動再開ターンが失敗しました".to_string()),
+            )
+        } else {
+            last_turn_failed_reason(&snap.events)
+        };
+        let succeeded = snap.status == SessionStatus::Completed && failed_reason.is_none();
+        let ext_id = snap.external_session_id.clone();
+        let _ = patch_session_json_in_workspace(state, storage_root, &sid, |obj| {
+            apply_auto_resume_reconcile_to_session(
+                obj,
+                succeeded,
+                failed_reason.as_deref(),
+                ext_id.as_deref(),
+                false,
+            )
+        });
+        any_updated = true;
+    }
+    any_updated
 }
 
 fn patch_pr_autopilot_state(
@@ -1452,6 +1631,14 @@ fn evaluate_single_project(
             }
         }
     };
+    if reconcile_pending_auto_resumes_for_project(state, storage_root, &parsed) {
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        if let Ok(Some((_, fresh))) =
+            state.read_workspace_state_for_repo_cached(&io_guard, storage_root)
+        {
+            parsed = fresh;
+        }
+    }
     DesktopAppState::hydrate_session_logs_value(storage_root, &mut parsed, false);
 
     let mut scan = scan_project_workspace_state(proj, &parsed);
@@ -1663,7 +1850,8 @@ fn process_target_session(
         {
             return Ok(());
         }
-        let same_reason = target.auto_resume_last_reason == target.stop_reason;
+        let same_reason =
+            !target.auto_resume_last_reason.is_empty() && target.auto_resume_last_reason == target.stop_reason;
         if target.auto_resume_escalated || count_today >= MAX_AUTO_RESUMES_PER_DAY || same_reason {
             patch_auto_resume_state(
                 state,
@@ -1674,6 +1862,7 @@ fn process_target_session(
                 &target.stop_reason,
                 true,
                 now_epoch,
+                None,
             )?;
             attention_items.push(ResidentAttentionItem {
                 project_id: proj.id.clone(),
@@ -1705,6 +1894,21 @@ fn process_target_session(
         ) else {
             return Ok(());
         };
+        let pre_turn_seq = state
+            .runner
+            .snapshot(&target.session_id)
+            .map_or(0, |s| s.turn_seq);
+        patch_auto_resume_state(
+            state,
+            storage_root,
+            &target.session_id,
+            today,
+            count_today + 1,
+            &target.stop_reason,
+            false,
+            now_epoch,
+            Some(pre_turn_seq + 1),
+        )?;
         let prompt = if target.stop_reason == "disconnected" {
             "接続が切断されたため、前回の作業の続きから再開してください。"
         } else {
@@ -1727,6 +1931,17 @@ fn process_target_session(
             target.worktree_mode.as_deref(),
             target.worktree_path.as_deref(),
         ) {
+            let _ = patch_auto_resume_state(
+                state,
+                storage_root,
+                &target.session_id,
+                today,
+                count_today + 1,
+                &target.stop_reason,
+                false,
+                now_epoch,
+                None,
+            );
             if err.contains("利用できない") || err.contains("モックが見つからない") {
                 attention_items.push(ResidentAttentionItem {
                     project_id: proj.id.clone(),
@@ -1750,16 +1965,21 @@ fn process_target_session(
             }
             return Err(err);
         }
-        patch_auto_resume_state(
-            state,
-            storage_root,
-            &target.session_id,
-            today,
-            count_today + 1,
-            &target.stop_reason,
-            false,
-            now_epoch,
-        )?;
+        if let Some(actual_seq) = state.runner.snapshot(&target.session_id).map(|s| s.turn_seq) {
+            if actual_seq != pre_turn_seq + 1 {
+                let _ = patch_auto_resume_state(
+                    state,
+                    storage_root,
+                    &target.session_id,
+                    today,
+                    count_today + 1,
+                    &target.stop_reason,
+                    false,
+                    now_epoch,
+                    Some(actual_seq),
+                );
+            }
+        }
         *action_summary = Some(format!("自動再開: {}", target.title));
         return Ok(());
     }
@@ -2856,6 +3076,7 @@ mod tests {
             "disconnected",
             false,
             1_765_670_400,
+            None,
         )
         .is_err());
 
@@ -2970,6 +3191,93 @@ mod tests {
             .expect("pa");
         assert_eq!(pa_after.get("mode").and_then(JsonValue::as_str), Some("watch"));
         assert!(pa_after.get("state").and_then(|s| s.get("lastAction")).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_auto_resume_reconcile_clears_stale_state_and_handles_failure_reoccurrence() {
+        let root = make_temp_dir("chiasma-resident-ar-reconcile");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-ok","title":"OK","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","stateSummary":"接続を確認中","pulseDigest":{"blockerReason":"接続切れ","stopReason":"disconnected"},"sessionLogs":[{"id":"e1","role":"assistant","eventKind":"turn_failed","isError":true,"content":"429 rate limit exceeded"}],"autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastStopReason":"disconnected","escalatedToHuman":false,"pendingTurnSeq":1}},
+                {"id":"q-fail","title":"Fail","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastStopReason":"disconnected","escalatedToHuman":false,"pendingTurnSeq":1}}
+            ]}"#,
+        )
+        .expect("write");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        let (_, parsed) = state
+            .read_workspace_state_for_repo_cached(&io_guard, &repo.to_string_lossy())
+            .expect("read")
+            .expect("some");
+        drop(io_guard);
+
+        // 1. ランナー履歴なし（再起動等）の場合は pendingTurnSeq をクリアし escalatedToHuman = true
+        assert!(reconcile_pending_auto_resumes_for_project(
+            &state,
+            &repo.to_string_lossy(),
+            &parsed
+        ));
+        let raw_after_lost = fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let parsed_lost = JsonValue::parse(&raw_after_lost).expect("parse");
+        let q_ok_lost = find_session_in_workspace(&parsed_lost, "q-ok").expect("q-ok");
+        assert!(q_ok_lost
+            .pointer("/autoResumeState/pendingTurnSeq")
+            .is_none());
+        assert_eq!(
+            q_ok_lost
+                .pointer("/autoResumeState/escalatedToHuman")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // 2. apply_auto_resume_reconcile_to_session の成功・失敗判定を検証
+        let mut ok_obj = parsed
+            .pointer("/quickSessions/0")
+            .and_then(JsonValue::as_object)
+            .expect("obj")
+            .clone();
+        assert!(apply_auto_resume_reconcile_to_session(
+            &mut ok_obj,
+            true,
+            None,
+            Some("ext-2"),
+            false
+        ));
+        let ok_val = JsonValue::Object(ok_obj);
+        assert_eq!(ok_val.get("finalStatus").and_then(JsonValue::as_str), Some("completed"));
+        assert_eq!(ok_val.get("status").and_then(JsonValue::as_str), Some("ready_for_review"));
+        assert!(ok_val.pointer("/autoResumeState/pendingTurnSeq").is_none());
+        assert_eq!(
+            ok_val
+                .pointer("/autoResumeState/lastStopReason")
+                .and_then(JsonValue::as_str),
+            Some("")
+        );
+        // 成功後は classify_session_stop が "none" を返すこと
+        assert_eq!(classify_session_stop(&ok_val).0, "none");
+
+        // 3. 同一理由（network disconnect）で再失敗した場合は新しい stopReason="disconnected" が保存される
+        let mut fail_obj = parsed
+            .pointer("/quickSessions/1")
+            .and_then(JsonValue::as_object)
+            .expect("obj")
+            .clone();
+        assert!(apply_auto_resume_reconcile_to_session(
+            &mut fail_obj,
+            false,
+            Some("network disconnect timeout"),
+            None,
+            false
+        ));
+        let fail_val = JsonValue::Object(fail_obj);
+        assert_eq!(fail_val.get("stopReason").and_then(JsonValue::as_str), Some("disconnected"));
+        assert_eq!(classify_session_stop(&fail_val).0, "disconnected");
 
         let _ = fs::remove_dir_all(&root);
     }

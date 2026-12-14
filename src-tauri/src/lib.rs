@@ -1878,6 +1878,10 @@ impl DesktopAppState {
                 };
                 let (pid, _acp_sid, _reused) =
                     self.runner.run_acp_turn(session_id, &launch_cmd, &acp_cfg)?;
+                self.set_direct_turn_id(
+                    session_id,
+                    &format!("resident-{}", crate::now_epoch_secs()),
+                );
                 self.commit_launch_account(
                     session_id,
                     agent_slug,
@@ -1946,6 +1950,10 @@ impl DesktopAppState {
             SessionOrigin::Direct,
             &extra_env,
         )?;
+        self.set_direct_turn_id(
+            session_id,
+            &format!("resident-{}", crate::now_epoch_secs()),
+        );
         self.commit_launch_account(
             session_id,
             agent_slug,
