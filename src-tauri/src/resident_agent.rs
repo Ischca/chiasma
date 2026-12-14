@@ -953,7 +953,7 @@ fn evaluate_fix_turn_outcome(
     if target.manually_stopped || target.has_pending_approval {
         return FixTurnOutcome::Interrupted;
     }
-    if !target.stop_reason.is_empty() && target.stop_reason != "completed" {
+    if !target.stop_reason.is_empty() && !matches!(target.stop_reason.as_str(), "none" | "completed") {
         return FixTurnOutcome::Failed {
             reason: target.stop_reason.clone(),
         };
