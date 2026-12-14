@@ -8,6 +8,7 @@ import type {
 import { goalRequest, GOAL_UPDATE_REQUIRED } from "../lib/goalClient";
 import type { StreamRawEvent } from "../lib/sessionStream";
 import { isGenericExitError } from "../lib/executionError";
+import { shouldPollOrchestratorRun } from "../lib/orchestratorPolling";
 import { MASTER_MODEL_CATALOG, UNIFIED_MODEL_CATALOG, getEffortShortLabel, isReasoningEffort } from "../lib/modelCatalog";
 import { ExecutionError } from "./ExecutionError";
 
@@ -113,10 +114,6 @@ function selectPrimaryRun(matched: OrchestratorRun[]): OrchestratorRun | undefin
   );
 }
 
-function isTerminalOrPausedRun(run: OrchestratorRun): boolean {
-  return ["complete", "paused", "needs_input"].includes(run.status);
-}
-
 export function useSessionOrchestratorRuns(
   config?: OrchestratorSessionConfig
 ): {
@@ -176,7 +173,7 @@ export function useSessionOrchestratorRuns(
           observedPids.current.set(r.id, r.worker_pid);
         }
       }
-      if (matched.length === 0 || matched.every(isTerminalOrPausedRun)) {
+      if (!matched.some(shouldPollOrchestratorRun)) {
         stopPolling();
       } else if (timer === null) {
         timer = window.setInterval(() => {
@@ -231,7 +228,7 @@ export function useSessionOrchestratorRuns(
     runsRef.current = next;
     setRuns(next);
     stateCallback.current?.(selectPrimaryRun(next));
-    if (!isTerminalOrPausedRun(updated)) {
+    if (shouldPollOrchestratorRun(updated)) {
       setPollKick((k) => k + 1);
     }
   };
