@@ -108,7 +108,7 @@ impl WorktreeManager {
         Self::run_git(dir, args).map_err(|e| e.to_string())
     }
 
-    fn run_git(dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    pub fn run_git(dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
         let mut full_args = Vec::with_capacity(args.len() + 2);
         full_args.push("-c");
         full_args.push("core.quotepath=false");
