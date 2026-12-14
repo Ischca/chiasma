@@ -18,6 +18,7 @@ import type {
   WorkStage,
 } from "../types/kanban";
 import { getPrAutopilotEscalationReason, shouldHoldCiConflictAttention } from "./prAutopilotGuards";
+import { pickPrimaryPr, resolveLinkedPrs } from "./sessionLinks";
 
 export type SupervisorStopReason =
   | "none"
@@ -49,6 +50,8 @@ export type AutoResumePlan =
 
 export interface AttentionQueueItem {
   id: string;
+  projectId?: string | undefined;
+  projectName?: string | undefined;
   kind: "epic_sub_item" | "quick_session";
   epicId?: string | undefined;
   epicName?: string | undefined;
@@ -58,6 +61,9 @@ export interface AttentionQueueItem {
   reasonLabel: string;
   questionSummary: string;
   nextActionText: string;
+  lastActionText?: string | undefined;
+  prNumber?: number | undefined;
+  prUrl?: string | undefined;
   options: DecisionOption[];
   waitingMs: number;
   blockedWorkCount: number;
@@ -415,11 +421,19 @@ function buildAttentionFields(
     ? Math.max(1, epic.items.filter((i) => resolveSubItemStage(i) !== "done").length)
     : 1;
   const view = buildSessionAttentionView(session, reasonLabel);
+  const primaryPr = pickPrimaryPr(resolveLinkedPrs(session));
+  const arCount = session.autoResumeState?.countToday ?? 0;
+  const lastActionText =
+    session.prAutopilot?.state.status ||
+    (arCount > 0 ? `自動再開 ${arCount}/${MAX_AUTO_RESUMES_PER_DAY}回` : undefined);
   return {
     waitingMs,
     blockedWorkCount,
     nextActionText: view.nextActionText,
     questionSummary: view.questionSummary,
+    lastActionText,
+    prNumber: primaryPr?.number,
+    prUrl: primaryPr?.url,
     options: view.options,
     priorityScore: blockedWorkCount * 300_000 + waitingMs,
   };

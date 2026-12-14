@@ -12,6 +12,8 @@ pub mod provider_accounts_api;
 mod provider_launch;
 pub mod providers;
 pub mod pty;
+pub mod resident_agent;
+pub mod resident_pr;
 pub mod server;
 pub mod session_links;
 pub mod session_proposals;
@@ -290,6 +292,7 @@ pub struct DesktopAppState {
     pub background_goals: Mutex<std::collections::HashMap<String, std::sync::Arc<goals::GoalStore>>>,
     pub background_orchestrators:
         Mutex<std::collections::HashMap<String, std::sync::Arc<orchestrator::OrchestratorStore>>>,
+    pub resident_agent: Mutex<resident_agent::ResidentAgentManager>,
     pub board: Mutex<KanbanBoard>,
     pub mcp_board_mutations: Mutex<(u64, Vec<McpBoardMutation>)>,
     pub harness_profile: Mutex<HarnessProfile>,
@@ -673,6 +676,7 @@ impl DesktopAppState {
             &effective_repo,
         ));
 
+        let resident_mgr = resident_agent::ResidentAgentManager::load(&chiasma_home);
         let state = Self {
             boot_repo_path: boot_repo,
             active_repo_path: Mutex::new(effective_repo.clone()),
@@ -705,6 +709,7 @@ impl DesktopAppState {
             background_spines: Mutex::new(std::collections::HashMap::new()),
             background_goals: Mutex::new(std::collections::HashMap::new()),
             background_orchestrators: Mutex::new(std::collections::HashMap::new()),
+            resident_agent: Mutex::new(resident_mgr),
             board: Mutex::new(board),
             mcp_board_mutations: Mutex::new((0, Vec::new())),
             harness_profile: Mutex::new(HarnessProfile::auto_profile_repo(
@@ -785,6 +790,7 @@ impl DesktopAppState {
             background_spines: Mutex::new(std::collections::HashMap::new()),
             background_goals: Mutex::new(std::collections::HashMap::new()),
             background_orchestrators: Mutex::new(std::collections::HashMap::new()),
+            resident_agent: Mutex::new(resident_agent::ResidentAgentManager::load(&chiasma_home)),
             board: Mutex::new(board),
             mcp_board_mutations: Mutex::new((0, Vec::new())),
             harness_profile: Mutex::new(HarnessProfile::auto_profile_repo(
@@ -1585,6 +1591,191 @@ impl DesktopAppState {
             let requested = requested_worktree_path.map(str::trim).filter(|s| !s.is_empty())?;
             mgr.restore_reclaimed_worktree(requested)?.ok()
         })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "常駐エージェントから非アクティブプロジェクトのセッションを起動するための内部ディスパッチ")]
+    pub(crate) fn spawn_direct_worktree_session_for_project(
+        &self,
+        storage_root: &str,
+        proj: &projects::ProjectRecord,
+        session_id: &str,
+        title: &str,
+        base_branch: &str,
+        agent: AgentKind,
+        prompt: &str,
+        harness_mode: HarnessMode,
+        worktree_mode: Option<&str>,
+        requested_worktree_path: Option<&str>,
+    ) -> Result<(String, u32, WorktreeInfo), String> {
+        let project_repos = proj.all_repos();
+        let active_repo = projects::resolve_run_repo(
+            storage_root,
+            &proj.name,
+            &project_repos,
+            None,
+            requested_worktree_path,
+        )?;
+        if !Path::new(&active_repo).is_dir() {
+            return Err(format!("対象リポジトリ '{}' が見つかりません", active_repo));
+        }
+        let mgr = WorktreeManager::new(&active_repo, format!("{}/.worktrees", active_repo));
+        let live_wt = if worktree_mode == Some("current_branch") {
+            let (_, _, detected_branch) = mgr.detect_git_metadata();
+            let effective_branch = if !detected_branch.is_empty() && detected_branch != "HEAD" {
+                detected_branch
+            } else {
+                base_branch.to_string()
+            };
+            WorktreeInfo {
+                branch: effective_branch,
+                base_branch: base_branch.to_string(),
+                path: active_repo.clone(),
+                additions: 0,
+                deletions: 0,
+                modified_files: Vec::new(),
+                file_stats: Vec::new(),
+                is_clean: true,
+            }
+        } else if let Some(existing_wt) =
+            self.resolve_reusable_worktree(&mgr, session_id, requested_worktree_path)
+        {
+            existing_wt
+        } else {
+            let spec = mgr.compute_worktree_spec_with_issue(session_id, title, base_branch, None);
+            mgr.ensure_worktree(&spec).map_err(|e| e.to_string())?
+        };
+
+        let tc_id = match agent {
+            AgentKind::ClaudeCode => "claude_code",
+            AgentKind::Codex => "codex",
+            AgentKind::Antigravity | AgentKind::Custom(_) => "antigravity",
+        };
+        let toolchains_snap = lock_or_recover(&self.toolchains).clone();
+        let matched_tc = toolchains_snap.iter().find(|t| t.id == tc_id);
+        let is_cli_available = matched_tc.map(|t| t.available).unwrap_or(false);
+        let resolved_bin = matched_tc.and_then(|t| t.binary_path.clone());
+        if !is_cli_available {
+            if let Some(bin_dir) = agent_kanban_core::env_config::agent_bin_dir() {
+                return Err(format!(
+                    "隔離モード (CHIASMA_AGENT_BIN_DIR={}) でエージェント CLI ({}) のモックが見つからないため起動を停止しました",
+                    bin_dir.display(),
+                    tc_id
+                ));
+            }
+        }
+
+        let agent_slug = Self::agent_kind_slug(&agent);
+        let launch_account = self.resolve_launch_account(agent_slug);
+        let (spine_delta_capsule, spine_target_seq, spine_target_epic_rev) =
+            self.peek_spine_delta_capsule(session_id, tc_id, false, &live_wt.path);
+        let effective_user_prompt = if spine_delta_capsule.is_empty() {
+            prompt.to_string()
+        } else {
+            format!("{}\n\n{}", spine_delta_capsule, prompt)
+        };
+        let project_ctx = proj.to_prompt_context();
+        let repo_name = Path::new(&active_repo)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("project");
+        let repo_profile = HarnessProfile::auto_profile_repo(Path::new(&active_repo), repo_name);
+        let outer_context = HarnessCrossCompiler::build_provider_system_append_with_project(
+            Path::new(&active_repo),
+            &agent,
+            harness_mode,
+            &repo_profile,
+            session_id,
+            &live_wt.branch,
+            &live_wt.path,
+            Some(&project_ctx),
+        );
+
+        let bridge_port = self.bridge_port_number();
+        let bridge_url = format!("http://127.0.0.1:{}", bridge_port);
+        let extra_env = launch_account.env_with(vec![
+            ("CHIASMA_SESSION_ID".to_string(), session_id.to_string()),
+            ("CHIASMA_PROJECT_ID".to_string(), proj.id.clone()),
+            ("CHIASMA_WORKTREE_PATH".to_string(), live_wt.path.clone()),
+            ("CHIASMA_BRIDGE_URL".to_string(), bridge_url),
+            ("CHIASMA_BRIDGE_TOKEN".to_string(), self.auth_token.clone()),
+            ("CHIASMA_PORT".to_string(), bridge_port.to_string()),
+        ]);
+
+        let launch_opts = SessionLaunchOptions {
+            resume_session_id: None,
+            model_variant: None,
+            approval_mode: proj.default_approval_mode.as_deref(),
+            image_paths: &[],
+            harness_mode,
+            append_system_prompt: Some(&outer_context),
+            subagent_model: None,
+            chiasma_mcp_only: false,
+        };
+        let mut launch_cmd = if is_cli_available {
+            match agent {
+                AgentKind::ClaudeCode => ClaudeCodeAdapter.build_launch_command_with_launch_options(
+                    &live_wt.path,
+                    &effective_user_prompt,
+                    SessionMode::StructuredStream,
+                    &launch_opts,
+                ),
+                AgentKind::Codex => CodexAdapter::build_exec_json_command_with_launch_options(
+                    &live_wt.path,
+                    &effective_user_prompt,
+                    &launch_opts,
+                ),
+                AgentKind::Antigravity | AgentKind::Custom(_) => {
+                    AntigravityAdapter.build_launch_command_with_launch_options(
+                        &live_wt.path,
+                        &effective_user_prompt,
+                        SessionMode::StructuredStream,
+                        &launch_opts,
+                    )
+                }
+            }
+        } else {
+            AgentLaunchCommand {
+                program: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "printf '[Resident] %s\\n' \"$1\"".to_string(),
+                    "chiasma-resident".to_string(),
+                    prompt.to_string(),
+                ],
+                cwd: live_wt.path.clone(),
+                mode: SessionMode::StructuredStream,
+            }
+        };
+        if is_cli_available {
+            if let Some(bin_path) = resolved_bin {
+                launch_cmd.program = bin_path;
+            }
+        }
+
+        let pid = self.runner.spawn_session_process_with_origin_and_env(
+            session_id,
+            agent,
+            &launch_cmd,
+            &[],
+            false,
+            SessionOrigin::Direct,
+            &extra_env,
+        )?;
+        self.commit_launch_account(session_id, agent_slug, &launch_account, None);
+        self.register_session_project_origin_explicit(
+            session_id,
+            &proj.id,
+            &proj.space_id,
+            storage_root,
+            &active_repo,
+        );
+        self.commit_spine_provider_sync(
+            session_id,
+            tc_id,
+            spine_target_seq,
+            spine_target_epic_rev,
+        );
+        Ok((session_id.to_string(), pid, live_wt))
     }
 
     #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
@@ -4494,6 +4685,7 @@ mod tests {
             active_epic_count: 0,
             active_session_count: 0,
             archived_item_count: 0,
+            resident_agent: Default::default(),
         });
         store.projects.push(projects::ProjectRecord {
             id: "proj-real".to_string(),
@@ -4514,6 +4706,7 @@ mod tests {
             active_epic_count: 0,
             active_session_count: 0,
             archived_item_count: 0,
+            resident_agent: Default::default(),
         });
 
         let changed = store.prune_ephemeral_projects(non_ephemeral_home);

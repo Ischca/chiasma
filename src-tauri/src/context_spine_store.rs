@@ -521,13 +521,30 @@ impl DesktopAppState {
                     .unwrap_or_else(|| registry.active_space_id.clone()),
             )
         };
+        self.register_session_project_origin_explicit(
+            session_id,
+            &project_id,
+            &space_id,
+            &storage_root,
+            repo_path,
+        );
+    }
+
+    pub fn register_session_project_origin_explicit(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        space_id: &str,
+        storage_root: &str,
+        repo_path: &str,
+    ) {
         let mut origins = lock_or_recover(&self.session_project_origins);
         origins.insert(
             session_id.to_string(),
             SessionProjectOrigin {
-                project_id,
-                space_id,
-                storage_root,
+                project_id: project_id.to_string(),
+                space_id: space_id.to_string(),
+                storage_root: storage_root.to_string(),
                 repo_path: repo_path.to_string(),
             },
         );
@@ -608,6 +625,7 @@ impl DesktopAppState {
         for store in bg_orchs {
             store.tick(self);
         }
+        self.tick_resident_agents();
     }
 
     #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]

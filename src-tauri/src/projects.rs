@@ -302,6 +302,105 @@ impl ProjectKnowledgeItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResidentPermission {
+    /// 監視・提案・要対応キューへの集約のみ（自動実行なし）
+    #[default]
+    Observe,
+    /// 監視・提案に加えて、中断セッション（disconnected / rate_limit）の自動再開を許可
+    AutoResume,
+    /// 上記に加えて、CI失敗・レビュー指摘・コンフリクトの自動修正を許可（マージ・本番反映・Issueクローズは不可）
+    AutoFix,
+}
+
+impl ResidentPermission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::AutoResume => "auto_resume",
+            Self::AutoFix => "auto_fix",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "observe" => Some(Self::Observe),
+            "auto_resume" => Some(Self::AutoResume),
+            "auto_fix" => Some(Self::AutoFix),
+            _ => None,
+        }
+    }
+
+    pub fn allows_auto_resume(self) -> bool {
+        matches!(self, Self::AutoResume | Self::AutoFix)
+    }
+
+    pub fn allows_auto_fix(self) -> bool {
+        matches!(self, Self::AutoFix)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResidentAgentConfig {
+    pub enabled: bool,
+    pub permission: ResidentPermission,
+    pub auto_worktree_reclaim: bool,
+}
+
+impl ResidentAgentConfig {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert("enabled".to_string(), JsonValue::Bool(self.enabled));
+        map.insert(
+            "permission".to_string(),
+            JsonValue::Str(self.permission.as_str().to_string()),
+        );
+        map.insert(
+            "autoWorktreeReclaim".to_string(),
+            JsonValue::Bool(self.auto_worktree_reclaim),
+        );
+        JsonValue::Object(map)
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Self {
+        let enabled = v
+            .get("enabled")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let permission = v
+            .get("permission")
+            .and_then(JsonValue::as_str)
+            .and_then(ResidentPermission::parse)
+            .unwrap_or_default();
+        let auto_worktree_reclaim = v
+            .get("autoWorktreeReclaim")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        Self {
+            enabled,
+            permission,
+            auto_worktree_reclaim,
+        }
+    }
+
+    /// Applies partial updates from a JSON patch object. Returns an error on invalid permission values.
+    pub fn apply_patch_json(&mut self, v: &JsonValue) -> Result<(), String> {
+        if let Some(enabled) = v.get("enabled").and_then(JsonValue::as_bool) {
+            self.enabled = enabled;
+        }
+        if let Some(perm_raw) = v.get("permission").and_then(JsonValue::as_str) {
+            let parsed = ResidentPermission::parse(perm_raw).ok_or_else(|| {
+                format!("不正な常駐権限レベルです: {}", perm_raw)
+            })?;
+            self.permission = parsed;
+        }
+        if let Some(reclaim) = v.get("autoWorktreeReclaim").and_then(JsonValue::as_bool) {
+            self.auto_worktree_reclaim = reclaim;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRecord {
     pub id: String,
@@ -322,6 +421,7 @@ pub struct ProjectRecord {
     pub active_epic_count: u32,
     pub active_session_count: u32,
     pub archived_item_count: u32,
+    pub resident_agent: ResidentAgentConfig,
 }
 
 impl ProjectRecord {
@@ -438,6 +538,10 @@ impl ProjectRecord {
             "archivedItemCount".to_string(),
             JsonValue::Uint(self.archived_item_count as u64),
         );
+        map.insert(
+            "residentAgent".to_string(),
+            self.resident_agent.to_json_value(),
+        );
         JsonValue::Object(map)
     }
 
@@ -532,6 +636,10 @@ impl ProjectRecord {
             .get("archivedItemCount")
             .and_then(JsonValue::as_u64)
             .unwrap_or(0) as u32;
+        let resident_agent = v
+            .get("residentAgent")
+            .map(ResidentAgentConfig::from_json_value)
+            .unwrap_or_default();
         Some(Self {
             id,
             space_id,
@@ -551,6 +659,7 @@ impl ProjectRecord {
             active_epic_count,
             active_session_count,
             archived_item_count,
+            resident_agent,
         })
     }
 }
@@ -651,6 +760,7 @@ impl ProjectRegistryStore {
                     active_epic_count: 0,
                     active_session_count: 0,
                     archived_item_count: 0,
+                    resident_agent: ResidentAgentConfig::default(),
                 });
                 if let Some(last_proj) = store.projects.last() {
                     let _ = Self::storage_root_for_project(chiasma_home, last_proj);
@@ -881,6 +991,7 @@ impl ProjectRegistryStore {
             active_epic_count: epics,
             active_session_count: quicks,
             archived_item_count: archives,
+            resident_agent: ResidentAgentConfig::default(),
         });
         Some(id)
     }
@@ -935,6 +1046,7 @@ impl ProjectRegistryStore {
             active_epic_count: epics,
             active_session_count: quicks,
             archived_item_count: archives,
+            resident_agent: ResidentAgentConfig::default(),
         });
         self.active_project_id = id.clone();
         self.active_space_id = default_space;

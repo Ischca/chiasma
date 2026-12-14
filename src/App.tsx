@@ -5,6 +5,13 @@ import { isImeComposingEvent } from "./lib/ime";
 import { extractSessionSummaryInput, summarizeEpicStatuses } from "./lib/epicSummary";
 import { AttentionQueuePanel } from "./components/AttentionQueuePanel";
 import {
+  fetchResidentAttention,
+  fetchResidentStatus,
+  setResidentPaused,
+  type ResidentAttentionItem,
+  type ResidentStatusResponse,
+} from "./lib/residentAgent";
+import {
   buildAttentionQueueItems,
   buildAutoResumeQueuedEntry,
   classifyDisconnectedProbeResult,
@@ -13,8 +20,10 @@ import {
   resetAutoResumeProgress,
   shouldSendTurnCompletionNotification,
   shouldUpdateLastAgentEventAt,
+  type AttentionQueueItem,
   type AutoResumeTracker,
   type DisconnectedProbeOutcome,
+  type SupervisorStopReason,
 } from "./lib/sessionSupervisor";
 import {
   MANAGED_DECISION_STATUSES,
@@ -6742,24 +6751,119 @@ export function App() {
   const verifyingDisconnectedSessionIdsRef = useRef<Set<string>>(new Set());
   const notifiedAttentionIdsRef = useRef<Set<string>>(new Set());
   const initialAttentionSeededRef = useRef<boolean>(false);
+  const [residentStatus, setResidentStatus] = useState<ResidentStatusResponse | null>(null);
+  const [residentAttention, setResidentAttention] = useState<ResidentAttentionItem[]>([]);
 
-  const attentionQueueItems = useMemo(
-    () =>
-      buildAttentionQueueItems({
-        epics,
-        quickSessions,
-        managedRunStates,
-        trackers: autoResumeTrackers,
-        providerStatuses,
-        autoResumeEnabled,
-        autoResumePaused,
-      }),
-    [epics, quickSessions, managedRunStates, autoResumeTrackers, providerStatuses, autoResumeEnabled, autoResumePaused]
-  );
+  const refreshResidentState = useCallback(async () => {
+    const [st, att] = await Promise.all([fetchResidentStatus(), fetchResidentAttention()]);
+    if (st) setResidentStatus(st);
+    setResidentAttention(att);
+  }, []);
 
   useEffect(() => {
     if (!stateLoaded) return;
-    const currentIds = new Set(attentionQueueItems.map((i) => i.id));
+    void refreshResidentState();
+    const timer = window.setInterval(() => {
+      void refreshResidentState();
+    }, 15_000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "visible") {
+        void refreshResidentState();
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [stateLoaded, activeProject?.id, refreshResidentState]);
+
+  const handleToggleResidentPause = useCallback(async () => {
+    const nextPaused = !(residentStatus?.paused ?? false);
+    const ok = await setResidentPaused(nextPaused);
+    if (ok) {
+      await refreshResidentState();
+      setToastMessage(nextPaused ? "常駐エージェントを一時停止しました" : "常駐エージェントを再開しました");
+    }
+  }, [residentStatus?.paused, refreshResidentState]);
+
+  const attentionQueueItems = useMemo(() => {
+    const localItems = buildAttentionQueueItems({
+      epics,
+      quickSessions,
+      managedRunStates,
+      trackers: autoResumeTrackers,
+      providerStatuses,
+      autoResumeEnabled,
+      autoResumePaused,
+    }).map((item) => ({
+      ...item,
+      projectId: activeProject?.id,
+      projectName: activeProject?.name,
+    }));
+    const seen = new Set(localItems.map((i) => `${i.projectId ?? ""}:${i.id}`));
+    const toAgent = (raw: string): AgentKind =>
+      raw === "claude_code" || raw === "antigravity" ? raw : "codex";
+    const toStopReason = (raw: string): SupervisorStopReason => {
+      switch (raw) {
+        case "disconnected":
+        case "rate_limit":
+        case "cli_error":
+        case "auth_required":
+        case "no_diff_confirm":
+        case "needs_input":
+        case "approval_wait":
+        case "ci_or_conflict":
+        case "idle_timeout":
+          return raw;
+        default:
+          return "needs_input";
+      }
+    };
+    const merged: AttentionQueueItem[] = [...localItems];
+    for (const r of residentAttention) {
+      const key = `${r.projectId}:${r.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({
+        id: r.id,
+        projectId: r.projectId,
+        projectName: r.projectName,
+        kind: r.kind,
+        epicId: r.epicId,
+        epicName: r.epicName,
+        title: r.title,
+        agent: toAgent(r.agent),
+        stopReason: toStopReason(r.stopReason),
+        reasonLabel: r.reasonLabel,
+        questionSummary: r.questionSummary,
+        nextActionText: r.questionSummary,
+        options: [],
+        waitingMs: r.waitingMs,
+        blockedWorkCount: r.blockedWorkCount,
+        priorityScore: r.priorityScore,
+      });
+    }
+    return merged.sort((a, b) => b.priorityScore - a.priorityScore);
+  }, [
+    epics,
+    quickSessions,
+    managedRunStates,
+    autoResumeTrackers,
+    providerStatuses,
+    autoResumeEnabled,
+    autoResumePaused,
+    activeProject?.id,
+    activeProject?.name,
+    residentAttention,
+  ]);
+
+  useEffect(() => {
+    if (!stateLoaded) return;
+    const itemKey = (i: AttentionQueueItem) => `${i.projectId ?? "active"}:${i.id}:${i.stopReason}`;
+    const currentIds = new Set(attentionQueueItems.map(itemKey));
     if (!initialAttentionSeededRef.current) {
       notifiedAttentionIdsRef.current = currentIds;
       initialAttentionSeededRef.current = true;
@@ -6769,8 +6873,9 @@ export function App() {
       if (!currentIds.has(prevId)) notifiedAttentionIdsRef.current.delete(prevId);
     }
     for (const item of attentionQueueItems) {
-      if (notifiedAttentionIdsRef.current.has(item.id)) continue;
-      notifiedAttentionIdsRef.current.add(item.id);
+      const key = itemKey(item);
+      if (notifiedAttentionIdsRef.current.has(key)) continue;
+      notifiedAttentionIdsRef.current.add(key);
       apiFetch(`${BRIDGE_BASE_URL}/api/system/notify`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -6902,9 +7007,11 @@ export function App() {
     }
   };
 
+  const activeProjectResidentEnabled = Boolean(activeProject?.residentAgent?.enabled);
+
   const runSupervisorTickRef = useRef(() => {});
   runSupervisorTickRef.current = () => {
-    if (!stateLoaded || isSwitchingRepoRef.current || !autoResumeEnabled || autoResumePaused) return;
+    if (!stateLoaded || isSwitchingRepoRef.current || !autoResumeEnabled || autoResumePaused || activeProjectResidentEnabled) return;
     const batch = evaluateSupervisorBatch({
       epics,
       quickSessions,
@@ -8833,6 +8940,7 @@ export function App() {
     epics,
     quickSessions,
     syncLinks: syncSessionPrAndIssueLinks,
+    residentAgentEnabled: activeProjectResidentEnabled,
   });
   useWorktreeReclaim({
     stateLoaded,
@@ -8875,6 +8983,7 @@ export function App() {
     activePollingSessionsRef,
     stopRequestedSessionsRef,
     syncSessionPrAndIssueLinks,
+    residentAgentEnabled: activeProjectResidentEnabled,
   });
 
   const sessionCompletion = useSessionManualCompletion({
@@ -10235,18 +10344,28 @@ export function App() {
               items={attentionQueueItems}
               autoResumeEnabled={autoResumeEnabled}
               autoResumePaused={autoResumePaused}
+              residentActive={Boolean(residentStatus?.projects.some((p) => p.enabled))}
+              residentPaused={residentStatus?.paused ?? false}
               onToggleAutoResume={() => setAutoResumeEnabled((v) => !v)}
               onTogglePauseAutoResume={() => setAutoResumePaused((v) => !v)}
+              onToggleResidentPause={() => void handleToggleResidentPause()}
               onOpenSession={(item) => {
-                if (item.epicId) {
-                  setActiveEpicId(item.epicId);
-                  setSelectedQuickId(null);
-                  setSelectedSubItemId(item.id);
+                const openTarget = () => {
+                  if (item.epicId) {
+                    setActiveEpicId(item.epicId);
+                    setSelectedQuickId(null);
+                    setSelectedSubItemId(item.id);
+                  } else {
+                    setSelectedSubItemId(null);
+                    setSelectedQuickId(item.id);
+                  }
+                  setCenterMode("focus_card");
+                };
+                if (item.projectId && item.projectId !== activeProject?.id) {
+                  void handleSwitchProject(item.projectId).then(openTarget);
                 } else {
-                  setSelectedSubItemId(null);
-                  setSelectedQuickId(item.id);
+                  openTarget();
                 }
-                setCenterMode("focus_card");
               }}
               onSelectDecisionOption={(item, opt) => {
                 if (item.epicId) {
@@ -10326,6 +10445,9 @@ export function App() {
               }}
               onOpenProjectArchives={(pid) => void handleOpenProjectArchives(pid)}
               onPickFolderForProject={handlePickFolderForProject}
+              residentStatus={residentStatus?.projects.find((p) => p.projectId === activeProject.id)}
+              residentPaused={residentStatus?.paused ?? false}
+              onToggleResidentPause={() => void handleToggleResidentPause()}
             />
           ) : centerMode === "all_epics" || !activeEpic ? (
             /* -------- MODE 0: Top-Level All-Epics Overview (Tile Grid UI + Filtering + Session Bundling D&D) -------- */

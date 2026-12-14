@@ -79,6 +79,8 @@ export interface UsePrAutopilotParams {
   activePollingSessionsRef: MutableRefObject<Set<string>>;
   stopRequestedSessionsRef: MutableRefObject<Set<string>>;
   syncSessionPrAndIssueLinks: () => Promise<void>;
+  /** プロジェクト常駐エージェントが有効な場合、Rust 側に一元化して二重起動を防ぐ。 */
+  residentAgentEnabled?: boolean | undefined;
 }
 
 async function postBridge(path: string, payload: Record<string, unknown>): Promise<Record<string, unknown> | null> {
@@ -336,7 +338,7 @@ export function usePrAutopilot(params: UsePrAutopilotParams): void {
 
     const tick = async () => {
       const p = latest.current;
-      if (!p.stateLoaded || p.isSwitchingRepoRef.current) return;
+      if (!p.stateLoaded || p.isSwitchingRepoRef.current || p.residentAgentEnabled) return;
       const epoch = p.repoEpochRef.current;
       const targets = selectPrWatchTargets({
         quickSessions: p.quickSessions,

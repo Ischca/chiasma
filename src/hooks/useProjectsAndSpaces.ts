@@ -421,6 +421,11 @@ export function useProjectsAndSpaces(params: UseProjectsAndSpacesParams) {
     linkedRepoPaths?: string[] | undefined;
     defaultAgent?: string | undefined;
     defaultApprovalMode?: string | undefined;
+    residentAgent?: {
+      enabled?: boolean | undefined;
+      permission?: "observe" | "auto_resume" | "auto_fix" | undefined;
+      autoWorktreeReclaim?: boolean | undefined;
+    } | undefined;
   }) => {
     await mutateProjects("/api/projects/update", patch, "プロジェクトの更新に失敗しました");
   };

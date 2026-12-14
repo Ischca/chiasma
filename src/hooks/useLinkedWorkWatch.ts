@@ -13,6 +13,8 @@ interface UseLinkedWorkWatchParams {
   quickSessions: QuickStandaloneSession[];
   /** 既存の同期の入口。watchOnly で、監視対象だけに絞った同期になる。 */
   syncLinks: (opts: { watchOnly: boolean }) => Promise<void>;
+  /** プロジェクト常駐エージェントが有効な場合、Rust 側に一元化して二重監視を防ぐ。 */
+  residentAgentEnabled?: boolean | undefined;
 }
 
 /**
@@ -27,7 +29,7 @@ export function useLinkedWorkWatch(params: UseLinkedWorkWatchParams): void {
   useEffect(() => {
     const run = (trigger: "focus" | "tick") => {
       const p = latest.current;
-      if (!p.stateLoaded || p.isSwitchingRepoRef.current) return;
+      if (!p.stateLoaded || p.isSwitchingRepoRef.current || p.residentAgentEnabled) return;
       const now = Date.now();
       const due = shouldRunLinkedWorkWatch({
         trigger,

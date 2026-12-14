@@ -274,6 +274,7 @@ impl LocalBridgeServer {
                                 active_epic_count: epics,
                                 active_session_count: quicks,
                                 archived_item_count: archives,
+                                resident_agent: Default::default(),
                             };
                             let _ =
                                 ProjectRegistryStore::storage_root_for_project(&chiasma_home, &rec);
@@ -307,6 +308,7 @@ impl LocalBridgeServer {
                             active_epic_count: 0,
                             active_session_count: 0,
                             archived_item_count: 0,
+                            resident_agent: Default::default(),
                         };
                         let _ = ProjectRegistryStore::storage_root_for_project(&chiasma_home, &rec);
                         registry.projects.push(rec);
@@ -501,6 +503,14 @@ impl LocalBridgeServer {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string);
+                    }
+                    if let Some(resident_val) = parsed.get("residentAgent") {
+                        if let Err(e) = proj.resident_agent.apply_patch_json(resident_val) {
+                            return Some(format!(
+                                r#"{{"status":"error","error":"{}"}}"#,
+                                escape_json_str(&e)
+                            ));
+                        }
                     }
                     if let Err(e) = registry.save(&chiasma_home) {
                         return Some(format!(

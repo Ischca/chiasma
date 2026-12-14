@@ -195,6 +195,13 @@ fn failed_log_tail(repo_dir: &Path, details_url: &str, fetched_runs: &mut usize)
     tail
 }
 
+pub(crate) fn fetch_pr_snapshot_for_repo(
+    repo_dir: &Path,
+    number: u64,
+) -> Result<JsonValue, (bool, String)> {
+    snapshot(repo_dir, number)
+}
+
 fn snapshot(repo_dir: &Path, number: u64) -> Result<JsonValue, CmdError> {
     let view = run_gh(repo_dir, &pw::build_snapshot_view_args(number), GH_TIMEOUT, GH_MAX_OUTPUT)?;
     let threads = run_gh(repo_dir, &pw::build_review_threads_args(number), GH_TIMEOUT, GH_MAX_OUTPUT)?;

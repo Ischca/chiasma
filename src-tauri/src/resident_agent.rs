@@ -1,0 +1,1349 @@
+//! Project-scoped resident monitoring & background execution engine (#94, #133).
+//!
+//! Runs inside the Rust background tick loop independently of UI visibility,
+//! focus, React component mounts, or the currently selected project.
+
+use crate::projects::{ProjectRecord, ProjectRegistryStore};
+use crate::resident_pr::{
+    execute_resident_pr_push, plan_resident_pr_action, PrAutopilotStateDoc, ResidentPrPlan,
+};
+use crate::{atomic_write_string, DesktopAppState};
+use agent_kanban_core::json::{JsonObjectBuilder, JsonValue};
+use agent_kanban_core::lock_or_recover;
+use agent_kanban_core::models::{AgentKind, HarnessMode, SessionStatus};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const RESIDENT_RUNTIME_FILE: &str = "resident-agent.json";
+const DEFAULT_TICK_INTERVAL_SECS: u64 = 30;
+const PR_POLL_INTERVAL_SECS: u64 = 90;
+const MAX_BACKOFF_SECS: u64 = 1800;
+const MAX_AUTO_RESUMES_PER_DAY: u64 = 3;
+
+#[derive(Debug, Clone, Default)]
+pub struct ResidentProjectPersisted {
+    pub last_tick_epoch: u64,
+    pub last_pr_poll_epoch: u64,
+    pub last_outcome: String,
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+    pub next_allowed_tick_epoch: u64,
+    pub watched_pr_count: u32,
+    pub watched_issue_count: u32,
+    pub interrupted_count: u32,
+    pub incomplete_count: u32,
+    pub last_action_summary: Option<String>,
+}
+
+impl ResidentProjectPersisted {
+    fn to_json_value(&self) -> JsonValue {
+        let mut b = JsonObjectBuilder::new()
+            .num_u64("lastTickEpoch", self.last_tick_epoch)
+            .num_u64("lastPrPollEpoch", self.last_pr_poll_epoch)
+            .str("lastOutcome", &self.last_outcome)
+            .num_u64("consecutiveFailures", self.consecutive_failures as u64)
+            .num_u64("nextAllowedTickEpoch", self.next_allowed_tick_epoch)
+            .num_u64("watchedPrCount", self.watched_pr_count as u64)
+            .num_u64("watchedIssueCount", self.watched_issue_count as u64)
+            .num_u64("interruptedCount", self.interrupted_count as u64)
+            .num_u64("incompleteCount", self.incomplete_count as u64);
+        if let Some(ref err) = self.last_error {
+            b = b.str("lastError", err);
+        }
+        if let Some(ref act) = self.last_action_summary {
+            b = b.str("lastActionSummary", act);
+        }
+        b.build()
+    }
+
+    fn from_json_value(v: &JsonValue) -> Self {
+        Self {
+            last_tick_epoch: v.get("lastTickEpoch").and_then(JsonValue::as_u64).unwrap_or(0),
+            last_pr_poll_epoch: v.get("lastPrPollEpoch").and_then(JsonValue::as_u64).unwrap_or(0),
+            last_outcome: v
+                .get("lastOutcome")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("idle")
+                .to_string(),
+            last_error: v
+                .get("lastError")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            consecutive_failures: v
+                .get("consecutiveFailures")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            next_allowed_tick_epoch: v
+                .get("nextAllowedTickEpoch")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            watched_pr_count: v
+                .get("watchedPrCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            watched_issue_count: v
+                .get("watchedIssueCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            interrupted_count: v
+                .get("interruptedCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            incomplete_count: v
+                .get("incompleteCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            last_action_summary: v
+                .get("lastActionSummary")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResidentRuntimeStore {
+    pub global_paused: bool,
+    pub projects: BTreeMap<String, ResidentProjectPersisted>,
+}
+
+impl ResidentRuntimeStore {
+    pub fn file_path(chiasma_home: &Path) -> PathBuf {
+        chiasma_home.join(RESIDENT_RUNTIME_FILE)
+    }
+
+    pub fn load(chiasma_home: &Path) -> Self {
+        let path = Self::file_path(chiasma_home);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(v) = JsonValue::parse(&raw) else {
+            return Self::default();
+        };
+        let global_paused = v
+            .get("globalPaused")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let mut projects = BTreeMap::new();
+        if let Some(obj) = v.get("projects").and_then(JsonValue::as_object) {
+            for (pid, pval) in obj {
+                projects.insert(pid.clone(), ResidentProjectPersisted::from_json_value(pval));
+            }
+        }
+        Self {
+            global_paused,
+            projects,
+        }
+    }
+
+    pub fn save(&self, chiasma_home: &Path) -> Result<(), String> {
+        let mut proj_map = BTreeMap::new();
+        for (pid, p) in &self.projects {
+            proj_map.insert(pid.clone(), p.to_json_value());
+        }
+        let payload = JsonObjectBuilder::new()
+            .num_u64("schemaVersion", 1)
+            .bool_val("globalPaused", self.global_paused)
+            .val("projects", JsonValue::Object(proj_map))
+            .build_string();
+        atomic_write_string(&Self::file_path(chiasma_home), &payload)
+            .map_err(|e| format!("常駐エージェント状態の保存に失敗しました: {e}"))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResidentAttentionItem {
+    pub project_id: String,
+    pub project_name: String,
+    pub session_id: String,
+    pub kind: String,
+    pub epic_id: Option<String>,
+    pub epic_name: Option<String>,
+    pub title: String,
+    pub agent: String,
+    pub stop_reason: String,
+    pub reason_label: String,
+    pub question_summary: String,
+    pub waiting_ms: u64,
+    pub blocked_work_count: u32,
+    pub priority_score: u64,
+}
+
+impl ResidentAttentionItem {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut b = JsonObjectBuilder::new()
+            .str("projectId", &self.project_id)
+            .str("projectName", &self.project_name)
+            .str("id", &self.session_id)
+            .str("kind", &self.kind)
+            .str("title", &self.title)
+            .str("agent", &self.agent)
+            .str("stopReason", &self.stop_reason)
+            .str("reasonLabel", &self.reason_label)
+            .str("questionSummary", &self.question_summary)
+            .num_u64("waitingMs", self.waiting_ms)
+            .num_u64("blockedWorkCount", self.blocked_work_count as u64)
+            .num_u64("priorityScore", self.priority_score);
+        if let Some(ref eid) = self.epic_id {
+            b = b.str("epicId", eid);
+        }
+        if let Some(ref ename) = self.epic_name {
+            b = b.str("epicName", ename);
+        }
+        b.build()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ResidentAgentManager {
+    pub runtime: ResidentRuntimeStore,
+    pub in_flight_projects: HashSet<String>,
+    pub in_flight_sessions: HashSet<String>,
+    pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
+    pub notified_keys: HashSet<String>,
+}
+
+impl ResidentAgentManager {
+    pub fn load(chiasma_home: &Path) -> Self {
+        Self {
+            runtime: ResidentRuntimeStore::load(chiasma_home),
+            ..Default::default()
+        }
+    }
+
+    pub fn build_status_json(&self, projects: &[ProjectRecord]) -> String {
+        let mut arr = Vec::new();
+        for proj in projects {
+            if proj.archived {
+                continue;
+            }
+            let rt = self.runtime.projects.get(&proj.id).cloned().unwrap_or_default();
+            let att_count = self
+                .attention_by_project
+                .get(&proj.id)
+                .map(|v| v.len() as u64)
+                .unwrap_or(0);
+            let mut b = JsonObjectBuilder::new()
+                .str("projectId", &proj.id)
+                .str("projectName", &proj.name)
+                .bool_val("enabled", proj.resident_agent.enabled)
+                .str("permission", proj.resident_agent.permission.as_str())
+                .bool_val("autoWorktreeReclaim", proj.resident_agent.auto_worktree_reclaim)
+                .bool_val("inFlight", self.in_flight_projects.contains(&proj.id))
+                .num_u64("lastTickEpoch", rt.last_tick_epoch)
+                .str("lastOutcome", if proj.resident_agent.enabled { &rt.last_outcome } else { "disabled" })
+                .num_u64("consecutiveFailures", rt.consecutive_failures as u64)
+                .num_u64("nextAllowedTickEpoch", rt.next_allowed_tick_epoch)
+                .num_u64("watchedPrCount", rt.watched_pr_count as u64)
+                .num_u64("watchedIssueCount", rt.watched_issue_count as u64)
+                .num_u64("interruptedCount", rt.interrupted_count as u64)
+                .num_u64("incompleteCount", rt.incomplete_count as u64)
+                .num_u64("attentionCount", att_count);
+            if let Some(ref err) = rt.last_error {
+                b = b.str("lastError", err);
+            }
+            if let Some(ref act) = rt.last_action_summary {
+                b = b.str("lastActionSummary", act);
+            }
+            arr.push(b.build());
+        }
+        JsonObjectBuilder::new()
+            .str("status", "ok")
+            .bool_val("paused", self.runtime.global_paused)
+            .val("projects", JsonValue::Array(arr))
+            .build_string()
+    }
+
+    pub fn build_attention_json(&self) -> String {
+        let mut all: Vec<&ResidentAttentionItem> = self
+            .attention_by_project
+            .values()
+            .flat_map(|v| v.iter())
+            .collect();
+        all.sort_by(|a, b| b.priority_score.cmp(&a.priority_score));
+        let arr = all.into_iter().map(ResidentAttentionItem::to_json_value).collect();
+        JsonObjectBuilder::new()
+            .str("status", "ok")
+            .val("items", JsonValue::Array(arr))
+            .build_string()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SessionScanTarget {
+    session_id: String,
+    kind: String,
+    epic_id: Option<String>,
+    epic_name: Option<String>,
+    title: String,
+    agent_slug: String,
+    worktree_path: Option<String>,
+    worktree_branch: Option<String>,
+    worktree_mode: Option<String>,
+    base_branch: String,
+    pr_number: Option<u64>,
+    pr_autopilot_mode: String,
+    pr_autopilot_state_json: Option<JsonValue>,
+    stop_reason: String,
+    manually_stopped: bool,
+    has_pending_approval: bool,
+    question_summary: String,
+    has_queued_turn: bool,
+    auto_resume_count_today: u64,
+    auto_resume_date_key: String,
+    auto_resume_last_reason: String,
+    auto_resume_escalated: bool,
+    blocked_work_count: u32,
+}
+
+#[derive(Debug, Default)]
+struct ProjectScanResult {
+    watched_pr_count: u32,
+    watched_issue_count: u32,
+    interrupted_count: u32,
+    incomplete_count: u32,
+    targets: Vec<SessionScanTarget>,
+    attention_items: Vec<ResidentAttentionItem>,
+}
+
+fn is_session_done(session: &JsonValue) -> bool {
+    let status = session
+        .get("status")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let health = session
+        .get("health")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    matches!(
+        status.as_str(),
+        "done" | "completed" | "archived"
+    ) || matches!(health.as_str(), "done" | "completed" | "merged" | "archived")
+}
+
+fn open_pr_number(session: &JsonValue) -> Option<u64> {
+    if let Some(arr) = session.get("linkedPrs").and_then(JsonValue::as_array) {
+        for pr in arr {
+            let state = pr.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+            if !state.eq_ignore_ascii_case("MERGED") && !state.eq_ignore_ascii_case("CLOSED") {
+                if let Some(num) = pr.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0) {
+                    return Some(num);
+                }
+            }
+        }
+    }
+    if let Some(pr) = session.get("linkedPr") {
+        let state = pr.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        if !state.eq_ignore_ascii_case("MERGED") && !state.eq_ignore_ascii_case("CLOSED") {
+            return pr.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0);
+        }
+    }
+    None
+}
+
+fn open_issue_count(session: &JsonValue) -> u32 {
+    let mut count = 0u32;
+    if let Some(arr) = session.get("linkedIssues").and_then(JsonValue::as_array) {
+        for iss in arr {
+            let state = iss.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+            if !state.eq_ignore_ascii_case("closed") {
+                count += 1;
+            }
+        }
+    } else if let Some(iss) = session.get("linkedIssue") {
+        let state = iss.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        if !state.eq_ignore_ascii_case("closed") && iss.get("number").and_then(JsonValue::as_u64).is_some() {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn classify_session_stop(session: &JsonValue) -> (&'static str, &'static str) {
+    if let Some(pa) = session.get("pendingApproval") {
+        if !pa.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
+            && !matches!(pa, JsonValue::Null)
+        {
+            return ("approval_wait", "承認待ち");
+        }
+    }
+    let health = session.get("health").and_then(JsonValue::as_str).unwrap_or("");
+    let status = session.get("status").and_then(JsonValue::as_str).unwrap_or("");
+    let stop = session
+        .get("stopReason")
+        .and_then(JsonValue::as_str)
+        .or_else(|| session.get("pulseDigest").and_then(|d| d.get("stopReason")).and_then(JsonValue::as_str))
+        .unwrap_or("");
+    match stop {
+        "disconnected" => return ("disconnected", "接続切れ"),
+        "rate_limit" | "quota" | "overloaded" => return ("rate_limit", "レート制限・クォータ"),
+        "auth_required" => return ("auth_required", "認証待ち"),
+        "needs_input" => return ("needs_input", "返答待ち"),
+        "approval_wait" => return ("approval_wait", "承認待ち"),
+        "error" => return ("cli_error", "CLIエラー"),
+        _ => {}
+    }
+    if matches!(health, "draft_conflict" | "draft_ci_failed") {
+        return ("ci_or_conflict", "CI失敗 / コンフリクト");
+    }
+    if health == "needs_decision" || status == "needs_decision" {
+        return ("needs_input", "要確認");
+    }
+    ("none", "")
+}
+
+fn has_pending_queued_turn(session: &JsonValue) -> bool {
+    session
+        .get("sessionLogs")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|logs| {
+            logs.iter().any(|l| {
+                l.get("queuedTurn").is_some_and(|q| !matches!(q, JsonValue::Null))
+                    && !l.get("cancelledBeforeStart").and_then(JsonValue::as_bool).unwrap_or(false)
+            })
+        })
+}
+
+fn scan_one_session(
+    proj: &ProjectRecord,
+    session: &JsonValue,
+    kind: &str,
+    epic_id: Option<&str>,
+    epic_name: Option<&str>,
+    blocked_work_count: u32,
+    scan: &mut ProjectScanResult,
+) {
+    let Some(sid) = session.get("id").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if is_session_done(session) {
+        return;
+    }
+    scan.incomplete_count += 1;
+    let pr_number = open_pr_number(session);
+    if pr_number.is_some() {
+        scan.watched_pr_count += 1;
+    }
+    let issue_count = open_issue_count(session);
+    scan.watched_issue_count += issue_count;
+
+    let (stop_reason, reason_label) = classify_session_stop(session);
+    if stop_reason != "none" {
+        scan.interrupted_count += 1;
+    }
+
+    if pr_number.is_none() && issue_count == 0 && stop_reason == "none" {
+        return;
+    }
+
+    let title = session
+        .get("title")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(sid)
+        .to_string();
+    let agent_slug = session
+        .get("assignedAgent")
+        .or_else(|| session.get("agent"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("codex")
+        .to_string();
+    let question_summary = session
+        .get("pulseDigest")
+        .and_then(|d| d.get("blockerReason"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| session.get("stateSummary").and_then(JsonValue::as_str))
+        .unwrap_or(reason_label)
+        .to_string();
+
+    if stop_reason != "none"
+        && (!proj.resident_agent.permission.allows_auto_resume()
+            || !matches!(stop_reason, "disconnected" | "rate_limit"))
+    {
+        scan.attention_items.push(ResidentAttentionItem {
+            project_id: proj.id.clone(),
+            project_name: proj.name.clone(),
+            session_id: sid.to_string(),
+            kind: kind.to_string(),
+            epic_id: epic_id.map(ToString::to_string),
+            epic_name: epic_name.map(ToString::to_string),
+            title: title.clone(),
+            agent: agent_slug.clone(),
+            stop_reason: stop_reason.to_string(),
+            reason_label: reason_label.to_string(),
+            question_summary: question_summary.clone(),
+            waiting_ms: 0,
+            blocked_work_count,
+            priority_score: (blocked_work_count as u64) * 300_000,
+        });
+    }
+
+    let pa_cfg = session.get("prAutopilot");
+    let pa_mode = pa_cfg
+        .and_then(|c| c.get("mode"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("default")
+        .to_string();
+    let pa_state_json = pa_cfg.and_then(|c| c.get("state")).cloned();
+    let manually_stopped = session
+        .get("manuallyStopped")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+        || stop_reason == "stopped";
+    let has_pending_approval = session.get("pendingApproval").is_some_and(|pa| {
+        !matches!(pa, JsonValue::Null)
+            && !pa.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
+    });
+
+    let ar = session.get("autoResumeState");
+    scan.targets.push(SessionScanTarget {
+        session_id: sid.to_string(),
+        kind: kind.to_string(),
+        epic_id: epic_id.map(ToString::to_string),
+        epic_name: epic_name.map(ToString::to_string),
+        title,
+        agent_slug,
+        worktree_path: session.get("worktreePath").and_then(JsonValue::as_str).map(ToString::to_string),
+        worktree_branch: session.get("worktreeBranch").and_then(JsonValue::as_str).map(ToString::to_string),
+        worktree_mode: session.get("worktreeMode").and_then(JsonValue::as_str).map(ToString::to_string),
+        base_branch: session
+            .get("baseBranch")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("main")
+            .to_string(),
+        pr_number,
+        pr_autopilot_mode: pa_mode,
+        pr_autopilot_state_json: pa_state_json,
+        stop_reason: stop_reason.to_string(),
+        manually_stopped,
+        has_pending_approval,
+        question_summary,
+        has_queued_turn: has_pending_queued_turn(session),
+        auto_resume_count_today: ar.and_then(|x| x.get("countToday")).and_then(JsonValue::as_u64).unwrap_or(0),
+        auto_resume_date_key: ar
+            .and_then(|x| x.get("dateKey"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        auto_resume_last_reason: ar
+            .and_then(|x| x.get("lastStopReason"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        auto_resume_escalated: ar
+            .and_then(|x| x.get("escalatedToHuman"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        blocked_work_count,
+    });
+}
+
+fn scan_project_workspace_state(proj: &ProjectRecord, parsed: &JsonValue) -> ProjectScanResult {
+    let mut scan = ProjectScanResult::default();
+    if let Some(epics) = parsed.get("epics").and_then(JsonValue::as_array) {
+        for ep in epics {
+            let epic_id = ep.get("id").and_then(JsonValue::as_str);
+            let epic_name = ep.get("name").and_then(JsonValue::as_str);
+            if let Some(items) = ep.get("items").and_then(JsonValue::as_array) {
+                let incomplete_in_epic = items.iter().filter(|i| !is_session_done(i)).count().max(1) as u32;
+                for item in items {
+                    scan_one_session(
+                        proj,
+                        item,
+                        "epic_sub_item",
+                        epic_id,
+                        epic_name,
+                        incomplete_in_epic,
+                        &mut scan,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(quicks) = parsed.get("quickSessions").and_then(JsonValue::as_array) {
+        for qs in quicks {
+            scan_one_session(proj, qs, "quick_session", None, None, 1, &mut scan);
+        }
+    }
+    scan
+}
+
+fn utc_date_key(epoch_secs: u64) -> String {
+    let days = epoch_secs / 86_400;
+    format!("day-{days}")
+}
+
+fn backoff_secs(consecutive_failures: u32) -> u64 {
+    let exp = consecutive_failures.saturating_sub(1).min(6);
+    (30u64.saturating_mul(1u64 << exp)).min(MAX_BACKOFF_SECS)
+}
+
+fn is_session_busy_in_app(state: &DesktopAppState, session_id: &str) -> bool {
+    if let Some(snap) = state.runner.snapshot(session_id) {
+        if matches!(snap.status, SessionStatus::Running | SessionStatus::AwaitingApproval) {
+            return true;
+        }
+    }
+    if state.goals.has_active_run_in(Some(session_id)) {
+        return true;
+    }
+    if let Ok(runs) = state.orchestrator.list(state, Some(session_id)) {
+        if let Some(arr) = runs.as_array() {
+            if arr.iter().any(|r| {
+                let st = r.get("status").and_then(JsonValue::as_str).unwrap_or("");
+                !matches!(st, "completed" | "complete" | "failed" | "stopped" | "cancelled")
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_agent_kind(slug: &str) -> AgentKind {
+    match slug {
+        "claude_code" => AgentKind::ClaudeCode,
+        "antigravity" => AgentKind::Antigravity,
+        _ => AgentKind::Codex,
+    }
+}
+
+fn is_provider_in_cooldown(state: &DesktopAppState, agent_slug: &str, now_epoch: u64) -> bool {
+    let cooldowns = lock_or_recover(&state.model_cooldowns);
+    cooldowns
+        .values()
+        .any(|c| c.agent == agent_slug && !c.model_scoped && c.until_epoch > now_epoch)
+}
+
+fn patch_session_json_in_workspace<F>(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    mut mutate: F,
+) where
+    F: FnMut(&mut BTreeMap<String, JsonValue>) -> bool,
+{
+    let io_guard = lock_or_recover(&state.state_io_lock);
+    let Ok(Some((_, mut parsed))) = state.read_workspace_state_for_repo_cached(&io_guard, storage_root) else {
+        return;
+    };
+    let mut updated = false;
+    let mut patch_arr = |arr: &mut Vec<JsonValue>| {
+        for item in arr.iter_mut() {
+            if item.get("id").and_then(JsonValue::as_str) == Some(session_id) {
+                if let JsonValue::Object(ref mut obj) = item {
+                    if mutate(obj) {
+                        updated = true;
+                    }
+                }
+            }
+        }
+    };
+    if let JsonValue::Object(ref mut root) = parsed {
+        if let Some(JsonValue::Array(ref mut quicks)) = root.get_mut("quickSessions") {
+            patch_arr(quicks);
+        }
+        if let Some(JsonValue::Array(ref mut epics)) = root.get_mut("epics") {
+            for ep in epics.iter_mut() {
+                if let JsonValue::Object(ref mut ep_obj) = ep {
+                    if let Some(JsonValue::Array(ref mut items)) = ep_obj.get_mut("items") {
+                        patch_arr(items);
+                    }
+                }
+            }
+        }
+        if updated {
+            let next_ver = root
+                .get("workspaceSaveVersion")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0)
+                + 1;
+            root.insert("workspaceSaveVersion".to_string(), JsonValue::Uint(next_ver));
+        }
+    }
+    if !updated {
+        return;
+    }
+    let serialized = parsed.to_json_string();
+    let path_str = DesktopAppState::state_file_path_for_repo(storage_root);
+    if atomic_write_string(Path::new(&path_str), &serialized).is_ok() {
+        state.store_workspace_state_cache_locked(storage_root, &serialized, &parsed);
+        state.update_workspace_metadata_locked(storage_root, Some(&parsed), None);
+    }
+}
+
+fn patch_auto_resume_state(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    date_key: &str,
+    count_today: u64,
+    stop_reason: &str,
+    escalated: bool,
+    now_epoch: u64,
+) {
+    let ar_val = JsonObjectBuilder::new()
+        .str("dateKey", date_key)
+        .num_u64("countToday", count_today)
+        .num_u64("lastAttemptAt", now_epoch.saturating_mul(1000))
+        .str("lastStopReason", stop_reason)
+        .bool_val("escalatedToHuman", escalated)
+        .build();
+    patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
+        obj.insert("autoResumeState".to_string(), ar_val.clone());
+        true
+    });
+}
+
+fn patch_pr_autopilot_state(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    next_state: &PrAutopilotStateDoc,
+) {
+    let state_val = next_state.to_json_value();
+    patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
+        let mut pa_obj = obj
+            .get("prAutopilot")
+            .and_then(JsonValue::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if !pa_obj.contains_key("mode") {
+            pa_obj.insert("mode".to_string(), JsonValue::Str("watch".to_string()));
+        }
+        pa_obj.insert("state".to_string(), state_val.clone());
+        obj.insert("prAutopilot".to_string(), JsonValue::Object(pa_obj));
+        true
+    });
+}
+
+fn evaluate_single_project(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    now_epoch: u64,
+    prev_runtime: &ResidentProjectPersisted,
+) -> (ResidentProjectPersisted, Vec<ResidentAttentionItem>) {
+    let mut next_rt = prev_runtime.clone();
+    next_rt.last_tick_epoch = now_epoch;
+
+    let parsed = {
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        match state.read_workspace_state_for_repo_cached(&io_guard, storage_root) {
+            Ok(Some((_, v))) => v,
+            Ok(None) => {
+                next_rt.last_outcome = "idle_no_state".to_string();
+                next_rt.last_error = None;
+                next_rt.consecutive_failures = 0;
+                return (next_rt, Vec::new());
+            }
+            Err(e) => {
+                next_rt.consecutive_failures += 1;
+                next_rt.next_allowed_tick_epoch = now_epoch + backoff_secs(next_rt.consecutive_failures);
+                next_rt.last_outcome = "error".to_string();
+                next_rt.last_error = Some(e);
+                return (next_rt, Vec::new());
+            }
+        }
+    };
+
+    let mut scan = scan_project_workspace_state(proj, &parsed);
+    next_rt.watched_pr_count = scan.watched_pr_count;
+    next_rt.watched_issue_count = scan.watched_issue_count;
+    next_rt.interrupted_count = scan.interrupted_count;
+    next_rt.incomplete_count = scan.incomplete_count;
+
+    if scan.targets.is_empty() {
+        next_rt.last_outcome = "idle_no_targets".to_string();
+        next_rt.last_error = None;
+        next_rt.consecutive_failures = 0;
+        return (next_rt, scan.attention_items);
+    }
+
+    let today = utc_date_key(now_epoch);
+    let mut had_error = false;
+    let mut last_err_msg: Option<String> = None;
+    let mut action_summary: Option<String> = None;
+    let should_poll_pr = now_epoch.saturating_sub(prev_runtime.last_pr_poll_epoch) >= PR_POLL_INTERVAL_SECS;
+
+    for target in &scan.targets {
+        if target.has_queued_turn || is_session_busy_in_app(state, &target.session_id) {
+            continue;
+        }
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            if !mgr.in_flight_sessions.insert(target.session_id.clone()) {
+                continue;
+            }
+        }
+        let session_result = process_target_session(
+            state,
+            proj,
+            storage_root,
+            target,
+            &today,
+            now_epoch,
+            should_poll_pr,
+            &mut scan.attention_items,
+            &mut action_summary,
+        );
+        lock_or_recover(&state.resident_agent)
+            .in_flight_sessions
+            .remove(&target.session_id);
+        if let Err(err) = session_result {
+            had_error = true;
+            last_err_msg = Some(err);
+        }
+    }
+
+    if should_poll_pr && scan.watched_pr_count > 0 {
+        next_rt.last_pr_poll_epoch = now_epoch;
+    }
+
+    if had_error {
+        next_rt.consecutive_failures += 1;
+        next_rt.next_allowed_tick_epoch = now_epoch + backoff_secs(next_rt.consecutive_failures);
+        next_rt.last_outcome = "error_backoff".to_string();
+        next_rt.last_error = last_err_msg;
+    } else {
+        next_rt.consecutive_failures = 0;
+        next_rt.next_allowed_tick_epoch = 0;
+        next_rt.last_outcome = if action_summary.is_some() {
+            "acted".to_string()
+        } else {
+            "ok".to_string()
+        };
+        next_rt.last_error = None;
+        if action_summary.is_some() {
+            next_rt.last_action_summary = action_summary;
+        }
+    }
+    (next_rt, scan.attention_items)
+}
+
+#[expect(clippy::too_many_arguments, reason = "セッション評価の文脈を明示的に渡すため")]
+fn process_target_session(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    target: &SessionScanTarget,
+    today: &str,
+    now_epoch: u64,
+    should_poll_pr: bool,
+    attention_items: &mut Vec<ResidentAttentionItem>,
+    action_summary: &mut Option<String>,
+) -> Result<(), String> {
+    if target.manually_stopped || target.has_pending_approval {
+        return Ok(());
+    }
+
+    if matches!(target.stop_reason.as_str(), "disconnected" | "rate_limit")
+        && proj.resident_agent.permission.allows_auto_resume()
+    {
+        if target.stop_reason == "rate_limit"
+            && is_provider_in_cooldown(state, &target.agent_slug, now_epoch)
+        {
+            return Ok(());
+        }
+        let count_today = if target.auto_resume_date_key == today {
+            target.auto_resume_count_today
+        } else {
+            0
+        };
+        let same_reason = target.auto_resume_last_reason == target.stop_reason;
+        if target.auto_resume_escalated || count_today >= MAX_AUTO_RESUMES_PER_DAY || same_reason {
+            patch_auto_resume_state(
+                state,
+                storage_root,
+                &target.session_id,
+                today,
+                count_today,
+                &target.stop_reason,
+                true,
+                now_epoch,
+            );
+            attention_items.push(ResidentAttentionItem {
+                project_id: proj.id.clone(),
+                project_name: proj.name.clone(),
+                session_id: target.session_id.clone(),
+                kind: target.kind.clone(),
+                epic_id: target.epic_id.clone(),
+                epic_name: target.epic_name.clone(),
+                title: target.title.clone(),
+                agent: target.agent_slug.clone(),
+                stop_reason: target.stop_reason.clone(),
+                reason_label: "自動再開上限到達（要確認）".to_string(),
+                question_summary: target.question_summary.clone(),
+                waiting_ms: 0,
+                blocked_work_count: target.blocked_work_count,
+                priority_score: (target.blocked_work_count as u64) * 300_000,
+            });
+            return Ok(());
+        }
+        let prompt = if target.stop_reason == "disconnected" {
+            "接続が切断されたため、前回の作業の続きから再開してください。"
+        } else {
+            "レート制限解除後に自動再開しました。前回の続きから作業を進めてください。"
+        };
+        let agent = parse_agent_kind(&target.agent_slug);
+        state.spawn_direct_worktree_session_for_project(
+            storage_root,
+            proj,
+            &target.session_id,
+            &target.title,
+            &target.base_branch,
+            agent,
+            prompt,
+            HarnessMode::NativeFirst,
+            target.worktree_mode.as_deref(),
+            target.worktree_path.as_deref(),
+        )?;
+        patch_auto_resume_state(
+            state,
+            storage_root,
+            &target.session_id,
+            today,
+            count_today + 1,
+            &target.stop_reason,
+            false,
+            now_epoch,
+        );
+        *action_summary = Some(format!("自動再開: {}", target.title));
+        return Ok(());
+    }
+
+    if should_poll_pr {
+        if let Some(pr_num) = target.pr_number {
+            if let Some(ref primary) = proj.primary_repo_path {
+                let pr_json = crate::server::pr_watch_routes::fetch_pr_snapshot_for_repo(
+                    Path::new(primary),
+                    pr_num,
+                )
+                .map_err(|(_, msg)| msg)?;
+                let head_ref = pr_json
+                    .get("headRefName")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let is_cross_repo = pr_json
+                    .get("isCrossRepository")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let own_branch = target.worktree_branch.as_deref() == Some(head_ref) && !head_ref.is_empty();
+                let can_act = proj.resident_agent.permission.allows_auto_fix()
+                    && target.pr_autopilot_mode != "off"
+                    && target.worktree_mode.as_deref() != Some("current_branch")
+                    && target.worktree_path.is_some()
+                    && !is_cross_repo
+                    && own_branch;
+                let prev_pa = PrAutopilotStateDoc::from_json(
+                    target.pr_autopilot_state_json.as_ref(),
+                    today,
+                );
+                let plan = plan_resident_pr_action(&pr_json, &prev_pa, can_act, now_epoch, &[]);
+                match plan {
+                    ResidentPrPlan::None { next_state, .. } => {
+                        patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+                    }
+                    ResidentPrPlan::Push { next_state, .. } => {
+                        patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+                        if let (Some(wt), Some(br)) = (&target.worktree_path, &target.worktree_branch) {
+                            let after = execute_resident_pr_push(Path::new(wt), br, &next_state);
+                            patch_pr_autopilot_state(state, storage_root, &target.session_id, &after);
+                            *action_summary = Some(format!("PR #{pr_num} 修正を push"));
+                        }
+                    }
+                    ResidentPrPlan::Fix {
+                        prompt,
+                        summary,
+                        next_state,
+                        ..
+                    } => {
+                        let agent = parse_agent_kind(&target.agent_slug);
+                        state.spawn_direct_worktree_session_for_project(
+                            storage_root,
+                            proj,
+                            &target.session_id,
+                            &target.title,
+                            &target.base_branch,
+                            agent,
+                            &prompt,
+                            HarnessMode::NativeFirst,
+                            target.worktree_mode.as_deref(),
+                            target.worktree_path.as_deref(),
+                        )?;
+                        patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+                        *action_summary = Some(summary);
+                    }
+                    ResidentPrPlan::Escalate {
+                        reason,
+                        next_state,
+                        ..
+                    } => {
+                        patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+                        attention_items.push(ResidentAttentionItem {
+                            project_id: proj.id.clone(),
+                            project_name: proj.name.clone(),
+                            session_id: target.session_id.clone(),
+                            kind: target.kind.clone(),
+                            epic_id: target.epic_id.clone(),
+                            epic_name: target.epic_name.clone(),
+                            title: target.title.clone(),
+                            agent: target.agent_slug.clone(),
+                            stop_reason: "ci_or_conflict".to_string(),
+                            reason_label: reason.clone(),
+                            question_summary: format!("PR #{pr_num}: {reason}"),
+                            waiting_ms: 0,
+                            blocked_work_count: target.blocked_work_count,
+                            priority_score: (target.blocked_work_count as u64) * 300_000 + 10_000,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl DesktopAppState {
+    pub fn tick_resident_agents(&self) {
+        let now_epoch = crate::now_epoch_secs();
+        let chiasma_home = self.chiasma_home_dir();
+        let enabled_projects: Vec<(ProjectRecord, String)> = {
+            let registry = lock_or_recover(&self.project_registry);
+            registry
+                .projects
+                .iter()
+                .filter(|p| !p.archived && p.resident_agent.enabled)
+                .map(|p| {
+                    let sr = ProjectRegistryStore::storage_root_for_project(&chiasma_home, p);
+                    (p.clone(), sr)
+                })
+                .collect()
+        };
+        if enabled_projects.is_empty() {
+            return;
+        }
+        {
+            let mgr = lock_or_recover(&self.resident_agent);
+            if mgr.runtime.global_paused {
+                return;
+            }
+        }
+        for (proj, storage_root) in enabled_projects {
+            let prev_rt = {
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                let rt = mgr.runtime.projects.get(&proj.id).cloned().unwrap_or_default();
+                if now_epoch.saturating_sub(rt.last_tick_epoch) < DEFAULT_TICK_INTERVAL_SECS {
+                    continue;
+                }
+                if rt.next_allowed_tick_epoch > now_epoch {
+                    continue;
+                }
+                if !mgr.in_flight_projects.insert(proj.id.clone()) {
+                    continue;
+                }
+                rt
+            };
+
+            let (next_rt, attention) =
+                evaluate_single_project(self, &proj, &storage_root, now_epoch, &prev_rt);
+
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            mgr.in_flight_projects.remove(&proj.id);
+            mgr.runtime.projects.insert(proj.id.clone(), next_rt);
+            mgr.attention_by_project.insert(proj.id.clone(), attention);
+            let _ = mgr.runtime.save(&chiasma_home);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projects::{ProjectRecord, ResidentAgentConfig, ResidentPermission};
+    use crate::server::LocalBridgeServer;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn test_legacy_project_json_migrates_to_resident_disabled() {
+        let legacy_json = JsonValue::parse(
+            r##"{
+                "id": "legacy-proj",
+                "spaceId": "work",
+                "name": "Legacy",
+                "accentColor": "#60a5fa",
+                "primaryRepoPath": null,
+                "linkedRepoPaths": [],
+                "instructions": "",
+                "knowledge": [],
+                "pinned": false,
+                "archived": false,
+                "lastOpenedAtEpoch": 100
+            }"##,
+        )
+        .expect("valid json");
+        let rec = ProjectRecord::from_json_value(&legacy_json).expect("project record");
+        assert!(!rec.resident_agent.enabled);
+        assert_eq!(rec.resident_agent.permission, ResidentPermission::Observe);
+        assert!(!rec.resident_agent.auto_worktree_reclaim);
+    }
+
+    #[test]
+    fn test_disabled_project_is_never_evaluated() {
+        let root = make_temp_dir("chiasma-resident-disabled");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"q-1","title":"Q1","agent":"codex","status":"needs_decision","stopReason":"disconnected","linkedPrs":[{"number":42,"state":"OPEN"}]}]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        state.tick_resident_agents();
+
+        let status_raw = LocalBridgeServer::route_request(&state, "GET", "/api/resident/status", "");
+        let status = JsonValue::parse(&status_raw).expect("status json");
+        let projects = status.get("projects").and_then(JsonValue::as_array).expect("projects");
+        assert!(!projects.is_empty());
+        assert_eq!(projects[0].get("enabled").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(projects[0].get("lastOutcome").and_then(JsonValue::as_str), Some("disabled"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_idle_project_without_targets_sets_idle_no_targets() {
+        let root = make_temp_dir("chiasma-resident-idle");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"q-done","title":"Done","agent":"codex","status":"done"}]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let active_id = state.active_project_id();
+        let update_body = format!(
+            r#"{{"id":"{}","residentAgent":{{"enabled":true,"permission":"observe"}}}}"#,
+            active_id
+        );
+        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/projects/update", &update_body);
+        state.tick_resident_agents();
+
+        let status_raw = LocalBridgeServer::route_request(&state, "GET", "/api/resident/status", "");
+        let status = JsonValue::parse(&status_raw).expect("status json");
+        let projects = status.get("projects").and_then(JsonValue::as_array).expect("projects");
+        let target = projects
+            .iter()
+            .find(|p| p.get("projectId").and_then(JsonValue::as_str) == Some(active_id.as_str()))
+            .expect("active proj");
+        assert_eq!(target.get("lastOutcome").and_then(JsonValue::as_str), Some("idle_no_targets"));
+        assert_eq!(target.get("watchedPrCount").and_then(JsonValue::as_u64), Some(0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_multi_project_isolation_and_attention_aggregation() {
+        let root = make_temp_dir("chiasma-resident-multi");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        fs::create_dir_all(repo_a.join(".chiasma")).expect("mkdir a");
+        fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir b");
+        fs::write(
+            repo_a.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"qa-1","title":"Task A","agent":"codex","status":"needs_decision","stopReason":"auth_required"}]}"#,
+        )
+        .expect("write a");
+        fs::write(
+            repo_b.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"qb-1","title":"Task B","agent":"claude_code","status":"needs_decision","stopReason":"approval_wait"}]}"#,
+        )
+        .expect("write b");
+
+        let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
+        let proj_a_id = state.active_project_id();
+        let proj_b_id = {
+            let chiasma_home = state.chiasma_home_dir();
+            let mut reg = lock_or_recover(&state.project_registry);
+            let id = reg.ensure_project_for_repo(&repo_b.to_string_lossy());
+            if let Some(pa) = reg.find_by_id_mut(&proj_a_id) {
+                pa.resident_agent = ResidentAgentConfig {
+                    enabled: true,
+                    permission: ResidentPermission::Observe,
+                    auto_worktree_reclaim: false,
+                };
+            }
+            if let Some(pb) = reg.find_by_id_mut(&id) {
+                pb.resident_agent = ResidentAgentConfig {
+                    enabled: true,
+                    permission: ResidentPermission::Observe,
+                    auto_worktree_reclaim: false,
+                };
+            }
+            reg.save(&chiasma_home).expect("save reg");
+            id
+        };
+        assert_ne!(proj_a_id, proj_b_id);
+        state.tick_resident_agents();
+
+        let att_raw = LocalBridgeServer::route_request(&state, "GET", "/api/resident/attention", "");
+        let att = JsonValue::parse(&att_raw).expect("att json");
+        let items = att.get("items").and_then(JsonValue::as_array).expect("items");
+        assert_eq!(items.len(), 2);
+        let has_a = items.iter().any(|i| i.get("id").and_then(JsonValue::as_str) == Some("qa-1"));
+        let has_b = items.iter().any(|i| i.get("id").and_then(JsonValue::as_str) == Some("qb-1"));
+        assert!(has_a && has_b, "both inactive and active project attention items must be collected");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_restart_preserves_pause_and_prevents_duplicate_resume() {
+        let root = make_temp_dir("chiasma-resident-restart");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        let today = utc_date_key(crate::now_epoch_secs());
+        let ws = format!(
+            r#"{{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{{"id":"q-dup","title":"Dup","agent":"codex","status":"needs_decision","stopReason":"disconnected","autoResumeState":{{"dateKey":"{}","countToday":1,"lastStopReason":"disconnected","escalatedToHuman":true}}}}]}}"#,
+            today
+        );
+        fs::write(repo.join(".chiasma/workspace-state.json"), ws).expect("write state");
+
+        let state1 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let chiasma_home = state1.chiasma_home_dir();
+        let pause_resp = LocalBridgeServer::route_request(&state1, "POST", "/api/resident/pause", r#"{"paused":true}"#);
+        assert!(pause_resp.contains(r#""paused":true"#));
+        drop(state1);
+
+        let loaded_rt = ResidentRuntimeStore::load(&chiasma_home);
+        assert!(loaded_rt.global_paused);
+
+        let proj = ProjectRecord {
+            id: "p1".to_string(),
+            space_id: "work".to_string(),
+            name: "P1".to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(repo.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: None,
+            default_model: None,
+            default_approval_mode: None,
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 0,
+            active_epic_count: 0,
+            active_session_count: 1,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: false,
+            },
+        };
+        let state2 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let (rt2, attention) = evaluate_single_project(
+            &state2,
+            &proj,
+            &repo.to_string_lossy(),
+            crate::now_epoch_secs(),
+            &ResidentProjectPersisted::default(),
+        );
+        assert_eq!(rt2.last_outcome, "ok");
+        assert_eq!(attention.len(), 1);
+        assert_eq!(attention[0].session_id, "q-dup");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_backoff_secs_scales_and_caps() {
+        assert_eq!(backoff_secs(1), 30);
+        assert_eq!(backoff_secs(2), 60);
+        assert_eq!(backoff_secs(3), 120);
+        assert_eq!(backoff_secs(10), MAX_BACKOFF_SECS);
+    }
+
+    #[test]
+    fn test_manual_stop_approval_wait_and_cooldown_are_protected() {
+        let root = make_temp_dir("chiasma-resident-protections");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-manual","title":"Manual","agent":"codex","status":"needs_decision","stopReason":"disconnected","manuallyStopped":true},
+                {"id":"q-approval","title":"Approval","agent":"codex","status":"needs_decision","stopReason":"disconnected","pendingApproval":{"id":"a1","resolved":false}},
+                {"id":"q-cooldown","title":"Cooldown","agent":"claude_code","status":"needs_decision","stopReason":"rate_limit"}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let now = crate::now_epoch_secs();
+        {
+            let mut cooldowns = lock_or_recover(&state.model_cooldowns);
+            cooldowns.insert(
+                "claude_code:default".to_string(),
+                crate::ModelCooldownEntry {
+                    key: "claude_code:default".to_string(),
+                    agent: "claude_code".to_string(),
+                    model: String::new(),
+                    until_epoch: now + 600,
+                    reason: "rate_limit".to_string(),
+                    model_scoped: false,
+                    account_id: "default".to_string(),
+                },
+            );
+        }
+
+        let proj = ProjectRecord {
+            id: "p-prot".to_string(),
+            space_id: "work".to_string(),
+            name: "Prot".to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(repo.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: None,
+            default_model: None,
+            default_approval_mode: None,
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 0,
+            active_epic_count: 0,
+            active_session_count: 3,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: false,
+            },
+        };
+        let (rt, _) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            now,
+            &ResidentProjectPersisted::default(),
+        );
+        // いずれも保護されて自動再開が起動しない（last_action_summary が None）
+        assert_eq!(rt.last_outcome, "ok");
+        assert!(rt.last_action_summary.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+}
