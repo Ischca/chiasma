@@ -34,6 +34,9 @@ pub struct AcpPromptConfig {
     pub resume_session_id: Option<String>,
     pub resume_recovery_prompt: Option<String>,
     pub harness_mode: HarnessMode,
+    /// The parent run is full auto, so nobody is watching for permission cards even when this
+    /// turn runs in a read-only phase (`plan_only` planner, researcher or reviewer).
+    pub unattended: bool,
 }
 
 /// Tracks a pending server-initiated `session/request_permission` RPC awaiting human decision.
@@ -106,6 +109,21 @@ pub fn map_approval_mode_to_acp(approval_mode: Option<&str>) -> &'static str {
         "auto_edit" => "accept-edits",
         _ => "default",
     }
+}
+
+/// Approval modes where the user opted out of confirming each action.
+pub fn is_unattended_approval(approval_mode: &str) -> bool {
+    matches!(
+        approval_mode.trim(),
+        "auto_approve" | "full_auto" | "danger_full_access"
+    )
+}
+
+/// Whether ACP permission requests are answered without showing an approval card.
+/// A full-auto run still launches its planner/researcher/reviewer in `plan` mode, and `agy`
+/// asks permission there even for `rg`; with nobody watching, a card would stall the run.
+pub fn auto_allows_permissions(target_mode: &str, unattended: bool) -> bool {
+    target_mode == "auto" || (unattended && target_mode == "plan")
 }
 
 /// Resolves Chiasma `model[@effort]` into clean ACP `(model_id, thought_level)`.
@@ -744,6 +762,21 @@ mod tests {
         assert_eq!(map_approval_mode_to_acp(Some("ask_permission")), "default");
         assert_eq!(map_approval_mode_to_acp(Some("auto_edit")), "accept-edits");
         assert_eq!(map_approval_mode_to_acp(None), "default");
+    }
+
+    #[test]
+    fn plan_mode_auto_allows_permissions_only_for_unattended_runs() {
+        assert!(auto_allows_permissions("auto", false));
+        assert!(auto_allows_permissions("plan", true));
+        assert!(!auto_allows_permissions("plan", false));
+        assert!(!auto_allows_permissions("default", true));
+        assert!(!auto_allows_permissions("accept-edits", true));
+        assert!(is_unattended_approval("auto_approve"));
+        assert!(is_unattended_approval(" full_auto "));
+        assert!(is_unattended_approval("danger_full_access"));
+        assert!(!is_unattended_approval("ask_permission"));
+        assert!(!is_unattended_approval("plan_only"));
+        assert!(!is_unattended_approval(""));
     }
 
     #[test]

@@ -1379,7 +1379,7 @@ pub(crate) fn launch_agent_turn(
     cwd: &str,
     sid: &str,
     prompt: &str,
-    approval: &str,
+    approval: LaunchApproval<'_>,
     resume_id: Option<String>,
     image_paths: &[String],
     subagent_model: Option<&str>,
@@ -1404,6 +1404,15 @@ pub(crate) fn launch_agent_turn(
     )
 }
 
+/// Approval for one agent turn. `mode` may be narrowed for the phase (`plan_only` for planners,
+/// researchers and reviewers), while `unattended` says the whole run is full auto, so a
+/// permission prompt from that read-only phase has no one to answer it.
+#[derive(Clone, Copy)]
+pub(crate) struct LaunchApproval<'a> {
+    pub(crate) mode: &'a str,
+    pub(crate) unattended: bool,
+}
+
 #[expect(clippy::too_many_arguments, reason = "既存オーケストレーター・ゴール共通起動関数")]
 pub(crate) fn launch_agent_turn_with_harness(
     state: &DesktopAppState,
@@ -1412,7 +1421,7 @@ pub(crate) fn launch_agent_turn_with_harness(
     cwd: &str,
     sid: &str,
     prompt: &str,
-    approval: &str,
+    approval: LaunchApproval<'_>,
     resume_id: Option<String>,
     image_paths: &[String],
     subagent_model: Option<&str>,
@@ -1421,6 +1430,7 @@ pub(crate) fn launch_agent_turn_with_harness(
     harness_mode: HarnessMode,
     chiasma_mcp_only: bool,
 ) -> Result<u32, String> {
+    let LaunchApproval { mode: approval, unattended } = approval;
     let kind = agent(agent_id);
     let binary = lock_or_recover(&state.toolchains)
         .iter()
@@ -1561,6 +1571,7 @@ pub(crate) fn launch_agent_turn_with_harness(
                     resume_session_id: resume_id,
                     resume_recovery_prompt: None,
                     harness_mode,
+                    unattended,
                 };
                 state
                     .runner
@@ -1634,7 +1645,10 @@ fn launch(
         &goal.cwd,
         sid,
         prompt,
-        approval,
+        LaunchApproval {
+            mode: approval,
+            unattended: acp::is_unattended_approval(&goal.approval),
+        },
         resume_id,
         &goal.image_paths,
         native_model.as_deref(),
@@ -3238,7 +3252,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"s
             &cwd,
             "goal-native-first-test",
             "実装を進めてください",
-            "full_auto",
+            LaunchApproval { mode: "full_auto", unattended: true },
             None,
             &[],
             None,
