@@ -2126,6 +2126,12 @@ mod tests {
             ));
         }
 
+        fs::write(
+            repo_a.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"s-e2e-1","title":"E2E Session","agent":"codex","status":"idle"},{"id":"s-e2e-2","title":"E2E Session 2","agent":"codex","status":"idle"}]}"#,
+        )
+        .expect("write ws");
+
         // 1. UI-disconnected tick + objective intake -> auto role assignment (researcher -> developer -> qa)
         state.tick_resident_agents();
         let d_raw = LocalBridgeServer::route_request(

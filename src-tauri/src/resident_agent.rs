@@ -231,6 +231,7 @@ pub struct ResidentAgentManager {
     pub chia: crate::chia::ChiaCoordinator,
     pub in_flight_projects: HashSet<String>,
     pub in_flight_sessions: HashSet<String>,
+    pub dispatching_chia_bots: bool,
     pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub pr_attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub notified_keys: HashSet<String>,
@@ -3248,14 +3249,17 @@ impl DesktopAppState {
         if is_manual_stop_session(sess) {
             return Err("手動停止中のセッションには自動委任できません".to_string());
         }
-        if sess
-            .get("pendingApproval")
-            .is_some_and(|v| !matches!(v, JsonValue::Null))
-        {
+        if sess.get("pendingApproval").is_some_and(|v| {
+            !matches!(v, JsonValue::Null)
+                && !v.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
+        }) {
             return Err("承認待ちのセッションには自動委任できません".to_string());
         }
         let raw_status = sess.get("status").and_then(JsonValue::as_str).unwrap_or("");
-        if matches!(raw_status, "running" | "awaiting_approval") {
+        let raw_health = sess.get("health").and_then(JsonValue::as_str).unwrap_or("");
+        if matches!(raw_status, "running" | "awaiting_approval")
+            || matches!(raw_health, "running_in_worktree" | "running" | "awaiting_approval")
+        {
             return Err("対象セッションが実行中または承認待ちのため委任できません".to_string());
         }
         let (stop_reason, _) = classify_session_stop(sess);
@@ -3278,8 +3282,12 @@ impl DesktopAppState {
         }
         let all_projects = lock_or_recover(&self.project_registry).projects.clone();
         if let Some(suffix) = session_id.strip_prefix("chia-") {
+            let expected = format!("chia-{}", proj.id);
             if all_projects.iter().any(|p| p.id != proj.id && p.id == suffix) {
                 return Err("指定された Chia 依頼は別のプロジェクトに所属しています".to_string());
+            }
+            if session_id != expected {
+                return Err("正規の Chia 専用依頼のみ受け付けます".to_string());
             }
             return Ok(());
         }
@@ -3312,7 +3320,7 @@ impl DesktopAppState {
                 }
             }
         }
-        Ok(())
+        Err("指定されたセッションが対象プロジェクト内に見つかりません".to_string())
     }
 
     pub(crate) fn cancel_chia_bot_processes(&self, bot_id_filter: Option<&str>) {
@@ -3361,6 +3369,21 @@ impl DesktopAppState {
     }
 
     pub(crate) fn reconcile_and_dispatch_chia_bots(&self) {
+        {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            if mgr.dispatching_chia_bots {
+                return;
+            }
+            mgr.dispatching_chia_bots = true;
+        }
+        struct DispatchGuard<'a>(&'a DesktopAppState);
+        impl Drop for DispatchGuard<'_> {
+            fn drop(&mut self) {
+                lock_or_recover(&self.0.resident_agent).dispatching_chia_bots = false;
+            }
+        }
+        let _guard = DispatchGuard(self);
+
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
         let all_projects = lock_or_recover(&self.project_registry).projects.clone();
@@ -3474,8 +3497,20 @@ impl DesktopAppState {
             return;
         }
         for task in runnable {
-            if lock_or_recover(&self.resident_agent).runtime.global_paused {
-                break;
+            {
+                let mgr = lock_or_recover(&self.resident_agent);
+                if mgr.runtime.global_paused {
+                    break;
+                }
+                let still_queued = mgr
+                    .chia
+                    .bots
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == task.id && t.status == "queued");
+                if !still_queued || !mgr.chia.bots.bot_accepts_dispatch(&task.bot_id) {
+                    continue;
+                }
             }
             let latest_projects = lock_or_recover(&self.project_registry).projects.clone();
             let Some(proj) = latest_projects.iter().find(|p| p.id == task.project_id) else {

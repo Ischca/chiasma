@@ -636,6 +636,13 @@ impl ChiaBotPool {
         Ok(created_tasks)
     }
 
+    pub fn bot_accepts_dispatch(&self, bot_id: &str) -> bool {
+        self.bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .is_some_and(|b| !matches!(b.status, ChiaBotStatus::Paused | ChiaBotStatus::Retired))
+    }
+
     pub fn runnable_queued_tasks(&self) -> Vec<ChiaBotTask> {
         let completed_ids: Vec<&str> = self
             .tasks
@@ -647,6 +654,7 @@ impl ChiaBotPool {
             .iter()
             .filter(|t| {
                 t.status == "queued"
+                    && self.bot_accepts_dispatch(&t.bot_id)
                     && t.depends_on
                         .iter()
                         .all(|d| completed_ids.contains(&d.as_str()))
@@ -779,15 +787,60 @@ impl ChiaBotPool {
         } else {
             self.tasks[idx].retry_count += 1;
             self.tasks[idx].error_message = Some(summary_or_error.to_string());
+            self.tasks[idx].execution_session_id = None;
+            self.tasks[idx].execution_pid = None;
             self.tasks[idx].updated_at_epoch = now_epoch;
-            if self.tasks[idx].retry_count <= MAX_BOT_RETRIES {
-                self.tasks[idx].status = "running".to_string();
+            let bot_status = self
+                .bots
+                .iter()
+                .find(|b| b.id == bot_id)
+                .map(|b| b.status);
+            if self.tasks[idx].retry_count <= MAX_BOT_RETRIES
+                && bot_status != Some(ChiaBotStatus::Retired)
+            {
+                if bot_status == Some(ChiaBotStatus::Paused) {
+                    self.tasks[idx].status = "paused".to_string();
+                } else {
+                    // Re-queue for real re-launch; never transition to "running" without a live process.
+                    self.tasks[idx].status = "queued".to_string();
+                    if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+                        if bot.status == ChiaBotStatus::Running {
+                            bot.status = ChiaBotStatus::Idle;
+                            bot.updated_at_epoch = now_epoch;
+                        }
+                    }
+                }
             } else {
                 self.tasks[idx].status = "failed".to_string();
+                let dep_reason = format!(
+                    "依存タスク {task_id} が再試行上限到達により失敗したため中止: {summary_or_error}"
+                );
+                self.fail_dependent_tasks(task_id, &dep_reason, now_epoch);
                 self.release_bot_if_idle(&bot_id, now_epoch);
             }
         }
         Ok(self.tasks[idx].clone())
+    }
+
+    fn fail_dependent_tasks(&mut self, failed_task_id: &str, reason: &str, now_epoch: u64) {
+        let mut queue = vec![failed_task_id.to_string()];
+        let mut affected_bots = Vec::new();
+        while let Some(parent_id) = queue.pop() {
+            for t in &mut self.tasks {
+                if matches!(t.status.as_str(), "queued" | "paused")
+                    && t.depends_on.iter().any(|d| d == &parent_id)
+                {
+                    t.status = "failed".to_string();
+                    t.error_message = Some(reason.to_string());
+                    t.updated_at_epoch = now_epoch;
+                    queue.push(t.id.clone());
+                    affected_bots.push(t.bot_id.clone());
+                }
+            }
+        }
+        for bid in affected_bots {
+            self.release_bot_if_idle(&bid, now_epoch);
+        }
     }
 
     fn unlock_dependent_tasks(&mut self, completed_task_id: &str, now_epoch: u64) {
@@ -828,40 +881,68 @@ impl ChiaBotPool {
         action: &str,
         now_epoch: u64,
     ) -> Result<ChiaBotInstance, String> {
-        let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) else {
-            return Err(format!("派生Botが見つかりません: {bot_id}"));
-        };
+        let idx = self
+            .bots
+            .iter()
+            .position(|b| b.id == bot_id)
+            .ok_or_else(|| format!("派生Botが見つかりません: {bot_id}"))?;
         match action {
             "pause" => {
-                bot.status = ChiaBotStatus::Paused;
-                bot.updated_at_epoch = now_epoch;
+                self.bots[idx].status = ChiaBotStatus::Paused;
+                self.bots[idx].updated_at_epoch = now_epoch;
                 for t in &mut self.tasks {
-                    if t.bot_id == bot_id && t.status == "running" {
+                    if t.bot_id == bot_id
+                        && matches!(t.status.as_str(), "running" | "awaiting_approval")
+                    {
                         t.status = "paused".to_string();
                         t.updated_at_epoch = now_epoch;
                     }
                 }
             }
             "resume" => {
-                if bot.status == ChiaBotStatus::Retired {
+                if self.bots[idx].status == ChiaBotStatus::Retired {
                     return Err("終了済みの派生Botは再開できません".to_string());
                 }
-                bot.status = ChiaBotStatus::Running;
-                bot.updated_at_epoch = now_epoch;
+                // Transition to Idle and re-queue paused tasks so real re-launch confirms "running".
+                self.bots[idx].status = ChiaBotStatus::Idle;
+                self.bots[idx].updated_at_epoch = now_epoch;
                 for t in &mut self.tasks {
                     if t.bot_id == bot_id && t.status == "paused" {
-                        t.status = "running".to_string();
+                        t.status = "queued".to_string();
+                        t.execution_session_id = None;
+                        t.execution_pid = None;
                         t.updated_at_epoch = now_epoch;
                     }
                 }
             }
             "retire" => {
-                bot.status = ChiaBotStatus::Retired;
-                bot.updated_at_epoch = now_epoch;
+                self.bots[idx].status = ChiaBotStatus::Retired;
+                self.bots[idx].updated_at_epoch = now_epoch;
+                let mut retired_ids = Vec::new();
+                for t in &mut self.tasks {
+                    if t.bot_id == bot_id
+                        && matches!(
+                            t.status.as_str(),
+                            "queued" | "paused" | "running" | "awaiting_approval"
+                        )
+                    {
+                        t.status = "failed".to_string();
+                        t.error_message = Some("派生Botの終了により中止しました".to_string());
+                        t.updated_at_epoch = now_epoch;
+                        retired_ids.push(t.id.clone());
+                    }
+                }
+                for tid in retired_ids {
+                    self.fail_dependent_tasks(
+                        &tid,
+                        "依存先の派生Botが終了されたため中止しました",
+                        now_epoch,
+                    );
+                }
             }
             _ => return Err(format!("未知の制御アクションです: {action}")),
         }
-        Ok(bot.clone())
+        Ok(self.bots[idx].clone())
     }
 
     pub fn pause_all_running(&mut self, now_epoch: u64) {
@@ -872,7 +953,7 @@ impl ChiaBotPool {
             }
         }
         for t in &mut self.tasks {
-            if t.status == "running" {
+            if matches!(t.status.as_str(), "running" | "awaiting_approval") {
                 t.status = "paused".to_string();
                 t.updated_at_epoch = now_epoch;
             }
@@ -1128,9 +1209,23 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         (root, repo)
     }
 
+    fn seed_idle_sessions_in_workspace(repo: &Path, ids: &[&str]) {
+        let qs: Vec<String> = ids
+            .iter()
+            .map(|id| format!(r#"{{"id":"{id}","title":"{id}","agent":"codex","status":"idle"}}"#))
+            .collect();
+        let ws = format!(
+            r#"{{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{}]}}"#,
+            qs.join(",")
+        );
+        let _ = fs::create_dir_all(repo.join(".chiasma"));
+        fs::write(repo.join(".chiasma/workspace-state.json"), ws).expect("write ws");
+    }
+
     #[test]
     fn test_chia_bots_real_mock_cli_launch_reconcile_and_unverified_complete_rejection() {
         let (root, repo) = init_git_repo_with_mock_codex("chiabots-realcli");
+        seed_idle_sessions_in_workspace(&repo, &["sess-real-1"]);
         let mock_codex = root.join("bin/codex");
         let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
         {
@@ -1140,6 +1235,9 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
                 tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
             }
         }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high","defaultWorkerAgent":"codex","defaultWorkerModelId":"gpt-6.3-astra","defaultWorkerEffort":"high","defaultReviewerAgent":"codex","defaultReviewerModelId":"gpt-6.3-astra","defaultReviewerEffort":"high","defaultLightAgent":"codex","defaultLightModelId":"gpt-6.3-astra","defaultLightEffort":"low"}"#,
+        );
         {
             let mut reg = lock_or_recover(&state.project_registry);
             reg.projects.push(make_project(
@@ -1208,6 +1306,9 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
             }
         }
         let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high","defaultWorkerAgent":"codex","defaultWorkerModelId":"gpt-6.3-astra","defaultWorkerEffort":"high","defaultReviewerAgent":"codex","defaultReviewerModelId":"gpt-6.3-astra","defaultReviewerEffort":"high","defaultLightAgent":"codex","defaultLightModelId":"gpt-6.3-astra","defaultLightEffort":"low"}"#,
+        );
+        let _ = state.save_global_settings_json(
             r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high"}"#,
         );
         root
@@ -1216,7 +1317,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
     #[test]
     fn test_chia_bots_allows_distinct_objectives_for_same_role_and_rejects_unverified_complete() {
         let repo = make_temp_dir("chiabots-distinct");
-        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        seed_idle_sessions_in_workspace(&repo, &["sess-1", "sess-2"]);
         let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
         let mock_root = install_mock_chia_llm_for_test(&state, "chiabots-distinct-llm");
         {
@@ -1287,7 +1388,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
     #[test]
     fn test_chia_bots_enforce_permission_depth_and_dedup() {
         let repo = make_temp_dir("chiabots-safety");
-        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        seed_idle_sessions_in_workspace(&repo, &["sess-obs"]);
         let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
         let mock_root = install_mock_chia_llm_for_test(&state, "chiabots-safety-llm");
         {
@@ -1361,10 +1462,11 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         pool.mark_task_launched(&t1[0].id, "exec-s1", 1234, "/tmp/wt", "feat/x", 1, 101);
         assert_eq!(pool.tasks[0].status, "running");
 
-        // Failure recovery -> stays runnable on first failure, then succeeds
+        // Failure recovery -> re-queues on first failure until real re-launch confirms running, then succeeds
         let fail_res = pool.complete_task(&t1[0].id, false, "transient", 102).expect("fail");
-        assert_eq!(fail_res.status, "running");
+        assert_eq!(fail_res.status, "queued");
         assert_eq!(fail_res.retry_count, 1);
+        pool.mark_task_launched(&t1[0].id, "exec-s1-retry", 1234, "/tmp/wt", "feat/x", 2, 102);
         let ok_res = pool.complete_task(&t1[0].id, true, "recovered", 103).expect("ok");
         assert_eq!(ok_res.status, "completed");
 
@@ -1552,6 +1654,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
             .find(|p| p.id == "proj-3p")
             .cloned()
             .expect("proj-3p");
+        seed_idle_sessions_in_workspace(&repo, &["s-res", "s-dev", "s-qa", "s-3p-2"]);
         // Delegate 3 independent tasks covering Researcher (Lightweight -> claude_code),
         // Developer (Worker -> codex), and QA (Reviewer -> antigravity)
         {
@@ -1746,6 +1849,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
             .find(|p| p.id == "proj-obs")
             .cloned()
             .expect("proj-obs");
+        seed_idle_sessions_in_workspace(&repo, &["s-obs-0", "s-obs-1", "s-obs-2"]);
 
         for (idx, agent) in ["claude_code", "codex", "antigravity"].iter().enumerate() {
             let mut mgr = lock_or_recover(&state.resident_agent);
@@ -1753,7 +1857,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
                 .bots
                 .auto_delegate(
                     &proj,
-                    &format!("chia-proj-obs-{idx}"),
+                    &format!("s-obs-{idx}"),
                     &format!("読み取り専用調査 {idx}"),
                     "orchestrator",
                     Some(agent),
@@ -1934,6 +2038,9 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
                 tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
             }
         }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high","defaultWorkerAgent":"codex","defaultWorkerModelId":"gpt-6.3-astra","defaultWorkerEffort":"high","defaultReviewerAgent":"codex","defaultReviewerModelId":"gpt-6.3-astra","defaultReviewerEffort":"high","defaultLightAgent":"codex","defaultLightModelId":"gpt-6.3-astra","defaultLightEffort":"low"}"#,
+        );
         {
             let mut reg = lock_or_recover(&state.project_registry);
             reg.projects.push(make_project(
@@ -1975,11 +2082,12 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         );
 
         // 2. Different model responses produce different task plans & dependencies
+        seed_idle_sessions_in_workspace(&repo, &["s-llm-p", "s-llm-s"]);
         fs::write(&llm_mode_flag, "plan_parallel").expect("set parallel");
         let (summary_p, tasks_p) = state
             .plan_and_delegate_chia_bots(
                 &proj,
-                "chia-proj-llm-p",
+                "s-llm-p",
                 "曖昧な依頼",
                 "orchestrator",
                 None,
@@ -1996,7 +2104,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         let (_, tasks_s) = state
             .plan_and_delegate_chia_bots(
                 &proj,
-                "chia-proj-llm-s",
+                "s-llm-s",
                 "調査して修正",
                 "orchestrator",
                 None,
@@ -2022,7 +2130,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
                 .bots
                 .tasks
                 .iter()
-                .filter(|t| t.session_id == "chia-proj-llm-s")
+                .filter(|t| t.session_id == "s-llm-s")
                 .all(|t| t.status == "completed");
             if done || std::time::Instant::now() > deadline {
                 break;
@@ -2099,5 +2207,186 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         let _eval2 = state.evaluate_chia_with_llm(false);
         let calls_after_2 = fs::read_to_string(&llm_call_count).unwrap_or_default().lines().count();
         assert_eq!(calls_after_2, 1, "unchanged state must not trigger redundant LLM call");
+    }
+
+    fn setup_bot_lifecycle_guard_fixture(
+        root: &Path,
+        repo: &Path,
+        launch_count_log: &Path,
+    ) -> (std::sync::Arc<DesktopAppState>, ProjectRecord) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(repo)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(repo)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Tester"])
+            .current_dir(repo)
+            .output();
+        fs::write(repo.join("README.md"), "init\n").expect("write readme");
+        let _ = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(repo)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(repo)
+            .output();
+        let mock_codex = bin_dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\necho \"launch|$CHIASMA_SESSION_ID\" >> \"{}\"\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok\"}}}}'\necho '{{\"type\":\"turn.completed\"}}'\n",
+            launch_count_log.display()
+        );
+        fs::write(&mock_codex, script).expect("write mock");
+        let mut perms = fs::metadata(&mock_codex).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_codex, perms).expect("chmod");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[{"id":"ep1","title":"E","items":[
+                {"id":"ep-running","title":"ER","assignedAgent":"codex","health":"running_in_worktree"}
+            ]}],"quickSessions":[
+                {"id":"q-ok","title":"OK","agent":"codex","status":"idle"},
+                {"id":"q-manual","title":"Manual","agent":"codex","status":"needs_decision","manuallyStopped":true},
+                {"id":"q-approval","title":"Approval","agent":"codex","status":"needs_decision","pendingApproval":{"id":"a1","resolved":false}},
+                {"id":"q-running","title":"Running","agent":"codex","status":"running"}
+            ]}"#,
+        )
+        .expect("write ws");
+        let state = std::sync::Arc::new(DesktopAppState::with_workspace_override(
+            &repo.to_string_lossy(),
+            true,
+        ));
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high","defaultWorkerAgent":"codex","defaultWorkerModelId":"gpt-6.3-astra","defaultWorkerEffort":"high","defaultReviewerAgent":"codex","defaultReviewerModelId":"gpt-6.3-astra","defaultReviewerEffort":"high","defaultLightAgent":"codex","defaultLightModelId":"gpt-6.3-astra","defaultLightEffort":"low"}"#,
+        );
+        let proj = make_project(
+            "proj-guard",
+            "Guard Repo",
+            repo,
+            true,
+            ResidentPermission::AutoFix,
+            "codex",
+        );
+        lock_or_recover(&state.project_registry)
+            .projects
+            .push(proj.clone());
+        (state, proj)
+    }
+
+    fn assert_retry_exhaustion_fails_dependents(proj: &ProjectRecord) {
+        let mut pool = ChiaBotPool::default();
+        let plan = ChiaDelegationPlan {
+            intent_summary: "serial".to_string(),
+            tasks: vec![
+                PlannedBotTask {
+                    role: ChiaBotRole::Researcher,
+                    objective: "step1".to_string(),
+                    depends_on_indices: vec![],
+                },
+                PlannedBotTask {
+                    role: ChiaBotRole::Developer,
+                    objective: "step2".to_string(),
+                    depends_on_indices: vec![0],
+                },
+            ],
+        };
+        let dep_tasks = pool
+            .auto_delegate_with_plan(proj, "q-ok", &plan, "orchestrator", None, None, 0, 200)
+            .expect("plan");
+        let t_parent = dep_tasks[0].id.clone();
+        let t_child = dep_tasks[1].id.clone();
+        for retry in 0..=MAX_BOT_RETRIES {
+            let _ = pool.complete_task(&t_parent, false, "boom", 201 + retry as u64);
+        }
+        let child = pool.tasks.iter().find(|t| t.id == t_child).expect("child");
+        assert_eq!(child.status, "failed");
+        assert!(child
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("再試行上限到達")));
+    }
+
+    #[test]
+    fn test_bot_pause_resume_retry_exhaustion_target_validation_and_concurrent_dispatch() {
+        let root = make_temp_dir("chiabots-lifecycle-guards");
+        let repo = root.join("repo");
+        let launch_count_log = root.join("launch-count.log");
+        let (state, proj) = setup_bot_lifecycle_guard_fixture(&root, &repo, &launch_count_log);
+
+        // 1. Target validation: only legitimate chia-{proj.id} and valid idle owned sessions allowed
+        assert!(state.validate_chia_delegation_target(&proj, "chia-proj-guard").is_ok());
+        assert!(state.validate_chia_delegation_target(&proj, "chia-fake").is_err());
+        assert!(state.validate_chia_delegation_target(&proj, "non-existent").is_err());
+        assert!(state.validate_chia_delegation_target(&proj, "q-manual").is_err());
+        assert!(state.validate_chia_delegation_target(&proj, "q-approval").is_err());
+        assert!(state.validate_chia_delegation_target(&proj, "q-running").is_err());
+        assert!(state.validate_chia_delegation_target(&proj, "ep-running").is_err());
+        assert!(state.validate_chia_delegation_target(&proj, "q-ok").is_ok());
+
+        // 2. Paused/Retired bots exclude queued tasks; resume goes queued -> real launch -> running
+        let bot_id = {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            let tasks = mgr
+                .chia
+                .bots
+                .auto_delegate(&proj, "q-ok", "品質検証", "orchestrator", None, None, 0, 100)
+                .expect("del");
+            let bid = tasks[0].bot_id.clone();
+            mgr.chia.bots.control_bot(&bid, "pause", 101).expect("pause");
+            assert!(mgr.chia.bots.runnable_queued_tasks().is_empty());
+            bid
+        };
+        state.reconcile_and_dispatch_chia_bots();
+        assert!(!launch_count_log.exists(), "paused bot must not launch");
+
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            let resumed_bot = mgr.chia.bots.control_bot(&bot_id, "resume", 102).expect("resume");
+            assert_eq!(resumed_bot.status, ChiaBotStatus::Idle);
+        }
+
+        // 3. Concurrent dispatch must not double-launch the same queued task
+        let s1 = std::sync::Arc::clone(&state);
+        let s2 = std::sync::Arc::clone(&state);
+        let h1 = std::thread::spawn(move || s1.reconcile_and_dispatch_chia_bots());
+        let h2 = std::thread::spawn(move || s2.reconcile_and_dispatch_chia_bots());
+        let _ = h1.join();
+        let _ = h2.join();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let lines = fs::read_to_string(&launch_count_log)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            if lines >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let launch_lines = fs::read_to_string(&launch_count_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        assert_eq!(launch_lines, 1, "concurrent dispatch must launch exactly once");
+
+        // 4. Retry exhaustion fails dependent tasks with recorded reason instead of permanent wait
+        assert_retry_exhaustion_fails_dependents(&proj);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
