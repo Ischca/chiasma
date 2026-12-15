@@ -405,6 +405,7 @@ pub struct ChiaCoordinator {
     pub history: Vec<ChiaHistoryEntry>,
     pub karte: crate::chia_karte::ChiaKarteStore,
     pub bots: crate::chia_bots::ChiaBotPool,
+    pub growth: crate::chia_growth::ChiaGrowthStore,
     pub next_seq: u64,
     pub last_recorded_signature: Option<String>,
 }
@@ -417,11 +418,13 @@ impl ChiaCoordinator {
     pub fn load(chiasma_home: &Path) -> Self {
         let karte = crate::chia_karte::ChiaKarteStore::load(chiasma_home);
         let bots = crate::chia_bots::ChiaBotPool::load(chiasma_home);
+        let growth = crate::chia_growth::ChiaGrowthStore::load(chiasma_home);
         let path = Self::file_path(chiasma_home);
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self {
                 karte,
                 bots,
+                growth,
                 ..Default::default()
             };
         };
@@ -429,6 +432,7 @@ impl ChiaCoordinator {
             return Self {
                 karte,
                 bots,
+                growth,
                 ..Default::default()
             };
         };
@@ -465,6 +469,7 @@ impl ChiaCoordinator {
             history,
             karte,
             bots,
+            growth,
             next_seq,
             last_recorded_signature,
         }
@@ -473,6 +478,7 @@ impl ChiaCoordinator {
     pub fn save(&self, chiasma_home: &Path) -> Result<(), String> {
         self.karte.save(chiasma_home)?;
         self.bots.save(chiasma_home)?;
+        self.growth.save(chiasma_home)?;
         let candidates_arr = self
             .candidates
             .iter()
@@ -611,6 +617,10 @@ impl ChiaCoordinator {
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
 
+        if !global_paused {
+            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
+            self.apply_growth_and_boost(&permitted, &mut candidates, now_epoch);
+        }
         let top = candidates.first().cloned();
         let state = determine_lifecycle_state(
             global_paused,
@@ -619,14 +629,18 @@ impl ChiaCoordinator {
             in_flight_projects,
             &candidates,
         );
-        if !global_paused {
-            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
-        }
         let mut summary = build_decision_summary(state, &permitted, &candidates, runtime_projects);
         if matches!(
             state,
             ChiaLifecycleState::WaitingHuman | ChiaLifecycleState::Acting
         ) {
+            if self.growth.is_parallel_research_enabled()
+                && candidates
+                    .iter()
+                    .any(|c| c.action_kind == ChiaActionKind::ConfirmNearCompletion)
+            {
+                summary = format!("{summary} [完了間近を優先・独立調査を並行可能]");
+            }
             if let Some(hint) = self.karte.active_efficiency_hint() {
                 summary = format!("{summary} (効率化指針: {hint})");
             }
@@ -669,6 +683,69 @@ impl ChiaCoordinator {
                 );
             }
         }
+    }
+
+    fn apply_growth_and_boost(
+        &mut self,
+        permitted: &[&ProjectRecord],
+        candidates: &mut [ChiaCandidate],
+        now_epoch: u64,
+    ) {
+        let human_prompt_count = candidates
+            .iter()
+            .filter(|c| !c.executable_autonomously && c.action_kind != ChiaActionKind::Monitor)
+            .count() as u64;
+        let stalled_count = candidates
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.action_kind,
+                    ChiaActionKind::EscalateAttention | ChiaActionKind::AutoResume
+                )
+            })
+            .count() as u64;
+        self.growth.update_metrics_from_observations(
+            &self.bots.tasks,
+            human_prompt_count,
+            stalled_count,
+            None,
+        );
+        for rolled_key in self.growth.rollback_if_degraded(now_epoch) {
+            self.push_history(
+                now_epoch,
+                "policy_rollback",
+                None,
+                None,
+                None,
+                "rollback",
+                &format!("品質悪化検知により方針 {rolled_key} を自動撤回しました"),
+                "失敗率または手戻り率の悪化を検出",
+                "rolled_back",
+            );
+        }
+        let harness_lesson_count: usize = permitted
+            .iter()
+            .map(|p| p.knowledge.len() + usize::from(!p.instructions.trim().is_empty()))
+            .sum();
+        self.growth
+            .synthesize_policy_from_signals(&self.karte, harness_lesson_count, now_epoch);
+        let boost = self.growth.active_near_completion_boost();
+        if boost == 0 {
+            return;
+        }
+        for c in candidates.iter_mut() {
+            if c.action_kind == ChiaActionKind::ConfirmNearCompletion {
+                c.factors.near_completion_score += boost;
+                c.factors.total_score += boost;
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.factors
+                .total_score
+                .cmp(&a.factors.total_score)
+                .then_with(|| a.project_id.cmp(&b.project_id))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
     }
 
     pub fn project_priority_order(&self, project_id: &str) -> u64 {

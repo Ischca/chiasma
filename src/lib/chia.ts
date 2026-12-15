@@ -150,6 +150,41 @@ export interface ChiaBotsResponse {
   tasks: ChiaBotTask[];
 }
 
+export interface ChiaOutcomeMetrics {
+  avgCompletionSecs: number;
+  completionSamples: number;
+  humanPromptCount: number;
+  stalledCount: number;
+  reworkRatePct: number;
+  failureRatePct: number;
+  qualityScorePct: number;
+}
+
+export interface ChiaPolicyAdjustment {
+  id: string;
+  policyKey: string;
+  description: string;
+  rationale: string;
+  active: boolean;
+  rolledBack: boolean;
+  rollbackReason?: string | undefined;
+  baselineQualityPct: number;
+  baselineFailureRatePct: number;
+  baselineReworkRatePct: number;
+  nearCompletionBoost: number;
+  parallelResearchEnabled: boolean;
+  createdAtEpoch: number;
+  updatedAtEpoch: number;
+}
+
+export interface ChiaGrowthResponse {
+  status: string;
+  activeNearCompletionBoost: number;
+  parallelResearchEnabled: boolean;
+  metrics: ChiaOutcomeMetrics;
+  policies: ChiaPolicyAdjustment[];
+}
+
 function strOr(rec: Record<string, unknown>, key: string, fallback = ""): string {
   const val = rec[key];
   return typeof val === "string" ? val : fallback;
@@ -574,4 +609,61 @@ export async function controlChiaBot(
   const data = await readJsonRecord(res);
   if (!data || data["status"] !== "ok") return null;
   return parseBotInstance(data["bot"]);
+}
+
+function parseGrowthResponse(data: Record<string, unknown> | null): ChiaGrowthResponse | null {
+  if (!data || data["status"] !== "ok") return null;
+  const mRaw = isJsonRecord(data["metrics"]) ? data["metrics"] : {};
+  const policiesRaw = Array.isArray(data["policies"]) ? data["policies"] : [];
+  const policies: ChiaPolicyAdjustment[] = policiesRaw
+    .filter(isJsonRecord)
+    .map((p) => ({
+      id: strOr(p, "id"),
+      policyKey: strOr(p, "policyKey"),
+      description: strOr(p, "description"),
+      rationale: strOr(p, "rationale"),
+      active: p["active"] === true,
+      rolledBack: p["rolledBack"] === true,
+      rollbackReason: typeof p["rollbackReason"] === "string" ? p["rollbackReason"] : undefined,
+      baselineQualityPct: numOr(p, "baselineQualityPct", 100),
+      baselineFailureRatePct: numOr(p, "baselineFailureRatePct"),
+      baselineReworkRatePct: numOr(p, "baselineReworkRatePct"),
+      nearCompletionBoost: numOr(p, "nearCompletionBoost"),
+      parallelResearchEnabled: p["parallelResearchEnabled"] === true,
+      createdAtEpoch: numOr(p, "createdAtEpoch"),
+      updatedAtEpoch: numOr(p, "updatedAtEpoch"),
+    }))
+    .filter((p) => p.id.length > 0 && p.policyKey.length > 0);
+  return {
+    status: "ok",
+    activeNearCompletionBoost: numOr(data, "activeNearCompletionBoost"),
+    parallelResearchEnabled: data["parallelResearchEnabled"] === true,
+    metrics: {
+      avgCompletionSecs: numOr(mRaw, "avgCompletionSecs"),
+      completionSamples: numOr(mRaw, "completionSamples"),
+      humanPromptCount: numOr(mRaw, "humanPromptCount"),
+      stalledCount: numOr(mRaw, "stalledCount"),
+      reworkRatePct: numOr(mRaw, "reworkRatePct"),
+      failureRatePct: numOr(mRaw, "failureRatePct"),
+      qualityScorePct: numOr(mRaw, "qualityScorePct", 100),
+    },
+    policies,
+  };
+}
+
+export async function fetchChiaGrowth(): Promise<ChiaGrowthResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/growth`);
+  return parseGrowthResponse(await readJsonRecord(res));
+}
+
+export async function rollbackChiaPolicy(
+  policyId: string,
+  reason: string
+): Promise<ChiaGrowthResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/growth/rollback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ policyId, reason }),
+  });
+  return parseGrowthResponse(await readJsonRecord(res));
 }

@@ -316,6 +316,38 @@ fn handle_bots_control(state: &DesktopAppState, body: &str) -> String {
     }
 }
 
+fn handle_growth_rollback(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(policy_id) = parsed.get("policyId").and_then(JsonValue::as_str) else {
+        return json_err("policyId が必要です");
+    };
+    let reason = parsed
+        .get("reason")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("手動撤回");
+    let chiasma_home = state.chiasma_home_dir();
+    let now_epoch = crate::now_epoch_secs();
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    if !mgr.chia.growth.manual_rollback(policy_id, reason, now_epoch) {
+        return json_err("指定された判断方針が見つかりません");
+    }
+    mgr.chia.push_history(
+        now_epoch,
+        "policy_rollback",
+        None,
+        None,
+        None,
+        "rollback",
+        &format!("判断方針 {policy_id} を撤回しました"),
+        reason,
+        "rolled_back",
+    );
+    if let Err(e) = mgr.chia.save(&chiasma_home) {
+        return json_err(&e);
+    }
+    mgr.chia.growth.build_json()
+}
+
 impl LocalBridgeServer {
     pub(super) fn route_resident(
         state: &DesktopAppState,
@@ -361,6 +393,11 @@ impl LocalBridgeServer {
             ("POST", "/api/chia/bots/delegate") => handle_bots_delegate(state, body),
             ("POST", "/api/chia/bots/complete") => handle_bots_complete(state, body),
             ("POST", "/api/chia/bots/control") => handle_bots_control(state, body),
+            ("GET", "/api/chia/growth") => {
+                let mgr = lock_or_recover(&state.resident_agent);
+                mgr.chia.growth.build_json()
+            }
+            ("POST", "/api/chia/growth/rollback") => handle_growth_rollback(state, body),
             _ => return None,
         })
     }

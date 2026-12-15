@@ -1,6 +1,7 @@
 pub mod browser;
 pub mod chia;
 pub mod chia_bots;
+pub mod chia_growth;
 pub mod chia_karte;
 mod cli_llm;
 pub mod connectivity;
