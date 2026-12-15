@@ -3080,6 +3080,9 @@ impl DesktopAppState {
             growth_desc,
             objective
         );
+        if lock_or_recover(&self.resident_agent).runtime.global_paused {
+            return Err("Chia が一時停止中のため委任できません".to_string());
+        }
         let raw = self.invoke_chia_llm(&prompt, system_prompt)?;
         let plan = crate::chia_bots::parse_and_validate_delegation_plan(
             &raw,
@@ -3156,6 +3159,15 @@ impl DesktopAppState {
             let att = mgr.attention_by_project.clone();
             let inf = mgr.in_flight_projects.clone();
             let paused = mgr.runtime.global_paused;
+            if paused {
+                for c in &mut mgr.chia.candidates {
+                    c.executable_autonomously = false;
+                }
+                mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
+                mgr.chia.decision.evaluated_at_epoch = now_epoch;
+                let _ = mgr.chia.save(&chiasma_home);
+                return mgr.chia.build_status_json(true);
+            }
             let prev_fp = mgr.chia.last_llm_fingerprint.clone();
             let snap = mgr.chia.collect_llm_evaluation_snapshot(
                 &all_projects,
@@ -3215,11 +3227,30 @@ impl DesktopAppState {
              - actionKind は auto_fix_pr / auto_resume / confirm_near_completion / escalate_attention / monitor のいずれか（observe 権限では auto_fix_pr と auto_resume 禁止）\n\
              - 複数候補を同時に自律実行する場合は \"actions\": [{{\"candidateKey\":\"...\",\"sessionId\":\"...\",\"actionKind\":\"...\",\"reason\":\"...\"}}] で候補ごとの行動を明示すること\n\
              出力JSON例:\n\
-             {{\"summary\":\"要約\",\"selectedCandidateKey\":\"proj:s1:0\",\"selectedSessionId\":\"s1\",\"actionKind\":\"escalate_attention\",\"reason\":\"判断理由\",\"orderedCandidateKeys\":[\"proj:s1:0\"],\"orderedSessionIds\":[\"s1\"]}}",
+             {{\"summary\":\"要約\",\"selectedCandidateKey\":\"proj:s1:0:disconnected\",\"selectedSessionId\":\"s1\",\"actionKind\":\"escalate_attention\",\"reason\":\"判断理由\",\"orderedCandidateKeys\":[\"proj:s1:0:disconnected\"],\"orderedSessionIds\":[\"s1\"]}}",
             cand_lines.join("\n")
         );
+        if lock_or_recover(&self.resident_agent).runtime.global_paused {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            for c in &mut mgr.chia.candidates {
+                c.executable_autonomously = false;
+            }
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
+            let _ = mgr.chia.save(&chiasma_home);
+            return mgr.chia.build_status_json(true);
+        }
         let llm_res = self.invoke_chia_llm(&prompt, system_prompt);
         let mut mgr = lock_or_recover(&self.resident_agent);
+        let live_paused = mgr.runtime.global_paused;
+        if live_paused {
+            for c in &mut mgr.chia.candidates {
+                c.executable_autonomously = false;
+            }
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
+            mgr.chia.decision.evaluated_at_epoch = now_epoch;
+            let _ = mgr.chia.save(&chiasma_home);
+            return mgr.chia.build_status_json(true);
+        }
         match llm_res {
             Ok(raw) => {
                 if let Err(err) = mgr.chia.apply_llm_evaluation(
@@ -3230,14 +3261,14 @@ impl DesktopAppState {
                     candidates.clone(),
                     fp,
                     real_harness_lessons,
-                    paused,
+                    live_paused,
                     now_epoch,
                 ) {
                     mgr.chia.apply_llm_evaluation_failure(
                         &all_projects,
                         candidates,
                         &err,
-                        paused,
+                        live_paused,
                         now_epoch,
                     );
                 }
@@ -3247,13 +3278,13 @@ impl DesktopAppState {
                     &all_projects,
                     candidates,
                     &err,
-                    paused,
+                    live_paused,
                     now_epoch,
                 );
             }
         }
         let _ = mgr.chia.save(&chiasma_home);
-        mgr.chia.build_status_json(paused)
+        mgr.chia.build_status_json(live_paused)
     }
 
     pub(crate) fn try_synthesize_completed_chia_plan(
@@ -6733,6 +6764,125 @@ mod tests {
             before_prompt_count + 2,
             "recurring human prompt after restart must be counted as a new episode"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_paused_blocks_manual_evaluate_and_in_flight_pause_discards_llm_and_blocks_contradiction() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chia-pause-and-contradiction");
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        let llm_log = root.join("llm.log");
+        let exec_log = root.join("exec.log");
+        let sleep_flag = root.join("sleep.flag");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::write(repo.join("README.md"), "init\n").expect("readme");
+        assert!(crate::WorktreeManager::run_git(&repo, &["init", "-b", "main"]).expect("init").status.success());
+        assert!(crate::WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
+        assert!(crate::WorktreeManager::run_git(
+            &repo,
+            &["-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "init"]
+        )
+        .expect("commit")
+        .status
+        .success());
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-1","title":"S1","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","worktreeMode":"current_branch","sessionLogs":[{"id":"u1","role":"user","timestamp":"","content":"run"}]}
+            ]}"#,
+        )
+        .expect("ws");
+
+        let mock_codex = bin_dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\nSTDIN_DATA=\"\"\nif [ ! -t 0 ]; then\n  STDIN_DATA=$(cat)\nfi\nARGS=\"$* $STDIN_DATA\"\nif echo \"$ARGS\" | grep -q \"候補一覧\"; then\n  echo \"llm\" >> \"{llm}\"\n  if [ -f \"{sflag}\" ]; then\n    sleep 0.4\n  fi\n  K=$(printf '%s\\n' \"$ARGS\" | grep \"sessionId=s-1\" | sed -n 's/.*candidateKey=\\([^ ]*\\).*/\\1/p' | head -n 1)\n  echo \"{{\\\"summary\\\":\\\"contradict\\\",\\\"selectedCandidateKey\\\":\\\"$K\\\",\\\"selectedSessionId\\\":\\\"s-1\\\",\\\"actionKind\\\":\\\"monitor\\\",\\\"reason\\\":\\\"r\\\",\\\"actions\\\":[{{\\\"candidateKey\\\":\\\"$K\\\",\\\"sessionId\\\":\\\"s-1\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"r2\\\"}}]}}\"\n  exit 0\nfi\necho \"$CHIASMA_SESSION_ID\" >> \"{exec}\"\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\necho '{{\"type\":\"turn.completed\"}}'\n",
+            llm = llm_log.display(),
+            sflag = sleep_flag.display(),
+            exec = exec_log.display(),
+        );
+        fs::write(&mock_codex, script).expect("write mock");
+        let mut perms = fs::metadata(&mock_codex).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_codex, perms).expect("chmod");
+
+        let state = std::sync::Arc::new(DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true));
+        let pid = state.active_project_id();
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high"}"#,
+        );
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("p");
+            p.resident_agent.enabled = true;
+            p.resident_agent.permission = ResidentPermission::AutoResume;
+        }
+
+        // Seed candidate into attention queue via collect_only, then pause globally
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.attention_by_project.insert(
+                pid.clone(),
+                vec![ResidentAttentionItem {
+                    project_id: pid.clone(),
+                    project_name: "Repo".to_string(),
+                    session_id: "s-1".to_string(),
+                    kind: "quick".to_string(),
+                    title: "S1".to_string(),
+                    agent: "codex".to_string(),
+                    epic_id: None,
+                    epic_name: None,
+                    stop_reason: "disconnected".to_string(),
+                    reason_label: "切断".to_string(),
+                    question_summary: "再開".to_string(),
+                    last_action_text: None,
+                    pr_number: None,
+                    pr_url: None,
+                    waiting_ms: 1000,
+                    blocked_work_count: 0,
+                    priority_score: 100,
+                }],
+            );
+            mgr.runtime.global_paused = true;
+        }
+
+        // 1. Manual evaluate_chia_now (POST /api/chia/evaluate) while globally paused -> 0 LLM calls
+        let eval_paused = LocalBridgeServer::route_request(&state, "POST", "/api/chia/evaluate", "{}");
+        assert!(eval_paused.contains(r#""state":"paused""#), "eval_paused={eval_paused}");
+        assert_eq!(fs::read_to_string(&llm_log).unwrap_or_default().lines().count(), 0);
+
+        // 2. Unpause, start LLM evaluation, and pause DURING inference -> result discarded & 0 execution
+        lock_or_recover(&state.resident_agent).runtime.global_paused = false;
+        fs::write(&sleep_flag, "1").expect("sleep flag");
+        let st_bg = std::sync::Arc::clone(&state);
+        let handle = std::thread::spawn(move || st_bg.evaluate_chia_now());
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        lock_or_recover(&state.resident_agent).runtime.global_paused = true;
+        let in_flight_res = handle.join().expect("join");
+        assert!(in_flight_res.contains(r#""state":"paused""#), "in_flight_res={in_flight_res}");
+        assert!(lock_or_recover(&state.resident_agent).chia.candidates.iter().all(|c| !c.executable_autonomously));
+        assert_eq!(fs::read_to_string(&llm_log).unwrap_or_default().lines().count(), 1);
+        assert_eq!(fs::read_to_string(&exec_log).unwrap_or_default().lines().count(), 0);
+
+        // 3. Unpause without sleep -> contradictory monitor vs auto_resume response is rejected & held
+        let _ = fs::remove_file(&sleep_flag);
+        lock_or_recover(&state.resident_agent).runtime.global_paused = false;
+        reset_tick_throttle(&state);
+        state.tick_resident_agents();
+        assert_eq!(fs::read_to_string(&llm_log).unwrap_or_default().lines().count(), 2);
+        assert_eq!(fs::read_to_string(&exec_log).unwrap_or_default().lines().count(), 0);
+        assert!(lock_or_recover(&state.resident_agent).chia.candidates.iter().all(|c| !c.executable_autonomously));
 
         let _ = fs::remove_dir_all(&root);
     }

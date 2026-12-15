@@ -706,6 +706,14 @@ impl ChiaCoordinator {
         global_paused: bool,
         now_epoch: u64,
     ) -> Option<(String, Vec<ChiaCandidate>)> {
+        if global_paused {
+            for c in &mut self.candidates {
+                c.executable_autonomously = false;
+            }
+            self.decision.state = ChiaLifecycleState::Paused;
+            self.decision.evaluated_at_epoch = now_epoch;
+            return None;
+        }
         let permitted: Vec<&ProjectRecord> = projects
             .iter()
             .filter(|p| !p.archived && p.resident_agent.enabled)
@@ -847,7 +855,8 @@ impl ChiaCoordinator {
         let chosen_key = candidates[selected_idx].candidate_key();
         validate_action_for_candidate(&candidates[selected_idx], action_kind)?;
 
-        let explicit_actions = parse_explicit_actions(&json, &candidates)?;
+        let explicit_actions =
+            parse_explicit_actions(&json, &candidates, &chosen_key, action_kind)?;
         apply_candidate_order_and_actions(
             &mut candidates,
             &json,
@@ -1715,14 +1724,18 @@ fn validate_action_for_candidate(
 fn parse_explicit_actions(
     json: &JsonValue,
     candidates: &[ChiaCandidate],
+    chosen_key: &str,
+    top_action_kind: ChiaActionKind,
 ) -> Result<Vec<ExplicitPlannedAction>, String> {
-    let arr = json
-        .get("actions")
-        .or_else(|| json.get("plannedActions"))
-        .and_then(JsonValue::as_array);
-    let Some(items) = arr else {
+    let Some(raw_actions) = json.get("actions").or_else(|| json.get("plannedActions")) else {
         return Ok(Vec::new());
     };
+    if matches!(raw_actions, JsonValue::Null) {
+        return Ok(Vec::new());
+    }
+    let items = raw_actions
+        .as_array()
+        .ok_or_else(|| "Chia 評価の actions は配列である必要があります".to_string())?;
     let mut out = Vec::new();
     let mut seen_keys = HashSet::new();
     for item in items {
@@ -1747,6 +1760,13 @@ fn parse_explicit_actions(
         let idx = resolve_candidate_index(candidates, key, sid)?;
         validate_action_for_candidate(&candidates[idx], action_kind)?;
         let ck = candidates[idx].candidate_key();
+        if ck == chosen_key && action_kind != top_action_kind {
+            return Err(format!(
+                "selectedCandidateKey ({chosen_key}) の actionKind ({}) と actions 内の actionKind ({}) が矛盾しています",
+                top_action_kind.as_str(),
+                action_kind.as_str()
+            ));
+        }
         if !seen_keys.insert(ck.clone()) {
             return Err(format!("actions に重複した candidateKey があります: {ck}"));
         }
@@ -2709,6 +2729,73 @@ mod tests {
             .expect("monitor ok");
         assert_eq!(coord.decision.state, ChiaLifecycleState::Monitoring);
         assert!(coord.candidates.iter().all(|c| !c.executable_autonomously));
+    }
+
+    #[test]
+    fn test_rejects_contradictory_actions_and_invalid_actions_type() {
+        let proj = make_project("p1", "P1", Path::new("/tmp/p1"), true, ResidentPermission::AutoFix);
+        let item = ResidentAttentionItem {
+            project_id: "p1".to_string(),
+            project_name: "P1".to_string(),
+            session_id: "s1".to_string(),
+            kind: "quick".to_string(),
+            title: "T1".to_string(),
+            agent: "codex".to_string(),
+            epic_id: None,
+            epic_name: None,
+            stop_reason: "disconnected".to_string(),
+            reason_label: "切断".to_string(),
+            question_summary: "再開".to_string(),
+            last_action_text: None,
+            pr_number: None,
+            pr_url: None,
+            waiting_ms: 1000,
+            blocked_work_count: 0,
+            priority_score: 100,
+        };
+        let cand = score_attention_candidate(&proj, &item, None);
+        let key = cand.candidate_key();
+        let rt = BTreeMap::new();
+        let inf = HashSet::new();
+        let mut coord = ChiaCoordinator::default();
+
+        // 1. Contradiction: top-level monitor vs actions auto_resume for the same candidate
+        let contradictory = format!(
+            r#"{{"summary":"s","selectedCandidateKey":"{key}","selectedSessionId":"s1","actionKind":"monitor","reason":"r","actions":[{{"candidateKey":"{key}","sessionId":"s1","actionKind":"auto_resume","reason":"r2"}}]}}"#
+        );
+        let err = coord
+            .apply_llm_evaluation(
+                &contradictory,
+                std::slice::from_ref(&proj),
+                &rt,
+                &inf,
+                vec![cand.clone()],
+                "fp1".to_string(),
+                0,
+                false,
+                100,
+            )
+            .expect_err("contradictory actions must be rejected");
+        assert!(err.contains("矛盾"), "err={err}");
+
+        // 2. Invalid actions type (string instead of array)
+        let bad_type = format!(
+            r#"{{"summary":"s","selectedCandidateKey":"{key}","selectedSessionId":"s1","actionKind":"auto_resume","reason":"r","actions":"auto_resume"}}"#
+        );
+        let err2 = coord
+            .apply_llm_evaluation(
+                &bad_type,
+                &[proj],
+                &rt,
+                &inf,
+                vec![cand],
+                "fp2".to_string(),
+                0,
+                false,
+                101,
+            )
+            .expect_err("non-array actions must be rejected");
+        assert!(err2.contains("配列"), "err2={err2}");
     }
 }
 
