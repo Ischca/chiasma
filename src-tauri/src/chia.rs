@@ -403,6 +403,7 @@ pub struct ChiaCoordinator {
     pub decision: ChiaDecision,
     pub candidates: Vec<ChiaCandidate>,
     pub history: Vec<ChiaHistoryEntry>,
+    pub karte: crate::chia_karte::ChiaKarteStore,
     pub next_seq: u64,
     pub last_recorded_signature: Option<String>,
 }
@@ -413,12 +414,19 @@ impl ChiaCoordinator {
     }
 
     pub fn load(chiasma_home: &Path) -> Self {
+        let karte = crate::chia_karte::ChiaKarteStore::load(chiasma_home);
         let path = Self::file_path(chiasma_home);
         let Ok(raw) = fs::read_to_string(&path) else {
-            return Self::default();
+            return Self {
+                karte,
+                ..Default::default()
+            };
         };
         let Ok(v) = JsonValue::parse(&raw) else {
-            return Self::default();
+            return Self {
+                karte,
+                ..Default::default()
+            };
         };
         let decision = v
             .get("decision")
@@ -451,12 +459,14 @@ impl ChiaCoordinator {
             decision,
             candidates,
             history,
+            karte,
             next_seq,
             last_recorded_signature,
         }
     }
 
     pub fn save(&self, chiasma_home: &Path) -> Result<(), String> {
+        self.karte.save(chiasma_home)?;
         let candidates_arr = self
             .candidates
             .iter()
@@ -602,7 +612,18 @@ impl ChiaCoordinator {
             in_flight_projects,
             &candidates,
         );
-        let summary = build_decision_summary(state, &permitted, &candidates, runtime_projects);
+        if !global_paused {
+            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
+        }
+        let mut summary = build_decision_summary(state, &permitted, &candidates, runtime_projects);
+        if matches!(
+            state,
+            ChiaLifecycleState::WaitingHuman | ChiaLifecycleState::Acting
+        ) {
+            if let Some(hint) = self.karte.active_efficiency_hint() {
+                summary = format!("{summary} (効率化指針: {hint})");
+            }
+        }
 
         self.decision = ChiaDecision {
             evaluated_at_epoch: now_epoch,
@@ -686,6 +707,52 @@ impl ChiaCoordinator {
             .str("status", "ok")
             .val("history", JsonValue::Array(arr))
             .build_string()
+    }
+}
+
+fn observe_karte_from_evaluation(
+    karte: &mut crate::chia_karte::ChiaKarteStore,
+    candidates: &[ChiaCandidate],
+    now_epoch: u64,
+) {
+    use crate::chia_karte::KarteCategory;
+    let stalled_count = candidates
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.action_kind,
+                ChiaActionKind::EscalateAttention | ChiaActionKind::AutoResume
+            )
+        })
+        .count();
+    if stalled_count >= 3 {
+        karte.learn_inferred_observation(
+            KarteCategory::ImprovableHabit,
+            "parallel_task_load",
+            "同時進行中の未完了作業が増えると停滞が生じやすい傾向",
+            "複数の停滞・再開待ちタスクが同時に発生した状態から抽象化",
+            "終わりかけの作業を優先して完了させながら進める",
+            now_epoch,
+        );
+    } else if stalled_count == 0
+        && candidates
+            .iter()
+            .any(|c| c.action_kind == ChiaActionKind::ConfirmNearCompletion)
+    {
+        karte.record_counter_evidence(
+            KarteCategory::ImprovableHabit,
+            "parallel_task_load",
+            "停滞を増やさず完了間近の作業へ収束できた",
+            now_epoch,
+        );
+        karte.learn_inferred_observation(
+            KarteCategory::GoodHabit,
+            "steady_completion",
+            "完了間近の作業を滞りなく収束させる傾向",
+            "停滞なしで完了確認段階へ到達した状態から抽象化",
+            "現在の完了ペースを維持しつつ次の優先作業へ進む",
+            now_epoch,
+        );
     }
 }
 

@@ -77,6 +77,40 @@ export interface ChiaStatusResponse {
   history: ChiaHistoryEntry[];
 }
 
+export type KarteCategory =
+  | "work_preference"
+  | "strength"
+  | "growth_area"
+  | "decision_tendency"
+  | "good_habit"
+  | "improvable_habit";
+
+export type KarteSource = "inferred" | "explicit_user";
+
+export interface ChiaKarteEntry {
+  id: string;
+  category: KarteCategory;
+  topic: string;
+  observation: string;
+  evidenceSummary: string;
+  guidanceStrategy: string;
+  source: KarteSource;
+  confidencePercent: number;
+  evidenceCount: number;
+  counterEvidenceCount: number;
+  lastCounterEvidenceSummary?: string | undefined;
+  userCorrected: boolean;
+  createdAtEpoch: number;
+  updatedAtEpoch: number;
+}
+
+export interface ChiaKarteResponse {
+  status: string;
+  learningEnabled: boolean;
+  updatedAtEpoch: number;
+  entries: ChiaKarteEntry[];
+}
+
 function strOr(rec: Record<string, unknown>, key: string, fallback = ""): string {
   const val = rec[key];
   return typeof val === "string" ? val : fallback;
@@ -247,4 +281,117 @@ export async function evaluateChiaNow(): Promise<ChiaStatusResponse | null> {
     body: "{}",
   });
   return parseStatusResponse(await readJsonRecord(res));
+}
+
+function toKarteCategory(raw: unknown): KarteCategory {
+  switch (raw) {
+    case "work_preference":
+    case "strength":
+    case "growth_area":
+    case "decision_tendency":
+    case "good_habit":
+    case "improvable_habit":
+      return raw;
+    default:
+      return "work_preference";
+  }
+}
+
+function parseKarteEntry(raw: unknown): ChiaKarteEntry | null {
+  if (!isJsonRecord(raw)) return null;
+  const id = strOr(raw, "id");
+  const topic = strOr(raw, "topic");
+  const observation = strOr(raw, "observation");
+  if (!id || !topic || !observation) return null;
+  return {
+    id,
+    category: toKarteCategory(raw["category"]),
+    topic,
+    observation,
+    evidenceSummary: strOr(raw, "evidenceSummary"),
+    guidanceStrategy: strOr(raw, "guidanceStrategy"),
+    source: raw["source"] === "explicit_user" ? "explicit_user" : "inferred",
+    confidencePercent: numOr(raw, "confidencePercent", 50),
+    evidenceCount: numOr(raw, "evidenceCount", 1),
+    counterEvidenceCount: numOr(raw, "counterEvidenceCount"),
+    lastCounterEvidenceSummary:
+      typeof raw["lastCounterEvidenceSummary"] === "string"
+        ? raw["lastCounterEvidenceSummary"]
+        : undefined,
+    userCorrected: raw["userCorrected"] === true,
+    createdAtEpoch: numOr(raw, "createdAtEpoch"),
+    updatedAtEpoch: numOr(raw, "updatedAtEpoch"),
+  };
+}
+
+export async function fetchChiaKarte(): Promise<ChiaKarteResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/karte`);
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") return null;
+  const rawEntries = Array.isArray(data["entries"]) ? data["entries"] : [];
+  return {
+    status: "ok",
+    learningEnabled: data["learningEnabled"] !== false,
+    updatedAtEpoch: numOr(data, "updatedAtEpoch"),
+    entries: rawEntries
+      .map(parseKarteEntry)
+      .filter((e): e is ChiaKarteEntry => e !== null),
+  };
+}
+
+export async function upsertChiaKarteEntry(payload: {
+  category: KarteCategory;
+  topic: string;
+  observation: string;
+  evidenceSummary?: string;
+  guidanceStrategy?: string;
+}): Promise<ChiaKarteEntry | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/karte/entry`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") return null;
+  return parseKarteEntry(data["entry"]);
+}
+
+export async function correctChiaKarteEntry(payload: {
+  id: string;
+  category?: KarteCategory;
+  observation?: string;
+  guidanceStrategy?: string;
+  confidencePercent?: number;
+}): Promise<ChiaKarteEntry | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/karte/correct`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") return null;
+  return parseKarteEntry(data["entry"]);
+}
+
+export async function deleteChiaKarteEntry(payload: {
+  id?: string;
+  clearAll?: boolean;
+}): Promise<boolean> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/karte/delete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await readJsonRecord(res);
+  return data?.["status"] === "ok";
+}
+
+export async function setChiaKarteLearning(enabled: boolean): Promise<boolean> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/karte/learning`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  const data = await readJsonRecord(res);
+  return data?.["status"] === "ok";
 }
