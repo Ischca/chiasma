@@ -13,6 +13,18 @@ import {
   type ResidentStatusResponse,
 } from "./lib/residentAgent";
 import {
+  correctChiaKarteEntry,
+  delegateChiaBots,
+  deleteChiaKarteEntry,
+  fetchChiaBots,
+  fetchChiaKarte,
+  fetchChiaStatus,
+  setChiaKarteLearning,
+  type ChiaBotsResponse,
+  type ChiaKarteResponse,
+  type ChiaStatusResponse,
+} from "./lib/chia";
+import {
   buildAttentionQueueItems,
   buildAutoResumeQueuedEntry,
   classifyDisconnectedProbeResult,
@@ -6753,11 +6765,23 @@ export function App() {
   const initialAttentionSeededRef = useRef<boolean>(false);
   const [residentStatus, setResidentStatus] = useState<ResidentStatusResponse | null>(null);
   const [residentAttention, setResidentAttention] = useState<ResidentAttentionItem[]>([]);
+  const [chiaStatus, setChiaStatus] = useState<ChiaStatusResponse | null>(null);
+  const [chiaBots, setChiaBots] = useState<ChiaBotsResponse | null>(null);
+  const [chiaKarte, setChiaKarte] = useState<ChiaKarteResponse | null>(null);
 
   const refreshResidentState = useCallback(async () => {
-    const [st, att] = await Promise.all([fetchResidentStatus(), fetchResidentAttention()]);
+    const [st, att, cSt, cBots, cKarte] = await Promise.all([
+      fetchResidentStatus(),
+      fetchResidentAttention(),
+      fetchChiaStatus(),
+      fetchChiaBots(),
+      fetchChiaKarte(),
+    ]);
     if (st) setResidentStatus(st);
     setResidentAttention(att);
+    if (cSt) setChiaStatus(cSt);
+    if (cBots) setChiaBots(cBots);
+    if (cKarte) setChiaKarte(cKarte);
   }, []);
 
   useEffect(() => {
@@ -6788,6 +6812,56 @@ export function App() {
       setToastMessage(nextPaused ? "常駐エージェントを一時停止しました" : "常駐エージェントを再開しました");
     }
   }, [residentStatus?.paused, refreshResidentState]);
+
+  const handleDelegateToChia = useCallback(
+    async (objective: string) => {
+      if (!activeProject?.id || !objective.trim()) return;
+      const tasks = await delegateChiaBots({
+        projectId: activeProject.id,
+        sessionId: selectedSubItemId ?? selectedQuickId ?? `chia-${activeProject.id}`,
+        objective: objective.trim(),
+        engineKind: "orchestrator",
+      });
+      await refreshResidentState();
+      if (tasks.length > 0) {
+        setToastMessage(`Chia が ${tasks.length} 件の派生Botタスクを割り当てました`);
+      } else {
+        setToastMessage("Chia が現在の状況を確認しました");
+      }
+    },
+    [activeProject?.id, selectedSubItemId, selectedQuickId, refreshResidentState]
+  );
+
+  const handleToggleChiaKarteLearning = useCallback(async () => {
+    const nextEnabled = !(chiaKarte?.learningEnabled ?? true);
+    const ok = await setChiaKarteLearning(nextEnabled);
+    if (ok) {
+      await refreshResidentState();
+      setToastMessage(nextEnabled ? "Chia カルテ学習を再開しました" : "Chia カルテ学習を停止しました");
+    }
+  }, [chiaKarte?.learningEnabled, refreshResidentState]);
+
+  const handleCorrectChiaKarteEntry = useCallback(
+    async (id: string, observation: string) => {
+      const updated = await correctChiaKarteEntry({ id, observation });
+      if (updated) {
+        await refreshResidentState();
+        setToastMessage("カルテ項目を訂正しました");
+      }
+    },
+    [refreshResidentState]
+  );
+
+  const handleDeleteChiaKarteEntry = useCallback(
+    async (id: string) => {
+      const ok = await deleteChiaKarteEntry({ id });
+      if (ok) {
+        await refreshResidentState();
+        setToastMessage("カルテ項目を削除しました");
+      }
+    },
+    [refreshResidentState]
+  );
 
   const attentionQueueItems = useMemo(() => {
     const localItems = buildAttentionQueueItems({
@@ -10303,6 +10377,10 @@ export function App() {
               autoResumePaused={autoResumePaused}
               residentActive={Boolean(residentStatus?.projects.some((p) => p.enabled))}
               residentPaused={residentStatus?.paused ?? false}
+              chiaStatus={chiaStatus}
+              chiaBots={chiaBots}
+              canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
+              onDelegateToChia={(obj) => void handleDelegateToChia(obj)}
               onToggleAutoResume={() => setAutoResumeEnabled((v) => !v)}
               onTogglePauseAutoResume={() => setAutoResumePaused((v) => !v)}
               onToggleResidentPause={() => void handleToggleResidentPause()}
@@ -10405,6 +10483,10 @@ export function App() {
               residentStatus={residentStatus?.projects.find((p) => p.projectId === activeProject.id)}
               residentPaused={residentStatus?.paused ?? false}
               onToggleResidentPause={() => void handleToggleResidentPause()}
+              chiaKarte={chiaKarte}
+              onToggleChiaKarteLearning={() => void handleToggleChiaKarteLearning()}
+              onCorrectChiaKarteEntry={(id, obs) => void handleCorrectChiaKarteEntry(id, obs)}
+              onDeleteChiaKarteEntry={(id) => void handleDeleteChiaKarteEntry(id)}
             />
           ) : centerMode === "all_epics" || !activeEpic ? (
             /* -------- MODE 0: Top-Level All-Epics Overview (Tile Grid UI + Filtering + Session Bundling D&D) -------- */

@@ -1,4 +1,6 @@
-import React from "react";
+import React, { useState } from "react";
+import { isImeComposingEvent } from "../lib/ime";
+import type { ChiaBotsResponse, ChiaStatusResponse } from "../lib/chia";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import type { AttentionQueueItem } from "../lib/sessionSupervisor";
 import type { DecisionOption } from "../types/kanban";
@@ -10,6 +12,10 @@ export interface AttentionQueuePanelProps {
   autoResumePaused: boolean;
   residentActive?: boolean | undefined;
   residentPaused?: boolean | undefined;
+  chiaStatus?: ChiaStatusResponse | null | undefined;
+  chiaBots?: ChiaBotsResponse | null | undefined;
+  canDelegateToChia?: boolean | undefined;
+  onDelegateToChia?: ((objective: string) => void) | undefined;
   onToggleAutoResume: () => void;
   onTogglePauseAutoResume: () => void;
   onToggleResidentPause?: (() => void) | undefined;
@@ -26,6 +32,95 @@ function formatWaitingDuration(ms: number): string {
   return `${hrs}時間待ち`;
 }
 
+function ChiaRequestRow(props: {
+  onDelegateToChia: (objective: string) => void;
+}) {
+  const { onDelegateToChia } = props;
+  const [chiaObjective, setChiaObjective] = useState("");
+  const submit = () => {
+    const trimmed = chiaObjective.trim();
+    if (!trimmed) return;
+    onDelegateToChia(trimmed);
+    setChiaObjective("");
+  };
+  return (
+    <div className="chia-request-row">
+      <input
+        type="text"
+        data-testid="chia-request-input"
+        className="chia-request-input"
+        style={{ outline: "none" }}
+        value={chiaObjective}
+        placeholder="Chia に目的を伝える"
+        onChange={(e) => setChiaObjective(e.target.value)}
+        onKeyDown={(e) => {
+          if (isImeComposingEvent(e)) return;
+          if (e.key === "Enter") {
+            e.preventDefault();
+            submit();
+          }
+        }}
+      />
+      <button
+        type="button"
+        data-testid="chia-request-submit"
+        className="attention-option-btn recommended"
+        style={{ outline: "none" }}
+        disabled={!chiaObjective.trim()}
+        onClick={submit}
+      >
+        依頼
+      </button>
+    </div>
+  );
+}
+
+function ChiaSummaryBanner(props: {
+  chiaStatus: ChiaStatusResponse | null | undefined;
+  chiaBots: ChiaBotsResponse | null | undefined;
+  canDelegateToChia: boolean;
+  onDelegateToChia: ((objective: string) => void) | undefined;
+}) {
+  const { chiaStatus, chiaBots, canDelegateToChia, onDelegateToChia } = props;
+  if (!chiaStatus && !canDelegateToChia) return null;
+
+  const activeBotTasks = chiaBots
+    ? chiaBots.tasks.filter((t) => t.status === "running" || t.status === "queued")
+    : [];
+  const decision = chiaStatus ? chiaStatus.decision : undefined;
+  const summaryText = decision ? decision.summary : "待機中";
+  const topReason = decision && decision.topCandidate ? decision.topCandidate.reason : undefined;
+
+  return (
+    <section className="chia-summary-card" data-testid="chia-summary-card">
+      <div className="chia-summary-top">
+        <span className="chia-badge">Chia</span>
+        <span className="chia-summary-text" data-testid="chia-decision-summary">
+          {summaryText}
+        </span>
+      </div>
+      {topReason && (
+        <div className="chia-rationale-text" data-testid="chia-top-rationale">
+          判断理由: {topReason}
+        </div>
+      )}
+      {activeBotTasks.length > 0 && (
+        <div className="chia-bots-strip" data-testid="chia-bots-strip">
+          <span>委任中 ({activeBotTasks.length}件):</span>
+          {activeBotTasks.slice(0, 3).map((t) => (
+            <span key={t.id} className="chia-bot-pill">
+              {t.role}: {t.status}
+            </span>
+          ))}
+        </div>
+      )}
+      {canDelegateToChia && onDelegateToChia && (
+        <ChiaRequestRow onDelegateToChia={onDelegateToChia} />
+      )}
+    </section>
+  );
+}
+
 export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) => {
   const {
     items,
@@ -33,6 +128,10 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
     autoResumePaused,
     residentActive,
     residentPaused,
+    chiaStatus,
+    chiaBots,
+    canDelegateToChia,
+    onDelegateToChia,
     onToggleAutoResume,
     onTogglePauseAutoResume,
     onToggleResidentPause,
@@ -79,6 +178,13 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
           )}
         </div>
       </header>
+
+      <ChiaSummaryBanner
+        chiaStatus={chiaStatus}
+        chiaBots={chiaBots}
+        canDelegateToChia={Boolean(canDelegateToChia)}
+        onDelegateToChia={onDelegateToChia}
+      />
 
       {items.length === 0 ? (
         <div className="attention-queue-empty">
