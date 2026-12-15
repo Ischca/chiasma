@@ -259,12 +259,32 @@ fn handle_bots_complete(state: &DesktopAppState, body: &str) -> String {
 
     state.reconcile_and_dispatch_chia_bots();
 
+    {
+        let mgr = lock_or_recover(&state.resident_agent);
+        if let Some(existing) = mgr.chia.bots.tasks.iter().find(|t| t.id == task_id) {
+            if existing.status == "failed" && success {
+                return json_err("失敗済みの派生Botタスクは完了扱いにできません");
+            }
+            if matches!(existing.status.as_str(), "completed" | "failed") {
+                let agg = mgr
+                    .chia
+                    .bots
+                    .aggregated_summary_for_session(&existing.project_id, &existing.session_id);
+                return JsonObjectBuilder::new()
+                    .str("status", "ok")
+                    .val("task", existing.to_json_value())
+                    .str("aggregatedSummary", &agg)
+                    .build_string();
+            }
+        }
+    }
+
     let chiasma_home = state.chiasma_home_dir();
     let now_epoch = crate::now_epoch_secs();
     let effective_summary = if success {
         match state.verify_real_completion_allowed(task_id) {
             Ok(verified_summary) => {
-                if requested_summary.trim().is_empty() {
+                if !verified_summary.trim().is_empty() {
                     verified_summary
                 } else {
                     requested_summary.to_string()

@@ -822,6 +822,12 @@ impl ChiaBotPool {
         let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
             return Err(format!("派生Botタスクが見つかりません: {task_id}"));
         };
+        if self.tasks[idx].status == "failed" && success {
+            return Err("失敗済みの派生Botタスクは完了扱いにできません".to_string());
+        }
+        if matches!(self.tasks[idx].status.as_str(), "completed" | "failed") {
+            return Ok(self.tasks[idx].clone());
+        }
         let bot_id = self.tasks[idx].bot_id.clone();
         if success {
             self.tasks[idx].status = "completed".to_string();
@@ -1349,6 +1355,10 @@ pub(crate) mod tests {
         let mock_codex = bin_dir.join("codex");
         let script = r#"#!/bin/sh
 if echo "$*" | grep -q -- "--json"; then
+  HOLD_FILE="$(dirname "$0")/hold.flag"
+  while [ -f "$HOLD_FILE" ]; do
+    sleep 0.02
+  done
   echo '{"type":"thread.started","thread_id":"mock-thread-1"}'
   echo '{"type":"turn.started"}'
   echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"mock bot done"}}'
@@ -1528,6 +1538,9 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
             ));
         }
 
+        let hold_flag = mock_root.join("bin/hold.flag");
+        fs::write(&hold_flag, "hold").expect("hold");
+
         // First request
         let r1 = LocalBridgeServer::route_request(
             &state,
@@ -1555,7 +1568,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         assert_eq!(t2_arr.len(), 1);
         let tid2 = t2_arr[0].get("id").and_then(JsonValue::as_str).expect("tid2");
 
-        // Arbitrary complete API call without real process completion MUST be rejected
+        // Arbitrary complete API call while process is held running MUST be rejected
         let fake_complete = JsonObjectBuilder::new()
             .str("taskId", tid2)
             .bool_val("success", true)
@@ -1564,6 +1577,68 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         let fc_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &fake_complete);
         let fc_json = JsonValue::parse(&fc_raw).expect("fc");
         assert_eq!(fc_json.get("status").and_then(JsonValue::as_str), Some("error"));
+
+        // Release hold -> real completion -> duplicate complete must be idempotent
+        let _ = fs::remove_file(&hold_flag);
+        for _ in 0..80 {
+            let bots_raw = LocalBridgeServer::route_request(&state, "GET", "/api/chia/bots", "");
+            let parsed = JsonValue::parse(&bots_raw).ok();
+            let done = parsed
+                .as_ref()
+                .and_then(|j| j.get("tasks").and_then(JsonValue::as_array))
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|t| t.get("id").and_then(JsonValue::as_str) == Some(tid2))
+                })
+                .and_then(|t| t.get("status").and_then(JsonValue::as_str).map(|s| s == "completed"))
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        // Duplicate success:true with arbitrary summary must preserve real process summary
+        let dup_ok = JsonObjectBuilder::new()
+            .str("taskId", tid2)
+            .bool_val("success", true)
+            .str("summary", "任意の上書き要約")
+            .build_string();
+        let dup_ok_json = JsonValue::parse(&LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/complete",
+            &dup_ok,
+        ))
+        .expect("dup_ok");
+        assert_eq!(dup_ok_json.get("status").and_then(JsonValue::as_str), Some("ok"));
+        assert_eq!(
+            dup_ok_json.pointer("/task/resultSummary").and_then(JsonValue::as_str),
+            Some("mock bot done")
+        );
+
+        // Duplicate success:false must NOT re-queue completed task
+        let dup_fail = JsonObjectBuilder::new()
+            .str("taskId", tid2)
+            .bool_val("success", false)
+            .str("summary", "再キュー試行")
+            .build_string();
+        let dup_fail_json = JsonValue::parse(&LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/complete",
+            &dup_fail,
+        ))
+        .expect("dup_fail");
+        assert_eq!(dup_fail_json.get("status").and_then(JsonValue::as_str), Some("ok"));
+        assert_eq!(
+            dup_fail_json.pointer("/task/status").and_then(JsonValue::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            dup_fail_json.pointer("/task/retryCount").and_then(JsonValue::as_u64),
+            Some(0)
+        );
 
         // Foreign worktree path MUST be rejected
         let fw = LocalBridgeServer::route_request(

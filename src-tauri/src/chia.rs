@@ -2377,6 +2377,8 @@ mod tests {
 
         let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
         let _mock_llm = crate::chia_bots::tests::install_mock_chia_llm_for_test(&state, "chia-e2e-llm");
+        let hold_flag = _mock_llm.join("bin/hold.flag");
+        fs::write(&hold_flag, "hold").expect("hold");
         let chiasma_home = state.chiasma_home_dir();
         {
             let mut reg = lock_or_recover(&state.project_registry);
@@ -2447,7 +2449,8 @@ mod tests {
                     .expect("fc")
                     .get("status")
                     .and_then(JsonValue::as_str),
-                Some("error")
+                Some("error"),
+                "tid={tid}, fc_raw={fc_raw}"
             );
             let abort_body = JsonObjectBuilder::new()
                 .str("taskId", tid)
@@ -2463,6 +2466,7 @@ mod tests {
                 Some("ok")
             );
         }
+        let _ = fs::remove_file(&hold_flag);
 
         // 4. Permission downgrade on Project A (AutoFix -> Observe) restricts new delegation to read-only Researcher
         {
