@@ -562,6 +562,19 @@ impl ChiaCoordinator {
                     .collect()
             })
             .unwrap_or_default();
+        let next_prompt_episode_seq = v
+            .get("nextPromptEpisodeSeq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let active_prompt_episodes = v
+            .get("activePromptEpisodes")
+            .and_then(JsonValue::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, val)| val.as_u64().map(|seq| (k.clone(), seq)))
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             decision,
             candidates,
@@ -574,8 +587,8 @@ impl ChiaCoordinator {
             last_recorded_signature,
             last_llm_fingerprint: None,
             integrated_session_keys,
-            active_prompt_episodes: BTreeMap::new(),
-            next_prompt_episode_seq: 0,
+            active_prompt_episodes,
+            next_prompt_episode_seq,
         }
     }
 
@@ -599,9 +612,15 @@ impl ChiaCoordinator {
             .iter()
             .map(|k| JsonValue::Str(k.clone()))
             .collect();
+        let mut episodes_builder = JsonObjectBuilder::new();
+        for (k, seq) in &self.active_prompt_episodes {
+            episodes_builder = episodes_builder.num_u64(k, *seq);
+        }
         let mut b = JsonObjectBuilder::new()
             .num_u64("schemaVersion", 1)
             .num_u64("nextSeq", self.next_seq)
+            .num_u64("nextPromptEpisodeSeq", self.next_prompt_episode_seq)
+            .val("activePromptEpisodes", episodes_builder.build())
             .val("appearance", self.appearance.to_json_value())
             .val("decision", self.decision.to_json_value())
             .val("candidates", JsonValue::Array(candidates_arr))

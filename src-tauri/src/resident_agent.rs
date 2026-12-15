@@ -1550,12 +1550,30 @@ fn reconcile_pending_auto_resumes_for_project(
     storage_root: &str,
     parsed: &JsonValue,
 ) -> bool {
+    let mut ignored = Vec::new();
+    reconcile_pending_auto_resumes_for_project_with_outcomes(
+        state,
+        "reconcile",
+        storage_root,
+        parsed,
+        &mut ignored,
+    )
+}
+
+fn reconcile_pending_auto_resumes_for_project_with_outcomes(
+    state: &DesktopAppState,
+    project_id: &str,
+    storage_root: &str,
+    parsed: &JsonValue,
+    outcome_samples: &mut Vec<ResidentOutcomeSample>,
+) -> bool {
     let pending = collect_pending_auto_resume_sessions(parsed);
     if pending.is_empty() {
         return false;
     }
     let mut any_updated = false;
     for (sid, expected_seq) in pending {
+        let outcome_key = format!("auto-resume-outcome:{project_id}:{sid}:seq{expected_seq}");
         let Some(snap_seq) = state.runner.snapshot_with_seq(&sid) else {
             let _ = patch_session_json_in_workspace_with_kind(
                 state,
@@ -1563,6 +1581,11 @@ fn reconcile_pending_auto_resumes_for_project(
                 &sid,
                 |obj, is_epic| apply_auto_resume_reconcile_to_session(obj, is_epic, false, None, None, true),
             );
+            outcome_samples.push(ResidentOutcomeSample {
+                key: outcome_key,
+                is_rework: false,
+                is_failure: true,
+            });
             any_updated = true;
             continue;
         };
@@ -1589,6 +1612,11 @@ fn reconcile_pending_auto_resumes_for_project(
                     )
                 },
             );
+            outcome_samples.push(ResidentOutcomeSample {
+                key: outcome_key,
+                is_rework: false,
+                is_failure: true,
+            });
             any_updated = true;
             continue;
         }
@@ -1611,6 +1639,11 @@ fn reconcile_pending_auto_resumes_for_project(
                 ext_id.as_deref(),
                 false,
             )
+        });
+        outcome_samples.push(ResidentOutcomeSample {
+            key: outcome_key,
+            is_rework: false,
+            is_failure: !succeeded,
         });
         any_updated = true;
     }
@@ -1876,7 +1909,14 @@ fn evaluate_single_project_with_mode(
             }
         }
     };
-    if reconcile_pending_auto_resumes_for_project(state, storage_root, &parsed) {
+    let mut reconcile_samples = Vec::new();
+    if reconcile_pending_auto_resumes_for_project_with_outcomes(
+        state,
+        &proj.id,
+        storage_root,
+        &parsed,
+        &mut reconcile_samples,
+    ) {
         let io_guard = lock_or_recover(&state.state_io_lock);
         if let Ok(Some((_, fresh))) =
             state.read_workspace_state_for_repo_cached(&io_guard, storage_root)
@@ -1896,13 +1936,16 @@ fn evaluate_single_project_with_mode(
         next_rt.last_outcome = "idle_no_targets".to_string();
         next_rt.last_error = None;
         next_rt.consecutive_failures = 0;
-        return (next_rt, scan.attention_items, Vec::new(), Vec::new());
+        return (next_rt, scan.attention_items, Vec::new(), reconcile_samples);
     }
 
     let today = utc_date_key(now_epoch);
     let mut had_error = false;
     let mut last_err_msg: Option<String> = None;
-    let mut tick_ctx = ProjectTickContext::default();
+    let mut tick_ctx = ProjectTickContext {
+        outcome_samples: reconcile_samples,
+        ..ProjectTickContext::default()
+    };
     let should_poll_pr = now_epoch.saturating_sub(prev_runtime.last_pr_poll_epoch) >= PR_POLL_INTERVAL_SECS;
     let mut next_pr_attention: Vec<ResidentAttentionItem> = Vec::new();
 
@@ -2867,11 +2910,7 @@ fn run_resident_project_tick_with_mode(
             .growth
             .record_completion_sample(&format!("wait-resolved:{key}:{started}"), elapsed_secs);
     }
-    for sample in &outcome_samples {
-        mgr.chia
-            .growth
-            .record_outcome_observation(&sample.key, sample.is_rework, sample.is_failure);
-    }
+    apply_outcome_samples_to_growth(&mut mgr.chia.growth, &outcome_samples);
     if next_rt.last_outcome == "acted" {
         if let Some(ref summary) = next_rt.last_action_summary {
             if prev_rt.last_action_summary.as_deref() != Some(summary.as_str()) {
@@ -4095,29 +4134,58 @@ fn find_scan_target_for_session(
         .find(|t| t.session_id == session_id)
 }
 
+fn apply_outcome_samples_to_growth(
+    growth: &mut crate::chia_growth::ChiaGrowthStore,
+    samples: &[ResidentOutcomeSample],
+) {
+    for sample in samples {
+        growth.record_outcome_observation(&sample.key, sample.is_rework, sample.is_failure);
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "LLM判断後の実行結果と成長サンプルを同一ロックで整合記録するため")]
 fn record_planned_execution_outcome(
     state: &DesktopAppState,
     proj: &ProjectRecord,
     chiasma_home: &Path,
     session_id: &str,
     action_kind: &str,
-    summary: &str,
+    summary: Option<&str>,
+    outcome_samples: &[ResidentOutcomeSample],
     now_epoch: u64,
     is_error: bool,
 ) {
     let mut mgr = lock_or_recover(&state.resident_agent);
-    let rt = mgr.runtime.projects.entry(proj.id.clone()).or_default();
+    apply_outcome_samples_to_growth(&mut mgr.chia.growth, outcome_samples);
     if is_error {
+        let err_sample = ResidentOutcomeSample {
+            key: format!("planned-exec-error:{}:{}:{}:{now_epoch}", proj.id, session_id, action_kind),
+            is_rework: false,
+            is_failure: true,
+        };
+        apply_outcome_samples_to_growth(&mut mgr.chia.growth, &[err_sample]);
+    }
+    let human_prompts = mgr.chia.growth.metrics.human_prompt_count;
+    let stalled = mgr.chia.growth.metrics.stalled_count;
+    let tasks_snapshot = mgr.chia.bots.tasks.clone();
+    mgr.chia
+        .growth
+        .update_metrics_from_observations(&tasks_snapshot, human_prompts, stalled, None);
+
+    if is_error {
+        let err_text = summary.unwrap_or("自律実行に失敗しました");
+        let rt = mgr.runtime.projects.entry(proj.id.clone()).or_default();
         rt.consecutive_failures += 1;
         rt.next_allowed_tick_epoch = now_epoch + backoff_secs(rt.consecutive_failures);
         rt.last_outcome = "error_backoff".to_string();
-        rt.last_error = Some(summary.to_string());
-    } else {
+        rt.last_error = Some(err_text.to_string());
+    } else if let Some(sum) = summary {
+        let rt = mgr.runtime.projects.entry(proj.id.clone()).or_default();
         rt.consecutive_failures = 0;
         rt.next_allowed_tick_epoch = 0;
         rt.last_outcome = "acted".to_string();
         rt.last_error = None;
-        rt.last_action_summary = Some(summary.to_string());
+        rt.last_action_summary = Some(sum.to_string());
         mgr.chia.push_history(
             now_epoch,
             "action_executed",
@@ -4125,7 +4193,7 @@ fn record_planned_execution_outcome(
             Some(&proj.name),
             Some(session_id),
             action_kind,
-            summary,
+            sum,
             "LLM判断と権限再検証に基づく自律実行",
             "acted",
         );
@@ -4167,14 +4235,15 @@ fn execute_planned_auto_resume(
     );
     match res {
         Ok(()) => {
-            if let Some(sum) = tick_ctx.action_summary {
+            if tick_ctx.action_summary.is_some() || !tick_ctx.outcome_samples.is_empty() {
                 record_planned_execution_outcome(
                     state,
                     proj,
                     chiasma_home,
                     session_id,
                     "auto_resume",
-                    &sum,
+                    tick_ctx.action_summary.as_deref(),
+                    &tick_ctx.outcome_samples,
                     now_epoch,
                     false,
                 );
@@ -4194,7 +4263,8 @@ fn execute_planned_auto_resume(
                 chiasma_home,
                 session_id,
                 "auto_resume",
-                &err,
+                Some(&err),
+                &tick_ctx.outcome_samples,
                 now_epoch,
                 true,
             );
@@ -4245,14 +4315,15 @@ fn execute_planned_pr_fix(
     );
     match res {
         Ok(()) => {
-            if let Some(sum) = tick_ctx.action_summary {
+            if tick_ctx.action_summary.is_some() || !tick_ctx.outcome_samples.is_empty() {
                 record_planned_execution_outcome(
                     state,
                     proj,
                     chiasma_home,
                     session_id,
                     "auto_fix_pr",
-                    &sum,
+                    tick_ctx.action_summary.as_deref(),
+                    &tick_ctx.outcome_samples,
                     now_epoch,
                     false,
                 );
@@ -4265,7 +4336,8 @@ fn execute_planned_pr_fix(
                 chiasma_home,
                 session_id,
                 "auto_fix_pr",
-                &err,
+                Some(&err),
+                &tick_ctx.outcome_samples,
                 now_epoch,
                 true,
             );
@@ -6475,6 +6547,191 @@ mod tests {
             vec!["s-9".to_string(), "s-3".to_string()],
             "decision={:?}",
             lock_or_recover(&state.resident_agent).chia.decision
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn setup_growth_outcome_test_env(
+        name: &str,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf, DesktopAppState) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir(name);
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        let fail_flag = root.join("fail.flag");
+        let exec_log = root.join("exec.log");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::write(repo.join("README.md"), "init\n").expect("readme");
+        assert!(crate::WorktreeManager::run_git(&repo, &["init", "-b", "main"]).expect("init").status.success());
+        assert!(crate::WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
+        assert!(crate::WorktreeManager::run_git(
+            &repo,
+            &["-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "init"]
+        )
+        .expect("commit")
+        .status
+        .success());
+
+        let mock_codex = bin_dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\nSTDIN_DATA=\"\"\nif [ ! -t 0 ]; then\n  STDIN_DATA=$(cat)\nfi\nARGS=\"$* $STDIN_DATA\"\nif echo \"$ARGS\" | grep -q \"候補一覧\"; then\n  if echo \"$ARGS\" | grep -q \"sessionId=s-fail\"; then\n    KF=$(printf '%s\\n' \"$ARGS\" | grep \"sessionId=s-fail\" | sed -n 's/.*candidateKey=\\([^ ]*\\).*/\\1/p' | head -n 1)\n    echo \"{{\\\"summary\\\":\\\"plan\\\",\\\"selectedCandidateKey\\\":\\\"$KF\\\",\\\"selectedSessionId\\\":\\\"s-fail\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"retry\\\",\\\"actions\\\":[{{\\\"candidateKey\\\":\\\"$KF\\\",\\\"sessionId\\\":\\\"s-fail\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"retry\\\"}}]}}\"\n  elif echo \"$ARGS\" | grep -q \"sessionId=s-ok\"; then\n    KO=$(printf '%s\\n' \"$ARGS\" | grep \"sessionId=s-ok\" | sed -n 's/.*candidateKey=\\([^ ]*\\).*/\\1/p' | head -n 1)\n    echo \"{{\\\"summary\\\":\\\"plan\\\",\\\"selectedCandidateKey\\\":\\\"$KO\\\",\\\"selectedSessionId\\\":\\\"s-ok\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"resume\\\",\\\"actions\\\":[{{\\\"candidateKey\\\":\\\"$KO\\\",\\\"sessionId\\\":\\\"s-ok\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"resume\\\"}}]}}\"\n  else\n    echo '{{\"summary\":\"none\",\"reason\":\"none\",\"actions\":[]}}'\n  fi\n  exit 0\nfi\necho \"$CHIASMA_SESSION_ID\" >> \"{log}\"\nif [ -f \"{flag}\" ]; then\n  echo '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\n  echo '{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"mock failure\"}}}}'\n  exit 1\nfi\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\necho '{{\"type\":\"turn.completed\"}}'\n",
+            log = exec_log.display(),
+            flag = fail_flag.display(),
+        );
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        fs::write(&mock_codex, script.replace("__PID__", &pid)).expect("write mock");
+        let mut perms = fs::metadata(&mock_codex).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_codex, perms).expect("chmod");
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high"}"#,
+        );
+        {
+            let chiasma_home = state.chiasma_home_dir();
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("p");
+            p.resident_agent.enabled = true;
+            p.resident_agent.permission = ResidentPermission::AutoResume;
+            let _ = reg.save(&chiasma_home);
+        }
+        (root, repo, fail_flag, exec_log, state)
+    }
+
+    fn wait_for_turn_settled(state: &DesktopAppState, sid: &str, expected_seq: u64) {
+        for _ in 0..80 {
+            if let Some(snap) = state.runner.snapshot(sid) {
+                if snap.turn_seq >= expected_seq
+                    && !matches!(snap.status, SessionStatus::Running | SessionStatus::AwaitingApproval)
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("turn {sid} seq {expected_seq} did not settle");
+    }
+
+    fn reset_tick_throttle(state: &DesktopAppState) {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        for rt in mgr.runtime.projects.values_mut() {
+            rt.last_tick_epoch = 0;
+        }
+    }
+
+    #[test]
+    fn test_tick_resident_agents_records_outcomes_retries_and_restart_prompt_episodes() {
+        let (root, repo, fail_flag, exec_log, state) =
+            setup_growth_outcome_test_env("chia-growth-outcomes-restart");
+
+        // 1. Initial auto-resume -> success
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-ok","title":"OK","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","worktreeMode":"current_branch","sessionLogs":[{"id":"u1","role":"user","timestamp":"","content":"run"}]}
+            ]}"#,
+        )
+        .expect("ws1");
+        state.tick_resident_agents();
+        wait_for_turn_settled(&state, "s-ok", 1);
+        reset_tick_throttle(&state);
+        state.tick_resident_agents();
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 1);
+            assert_eq!(mgr.chia.growth.observed_rework_count, 0);
+            assert_eq!(mgr.chia.growth.observed_failure_count, 0);
+            assert_eq!(mgr.chia.growth.metrics.failure_rate_pct, 0);
+            assert_eq!(mgr.chia.growth.metrics.rework_rate_pct, 0);
+        }
+
+        // 2. Retry (countToday = 1) -> failure, then duplicate tick must not double-count
+        fs::write(&fail_flag, "1").expect("fail flag");
+        let today = utc_date_key(crate::now_epoch_secs());
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            format!(
+                r#"{{"workspaceSaveVersion":2,"epics":[],"quickSessions":[
+                    {{"id":"s-fail","title":"Fail","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","worktreeMode":"current_branch","autoResumeState":{{"dateKey":"{today}","countToday":1,"lastStopReason":"rate_limit"}},"sessionLogs":[{{"id":"u2","role":"user","timestamp":"","content":"retry"}}]}}
+                ]}}"#
+            ),
+        )
+        .expect("ws2");
+        reset_tick_throttle(&state);
+        state.tick_resident_agents();
+        wait_for_turn_settled(&state, "s-fail", 1);
+        reset_tick_throttle(&state);
+        state.tick_resident_agents();
+        reset_tick_throttle(&state);
+        state.tick_resident_agents();
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(
+                mgr.chia.growth.observed_outcome_total,
+                3,
+                "keys={:?}",
+                mgr.chia.growth.recorded_outcome_keys
+            );
+            assert_eq!(mgr.chia.growth.observed_rework_count, 1);
+            assert_eq!(mgr.chia.growth.observed_failure_count, 1);
+            assert_eq!(mgr.chia.growth.metrics.rework_rate_pct, 33);
+            assert_eq!(mgr.chia.growth.metrics.failure_rate_pct, 33);
+            assert_eq!(mgr.chia.growth.metrics.quality_score_pct, 51);
+        }
+        assert_eq!(fs::read_to_string(&exec_log).expect("log").lines().count(), 2);
+
+        // 3. Human prompt episode -> resolve -> restart -> recurring prompt must increment count
+        let before_prompt_count =
+            lock_or_recover(&state.resident_agent).chia.growth.metrics.human_prompt_count;
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":3,"epics":[],"quickSessions":[
+                {"id":"s-prompt","title":"Prompt","agent":"codex","stage":"needs_decision","status":"needs_decision","sessionLogs":[{"id":"u3","role":"user","timestamp":"","content":"decide"}]}
+            ]}"#,
+        )
+        .expect("ws3");
+        reset_tick_throttle(&state);
+        state.tick_resident_agents();
+        assert_eq!(
+            lock_or_recover(&state.resident_agent).chia.growth.metrics.human_prompt_count,
+            before_prompt_count + 1
+        );
+
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":4,"epics":[],"quickSessions":[
+                {"id":"s-prompt","title":"Prompt","agent":"codex","stage":"completed","status":"completed","sessionLogs":[{"id":"u3","role":"user","timestamp":"","content":"decide"}]}
+            ]}"#,
+        )
+        .expect("ws4");
+        reset_tick_throttle(&state);
+        state.tick_resident_agents();
+        drop(state);
+
+        let restarted = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":5,"epics":[],"quickSessions":[
+                {"id":"s-prompt","title":"Prompt","agent":"codex","stage":"needs_decision","status":"needs_decision","sessionLogs":[{"id":"u4","role":"user","timestamp":"","content":"decide again"}]}
+            ]}"#,
+        )
+        .expect("ws5");
+        reset_tick_throttle(&restarted);
+        restarted.tick_resident_agents();
+        assert_eq!(
+            lock_or_recover(&restarted.resident_agent).chia.growth.metrics.human_prompt_count,
+            before_prompt_count + 2,
+            "recurring human prompt after restart must be counted as a new episode"
         );
 
         let _ = fs::remove_dir_all(&root);
