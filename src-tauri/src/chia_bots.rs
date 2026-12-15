@@ -672,9 +672,7 @@ impl ChiaBotPool {
             created_tasks.push(task);
         }
 
-        if self.tasks.len() > MAX_BOT_TASKS_HISTORY {
-            self.tasks.truncate(MAX_BOT_TASKS_HISTORY);
-        }
+        prune_task_history(&mut self.tasks, MAX_BOT_TASKS_HISTORY);
         Ok(created_tasks)
     }
 
@@ -1084,6 +1082,76 @@ impl ChiaBotPool {
     }
 }
 
+fn is_active_bot_task_status(status: &str) -> bool {
+    matches!(status, "queued" | "running" | "paused" | "awaiting_approval")
+}
+
+fn prune_task_history(tasks: &mut Vec<ChiaBotTask>, max_len: usize) {
+    if tasks.len() <= max_len {
+        return;
+    }
+    let active_plans: std::collections::HashSet<String> = tasks
+        .iter()
+        .filter(|t| is_active_bot_task_status(&t.status))
+        .map(ChiaBotTask::effective_plan_key)
+        .collect();
+    let mut protected_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for t in tasks.iter() {
+        if is_active_bot_task_status(&t.status) || active_plans.contains(&t.effective_plan_key()) {
+            protected_ids.insert(t.id.clone());
+            for dep in &t.depends_on {
+                protected_ids.insert(dep.clone());
+            }
+        }
+    }
+    let protected_count = tasks
+        .iter()
+        .filter(|t| protected_ids.contains(&t.id) || active_plans.contains(&t.effective_plan_key()))
+        .count();
+    let mut remaining_history_budget = max_len.saturating_sub(protected_count);
+    tasks.retain(|t| {
+        if protected_ids.contains(&t.id) || active_plans.contains(&t.effective_plan_key()) {
+            return true;
+        }
+        if remaining_history_budget > 0 {
+            remaining_history_budget -= 1;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn plan_group_matches_definition(group_newest_first: &[&ChiaBotTask], planned: &[PlannedBotTask]) -> bool {
+    if group_newest_first.len() != planned.len() {
+        return false;
+    }
+    let ordered: Vec<&ChiaBotTask> = group_newest_first.iter().rev().copied().collect();
+    let mut id_to_idx: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(ordered.len());
+    for (idx, t) in ordered.iter().enumerate() {
+        id_to_idx.insert(t.id.as_str(), idx);
+    }
+    for (idx, p) in planned.iter().enumerate() {
+        let t = ordered[idx];
+        if t.role != p.role || t.objective != p.objective {
+            return false;
+        }
+        let mut actual_deps: Vec<usize> = t
+            .depends_on
+            .iter()
+            .filter_map(|dep_id| id_to_idx.get(dep_id.as_str()).copied())
+            .collect();
+        actual_deps.sort_unstable();
+        let mut expected_deps = p.depends_on_indices.clone();
+        expected_deps.sort_unstable();
+        if actual_deps.len() != t.depends_on.len() || actual_deps != expected_deps {
+            return false;
+        }
+    }
+    true
+}
+
 fn has_active_duplicate_plan(
     tasks: &[ChiaBotTask],
     project_id: &str,
@@ -1093,27 +1161,31 @@ fn has_active_duplicate_plan(
     if planned.is_empty() {
         return false;
     }
+    let active_plan_keys: std::collections::HashSet<String> = tasks
+        .iter()
+        .filter(|t| {
+            t.project_id == project_id
+                && t.session_id == session_id
+                && is_active_bot_task_status(&t.status)
+        })
+        .map(ChiaBotTask::effective_plan_key)
+        .collect();
+    if active_plan_keys.is_empty() {
+        return false;
+    }
     let mut groups: std::collections::BTreeMap<String, Vec<&ChiaBotTask>> =
         std::collections::BTreeMap::new();
     for t in tasks {
-        if t.project_id == project_id
-            && t.session_id == session_id
-            && matches!(
-                t.status.as_str(),
-                "queued" | "running" | "paused" | "awaiting_approval"
-            )
-        {
-            groups.entry(t.effective_plan_key()).or_default().push(t);
+        if t.project_id == project_id && t.session_id == session_id {
+            let pk = t.effective_plan_key();
+            if active_plan_keys.contains(&pk) {
+                groups.entry(pk).or_default().push(t);
+            }
         }
     }
-    groups.values().any(|group| {
-        group.len() == planned.len()
-            && planned.iter().all(|p| {
-                group
-                    .iter()
-                    .any(|t| t.role == p.role && t.objective == p.objective)
-            })
-    })
+    groups
+        .values()
+        .any(|group| plan_group_matches_definition(group, planned))
 }
 
 fn cap_permission_for_role(
@@ -3043,6 +3115,118 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         };
         assert_permission_downgrade_fails_dependents(&state, &pid, &proj_snap);
         assert_launch_failure_and_restart_fail_dependents(&chiasma_home, proj_snap);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_partial_completed_plan_dedup_deps_history_and_reload() {
+        let root = make_temp_dir("chia-partial-plan-dedup");
+        let proj = ProjectRecord {
+            id: "p-dedup".to_string(),
+            space_id: "work".to_string(),
+            name: "Dedup".to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(root.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: Some("codex".to_string()),
+            default_model: None,
+            default_approval_mode: Some("ask".to_string()),
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 100,
+            active_epic_count: 0,
+            active_session_count: 0,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoFix,
+                auto_worktree_reclaim: false,
+            },
+        };
+        let mut pool = ChiaBotPool::default();
+        let serial_plan = two_step_plan("serial", "機能実装", "結合検証");
+        let created = pool
+            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 100)
+            .expect("create");
+        assert_eq!(created.len(), 2);
+
+        // 1. Developer completed, QA running -> duplicate serial plan must yield 0 tasks
+        pool.mark_task_launched(&created[0].id, "ex-0", 101, &root.to_string_lossy(), "main", 1, 101);
+        pool.complete_task(&created[0].id, true, "impl ok", 102).expect("complete");
+        pool.mark_task_launched(&created[1].id, "ex-1", 102, &root.to_string_lossy(), "main", 1, 103);
+        let dup = pool
+            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 104)
+            .expect("dup");
+        assert!(dup.is_empty(), "partially completed active plan must deduplicate");
+
+        // 2. Different dependency structure (parallel QA) -> must execute independently
+        let parallel_plan = ChiaDelegationPlan {
+            intent_summary: "parallel".to_string(),
+            tasks: vec![
+                PlannedBotTask {
+                    role: ChiaBotRole::Developer,
+                    objective: "機能実装".to_string(),
+                    depends_on_indices: Vec::new(),
+                },
+                PlannedBotTask {
+                    role: ChiaBotRole::Qa,
+                    objective: "結合検証".to_string(),
+                    depends_on_indices: Vec::new(),
+                },
+            ],
+        };
+        let par_created = pool
+            .auto_delegate_with_plan(&proj, "s-1", &parallel_plan, "orchestrator", None, None, 0, 105)
+            .expect("parallel");
+        assert_eq!(par_created.len(), 2, "different dependency structure must create independent plan");
+        pool.mark_task_launched(&par_created[0].id, "ex-p0", 103, &root.to_string_lossy(), "main", 1, 106);
+        pool.complete_task(&par_created[0].id, true, "ok", 106).expect("complete");
+        pool.mark_task_launched(&par_created[1].id, "ex-p1", 104, &root.to_string_lossy(), "main", 1, 106);
+        pool.complete_task(&par_created[1].id, true, "ok", 106).expect("complete");
+
+        // 3. Push > MAX_BOT_TASKS_HISTORY completed tasks -> active serial plan & its completed dep survive
+        for i in 0..(MAX_BOT_TASKS_HISTORY + 10) {
+            let p = ChiaDelegationPlan {
+                intent_summary: format!("hist-{i}"),
+                tasks: vec![PlannedBotTask {
+                    role: ChiaBotRole::Researcher,
+                    objective: format!("調査-{i}"),
+                    depends_on_indices: Vec::new(),
+                }],
+            };
+            let t = pool
+                .auto_delegate_with_plan(&proj, "s-other", &p, "orchestrator", None, None, 0, 200 + i as u64)
+                .expect("hist");
+            pool.mark_task_launched(&t[0].id, &format!("ex-h-{i}"), 200, &root.to_string_lossy(), "main", 1, 201);
+            pool.complete_task(&t[0].id, true, "done", 202).expect("complete");
+        }
+        assert!(pool.tasks.iter().any(|t| t.id == created[0].id), "completed dep of active plan must survive");
+        assert!(pool.tasks.iter().any(|t| t.id == created[1].id), "active task must survive");
+        let dup_after_hist = pool
+            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 300)
+            .expect("dup after hist");
+        assert!(dup_after_hist.is_empty(), "active plan must still deduplicate after history pruning");
+
+        // 4. Reload (restart): QA becomes failed/re-queued or paused -> still deduplicates if active
+        pool.tasks.iter_mut().find(|t| t.id == created[1].id).expect("qa").status = "paused".to_string();
+        pool.save(&root).expect("save");
+        let mut reloaded = ChiaBotPool::load(&root);
+        let dup_after_reload = reloaded
+            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 301)
+            .expect("dup reload");
+        assert!(dup_after_reload.is_empty(), "reloaded partially-completed plan must deduplicate");
+
+        // 5. After full completion, legitimate re-request creates new tasks
+        reloaded.mark_task_launched(&created[1].id, "ex-1b", 105, &root.to_string_lossy(), "main", 1, 302);
+        reloaded.complete_task(&created[1].id, true, "qa ok", 303).expect("complete");
+        let re_run = reloaded
+            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 304)
+            .expect("re-run");
+        assert_eq!(re_run.len(), 2, "completed plan must allow legitimate re-request");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
