@@ -1,0 +1,1356 @@
+//! Built-in single Chia cross-project orchestrator & decision foundation.
+//!
+//! Chia evaluates all permitted (enabled, non-archived) projects across Chiasma
+//! without requiring user-created bots or role configuration. It scores work by
+//! progress, stall/interruption, dependencies, and near-completion, decides the
+//! next action with transparent rationale, and persists state & history.
+
+use crate::atomic_write_string;
+use crate::projects::{ProjectRecord, ResidentPermission};
+use crate::resident_agent::{ResidentAttentionItem, ResidentProjectPersisted};
+use agent_kanban_core::json::{JsonObjectBuilder, JsonValue};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const CHIA_STATE_FILE: &str = "chia-state.json";
+const MAX_HISTORY_ENTRIES: usize = 50;
+const MAX_CANDIDATES_IN_STATUS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChiaLifecycleState {
+    Disabled,
+    Paused,
+    Idle,
+    Monitoring,
+    Acting,
+    WaitingHuman,
+}
+
+impl ChiaLifecycleState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Paused => "paused",
+            Self::Idle => "idle",
+            Self::Monitoring => "monitoring",
+            Self::Acting => "acting",
+            Self::WaitingHuman => "waiting_human",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "paused" => Self::Paused,
+            "idle" => Self::Idle,
+            "monitoring" => Self::Monitoring,
+            "acting" => Self::Acting,
+            "waiting_human" => Self::WaitingHuman,
+            _ => Self::Disabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChiaActionKind {
+    AutoFixPr,
+    AutoResume,
+    ConfirmNearCompletion,
+    EscalateAttention,
+    Monitor,
+    None,
+}
+
+impl ChiaActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoFixPr => "auto_fix_pr",
+            Self::AutoResume => "auto_resume",
+            Self::ConfirmNearCompletion => "confirm_near_completion",
+            Self::EscalateAttention => "escalate_attention",
+            Self::Monitor => "monitor",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "auto_fix_pr" => Self::AutoFixPr,
+            "auto_resume" => Self::AutoResume,
+            "confirm_near_completion" => Self::ConfirmNearCompletion,
+            "escalate_attention" => Self::EscalateAttention,
+            "monitor" => Self::Monitor,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChiaPriorityFactors {
+    pub progress_score: u64,
+    pub stall_score: u64,
+    pub dependency_score: u64,
+    pub near_completion_score: u64,
+    pub total_score: u64,
+}
+
+impl ChiaPriorityFactors {
+    pub fn to_json_value(&self) -> JsonValue {
+        JsonObjectBuilder::new()
+            .num_u64("progressScore", self.progress_score)
+            .num_u64("stallScore", self.stall_score)
+            .num_u64("dependencyScore", self.dependency_score)
+            .num_u64("nearCompletionScore", self.near_completion_score)
+            .num_u64("totalScore", self.total_score)
+            .build()
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Self {
+        Self {
+            progress_score: v.get("progressScore").and_then(JsonValue::as_u64).unwrap_or(0),
+            stall_score: v.get("stallScore").and_then(JsonValue::as_u64).unwrap_or(0),
+            dependency_score: v
+                .get("dependencyScore")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            near_completion_score: v
+                .get("nearCompletionScore")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            total_score: v.get("totalScore").and_then(JsonValue::as_u64).unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChiaCandidate {
+    pub project_id: String,
+    pub project_name: String,
+    pub session_id: String,
+    pub kind: String,
+    pub epic_id: Option<String>,
+    pub epic_name: Option<String>,
+    pub title: String,
+    pub permission: String,
+    pub action_kind: ChiaActionKind,
+    pub executable_autonomously: bool,
+    pub reason: String,
+    pub factors: ChiaPriorityFactors,
+    pub pr_number: Option<u64>,
+    pub pr_url: Option<String>,
+    pub stop_reason: String,
+    pub waiting_ms: u64,
+    pub blocked_work_count: u32,
+}
+
+impl ChiaCandidate {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut b = JsonObjectBuilder::new()
+            .str("projectId", &self.project_id)
+            .str("projectName", &self.project_name)
+            .str("sessionId", &self.session_id)
+            .str("kind", &self.kind)
+            .str("title", &self.title)
+            .str("permission", &self.permission)
+            .str("actionKind", self.action_kind.as_str())
+            .bool_val("executableAutonomously", self.executable_autonomously)
+            .str("reason", &self.reason)
+            .val("factors", self.factors.to_json_value())
+            .str("stopReason", &self.stop_reason)
+            .num_u64("waitingMs", self.waiting_ms)
+            .num_u64("blockedWorkCount", self.blocked_work_count as u64);
+        if let Some(ref eid) = self.epic_id {
+            b = b.str("epicId", eid);
+        }
+        if let Some(ref ename) = self.epic_name {
+            b = b.str("epicName", ename);
+        }
+        if let Some(num) = self.pr_number {
+            b = b.num_u64("prNumber", num);
+        }
+        if let Some(ref url) = self.pr_url {
+            b = b.str("prUrl", url);
+        }
+        b.build()
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Option<Self> {
+        let project_id = v.get("projectId").and_then(JsonValue::as_str)?.to_string();
+        let session_id = v.get("sessionId").and_then(JsonValue::as_str)?.to_string();
+        Some(Self {
+            project_id: project_id.clone(),
+            project_name: v
+                .get("projectName")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&project_id)
+                .to_string(),
+            session_id: session_id.clone(),
+            kind: v
+                .get("kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("quick_session")
+                .to_string(),
+            epic_id: v
+                .get("epicId")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            epic_name: v
+                .get("epicName")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            title: v
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&session_id)
+                .to_string(),
+            permission: v
+                .get("permission")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("observe")
+                .to_string(),
+            action_kind: ChiaActionKind::parse(
+                v.get("actionKind")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("none"),
+            ),
+            executable_autonomously: v
+                .get("executableAutonomously")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            reason: v
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            factors: v
+                .get("factors")
+                .map(ChiaPriorityFactors::from_json_value)
+                .unwrap_or_default(),
+            pr_number: v.get("prNumber").and_then(JsonValue::as_u64),
+            pr_url: v
+                .get("prUrl")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            stop_reason: v
+                .get("stopReason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            waiting_ms: v.get("waitingMs").and_then(JsonValue::as_u64).unwrap_or(0),
+            blocked_work_count: v
+                .get("blockedWorkCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChiaDecision {
+    pub evaluated_at_epoch: u64,
+    pub state: ChiaLifecycleState,
+    pub summary: String,
+    pub top_candidate: Option<ChiaCandidate>,
+    pub candidate_count: usize,
+    pub permitted_project_count: usize,
+}
+
+impl Default for ChiaDecision {
+    fn default() -> Self {
+        Self {
+            evaluated_at_epoch: 0,
+            state: ChiaLifecycleState::Disabled,
+            summary: "常駐監視が有効なプロジェクトがありません。".to_string(),
+            top_candidate: None,
+            candidate_count: 0,
+            permitted_project_count: 0,
+        }
+    }
+}
+
+impl ChiaDecision {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut b = JsonObjectBuilder::new()
+            .num_u64("evaluatedAtEpoch", self.evaluated_at_epoch)
+            .str("state", self.state.as_str())
+            .str("summary", &self.summary)
+            .num_u64("candidateCount", self.candidate_count as u64)
+            .num_u64("permittedProjectCount", self.permitted_project_count as u64);
+        if let Some(ref top) = self.top_candidate {
+            b = b.val("topCandidate", top.to_json_value());
+        }
+        b.build()
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Self {
+        Self {
+            evaluated_at_epoch: v
+                .get("evaluatedAtEpoch")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            state: ChiaLifecycleState::parse(
+                v.get("state")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("disabled"),
+            ),
+            summary: v
+                .get("summary")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            top_candidate: v
+                .get("topCandidate")
+                .and_then(ChiaCandidate::from_json_value),
+            candidate_count: v
+                .get("candidateCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as usize,
+            permitted_project_count: v
+                .get("permittedProjectCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as usize,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChiaHistoryEntry {
+    pub id: String,
+    pub timestamp_epoch: u64,
+    pub event_type: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub session_id: Option<String>,
+    pub action_kind: String,
+    pub summary: String,
+    pub reason: String,
+    pub outcome: String,
+}
+
+impl ChiaHistoryEntry {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut b = JsonObjectBuilder::new()
+            .str("id", &self.id)
+            .num_u64("timestampEpoch", self.timestamp_epoch)
+            .str("eventType", &self.event_type)
+            .str("actionKind", &self.action_kind)
+            .str("summary", &self.summary)
+            .str("reason", &self.reason)
+            .str("outcome", &self.outcome);
+        if let Some(ref pid) = self.project_id {
+            b = b.str("projectId", pid);
+        }
+        if let Some(ref pname) = self.project_name {
+            b = b.str("projectName", pname);
+        }
+        if let Some(ref sid) = self.session_id {
+            b = b.str("sessionId", sid);
+        }
+        b.build()
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Option<Self> {
+        let id = v.get("id").and_then(JsonValue::as_str)?.to_string();
+        Some(Self {
+            id,
+            timestamp_epoch: v
+                .get("timestampEpoch")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            event_type: v
+                .get("eventType")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("decision")
+                .to_string(),
+            project_id: v
+                .get("projectId")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            project_name: v
+                .get("projectName")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            session_id: v
+                .get("sessionId")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            action_kind: v
+                .get("actionKind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("none")
+                .to_string(),
+            summary: v
+                .get("summary")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            reason: v
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            outcome: v
+                .get("outcome")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("ok")
+                .to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChiaCoordinator {
+    pub decision: ChiaDecision,
+    pub candidates: Vec<ChiaCandidate>,
+    pub history: Vec<ChiaHistoryEntry>,
+    pub next_seq: u64,
+    pub last_recorded_signature: Option<String>,
+}
+
+impl ChiaCoordinator {
+    pub fn file_path(chiasma_home: &Path) -> PathBuf {
+        chiasma_home.join(CHIA_STATE_FILE)
+    }
+
+    pub fn load(chiasma_home: &Path) -> Self {
+        let path = Self::file_path(chiasma_home);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(v) = JsonValue::parse(&raw) else {
+            return Self::default();
+        };
+        let decision = v
+            .get("decision")
+            .map(ChiaDecision::from_json_value)
+            .unwrap_or_default();
+        let candidates = v
+            .get("candidates")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(ChiaCandidate::from_json_value)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let history = v
+            .get("history")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(ChiaHistoryEntry::from_json_value)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_seq = v.get("nextSeq").and_then(JsonValue::as_u64).unwrap_or(0);
+        let last_recorded_signature = v
+            .get("lastRecordedSignature")
+            .and_then(JsonValue::as_str)
+            .map(ToString::to_string);
+        Self {
+            decision,
+            candidates,
+            history,
+            next_seq,
+            last_recorded_signature,
+        }
+    }
+
+    pub fn save(&self, chiasma_home: &Path) -> Result<(), String> {
+        let candidates_arr = self
+            .candidates
+            .iter()
+            .take(MAX_CANDIDATES_IN_STATUS)
+            .map(ChiaCandidate::to_json_value)
+            .collect();
+        let history_arr = self
+            .history
+            .iter()
+            .map(ChiaHistoryEntry::to_json_value)
+            .collect();
+        let mut b = JsonObjectBuilder::new()
+            .num_u64("schemaVersion", 1)
+            .num_u64("nextSeq", self.next_seq)
+            .val("decision", self.decision.to_json_value())
+            .val("candidates", JsonValue::Array(candidates_arr))
+            .val("history", JsonValue::Array(history_arr));
+        if let Some(ref sig) = self.last_recorded_signature {
+            b = b.str("lastRecordedSignature", sig);
+        }
+        atomic_write_string(&Self::file_path(chiasma_home), &b.build_string())
+            .map_err(|e| format!("chia-state.json 保存エラー: {e}"))
+    }
+
+    pub fn push_history(
+        &mut self,
+        timestamp_epoch: u64,
+        event_type: &str,
+        project_id: Option<&str>,
+        project_name: Option<&str>,
+        session_id: Option<&str>,
+        action_kind: &str,
+        summary: &str,
+        reason: &str,
+        outcome: &str,
+    ) {
+        self.next_seq += 1;
+        let entry = ChiaHistoryEntry {
+            id: format!("chia-{}-{}", timestamp_epoch, self.next_seq),
+            timestamp_epoch,
+            event_type: event_type.to_string(),
+            project_id: project_id.map(ToString::to_string),
+            project_name: project_name.map(ToString::to_string),
+            session_id: session_id.map(ToString::to_string),
+            action_kind: action_kind.to_string(),
+            summary: summary.to_string(),
+            reason: reason.to_string(),
+            outcome: outcome.to_string(),
+        };
+        self.history.insert(0, entry);
+        if self.history.len() > MAX_HISTORY_ENTRIES {
+            self.history.truncate(MAX_HISTORY_ENTRIES);
+        }
+    }
+
+    pub fn record_pause_change(&mut self, paused: bool, now_epoch: u64) {
+        if paused {
+            self.decision.state = ChiaLifecycleState::Paused;
+            self.decision.summary = "Chia は手動で一時停止中です。".to_string();
+            self.push_history(
+                now_epoch,
+                "paused",
+                None,
+                None,
+                None,
+                "none",
+                "Chia を一時停止しました",
+                "ユーザーによる一時停止操作",
+                "paused",
+            );
+        } else {
+            self.push_history(
+                now_epoch,
+                "resumed",
+                None,
+                None,
+                None,
+                "none",
+                "Chia の監視を再開しました",
+                "ユーザーによる再開操作",
+                "ok",
+            );
+        }
+    }
+
+    pub fn evaluate_cross_project(
+        &mut self,
+        projects: &[ProjectRecord],
+        runtime_projects: &BTreeMap<String, ResidentProjectPersisted>,
+        attention_by_project: &BTreeMap<String, Vec<ResidentAttentionItem>>,
+        in_flight_projects: &HashSet<String>,
+        global_paused: bool,
+        now_epoch: u64,
+    ) {
+        let permitted: Vec<&ProjectRecord> = projects
+            .iter()
+            .filter(|p| !p.archived && p.resident_agent.enabled)
+            .collect();
+
+        if permitted.is_empty() {
+            self.candidates.clear();
+            self.decision = ChiaDecision {
+                evaluated_at_epoch: now_epoch,
+                state: ChiaLifecycleState::Disabled,
+                summary: "常駐監視が有効なプロジェクトがありません。".to_string(),
+                top_candidate: None,
+                candidate_count: 0,
+                permitted_project_count: 0,
+            };
+            return;
+        }
+
+        let mut candidates = Vec::new();
+        for proj in &permitted {
+            let rt = runtime_projects.get(&proj.id);
+            let items = attention_by_project
+                .get(&proj.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for item in items {
+                candidates.push(score_attention_candidate(proj, item, rt));
+            }
+            if items.is_empty() {
+                if let Some(proj_candidate) = score_project_momentum_candidate(proj, rt) {
+                    candidates.push(proj_candidate);
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            b.factors
+                .total_score
+                .cmp(&a.factors.total_score)
+                .then_with(|| a.project_id.cmp(&b.project_id))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+
+        let top = candidates.first().cloned();
+        let state = determine_lifecycle_state(
+            global_paused,
+            &permitted,
+            runtime_projects,
+            in_flight_projects,
+            &candidates,
+        );
+        let summary = build_decision_summary(state, &permitted, &candidates, runtime_projects);
+
+        self.decision = ChiaDecision {
+            evaluated_at_epoch: now_epoch,
+            state,
+            summary: summary.clone(),
+            top_candidate: top.clone(),
+            candidate_count: candidates.len(),
+            permitted_project_count: permitted.len(),
+        };
+        self.candidates = candidates;
+
+        let sig = format!(
+            "{}:{}:{}",
+            state.as_str(),
+            top.as_ref().map(|c| c.project_id.as_str()).unwrap_or(""),
+            top.as_ref().map(|c| c.session_id.as_str()).unwrap_or("")
+        );
+        if !global_paused && self.last_recorded_signature.as_deref() != Some(sig.as_str()) {
+            self.last_recorded_signature = Some(sig);
+            if let Some(ref c) = top {
+                let outcome = if c.executable_autonomously {
+                    "acted"
+                } else {
+                    "waiting_human"
+                };
+                self.push_history(
+                    now_epoch,
+                    "decision",
+                    Some(&c.project_id),
+                    Some(&c.project_name),
+                    Some(&c.session_id),
+                    c.action_kind.as_str(),
+                    &summary,
+                    &c.reason,
+                    outcome,
+                );
+            }
+        }
+    }
+
+    pub fn project_priority_order(&self, project_id: &str) -> u64 {
+        self.candidates
+            .iter()
+            .filter(|c| c.project_id == project_id)
+            .map(|c| c.factors.total_score)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn build_status_json(&self, paused: bool) -> String {
+        let candidates_arr = self
+            .candidates
+            .iter()
+            .take(MAX_CANDIDATES_IN_STATUS)
+            .map(ChiaCandidate::to_json_value)
+            .collect();
+        let history_arr = self
+            .history
+            .iter()
+            .take(20)
+            .map(ChiaHistoryEntry::to_json_value)
+            .collect();
+        JsonObjectBuilder::new()
+            .str("status", "ok")
+            .str("name", "Chia")
+            .bool_val("builtIn", true)
+            .bool_val("paused", paused)
+            .val("decision", self.decision.to_json_value())
+            .val("candidates", JsonValue::Array(candidates_arr))
+            .val("history", JsonValue::Array(history_arr))
+            .build_string()
+    }
+
+    pub fn build_history_json(&self) -> String {
+        let arr = self
+            .history
+            .iter()
+            .map(ChiaHistoryEntry::to_json_value)
+            .collect();
+        JsonObjectBuilder::new()
+            .str("status", "ok")
+            .val("history", JsonValue::Array(arr))
+            .build_string()
+    }
+}
+
+fn score_attention_candidate(
+    proj: &ProjectRecord,
+    item: &ResidentAttentionItem,
+    rt: Option<&ResidentProjectPersisted>,
+) -> ChiaCandidate {
+    let perm = proj.resident_agent.permission;
+    let is_merged_pr = item.stop_reason == "pr_merged";
+    let is_fixable_pr = matches!(
+        item.stop_reason.as_str(),
+        "ci_failed" | "review_requested" | "pr_ci_failed" | "pr_review_comments"
+    );
+    let is_resumable = matches!(item.stop_reason.as_str(), "disconnected" | "rate_limit");
+
+    let (action_kind, executable_autonomously) = if is_merged_pr {
+        (ChiaActionKind::ConfirmNearCompletion, false)
+    } else if is_fixable_pr && perm.allows_auto_fix() {
+        (ChiaActionKind::AutoFixPr, true)
+    } else if is_resumable && perm.allows_auto_resume() {
+        (ChiaActionKind::AutoResume, true)
+    } else {
+        (ChiaActionKind::EscalateAttention, false)
+    };
+
+    let progress_score = if item.pr_number.is_some() { 30 } else { 15 }
+        + rt.map(|r| (r.watched_pr_count as u64) * 5).unwrap_or(0);
+    let wait_mins = item.waiting_ms / 60_000;
+    let stall_score = wait_mins.min(120)
+        + if matches!(
+            item.stop_reason.as_str(),
+            "needs_input" | "auth_required" | "disconnected" | "ci_failed" | "pr_ci_failed"
+        ) {
+            40
+        } else {
+            15
+        }
+        + rt.map(|r| (r.consecutive_failures as u64).min(5) * 10)
+            .unwrap_or(0);
+    let dependency_score = (item.blocked_work_count as u64).min(20) * 15;
+    let near_completion_score = if is_merged_pr {
+        120
+    } else if item.pr_number.is_some() {
+        60
+    } else {
+        10
+    };
+    let total_score =
+        progress_score + stall_score + dependency_score + near_completion_score;
+
+    let reason = build_candidate_reason(
+        proj,
+        item,
+        action_kind,
+        executable_autonomously,
+        near_completion_score,
+    );
+
+    ChiaCandidate {
+        project_id: proj.id.clone(),
+        project_name: proj.name.clone(),
+        session_id: item.session_id.clone(),
+        kind: item.kind.clone(),
+        epic_id: item.epic_id.clone(),
+        epic_name: item.epic_name.clone(),
+        title: item.title.clone(),
+        permission: perm.as_str().to_string(),
+        action_kind,
+        executable_autonomously,
+        reason,
+        factors: ChiaPriorityFactors {
+            progress_score,
+            stall_score,
+            dependency_score,
+            near_completion_score,
+            total_score,
+        },
+        pr_number: item.pr_number,
+        pr_url: item.pr_url.clone(),
+        stop_reason: item.stop_reason.clone(),
+        waiting_ms: item.waiting_ms,
+        blocked_work_count: item.blocked_work_count,
+    }
+}
+
+fn score_project_momentum_candidate(
+    proj: &ProjectRecord,
+    rt: Option<&ResidentProjectPersisted>,
+) -> Option<ChiaCandidate> {
+    let rt = rt?;
+    if rt.watched_pr_count == 0
+        && rt.watched_issue_count == 0
+        && rt.incomplete_count == 0
+        && rt.interrupted_count == 0
+    {
+        return None;
+    }
+    let progress_score =
+        (rt.watched_pr_count as u64) * 20 + (rt.watched_issue_count as u64) * 10;
+    let stall_score = (rt.interrupted_count as u64) * 25
+        + (rt.consecutive_failures as u64).min(5) * 10;
+    let dependency_score = (rt.incomplete_count as u64).min(10) * 5;
+    let near_completion_score = if rt.watched_pr_count > 0 { 40 } else { 5 };
+    let total_score =
+        progress_score + stall_score + dependency_score + near_completion_score;
+    let reason = format!(
+        "{}: 監視PR {}件 / 監視Issue {}件 / 未完了 {}件 を継続監視中",
+        proj.name, rt.watched_pr_count, rt.watched_issue_count, rt.incomplete_count
+    );
+    Some(ChiaCandidate {
+        project_id: proj.id.clone(),
+        project_name: proj.name.clone(),
+        session_id: format!("project:{}", proj.id),
+        kind: "project".to_string(),
+        epic_id: None,
+        epic_name: None,
+        title: proj.name.clone(),
+        permission: proj.resident_agent.permission.as_str().to_string(),
+        action_kind: ChiaActionKind::Monitor,
+        executable_autonomously: false,
+        reason,
+        factors: ChiaPriorityFactors {
+            progress_score,
+            stall_score,
+            dependency_score,
+            near_completion_score,
+            total_score,
+        },
+        pr_number: None,
+        pr_url: None,
+        stop_reason: "none".to_string(),
+        waiting_ms: 0,
+        blocked_work_count: rt.incomplete_count,
+    })
+}
+
+fn build_candidate_reason(
+    proj: &ProjectRecord,
+    item: &ResidentAttentionItem,
+    action_kind: ChiaActionKind,
+    executable_autonomously: bool,
+    near_completion_score: u64,
+) -> String {
+    let scope = match item.pr_number {
+        Some(n) => format!("{} (PR #{n})", item.title),
+        None => item.title.clone(),
+    };
+    let perm_note = if executable_autonomously {
+        "権限内で自動対応可"
+    } else if proj.resident_agent.permission == ResidentPermission::Observe {
+        "監視専用のため判断待ち"
+    } else {
+        "人間の確認・判断が必要"
+    };
+    match action_kind {
+        ChiaActionKind::ConfirmNearCompletion => format!(
+            "[{}] {} — マージ済み完了間近 (近接度+{}) / {}",
+            proj.name, scope, near_completion_score, perm_note
+        ),
+        ChiaActionKind::AutoFixPr => format!(
+            "[{}] {} — {} を自動修正対象として優先",
+            proj.name, scope, item.reason_label
+        ),
+        ChiaActionKind::AutoResume => format!(
+            "[{}] {} — {} のため自動再開対象として優先",
+            proj.name, scope, item.reason_label
+        ),
+        _ => format!(
+            "[{}] {} — {} (依存ブロック {}件 / {})",
+            proj.name, scope, item.reason_label, item.blocked_work_count, perm_note
+        ),
+    }
+}
+
+fn determine_lifecycle_state(
+    global_paused: bool,
+    permitted: &[&ProjectRecord],
+    runtime_projects: &BTreeMap<String, ResidentProjectPersisted>,
+    in_flight_projects: &HashSet<String>,
+    candidates: &[ChiaCandidate],
+) -> ChiaLifecycleState {
+    if global_paused {
+        return ChiaLifecycleState::Paused;
+    }
+    if permitted.is_empty() {
+        return ChiaLifecycleState::Disabled;
+    }
+    if !in_flight_projects.is_empty() {
+        return ChiaLifecycleState::Acting;
+    }
+    if candidates
+        .iter()
+        .any(|c| matches!(c.action_kind, ChiaActionKind::ConfirmNearCompletion | ChiaActionKind::EscalateAttention))
+    {
+        return ChiaLifecycleState::WaitingHuman;
+    }
+    let has_activity = !candidates.is_empty()
+        || permitted.iter().any(|p| {
+            runtime_projects
+                .get(&p.id)
+                .map(|r| {
+                    r.watched_pr_count > 0
+                        || r.watched_issue_count > 0
+                        || r.incomplete_count > 0
+                })
+                .unwrap_or(false)
+        });
+    if has_activity {
+        ChiaLifecycleState::Monitoring
+    } else {
+        ChiaLifecycleState::Idle
+    }
+}
+
+fn build_decision_summary(
+    state: ChiaLifecycleState,
+    permitted: &[&ProjectRecord],
+    candidates: &[ChiaCandidate],
+    runtime_projects: &BTreeMap<String, ResidentProjectPersisted>,
+) -> String {
+    match state {
+        ChiaLifecycleState::Paused => "Chia は一時停止中です。".to_string(),
+        ChiaLifecycleState::Disabled => "常駐監視が有効なプロジェクトがありません。".to_string(),
+        ChiaLifecycleState::Idle => format!(
+            "許可済み {} プロジェクトを監視中（対応待ちタスクなし）。",
+            permitted.len()
+        ),
+        ChiaLifecycleState::Acting => {
+            if let Some(top) = candidates.first() {
+                format!("{} を優先実行中: {}", top.project_name, top.reason)
+            } else {
+                format!("許可済み {} プロジェクトを評価・実行中。", permitted.len())
+            }
+        }
+        ChiaLifecycleState::WaitingHuman | ChiaLifecycleState::Monitoring => {
+            if let Some(top) = candidates.first() {
+                format!(
+                    "最優先 ({}件中): {}",
+                    candidates.len(),
+                    top.reason
+                )
+            } else {
+                let total_pr: u32 = permitted
+                    .iter()
+                    .filter_map(|p| runtime_projects.get(&p.id))
+                    .map(|r| r.watched_pr_count)
+                    .sum();
+                format!(
+                    "許可済み {} プロジェクトを横断監視中 (監視PR {}件)。",
+                    permitted.len(),
+                    total_pr
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lock_or_recover;
+    use crate::projects::{ProjectRecord, ResidentAgentConfig, ResidentPermission};
+    use crate::resident_agent::ResidentAgentManager;
+    use crate::server::LocalBridgeServer;
+    use crate::DesktopAppState;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn make_project(
+        id: &str,
+        name: &str,
+        repo_path: &Path,
+        enabled: bool,
+        permission: ResidentPermission,
+    ) -> ProjectRecord {
+        ProjectRecord {
+            id: id.to_string(),
+            space_id: "work".to_string(),
+            name: name.to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(repo_path.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: Some("codex".to_string()),
+            default_model: None,
+            default_approval_mode: Some("ask".to_string()),
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 100,
+            active_epic_count: 0,
+            active_session_count: 0,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled,
+                permission,
+                auto_worktree_reclaim: false,
+            },
+        }
+    }
+
+    #[test]
+    fn test_chia_persists_state_pause_and_history_across_restart() {
+        let repo = make_temp_dir("chia-restart-repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        let state1 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let chiasma_home = state1.chiasma_home_dir();
+        {
+            let mut reg = lock_or_recover(&state1.project_registry);
+            reg.projects.push(make_project(
+                "proj-1",
+                "Project One",
+                &repo,
+                true,
+                ResidentPermission::Observe,
+            ));
+        }
+
+        let pause_resp = LocalBridgeServer::route_request(
+            &state1,
+            "POST",
+            "/api/chia/pause",
+            r#"{"paused":true}"#,
+        );
+        let pause_json = JsonValue::parse(&pause_resp).expect("pause json");
+        assert_eq!(pause_json.get("status").and_then(JsonValue::as_str), Some("ok"));
+        assert_eq!(pause_json.get("paused").and_then(JsonValue::as_bool), Some(true));
+        drop(state1);
+
+        let reloaded_mgr = ResidentAgentManager::load(&chiasma_home);
+        assert!(reloaded_mgr.runtime.global_paused);
+        let status_raw = reloaded_mgr
+            .chia
+            .build_status_json(reloaded_mgr.runtime.global_paused);
+        let status_json = JsonValue::parse(&status_raw).expect("status json");
+        assert_eq!(status_json.get("name").and_then(JsonValue::as_str), Some("Chia"));
+        assert_eq!(status_json.get("builtIn").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(status_json.get("paused").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            status_json
+                .pointer("/decision/state")
+                .and_then(JsonValue::as_str),
+            Some("paused")
+        );
+
+        let history_raw = reloaded_mgr.chia.build_history_json();
+        let history_json = JsonValue::parse(&history_raw).expect("history json");
+        let history = history_json
+            .get("history")
+            .and_then(JsonValue::as_array)
+            .expect("history array");
+        assert!(!history.is_empty());
+        assert_eq!(
+            history[0].get("eventType").and_then(JsonValue::as_str),
+            Some("paused")
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_chia_cross_project_prioritization_and_isolation() {
+        let home = make_temp_dir("chia-multi");
+        let repo_a = make_temp_dir("chia-repo-a");
+        let repo_b = make_temp_dir("chia-repo-b");
+        let repo_c = make_temp_dir("chia-repo-c");
+
+        let state_a = r#"{
+            "quickSessions": [{
+                "id": "sess-a",
+                "title": "Interrupted A",
+                "status": "failed",
+                "assignedAgent": "codex",
+                "externalSessionId": "ext-a",
+                "stateSummary": "stream disconnected"
+            }]
+        }"#;
+        let state_b = r#"{
+            "epics": [{
+                "id": "epic-b",
+                "name": "Epic B",
+                "items": [{
+                    "id": "sess-b",
+                    "title": "Merged PR B",
+                    "status": "completed",
+                    "assignedAgent": "codex",
+                    "linkedPrs": [{ "number": 88, "url": "https://github.com/org/repo/pull/88", "state": "merged" }]
+                }, {
+                    "id": "sess-b-2",
+                    "title": "Followup B2",
+                    "status": "running",
+                    "assignedAgent": "codex"
+                }]
+            }]
+        }"#;
+        let state_c = r#"{
+            "quickSessions": [{
+                "id": "sess-c",
+                "title": "Disabled C",
+                "status": "failed",
+                "assignedAgent": "codex",
+                "stateSummary": "stream disconnected"
+            }]
+        }"#;
+        fs::create_dir_all(repo_a.join(".chiasma")).expect("dir a");
+        fs::create_dir_all(repo_b.join(".chiasma")).expect("dir b");
+        fs::create_dir_all(repo_c.join(".chiasma")).expect("dir c");
+        fs::write(repo_a.join(".chiasma/workspace-state.json"), state_a).expect("write a");
+        fs::write(repo_b.join(".chiasma/workspace-state.json"), state_b).expect("write b");
+        fs::write(repo_c.join(".chiasma/workspace-state.json"), state_c).expect("write c");
+
+        let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects.push(make_project(
+                "proj-a",
+                "Alpha",
+                &repo_a,
+                true,
+                ResidentPermission::AutoResume,
+            ));
+            reg.projects.push(make_project(
+                "proj-b",
+                "Beta",
+                &repo_b,
+                true,
+                ResidentPermission::Observe,
+            ));
+            reg.projects.push(make_project(
+                "proj-c",
+                "Gamma (Disabled)",
+                &repo_c,
+                false,
+                ResidentPermission::AutoFix,
+            ));
+        }
+
+        // Inject merged PR attention for Beta and interrupted attention for Alpha to test cross-project ranking
+        // without spawning external CLIs, then run headless evaluation.
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.attention_by_project.insert(
+                "proj-a".to_string(),
+                vec![ResidentAttentionItem {
+                    project_id: "proj-a".to_string(),
+                    project_name: "Alpha".to_string(),
+                    session_id: "sess-a".to_string(),
+                    kind: "quick_session".to_string(),
+                    epic_id: None,
+                    epic_name: None,
+                    title: "Interrupted A".to_string(),
+                    agent: "codex".to_string(),
+                    stop_reason: "disconnected".to_string(),
+                    reason_label: "接続断".to_string(),
+                    question_summary: "stream disconnected".to_string(),
+                    last_action_text: None,
+                    pr_number: None,
+                    pr_url: None,
+                    waiting_ms: 120_000,
+                    blocked_work_count: 1,
+                    priority_score: 50,
+                }],
+            );
+            mgr.attention_by_project.insert(
+                "proj-b".to_string(),
+                vec![ResidentAttentionItem {
+                    project_id: "proj-b".to_string(),
+                    project_name: "Beta".to_string(),
+                    session_id: "sess-b".to_string(),
+                    kind: "epic_sub_item".to_string(),
+                    epic_id: Some("epic-b".to_string()),
+                    epic_name: Some("Epic B".to_string()),
+                    title: "Merged PR B".to_string(),
+                    agent: "codex".to_string(),
+                    stop_reason: "pr_merged".to_string(),
+                    reason_label: "PR マージ済み".to_string(),
+                    question_summary: "完了確認待ち".to_string(),
+                    last_action_text: None,
+                    pr_number: Some(88),
+                    pr_url: Some("https://github.com/org/repo/pull/88".to_string()),
+                    waiting_ms: 60_000,
+                    blocked_work_count: 2,
+                    priority_score: 90,
+                }],
+            );
+            mgr.attention_by_project.insert(
+                "proj-c".to_string(),
+                vec![ResidentAttentionItem {
+                    project_id: "proj-c".to_string(),
+                    project_name: "Gamma (Disabled)".to_string(),
+                    session_id: "sess-c".to_string(),
+                    kind: "quick_session".to_string(),
+                    epic_id: None,
+                    epic_name: None,
+                    title: "Disabled C".to_string(),
+                    agent: "codex".to_string(),
+                    stop_reason: "disconnected".to_string(),
+                    reason_label: "接続断".to_string(),
+                    question_summary: "stream disconnected".to_string(),
+                    last_action_text: None,
+                    pr_number: None,
+                    pr_url: None,
+                    waiting_ms: 999_000,
+                    blocked_work_count: 5,
+                    priority_score: 999,
+                }],
+            );
+        }
+
+        let eval_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/evaluate", "{}");
+        let eval_json = JsonValue::parse(&eval_raw).expect("eval json");
+        assert_eq!(
+            eval_json
+                .pointer("/decision/permittedProjectCount")
+                .and_then(JsonValue::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            eval_json
+                .pointer("/decision/topCandidate/projectId")
+                .and_then(JsonValue::as_str),
+            Some("proj-b")
+        );
+        assert_eq!(
+            eval_json
+                .pointer("/decision/topCandidate/actionKind")
+                .and_then(JsonValue::as_str),
+            Some("confirm_near_completion")
+        );
+        assert_eq!(
+            eval_json
+                .pointer("/decision/topCandidate/executableAutonomously")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let candidates = eval_json
+            .get("candidates")
+            .and_then(JsonValue::as_array)
+            .expect("candidates");
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates
+            .iter()
+            .all(|c| c.get("projectId").and_then(JsonValue::as_str) != Some("proj-c")));
+        assert_eq!(
+            candidates[1].get("actionKind").and_then(JsonValue::as_str),
+            Some("auto_resume")
+        );
+        assert_eq!(
+            candidates[1]
+                .get("executableAutonomously")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&repo_a);
+        let _ = fs::remove_dir_all(&repo_b);
+        let _ = fs::remove_dir_all(&repo_c);
+    }
+
+    #[test]
+    fn test_chia_respects_permissions_and_deduplicates_history() {
+        let home = make_temp_dir("chia-perm");
+        let repo = make_temp_dir("chia-perm-repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects.push(make_project(
+                "proj-obs",
+                "Observe Only",
+                &repo,
+                true,
+                ResidentPermission::Observe,
+            ));
+        }
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.attention_by_project.insert(
+                "proj-obs".to_string(),
+                vec![ResidentAttentionItem {
+                    project_id: "proj-obs".to_string(),
+                    project_name: "Observe Only".to_string(),
+                    session_id: "sess-obs".to_string(),
+                    kind: "quick_session".to_string(),
+                    epic_id: None,
+                    epic_name: None,
+                    title: "Needs Human".to_string(),
+                    agent: "codex".to_string(),
+                    stop_reason: "disconnected".to_string(),
+                    reason_label: "接続断".to_string(),
+                    question_summary: "disconnected".to_string(),
+                    last_action_text: None,
+                    pr_number: None,
+                    pr_url: None,
+                    waiting_ms: 30_000,
+                    blocked_work_count: 1,
+                    priority_score: 40,
+                }],
+            );
+        }
+
+        let r1 = LocalBridgeServer::route_request(&state, "POST", "/api/chia/evaluate", "{}");
+        let j1 = JsonValue::parse(&r1).expect("j1");
+        assert_eq!(
+            j1.pointer("/decision/topCandidate/actionKind")
+                .and_then(JsonValue::as_str),
+            Some("escalate_attention")
+        );
+        assert_eq!(
+            j1.pointer("/decision/topCandidate/executableAutonomously")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            j1.pointer("/decision/state").and_then(JsonValue::as_str),
+            Some("waiting_human")
+        );
+
+        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/chia/evaluate", "{}");
+        let hist_raw = LocalBridgeServer::route_request(&state, "GET", "/api/chia/history", "");
+        let hist_json = JsonValue::parse(&hist_raw).expect("hist json");
+        let hist = hist_json
+            .get("history")
+            .and_then(JsonValue::as_array)
+            .expect("history array");
+        assert_eq!(hist.len(), 1);
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_chia_runs_headlessly_without_ui_on_empty_workspace() {
+        let repo = make_temp_dir("chia-headless");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        state.tick_resident_agents();
+
+        let status_raw = LocalBridgeServer::route_request(&state, "GET", "/api/chia/status", "");
+        let status_json = JsonValue::parse(&status_raw).expect("status json");
+        assert_eq!(status_json.get("status").and_then(JsonValue::as_str), Some("ok"));
+        assert_eq!(
+            status_json
+                .pointer("/decision/state")
+                .and_then(JsonValue::as_str),
+            Some("disabled")
+        );
+        assert_eq!(
+            status_json
+                .pointer("/decision/permittedProjectCount")
+                .and_then(JsonValue::as_u64),
+            Some(0)
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+}
+

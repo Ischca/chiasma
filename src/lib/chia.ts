@@ -1,0 +1,250 @@
+import { BRIDGE_BASE_URL, apiFetch } from "./api";
+import { isJsonRecord, readJsonRecord } from "./workspaceGuards";
+
+export type ChiaLifecycleState =
+  | "disabled"
+  | "paused"
+  | "idle"
+  | "monitoring"
+  | "acting"
+  | "waiting_human";
+
+export type ChiaActionKind =
+  | "auto_fix_pr"
+  | "auto_resume"
+  | "confirm_near_completion"
+  | "escalate_attention"
+  | "monitor"
+  | "none";
+
+export interface ChiaPriorityFactors {
+  progressScore: number;
+  stallScore: number;
+  dependencyScore: number;
+  nearCompletionScore: number;
+  totalScore: number;
+}
+
+export interface ChiaCandidate {
+  projectId: string;
+  projectName: string;
+  sessionId: string;
+  kind: string;
+  epicId?: string | undefined;
+  epicName?: string | undefined;
+  title: string;
+  permission: string;
+  actionKind: ChiaActionKind;
+  executableAutonomously: boolean;
+  reason: string;
+  factors: ChiaPriorityFactors;
+  prNumber?: number | undefined;
+  prUrl?: string | undefined;
+  stopReason: string;
+  waitingMs: number;
+  blockedWorkCount: number;
+}
+
+export interface ChiaDecision {
+  evaluatedAtEpoch: number;
+  state: ChiaLifecycleState;
+  summary: string;
+  topCandidate?: ChiaCandidate | undefined;
+  candidateCount: number;
+  permittedProjectCount: number;
+}
+
+export interface ChiaHistoryEntry {
+  id: string;
+  timestampEpoch: number;
+  eventType: string;
+  projectId?: string | undefined;
+  projectName?: string | undefined;
+  sessionId?: string | undefined;
+  actionKind: string;
+  summary: string;
+  reason: string;
+  outcome: string;
+}
+
+export interface ChiaStatusResponse {
+  status: string;
+  name: string;
+  builtIn: boolean;
+  paused: boolean;
+  decision: ChiaDecision;
+  candidates: ChiaCandidate[];
+  history: ChiaHistoryEntry[];
+}
+
+function strOr(rec: Record<string, unknown>, key: string, fallback = ""): string {
+  const val = rec[key];
+  return typeof val === "string" ? val : fallback;
+}
+
+function numOr(rec: Record<string, unknown>, key: string, fallback = 0): number {
+  const val = rec[key];
+  return typeof val === "number" ? val : fallback;
+}
+
+function toLifecycleState(raw: unknown): ChiaLifecycleState {
+  switch (raw) {
+    case "paused":
+    case "idle":
+    case "monitoring":
+    case "acting":
+    case "waiting_human":
+      return raw;
+    default:
+      return "disabled";
+  }
+}
+
+function toActionKind(raw: unknown): ChiaActionKind {
+  switch (raw) {
+    case "auto_fix_pr":
+    case "auto_resume":
+    case "confirm_near_completion":
+    case "escalate_attention":
+    case "monitor":
+      return raw;
+    default:
+      return "none";
+  }
+}
+
+function parseFactors(raw: unknown): ChiaPriorityFactors {
+  if (!isJsonRecord(raw)) {
+    return {
+      progressScore: 0,
+      stallScore: 0,
+      dependencyScore: 0,
+      nearCompletionScore: 0,
+      totalScore: 0,
+    };
+  }
+  return {
+    progressScore: numOr(raw, "progressScore"),
+    stallScore: numOr(raw, "stallScore"),
+    dependencyScore: numOr(raw, "dependencyScore"),
+    nearCompletionScore: numOr(raw, "nearCompletionScore"),
+    totalScore: numOr(raw, "totalScore"),
+  };
+}
+
+function parseCandidate(raw: unknown): ChiaCandidate | null {
+  if (!isJsonRecord(raw)) return null;
+  const projectId = strOr(raw, "projectId");
+  const sessionId = strOr(raw, "sessionId");
+  if (!projectId || !sessionId) return null;
+  return {
+    projectId,
+    projectName: strOr(raw, "projectName", projectId),
+    sessionId,
+    kind: strOr(raw, "kind", "quick_session"),
+    epicId: typeof raw["epicId"] === "string" ? raw["epicId"] : undefined,
+    epicName: typeof raw["epicName"] === "string" ? raw["epicName"] : undefined,
+    title: strOr(raw, "title", sessionId),
+    permission: strOr(raw, "permission", "observe"),
+    actionKind: toActionKind(raw["actionKind"]),
+    executableAutonomously: raw["executableAutonomously"] === true,
+    reason: strOr(raw, "reason"),
+    factors: parseFactors(raw["factors"]),
+    prNumber: typeof raw["prNumber"] === "number" ? raw["prNumber"] : undefined,
+    prUrl: typeof raw["prUrl"] === "string" ? raw["prUrl"] : undefined,
+    stopReason: strOr(raw, "stopReason"),
+    waitingMs: numOr(raw, "waitingMs"),
+    blockedWorkCount: numOr(raw, "blockedWorkCount"),
+  };
+}
+
+function parseDecision(raw: unknown): ChiaDecision {
+  if (!isJsonRecord(raw)) {
+    return {
+      evaluatedAtEpoch: 0,
+      state: "disabled",
+      summary: "",
+      candidateCount: 0,
+      permittedProjectCount: 0,
+    };
+  }
+  const top = parseCandidate(raw["topCandidate"]) ?? undefined;
+  return {
+    evaluatedAtEpoch: numOr(raw, "evaluatedAtEpoch"),
+    state: toLifecycleState(raw["state"]),
+    summary: strOr(raw, "summary"),
+    topCandidate: top,
+    candidateCount: numOr(raw, "candidateCount"),
+    permittedProjectCount: numOr(raw, "permittedProjectCount"),
+  };
+}
+
+function parseHistoryEntry(raw: unknown): ChiaHistoryEntry | null {
+  if (!isJsonRecord(raw)) return null;
+  const id = strOr(raw, "id");
+  if (!id) return null;
+  return {
+    id,
+    timestampEpoch: numOr(raw, "timestampEpoch"),
+    eventType: strOr(raw, "eventType", "decision"),
+    projectId: typeof raw["projectId"] === "string" ? raw["projectId"] : undefined,
+    projectName: typeof raw["projectName"] === "string" ? raw["projectName"] : undefined,
+    sessionId: typeof raw["sessionId"] === "string" ? raw["sessionId"] : undefined,
+    actionKind: strOr(raw, "actionKind", "none"),
+    summary: strOr(raw, "summary"),
+    reason: strOr(raw, "reason"),
+    outcome: strOr(raw, "outcome", "ok"),
+  };
+}
+
+function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusResponse | null {
+  if (!data || data["status"] !== "ok") return null;
+  const candidatesRaw = Array.isArray(data["candidates"]) ? data["candidates"] : [];
+  const historyRaw = Array.isArray(data["history"]) ? data["history"] : [];
+  return {
+    status: "ok",
+    name: strOr(data, "name", "Chia"),
+    builtIn: data["builtIn"] !== false,
+    paused: data["paused"] === true,
+    decision: parseDecision(data["decision"]),
+    candidates: candidatesRaw
+      .map(parseCandidate)
+      .filter((c): c is ChiaCandidate => c !== null),
+    history: historyRaw
+      .map(parseHistoryEntry)
+      .filter((h): h is ChiaHistoryEntry => h !== null),
+  };
+}
+
+export async function fetchChiaStatus(): Promise<ChiaStatusResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/status`);
+  return parseStatusResponse(await readJsonRecord(res));
+}
+
+export async function setChiaPaused(paused: boolean): Promise<boolean> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/pause`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paused }),
+  });
+  const data = await readJsonRecord(res);
+  return data?.["status"] === "ok";
+}
+
+export async function fetchChiaHistory(): Promise<ChiaHistoryEntry[]> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/history`);
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok" || !Array.isArray(data["history"])) return [];
+  return data["history"]
+    .map(parseHistoryEntry)
+    .filter((h): h is ChiaHistoryEntry => h !== null);
+}
+
+export async function evaluateChiaNow(): Promise<ChiaStatusResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/evaluate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  return parseStatusResponse(await readJsonRecord(res));
+}

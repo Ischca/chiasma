@@ -1,4 +1,5 @@
 pub mod browser;
+pub mod chia;
 mod cli_llm;
 pub mod connectivity;
 pub mod context_spine_store;

@@ -213,6 +213,7 @@ impl ResidentAttentionItem {
 #[derive(Debug, Default)]
 pub struct ResidentAgentManager {
     pub runtime: ResidentRuntimeStore,
+    pub chia: crate::chia::ChiaCoordinator,
     pub in_flight_projects: HashSet<String>,
     pub in_flight_sessions: HashSet<String>,
     pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
@@ -224,6 +225,7 @@ impl ResidentAgentManager {
     pub fn load(chiasma_home: &Path) -> Self {
         Self {
             runtime: ResidentRuntimeStore::load(chiasma_home),
+            chia: crate::chia::ChiaCoordinator::load(chiasma_home),
             ..Default::default()
         }
     }
@@ -2608,13 +2610,46 @@ fn run_resident_project_tick(
         prev_rt,
         prev_pr_att,
     );
+    let all_projects = lock_or_recover(&state.project_registry).projects.clone();
     let mut mgr = lock_or_recover(&state.resident_agent);
     mgr.in_flight_projects.remove(&proj.id);
-    mgr.runtime.projects.insert(proj.id.clone(), next_rt);
-    mgr.attention_by_project.insert(proj.id.clone(), attention);
-    mgr.pr_attention_by_project
-        .insert(proj.id.clone(), next_pr_att);
+    if next_rt.last_outcome == "acted" {
+        if let Some(ref summary) = next_rt.last_action_summary {
+            if prev_rt.last_action_summary.as_deref() != Some(summary.as_str()) {
+                mgr.chia.push_history(
+                    now_epoch,
+                    "action_executed",
+                    Some(&proj.id),
+                    Some(&proj.name),
+                    None,
+                    "resident_tick",
+                    summary,
+                    "許可済みプロジェクトでの自動実行完了",
+                    "acted",
+                );
+            }
+        }
+    }
+    let runtime_projects = {
+        mgr.runtime.projects.insert(proj.id.clone(), next_rt);
+        mgr.attention_by_project.insert(proj.id.clone(), attention);
+        mgr.pr_attention_by_project
+            .insert(proj.id.clone(), next_pr_att);
+        mgr.runtime.projects.clone()
+    };
+    let attention_snapshot = mgr.attention_by_project.clone();
+    let in_flight_snapshot = mgr.in_flight_projects.clone();
+    let paused = mgr.runtime.global_paused;
+    mgr.chia.evaluate_cross_project(
+        &all_projects,
+        &runtime_projects,
+        &attention_snapshot,
+        &in_flight_snapshot,
+        paused,
+        now_epoch,
+    );
     let _ = mgr.runtime.save(chiasma_home);
+    let _ = mgr.chia.save(chiasma_home);
 }
 
 impl DesktopAppState {
@@ -2626,21 +2661,39 @@ impl DesktopAppState {
         state.tick_resident_agents_inner(Some(std::sync::Arc::clone(state)));
     }
 
+    pub fn evaluate_chia_now(&self) -> String {
+        let now_epoch = crate::now_epoch_secs();
+        let chiasma_home = self.chiasma_home_dir();
+        let all_projects = lock_or_recover(&self.project_registry).projects.clone();
+        let mut mgr = lock_or_recover(&self.resident_agent);
+        let runtime_projects = mgr.runtime.projects.clone();
+        let attention_snapshot = mgr.attention_by_project.clone();
+        let in_flight_snapshot = mgr.in_flight_projects.clone();
+        let paused = mgr.runtime.global_paused;
+        mgr.chia.evaluate_cross_project(
+            &all_projects,
+            &runtime_projects,
+            &attention_snapshot,
+            &in_flight_snapshot,
+            paused,
+            now_epoch,
+        );
+        let _ = mgr.chia.save(&chiasma_home);
+        mgr.chia.build_status_json(paused)
+    }
+
     fn tick_resident_agents_inner(&self, async_arc: Option<std::sync::Arc<Self>>) {
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
-        let enabled_projects: Vec<(ProjectRecord, String)> = {
-            let registry = lock_or_recover(&self.project_registry);
-            registry
-                .projects
-                .iter()
-                .filter(|p| !p.archived && p.resident_agent.enabled)
-                .map(|p| {
-                    let sr = ProjectRegistryStore::storage_root_for_project(&chiasma_home, p);
-                    (p.clone(), sr)
-                })
-                .collect()
-        };
+        let all_projects = lock_or_recover(&self.project_registry).projects.clone();
+        let mut enabled_projects: Vec<(ProjectRecord, String)> = all_projects
+            .iter()
+            .filter(|p| !p.archived && p.resident_agent.enabled)
+            .map(|p| {
+                let sr = ProjectRegistryStore::storage_root_for_project(&chiasma_home, p);
+                (p.clone(), sr)
+            })
+            .collect();
         let enabled_ids: HashSet<String> =
             enabled_projects.iter().map(|(p, _)| p.id.clone()).collect();
         {
@@ -2649,7 +2702,25 @@ impl DesktopAppState {
                 .retain(|pid, _| enabled_ids.contains(pid));
             mgr.pr_attention_by_project
                 .retain(|pid, _| enabled_ids.contains(pid));
+            enabled_projects.sort_by(|(a, _), (b, _)| {
+                mgr.chia
+                    .project_priority_order(&b.id)
+                    .cmp(&mgr.chia.project_priority_order(&a.id))
+            });
             if enabled_projects.is_empty() || mgr.runtime.global_paused {
+                let runtime_projects = mgr.runtime.projects.clone();
+                let attention_snapshot = mgr.attention_by_project.clone();
+                let in_flight_snapshot = mgr.in_flight_projects.clone();
+                let paused = mgr.runtime.global_paused;
+                mgr.chia.evaluate_cross_project(
+                    &all_projects,
+                    &runtime_projects,
+                    &attention_snapshot,
+                    &in_flight_snapshot,
+                    paused,
+                    now_epoch,
+                );
+                let _ = mgr.chia.save(&chiasma_home);
                 return;
             }
         }
