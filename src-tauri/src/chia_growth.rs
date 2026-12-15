@@ -658,6 +658,7 @@ mod tests {
         let degraded_tasks = vec![
             ChiaBotTask {
                 id: "t1".to_string(),
+                plan_id: String::new(),
                 bot_id: "b1".to_string(),
                 project_id: "p1".to_string(),
                 session_id: "s1".to_string(),
@@ -672,6 +673,7 @@ mod tests {
                 execution_pid: None,
                 worktree_path: None,
                 branch: None,
+                commit_sha: None,
                 turn_seq: None,
                 started_at_epoch: None,
                 result_summary: None,
@@ -680,6 +682,7 @@ mod tests {
             },
             ChiaBotTask {
                 id: "t2".to_string(),
+                plan_id: String::new(),
                 bot_id: "b2".to_string(),
                 project_id: "p1".to_string(),
                 session_id: "s2".to_string(),
@@ -694,6 +697,7 @@ mod tests {
                 execution_pid: None,
                 worktree_path: None,
                 branch: None,
+                commit_sha: None,
                 turn_seq: None,
                 started_at_epoch: None,
                 result_summary: Some("ok".to_string()),

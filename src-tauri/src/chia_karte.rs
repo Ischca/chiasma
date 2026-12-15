@@ -1184,6 +1184,7 @@ mod tests {
         // 3. Real bot outcomes update Strength and GrowthArea
         let clean_task = crate::chia_bots::ChiaBotTask {
             id: "chiabot-task-1".to_string(),
+            plan_id: String::new(),
             bot_id: "chiabot-1".to_string(),
             project_id: "p1".to_string(),
             session_id: "s1".to_string(),
@@ -1198,6 +1199,7 @@ mod tests {
             execution_pid: None,
             worktree_path: None,
             branch: None,
+            commit_sha: None,
             turn_seq: None,
             started_at_epoch: None,
             result_summary: Some("ok".to_string()),

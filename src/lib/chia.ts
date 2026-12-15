@@ -160,6 +160,7 @@ export interface ChiaBotInstance {
 
 export interface ChiaBotTask {
   id: string;
+  planId?: string | undefined;
   botId: string;
   projectId: string;
   sessionId: string;
@@ -586,6 +587,7 @@ function parseBotTask(raw: unknown): ChiaBotTask | null {
     : [];
   return {
     id,
+    planId: typeof raw["planId"] === "string" ? raw["planId"] : undefined,
     botId,
     projectId,
     sessionId,

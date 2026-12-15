@@ -179,6 +179,7 @@ impl ChiaBotInstance {
 #[derive(Debug, Clone)]
 pub struct ChiaBotTask {
     pub id: String,
+    pub plan_id: String,
     pub bot_id: String,
     pub project_id: String,
     pub session_id: String,
@@ -193,6 +194,7 @@ pub struct ChiaBotTask {
     pub execution_pid: Option<u32>,
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
+    pub commit_sha: Option<String>,
     pub turn_seq: Option<u64>,
     pub started_at_epoch: Option<u64>,
     pub result_summary: Option<String>,
@@ -201,6 +203,14 @@ pub struct ChiaBotTask {
 }
 
 impl ChiaBotTask {
+    pub fn effective_plan_key(&self) -> String {
+        if !self.plan_id.trim().is_empty() {
+            self.plan_id.clone()
+        } else {
+            format!("{}::{}", self.project_id, self.session_id)
+        }
+    }
+
     pub fn to_json_value(&self) -> JsonValue {
         let deps = self
             .depends_on
@@ -209,6 +219,7 @@ impl ChiaBotTask {
             .collect();
         let mut b = JsonObjectBuilder::new()
             .str("id", &self.id)
+            .str("planId", &self.plan_id)
             .str("botId", &self.bot_id)
             .str("projectId", &self.project_id)
             .str("sessionId", &self.session_id)
@@ -234,6 +245,9 @@ impl ChiaBotTask {
         if let Some(ref br) = self.branch {
             b = b.str("branch", br);
         }
+        if let Some(ref sha) = self.commit_sha {
+            b = b.str("commitSha", sha);
+        }
         if let Some(seq) = self.turn_seq {
             b = b.num_u64("turnSeq", seq);
         }
@@ -251,6 +265,11 @@ impl ChiaBotTask {
 
     pub fn from_json_value(v: &JsonValue) -> Option<Self> {
         let id = v.get("id").and_then(JsonValue::as_str)?.to_string();
+        let plan_id = v
+            .get("planId")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
         let bot_id = v.get("botId").and_then(JsonValue::as_str)?.to_string();
         let project_id = v.get("projectId").and_then(JsonValue::as_str)?.to_string();
         let session_id = v.get("sessionId").and_then(JsonValue::as_str)?.to_string();
@@ -275,6 +294,7 @@ impl ChiaBotTask {
             .unwrap_or(ResidentPermission::Observe);
         Some(Self {
             id,
+            plan_id,
             bot_id,
             project_id,
             session_id,
@@ -310,6 +330,10 @@ impl ChiaBotTask {
                 .map(ToString::to_string),
             branch: v
                 .get("branch")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            commit_sha: v
+                .get("commitSha")
                 .and_then(JsonValue::as_str)
                 .map(ToString::to_string),
             turn_seq: v.get("turnSeq").and_then(JsonValue::as_u64),
@@ -564,6 +588,8 @@ impl ChiaBotPool {
             .as_deref()
             .or_else(|| proj.default_agent.as_deref().filter(|a| supported_agent(a)))
             .unwrap_or("codex");
+        self.next_seq += 1;
+        let plan_id = format!("chiaplan-{}-{}", now_epoch, self.next_seq);
         let mut created_tasks = Vec::new();
         let mut index_to_task_id: Vec<Option<String>> = vec![None; plan.tasks.len()];
 
@@ -605,6 +631,7 @@ impl ChiaBotPool {
             self.next_seq += 1;
             let task = ChiaBotTask {
                 id: format!("chiabot-task-{}", self.next_seq),
+                plan_id: plan_id.clone(),
                 bot_id,
                 project_id: proj.id.clone(),
                 session_id: session_id.to_string(),
@@ -619,6 +646,7 @@ impl ChiaBotPool {
                 execution_pid: None,
                 worktree_path: worktree_path.map(ToString::to_string),
                 branch: None,
+                commit_sha: None,
                 turn_seq: None,
                 started_at_epoch: None,
                 result_summary: None,
@@ -2319,6 +2347,123 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
             .error_message
             .as_deref()
             .is_some_and(|m| m.contains("再試行上限到達")));
+    }
+
+    fn setup_plan_handoff_mock_script(
+        mock_codex: &Path,
+        synth_fail_flag: &Path,
+        synth_prompts_log: &Path,
+        qa_check_log: &Path,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            "#!/bin/sh\nSTDIN_DATA=\"\"\nif [ ! -t 0 ]; then\n  STDIN_DATA=$(cat)\nfi\nARGS=\"$* $STDIN_DATA\"\nif echo \"$ARGS\" | grep -q \"派生 Bot タスク計画\"; then\n  if echo \"$ARGS\" | grep -q \"機能B\"; then\n    echo '{{\"intentSummary\":\"機能B実装と検証\",\"tasks\":[{{\"role\":\"developer\",\"objective\":\"機能Bを実装\",\"dependsOnIndices\":[]}},{{\"role\":\"qa\",\"objective\":\"機能Bを検証\",\"dependsOnIndices\":[0]}}]}}'\n  else\n    echo '{{\"intentSummary\":\"機能A実装と検証\",\"tasks\":[{{\"role\":\"developer\",\"objective\":\"機能Aを実装\",\"dependsOnIndices\":[]}},{{\"role\":\"qa\",\"objective\":\"機能Aを検証\",\"dependsOnIndices\":[0]}}]}}'\n  fi\n  exit 0\nfi\nif echo \"$ARGS\" | grep -q \"実行結果を統合\"; then\n  if [ -f \"{}\" ]; then exit 1; fi\n  printf '%s\\n===\\n' \"$ARGS\" >> \"{}\"\n  if echo \"$ARGS\" | grep -q \"機能B\"; then\n    echo '{{\"summary\":\"機能B統合完了\",\"reason\":\"機能Bの成果を独立統合\"}}'\n  else\n    echo '{{\"summary\":\"機能A統合完了\",\"reason\":\"機能Aの成果を独立統合\"}}'\n  fi\n  exit 0\nfi\nif echo \"$ARGS\" | grep -q \"目的: 機能Aを実装\"; then\n  echo \"impl-a\" > feature_a.txt\n  git add feature_a.txt && git commit -m \"feat: a\" >/dev/null 2>&1\n  echo '{{\"type\":\"thread.started\",\"thread_id\":\"t-a\"}}'\n  echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"機能A実装完了\"}}}}'\n  echo '{{\"type\":\"turn.completed\"}}'\n  exit 0\nfi\nif echo \"$ARGS\" | grep -q \"目的: 機能Bを実装\"; then\n  echo \"impl-b\" > feature_b.txt\n  git add feature_b.txt && git commit -m \"feat: b\" >/dev/null 2>&1\n  echo '{{\"type\":\"thread.started\",\"thread_id\":\"t-b\"}}'\n  echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m2\",\"type\":\"agent_message\",\"text\":\"機能B実装完了\"}}}}'\n  echo '{{\"type\":\"turn.completed\"}}'\n  exit 0\nfi\nif echo \"$ARGS\" | grep -q \"目的: 機能Aを検証\"; then\n  HAS_A=$(test -f feature_a.txt && echo yes || echo no)\n  echo \"qa-a|cwd=$(pwd)|has_a=$HAS_A\" >> \"{}\"\n  echo '{{\"type\":\"thread.started\",\"thread_id\":\"t-qa-a\"}}'\n  echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m3\",\"type\":\"agent_message\",\"text\":\"機能A検証OK\"}}}}'\n  echo '{{\"type\":\"turn.completed\"}}'\n  exit 0\nfi\nif echo \"$ARGS\" | grep -q \"目的: 機能Bを検証\"; then\n  HAS_B=$(test -f feature_b.txt && echo yes || echo no)\n  echo \"qa-b|cwd=$(pwd)|has_b=$HAS_B\" >> \"{}\"\n  echo '{{\"type\":\"thread.started\",\"thread_id\":\"t-qa-b\"}}'\n  echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m4\",\"type\":\"agent_message\",\"text\":\"機能B検証OK\"}}}}'\n  echo '{{\"type\":\"turn.completed\"}}'\n  exit 0\nfi\n",
+            synth_fail_flag.display(),
+            synth_prompts_log.display(),
+            qa_check_log.display(),
+            qa_check_log.display(),
+        );
+        fs::write(mock_codex, script).expect("write mock");
+        let mut perms = fs::metadata(mock_codex).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(mock_codex, perms).expect("chmod");
+    }
+
+    fn wait_until_plan_finished(state: &DesktopAppState, plan_id: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            state.reconcile_and_dispatch_chia_bots();
+            let done = lock_or_recover(&state.resident_agent)
+                .chia
+                .bots
+                .tasks
+                .iter()
+                .filter(|t| t.plan_id == plan_id)
+                .all(|t| t.status == "completed");
+            if done {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        panic!("plan {plan_id} did not finish in time");
+    }
+
+    #[test]
+    fn test_plan_scoped_synthesis_worktree_handoff_retry_and_restart_dedup() {
+        let (root, repo) = init_git_repo_with_mock_codex("chiabots-plan-handoff");
+        let synth_fail_flag = root.join("synth-fail.flag");
+        let synth_prompts_log = root.join("synth-prompts.log");
+        let qa_check_log = root.join("qa-check.log");
+        setup_plan_handoff_mock_script(
+            &root.join("bin/codex"),
+            &synth_fail_flag,
+            &synth_prompts_log,
+            &qa_check_log,
+        );
+        seed_idle_sessions_in_workspace(&repo, &["s-repeat"]);
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let chiasma_home = state.chiasma_home_dir();
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(root.join("bin/codex").to_string_lossy().to_string());
+            }
+        }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high","defaultWorkerAgent":"codex","defaultWorkerModelId":"gpt-6.3-astra","defaultWorkerEffort":"high","defaultReviewerAgent":"codex","defaultReviewerModelId":"gpt-6.3-astra","defaultReviewerEffort":"high"}"#,
+        );
+        let proj = make_project("proj-rep", "Repeat Repo", &repo, true, ResidentPermission::AutoFix, "codex");
+        lock_or_recover(&state.project_registry).projects.push(proj);
+
+        // Request 1: fail synthesis once -> must remain retryable (not in integrated_session_keys)
+        fs::write(&synth_fail_flag, "1").expect("set synth fail");
+        let r1 = JsonValue::parse(&LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/delegate",
+            r#"{"projectId":"proj-rep","sessionId":"s-repeat","objective":"機能Aを実装して検証"}"#,
+        ))
+        .expect("r1");
+        let plan_id_1 = r1.pointer("/tasks/0/planId").and_then(JsonValue::as_str).expect("plan_id_1").to_string();
+        wait_until_plan_finished(&state, &plan_id_1);
+        assert!(!lock_or_recover(&state.resident_agent).chia.integrated_session_keys.contains(&plan_id_1));
+
+        // Clear failure -> retry succeeds and records plan_id_1; reload preserves integrated_session_keys
+        let _ = fs::remove_file(&synth_fail_flag);
+        state.reconcile_and_dispatch_chia_bots();
+        assert!(lock_or_recover(&state.resident_agent).chia.integrated_session_keys.contains(&plan_id_1));
+        let reloaded_chia = crate::chia::ChiaCoordinator::load(&chiasma_home);
+        assert!(reloaded_chia.integrated_session_keys.contains(&plan_id_1));
+
+        // Request 2 on the SAME session: distinct plan_id, inherits worktree/commit, no Request 1 mixing
+        let r2 = JsonValue::parse(&LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/delegate",
+            r#"{"projectId":"proj-rep","sessionId":"s-repeat","objective":"機能Bを実装して検証"}"#,
+        ))
+        .expect("r2");
+        let plan_id_2 = r2.pointer("/tasks/0/planId").and_then(JsonValue::as_str).expect("plan_id_2").to_string();
+        assert_ne!(plan_id_1, plan_id_2);
+        wait_until_plan_finished(&state, &plan_id_2);
+
+        let qa_log = fs::read_to_string(&qa_check_log).expect("qa log");
+        assert!(qa_log.contains("qa-a|") && qa_log.contains("has_a=yes"), "QA A must inherit feature_a.txt: {qa_log}");
+        assert!(qa_log.contains("qa-b|") && qa_log.contains("has_b=yes"), "QA B must inherit feature_b.txt: {qa_log}");
+
+        let synth_sections: Vec<String> = fs::read_to_string(&synth_prompts_log)
+            .expect("synth log")
+            .split("===\n")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(synth_sections.len(), 2, "each plan must synthesize once");
+        assert!(synth_sections[0].contains("機能A") && !synth_sections[0].contains("機能B"));
+        assert!(synth_sections[1].contains("機能B") && !synth_sections[1].contains("機能A"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

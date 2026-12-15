@@ -319,9 +319,9 @@ fn handle_bots_complete(state: &DesktopAppState, body: &str) -> String {
         .tasks
         .iter()
         .find(|t| t.id == task_id)
-        .map(|t| (t.project_id.clone(), t.session_id.clone()));
-    if let Some((pid, sid)) = task_meta {
-        state.try_synthesize_completed_chia_session(&pid, &sid);
+        .map(|t| (t.project_id.clone(), t.session_id.clone(), t.effective_plan_key()));
+    if let Some((pid, sid, plan_key)) = task_meta {
+        state.try_synthesize_completed_chia_plan(&pid, &sid, &plan_key);
     }
     result_json
 }

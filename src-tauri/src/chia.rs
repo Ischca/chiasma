@@ -549,6 +549,16 @@ impl ChiaCoordinator {
             .get("lastRecordedSignature")
             .and_then(JsonValue::as_str)
             .map(ToString::to_string);
+        let integrated_session_keys = v
+            .get("integratedPlanKeys")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             decision,
             candidates,
@@ -560,7 +570,7 @@ impl ChiaCoordinator {
             next_seq,
             last_recorded_signature,
             last_llm_fingerprint: None,
-            integrated_session_keys: HashSet::new(),
+            integrated_session_keys,
         }
     }
 
@@ -579,13 +589,19 @@ impl ChiaCoordinator {
             .iter()
             .map(ChiaHistoryEntry::to_json_value)
             .collect();
+        let integrated_arr: Vec<JsonValue> = self
+            .integrated_session_keys
+            .iter()
+            .map(|k| JsonValue::Str(k.clone()))
+            .collect();
         let mut b = JsonObjectBuilder::new()
             .num_u64("schemaVersion", 1)
             .num_u64("nextSeq", self.next_seq)
             .val("appearance", self.appearance.to_json_value())
             .val("decision", self.decision.to_json_value())
             .val("candidates", JsonValue::Array(candidates_arr))
-            .val("history", JsonValue::Array(history_arr));
+            .val("history", JsonValue::Array(history_arr))
+            .val("integratedPlanKeys", JsonValue::Array(integrated_arr));
         if let Some(ref sig) = self.last_recorded_signature {
             b = b.str("lastRecordedSignature", sig);
         }

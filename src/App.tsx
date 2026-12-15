@@ -6870,7 +6870,9 @@ export function App() {
       }
       await refreshResidentState();
       if (res.tasks.length > 0) {
-        setToastMessage(`Chia が ${res.tasks.length} 件の派生Botタスクを割り当てました`);
+        const planId = res.tasks[0]?.planId;
+        const planSuffix = planId ? ` (${planId})` : "";
+        setToastMessage(`Chia が ${res.tasks.length} 件の派生Botタスクを割り当てました${planSuffix}`);
       } else {
         setToastMessage("Chia に委任対象となるタスクが見つかりませんでした");
       }

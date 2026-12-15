@@ -3132,15 +3132,15 @@ impl DesktopAppState {
         mgr.chia.build_status_json(paused)
     }
 
-    pub(crate) fn try_synthesize_completed_chia_session(
+    pub(crate) fn try_synthesize_completed_chia_plan(
         &self,
         project_id: &str,
         session_id: &str,
+        plan_key: &str,
     ) {
-        let key = format!("{project_id}::{session_id}");
         let (should_run, task_lines) = {
             let mgr = lock_or_recover(&self.resident_agent);
-            if mgr.chia.integrated_session_keys.contains(&key) {
+            if mgr.chia.integrated_session_keys.contains(plan_key) {
                 return;
             }
             let related: Vec<&crate::chia_bots::ChiaBotTask> = mgr
@@ -3148,7 +3148,11 @@ impl DesktopAppState {
                 .bots
                 .tasks
                 .iter()
-                .filter(|t| t.project_id == project_id && t.session_id == session_id)
+                .filter(|t| {
+                    t.project_id == project_id
+                        && t.session_id == session_id
+                        && t.effective_plan_key() == plan_key
+                })
                 .collect();
             if related.is_empty()
                 || related
@@ -3181,7 +3185,7 @@ impl DesktopAppState {
         }
         let prompt = format!(
             "派生 Bot の実行結果を統合し、最終要約と判断理由を JSON のみで返してください。\n\
-             対象セッション: {session_id}\n\
+             対象セッション: {session_id} (計画ID: {plan_key})\n\
              各Botの結果:\n{}\n\
              出力JSON例: {{\"summary\":\"統合要約\",\"reason\":\"次の判断・推奨事項\"}}",
             task_lines.join("\n")
@@ -3193,7 +3197,6 @@ impl DesktopAppState {
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
         let mut mgr = lock_or_recover(&self.resident_agent);
-        mgr.chia.integrated_session_keys.insert(key);
         match llm_res.and_then(|raw| {
             let json = crate::chia::extract_json_object_from_text(&raw)
                 .ok_or_else(|| "統合判断 JSON を抽出できませんでした".to_string())?;
@@ -3214,6 +3217,10 @@ impl DesktopAppState {
             Ok((summary, reason))
         }) {
             Ok((summary, reason)) => {
+                // Mark integrated ONLY on successful synthesis so failures remain retryable and restarts dedup.
+                mgr.chia
+                    .integrated_session_keys
+                    .insert(plan_key.to_string());
                 mgr.chia.decision.summary = summary.clone();
                 mgr.chia.push_history(
                     now_epoch,
@@ -3228,7 +3235,7 @@ impl DesktopAppState {
                 );
             }
             Err(err) => {
-                let msg = format!("統合判断の LLM 推論に失敗したため個別結果を表示中: {err}");
+                let msg = format!("統合判断の LLM 推論に失敗したため再試行待ち: {err}");
                 mgr.chia.push_history(
                     now_epoch,
                     "synthesis_failed",
@@ -3404,7 +3411,7 @@ impl DesktopAppState {
                 .cloned()
                 .collect()
         };
-        let mut finished_sessions: Vec<(String, String)> = Vec::new();
+        let mut finished_plans: Vec<(String, String, String)> = Vec::new();
         for task in active_tasks {
             let Some(ref exec_sid) = task.execution_session_id else {
                 let mut mgr = lock_or_recover(&self.resident_agent);
@@ -3444,14 +3451,30 @@ impl DesktopAppState {
                     }
                 }
                 Some(snap) if snap.status == SessionStatus::Completed => {
+                    let head_sha = task.worktree_path.as_deref().and_then(|wt| {
+                        let out = WorktreeManager::run_git(Path::new(wt), &["rev-parse", "HEAD"]).ok()?;
+                        out.status
+                            .success()
+                            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
                     let mut mgr = lock_or_recover(&self.resident_agent);
+                    if let Some(sha) = head_sha {
+                        if let Some(t) = mgr.chia.bots.tasks.iter_mut().find(|t| t.id == task.id) {
+                            t.commit_sha = Some(sha);
+                        }
+                    }
                     if let Some(err) = last_turn_failed_reason(&snap.events) {
                         let _ = mgr.chia.bots.complete_task(&task.id, false, &err, now_epoch);
                     } else {
                         let summary = extract_last_reply_summary(&snap.events);
                         let _ = mgr.chia.bots.complete_task(&task.id, true, &summary, now_epoch);
                     }
-                    finished_sessions.push((task.project_id.clone(), task.session_id.clone()));
+                    finished_plans.push((
+                        task.project_id.clone(),
+                        task.session_id.clone(),
+                        task.effective_plan_key(),
+                    ));
                 }
                 Some(_) => {
                     let mut mgr = lock_or_recover(&self.resident_agent);
@@ -3461,7 +3484,11 @@ impl DesktopAppState {
                         "実行プロセスが失敗またはキャンセルされました",
                         now_epoch,
                     );
-                    finished_sessions.push((task.project_id.clone(), task.session_id.clone()));
+                    finished_plans.push((
+                        task.project_id.clone(),
+                        task.session_id.clone(),
+                        task.effective_plan_key(),
+                    ));
                 }
                 None => {
                     let mut mgr = lock_or_recover(&self.resident_agent);
@@ -3471,13 +3498,67 @@ impl DesktopAppState {
                         "実行プロセスが存在しないため終了しました",
                         now_epoch,
                     );
-                    finished_sessions.push((task.project_id.clone(), task.session_id.clone()));
+                    finished_plans.push((
+                        task.project_id.clone(),
+                        task.session_id.clone(),
+                        task.effective_plan_key(),
+                    ));
                 }
             }
         }
-        for (pid, sid) in finished_sessions {
-            self.try_synthesize_completed_chia_session(&pid, &sid);
+        // Also retry any finished plans whose synthesis previously failed (not in integrated_session_keys).
+        {
+            let mgr = lock_or_recover(&self.resident_agent);
+            for t in &mgr.chia.bots.tasks {
+                let pk = t.effective_plan_key();
+                if !mgr.chia.integrated_session_keys.contains(&pk)
+                    && !finished_plans.iter().any(|(_, _, k)| k == &pk)
+                {
+                    finished_plans.push((t.project_id.clone(), t.session_id.clone(), pk));
+                }
+            }
         }
+        for (pid, sid, plan_key) in finished_plans {
+            self.try_synthesize_completed_chia_plan(&pid, &sid, &plan_key);
+        }
+    }
+
+    fn collect_task_handoff_context(
+        &self,
+        depends_on: &[String],
+    ) -> (Vec<String>, Option<String>, Option<String>) {
+        let mgr = lock_or_recover(&self.resident_agent);
+        let mut notes = Vec::new();
+        let mut wt_out: Option<String> = None;
+        let mut br_out: Option<String> = None;
+        for dep_id in depends_on {
+            let Some(dep) = mgr.chia.bots.tasks.iter().find(|t| &t.id == dep_id) else {
+                continue;
+            };
+            if let Some(ref wt) = dep.worktree_path {
+                if wt_out.is_none() || dep.role == crate::chia_bots::ChiaBotRole::Developer {
+                    wt_out = Some(wt.clone());
+                    br_out = dep.branch.clone();
+                }
+            }
+            let summary = dep.result_summary.as_deref().unwrap_or("(要約なし)");
+            let artifact_info = match (&dep.worktree_path, &dep.branch, &dep.commit_sha) {
+                (Some(wt), Some(br), Some(sha)) => {
+                    format!(" [worktree={wt} branch={br} commit={sha}]")
+                }
+                (Some(wt), Some(br), None) => format!(" [worktree={wt} branch={br}]"),
+                (Some(wt), None, _) => format!(" [worktree={wt}]"),
+                _ => String::new(),
+            };
+            notes.push(format!(
+                "- [{}] {}: {}{}",
+                dep.role.label_ja(),
+                dep.objective,
+                summary,
+                artifact_info
+            ));
+        }
+        (notes, wt_out, br_out)
     }
 
     fn dispatch_runnable_chia_tasks(
@@ -3493,147 +3574,148 @@ impl DesktopAppState {
             }
             mgr.chia.bots.runnable_queued_tasks()
         };
-        if runnable.is_empty() {
+        for task in runnable {
+            if lock_or_recover(&self.resident_agent).runtime.global_paused {
+                break;
+            }
+            self.dispatch_single_chia_task(&task, chiasma_home, now_epoch);
+        }
+    }
+
+    fn dispatch_single_chia_task(
+        &self,
+        task: &crate::chia_bots::ChiaBotTask,
+        chiasma_home: &Path,
+        now_epoch: u64,
+    ) {
+        {
+            let mgr = lock_or_recover(&self.resident_agent);
+            let still_queued = mgr
+                .chia
+                .bots
+                .tasks
+                .iter()
+                .any(|t| t.id == task.id && t.status == "queued");
+            if !still_queued || !mgr.chia.bots.bot_accepts_dispatch(&task.bot_id) {
+                return;
+            }
+        }
+        let latest_projects = lock_or_recover(&self.project_registry).projects.clone();
+        let Some(proj) = latest_projects.iter().find(|p| p.id == task.project_id) else {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            mgr.chia
+                .bots
+                .mark_task_rejected(&task.id, "対象プロジェクトが見つかりません", now_epoch);
+            return;
+        };
+        if proj.archived
+            || !proj.resident_agent.enabled
+            || !permission_allows(proj.resident_agent.permission, task.required_permission)
+            || (!proj.resident_agent.permission.allows_auto_fix()
+                && task.role == crate::chia_bots::ChiaBotRole::Developer)
+        {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            mgr.chia.bots.mark_task_rejected(
+                &task.id,
+                "プロジェクトが無効または権限不足です",
+                now_epoch,
+            );
             return;
         }
-        for task in runnable {
-            {
-                let mgr = lock_or_recover(&self.resident_agent);
-                if mgr.runtime.global_paused {
-                    break;
-                }
-                let still_queued = mgr
-                    .chia
-                    .bots
-                    .tasks
-                    .iter()
-                    .any(|t| t.id == task.id && t.status == "queued");
-                if !still_queued || !mgr.chia.bots.bot_accepts_dispatch(&task.bot_id) {
-                    continue;
-                }
+        if let Err(err) = self.validate_chia_delegation_target(proj, &task.session_id) {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            mgr.chia.bots.mark_task_rejected(&task.id, &err, now_epoch);
+            return;
+        }
+        let resolved_role = self.resolve_role_spec(
+            task.role.model_role(),
+            proj.default_agent.as_deref(),
+        );
+        let (agent_slug, effective_model_variant) = match task.agent_override.as_deref() {
+            Some(ov) if crate::subagents::supported_agent(ov) => {
+                let mv = if ov == resolved_role.agent {
+                    resolved_role.model_variant()
+                } else {
+                    proj.default_model.clone()
+                };
+                (ov.to_string(), mv)
             }
-            let latest_projects = lock_or_recover(&self.project_registry).projects.clone();
-            let Some(proj) = latest_projects.iter().find(|p| p.id == task.project_id) else {
+            _ => (
+                resolved_role.agent.clone(),
+                resolved_role.model_variant(),
+            ),
+        };
+        {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            if let Some(bot) = mgr.chia.bots.bots.iter_mut().find(|b| b.id == task.bot_id) {
+                bot.agent = agent_slug.clone();
+            }
+        }
+        let agent = parse_agent_kind(&agent_slug);
+        let storage_root = ProjectRegistryStore::storage_root_for_project(chiasma_home, proj);
+        let exec_sid = format!("{}--{}", task.session_id, task.id);
+        let is_read_only = task.required_permission == ResidentPermission::Observe
+            || !proj.resident_agent.permission.allows_auto_fix();
+        let (handoff_notes, inherited_wt, inherited_branch) =
+            self.collect_task_handoff_context(&task.depends_on);
+        let effective_wt = task.worktree_path.as_deref().or(inherited_wt.as_deref());
+        let wt_mode = if effective_wt.is_some() {
+            None
+        } else if is_read_only {
+            Some("current_branch")
+        } else {
+            None
+        };
+        let harness_mode = HarnessMode::NativeFirst;
+        let approval_mode = if is_read_only {
+            Some("plan_only")
+        } else {
+            proj.default_approval_mode.as_deref()
+        };
+        let handoff_section = if handoff_notes.is_empty() {
+            String::new()
+        } else {
+            format!("\n【先行Botからの引き継ぎ成果】\n{}\n", handoff_notes.join("\n"))
+        };
+        let prompt = format!(
+            "あなたは Chia から委任された {} 担当 Bot です。\n対象プロジェクト: {}\n目的: {}{}\n安全境界に従い、完了条件を満たす結果を簡潔に報告してください。",
+            task.role.label_ja(),
+            proj.name,
+            task.objective,
+            handoff_section
+        );
+        match self.spawn_direct_worktree_session_for_project(
+            &storage_root,
+            proj,
+            &exec_sid,
+            None,
+            &format!("Chia/{}: {}", task.role.label_ja(), task.objective),
+            inherited_branch.as_deref().unwrap_or("HEAD"),
+            agent,
+            &prompt,
+            effective_model_variant.as_deref(),
+            approval_mode,
+            None,
+            harness_mode,
+            wt_mode,
+            effective_wt,
+        ) {
+            Ok((actual_sid, pid, wt_info)) => {
+                let turn_seq = self.runner.snapshot(&actual_sid).map(|s| s.turn_seq).unwrap_or(1);
                 let mut mgr = lock_or_recover(&self.resident_agent);
-                mgr.chia
-                    .bots
-                    .mark_task_rejected(&task.id, "対象プロジェクトが見つかりません", now_epoch);
-                continue;
-            };
-            if proj.archived
-                || !proj.resident_agent.enabled
-                || !permission_allows(proj.resident_agent.permission, task.required_permission)
-                || (!proj.resident_agent.permission.allows_auto_fix()
-                    && task.role == crate::chia_bots::ChiaBotRole::Developer)
-            {
-                let mut mgr = lock_or_recover(&self.resident_agent);
-                mgr.chia.bots.mark_task_rejected(
+                mgr.chia.bots.mark_task_launched(
                     &task.id,
-                    "プロジェクトが無効または権限不足です",
+                    &actual_sid,
+                    pid,
+                    &wt_info.path,
+                    &wt_info.branch,
+                    turn_seq,
                     now_epoch,
                 );
-                continue;
             }
-            if let Err(err) = self.validate_chia_delegation_target(proj, &task.session_id) {
+            Err(err) => {
                 let mut mgr = lock_or_recover(&self.resident_agent);
-                mgr.chia.bots.mark_task_rejected(&task.id, &err, now_epoch);
-                continue;
-            }
-            let resolved_role = self.resolve_role_spec(
-                task.role.model_role(),
-                proj.default_agent.as_deref(),
-            );
-            let (agent_slug, effective_model_variant) = match task.agent_override.as_deref() {
-                Some(ov) if crate::subagents::supported_agent(ov) => {
-                    let mv = if ov == resolved_role.agent {
-                        resolved_role.model_variant()
-                    } else {
-                        proj.default_model.clone()
-                    };
-                    (ov.to_string(), mv)
-                }
-                _ => (
-                    resolved_role.agent.clone(),
-                    resolved_role.model_variant(),
-                ),
-            };
-            {
-                let mut mgr = lock_or_recover(&self.resident_agent);
-                if let Some(bot) = mgr.chia.bots.bots.iter_mut().find(|b| b.id == task.bot_id) {
-                    bot.agent = agent_slug.clone();
-                }
-            }
-            let agent = parse_agent_kind(&agent_slug);
-            let storage_root = ProjectRegistryStore::storage_root_for_project(chiasma_home, proj);
-            let exec_sid = format!("{}--{}", task.session_id, task.id);
-            let is_read_only = task.required_permission == ResidentPermission::Observe
-                || !proj.resident_agent.permission.allows_auto_fix();
-            let wt_mode = if is_read_only { Some("current_branch") } else { None };
-            let harness_mode = HarnessMode::NativeFirst;
-            let approval_mode = if is_read_only {
-                Some("plan_only")
-            } else {
-                proj.default_approval_mode.as_deref()
-            };
-            let handoff_notes: Vec<String> = {
-                let mgr = lock_or_recover(&self.resident_agent);
-                task.depends_on
-                    .iter()
-                    .filter_map(|dep_id| mgr.chia.bots.tasks.iter().find(|t| &t.id == dep_id))
-                    .map(|dep| {
-                        let summary = dep
-                            .result_summary
-                            .as_deref()
-                            .unwrap_or("(要約なし)");
-                        format!("- [{}] {}: {}", dep.role.label_ja(), dep.objective, summary)
-                    })
-                    .collect()
-            };
-            let handoff_section = if handoff_notes.is_empty() {
-                String::new()
-            } else {
-                format!("\n【先行Botからの引き継ぎ成果】\n{}\n", handoff_notes.join("\n"))
-            };
-            let prompt = format!(
-                "あなたは Chia から委任された {} 担当 Bot です。\n対象プロジェクト: {}\n目的: {}{}\n安全境界に従い、完了条件を満たす結果を簡潔に報告してください。",
-                task.role.label_ja(),
-                proj.name,
-                task.objective,
-                handoff_section
-            );
-            match self.spawn_direct_worktree_session_for_project(
-                &storage_root,
-                proj,
-                &exec_sid,
-                None,
-                &format!("Chia/{}: {}", task.role.label_ja(), task.objective),
-                "HEAD",
-                agent,
-                &prompt,
-                effective_model_variant.as_deref(),
-                approval_mode,
-                None,
-                harness_mode,
-                wt_mode,
-                task.worktree_path.as_deref(),
-            ) {
-                Ok((actual_sid, pid, wt_info)) => {
-                    let turn_seq = self.runner.snapshot(&actual_sid).map(|s| s.turn_seq).unwrap_or(1);
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    mgr.chia.bots.mark_task_launched(
-                        &task.id,
-                        &actual_sid,
-                        pid,
-                        &wt_info.path,
-                        &wt_info.branch,
-                        turn_seq,
-                        now_epoch,
-                    );
-                }
-                Err(err) => {
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    mgr.chia.bots.mark_task_launch_failed(&task.id, &err, now_epoch);
-                }
+                mgr.chia.bots.mark_task_launch_failed(&task.id, &err, now_epoch);
             }
         }
     }
