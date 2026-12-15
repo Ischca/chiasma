@@ -2735,25 +2735,71 @@ impl DesktopAppState {
         mgr.chia.build_status_json(paused)
     }
 
+    fn check_workspace_session_delegatable(sess: &JsonValue) -> Result<(), String> {
+        if is_manual_stop_session(sess) {
+            return Err("手動停止中のセッションには自動委任できません".to_string());
+        }
+        if sess
+            .get("pendingApproval")
+            .is_some_and(|v| !matches!(v, JsonValue::Null))
+        {
+            return Err("承認待ちのセッションには自動委任できません".to_string());
+        }
+        let raw_status = sess.get("status").and_then(JsonValue::as_str).unwrap_or("");
+        if matches!(raw_status, "running" | "awaiting_approval") {
+            return Err("対象セッションが実行中または承認待ちのため委任できません".to_string());
+        }
+        let (stop_reason, _) = classify_session_stop(sess);
+        if matches!(stop_reason, "needs_input" | "auth_required") {
+            return Err("承認待ちまたは入力待ちのセッションには自動委任できません".to_string());
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_chia_delegation_target(
         &self,
         proj: &ProjectRecord,
         session_id: &str,
     ) -> Result<(), String> {
+        if lock_or_recover(&self.resident_agent).runtime.global_paused {
+            return Err("Chia が一時停止中のため委任できません".to_string());
+        }
+        if proj.archived || !proj.resident_agent.enabled {
+            return Err("常駐監視が無効またはアーカイブ済みのため委任できません".to_string());
+        }
+        let all_projects = lock_or_recover(&self.project_registry).projects.clone();
+        if let Some(suffix) = session_id.strip_prefix("chia-") {
+            if all_projects.iter().any(|p| p.id != proj.id && p.id == suffix) {
+                return Err("指定された Chia 依頼は別のプロジェクトに所属しています".to_string());
+            }
+            return Ok(());
+        }
+        let wrong_origin = lock_or_recover(&self.session_project_origins)
+            .get(session_id)
+            .is_some_and(|o| !o.project_id.is_empty() && o.project_id != proj.id);
+        if wrong_origin {
+            return Err("指定されたセッションは別のプロジェクトに所属しています".to_string());
+        }
         if is_session_busy_in_app(self, session_id) {
             return Err("対象セッションが実行中または承認待ちのため委任できません".to_string());
         }
         let chiasma_home = self.chiasma_home_dir();
         let storage_root = ProjectRegistryStore::storage_root_for_project(&chiasma_home, proj);
         let io_guard = lock_or_recover(&self.state_io_lock);
-        if let Ok(Some((_, parsed))) = self.read_workspace_state_for_repo_cached(&io_guard, &storage_root) {
+        if let Ok(Some((_, parsed))) =
+            self.read_workspace_state_for_repo_cached(&io_guard, &storage_root)
+        {
             if let Some(sess) = find_session_in_workspace(&parsed, session_id) {
-                if is_manual_stop_session(sess) {
-                    return Err("手動停止中のセッションには自動委任できません".to_string());
-                }
-                let (stop_reason, _) = classify_session_stop(sess);
-                if matches!(stop_reason, "needs_input" | "auth_required") {
-                    return Err("承認待ちまたは入力待ちのセッションには自動委任できません".to_string());
+                return Self::check_workspace_session_delegatable(sess);
+            }
+        }
+        for other in all_projects.iter().filter(|p| p.id != proj.id) {
+            let other_root = ProjectRegistryStore::storage_root_for_project(&chiasma_home, other);
+            if let Ok(Some((_, other_parsed))) =
+                self.read_workspace_state_for_repo_cached(&io_guard, &other_root)
+            {
+                if find_session_in_workspace(&other_parsed, session_id).is_some() {
+                    return Err("指定されたセッションは別のプロジェクトに所属しています".to_string());
                 }
             }
         }
@@ -2897,38 +2943,49 @@ impl DesktopAppState {
 
     fn dispatch_runnable_chia_tasks(
         &self,
-        all_projects: &[ProjectRecord],
+        _all_projects: &[ProjectRecord],
         chiasma_home: &Path,
         now_epoch: u64,
     ) {
-        let (paused, runnable) = {
+        let runnable = {
             let mgr = lock_or_recover(&self.resident_agent);
-            (
-                mgr.runtime.global_paused,
-                mgr.chia.bots.runnable_queued_tasks(),
-            )
+            if mgr.runtime.global_paused {
+                return;
+            }
+            mgr.chia.bots.runnable_queued_tasks()
         };
-        if paused || runnable.is_empty() {
+        if runnable.is_empty() {
             return;
         }
         for task in runnable {
-            let Some(proj) = all_projects.iter().find(|p| p.id == task.project_id) else {
+            if lock_or_recover(&self.resident_agent).runtime.global_paused {
+                break;
+            }
+            let latest_projects = lock_or_recover(&self.project_registry).projects.clone();
+            let Some(proj) = latest_projects.iter().find(|p| p.id == task.project_id) else {
                 let mut mgr = lock_or_recover(&self.resident_agent);
                 mgr.chia
                     .bots
-                    .mark_task_launch_failed(&task.id, "対象プロジェクトが見つかりません", now_epoch);
+                    .mark_task_rejected(&task.id, "対象プロジェクトが見つかりません", now_epoch);
                 continue;
             };
             if proj.archived
                 || !proj.resident_agent.enabled
                 || !permission_allows(proj.resident_agent.permission, task.required_permission)
+                || (!proj.resident_agent.permission.allows_auto_fix()
+                    && task.role == crate::chia_bots::ChiaBotRole::Developer)
             {
                 let mut mgr = lock_or_recover(&self.resident_agent);
-                mgr.chia.bots.mark_task_launch_failed(
+                mgr.chia.bots.mark_task_rejected(
                     &task.id,
                     "プロジェクトが無効または権限不足です",
                     now_epoch,
                 );
+                continue;
+            }
+            if let Err(err) = self.validate_chia_delegation_target(proj, &task.session_id) {
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                mgr.chia.bots.mark_task_rejected(&task.id, &err, now_epoch);
                 continue;
             }
             let resolved_role = self.resolve_role_spec(
@@ -2958,11 +3015,12 @@ impl DesktopAppState {
             let agent = parse_agent_kind(&agent_slug);
             let storage_root = ProjectRegistryStore::storage_root_for_project(chiasma_home, proj);
             let exec_sid = format!("{}--{}", task.session_id, task.id);
-            let is_observe = task.required_permission == ResidentPermission::Observe;
-            let wt_mode = if is_observe { Some("current_branch") } else { None };
+            let is_read_only = task.required_permission == ResidentPermission::Observe
+                || !proj.resident_agent.permission.allows_auto_fix();
+            let wt_mode = if is_read_only { Some("current_branch") } else { None };
             let harness_mode = HarnessMode::NativeFirst;
-            let approval_mode = if is_observe {
-                Some("plan")
+            let approval_mode = if is_read_only {
+                Some("plan_only")
             } else {
                 proj.default_approval_mode.as_deref()
             };

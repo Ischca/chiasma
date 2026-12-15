@@ -558,6 +558,17 @@ impl ChiaBotPool {
         }
     }
 
+    pub fn mark_task_rejected(&mut self, task_id: &str, err: &str, now_epoch: u64) {
+        let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
+            return;
+        };
+        let bot_id = self.tasks[idx].bot_id.clone();
+        self.tasks[idx].status = "failed".to_string();
+        self.tasks[idx].error_message = Some(err.to_string());
+        self.tasks[idx].updated_at_epoch = now_epoch;
+        self.release_bot_if_idle(&bot_id, now_epoch);
+    }
+
     pub fn mark_task_launch_failed(&mut self, task_id: &str, err: &str, now_epoch: u64) {
         let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
             return;
@@ -825,6 +836,13 @@ fn select_roles_for_objective(
         return vec![(
             ChiaBotRole::Qa,
             format!("品質確認: {objective}"),
+            false,
+        )];
+    }
+    if !perm.allows_auto_fix() {
+        return vec![(
+            ChiaBotRole::Coordinator,
+            format!("進行・状況整理（読み取り専用）: {objective}"),
             false,
         )];
     }
@@ -1490,5 +1508,173 @@ mod tests {
                 && log_v2.contains("--effort high"),
             "expected reused developer bot to pick up updated claude_code worker settings, tasks=[{tasks_dump}], got: {log_v2}"
         );
+    }
+
+    #[test]
+    fn test_observe_mode_uses_read_only_plan_only_across_3_providers() {
+        let (root, repo) = init_git_repo_with_mock_codex("chiabots-observe-3p");
+        let bin_dir = root.join("bin");
+        let args_log = root.join("observe-args.log");
+
+        for (name, out) in [
+            ("claude", "echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'"),
+            ("codex", "echo '{\"type\":\"thread.started\",\"thread_id\":\"t1\"}'\necho '{\"type\":\"turn.completed\"}'"),
+            ("agy", "echo 'agy done'"),
+        ] {
+            let p = bin_dir.join(name);
+            let script = format!("#!/bin/sh\necho \"{}|$*\" >> \"{}\"\n{}\n", name, args_log.display(), out);
+            fs::write(&p, script).expect("write mock");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&p).expect("meta").permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&p, perms).expect("chmod");
+            }
+        }
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            for (id, bin_name) in [("claude_code", "claude"), ("codex", "codex"), ("antigravity", "agy")] {
+                if let Some(tc) = tcs.iter_mut().find(|t| t.id == id) {
+                    tc.available = true;
+                    tc.binary_path = Some(bin_dir.join(bin_name).to_string_lossy().to_string());
+                }
+            }
+        }
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects.push(make_project("proj-obs", "Observe Repo", &repo, true, ResidentPermission::Observe, "codex"));
+        }
+        let proj = lock_or_recover(&state.project_registry)
+            .projects
+            .iter()
+            .find(|p| p.id == "proj-obs")
+            .cloned()
+            .expect("proj-obs");
+
+        for (idx, agent) in ["claude_code", "codex", "antigravity"].iter().enumerate() {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia
+                .bots
+                .auto_delegate(
+                    &proj,
+                    &format!("chia-proj-obs-{idx}"),
+                    &format!("読み取り専用調査 {idx}"),
+                    "orchestrator",
+                    Some(agent),
+                    None,
+                    0,
+                    100 + idx as u64,
+                )
+                .expect("delegate observe");
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            state.reconcile_and_dispatch_chia_bots();
+            let log = fs::read_to_string(&args_log).unwrap_or_default();
+            if (log.contains("claude|") && log.contains("codex|") && log.contains("agy|"))
+                || std::time::Instant::now() > deadline
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+
+        let log = fs::read_to_string(&args_log).unwrap_or_default();
+        assert!(
+            log.contains("claude|") && log.contains("--permission-mode dontAsk") && log.contains("--disallowedTools") && log.contains("Write"),
+            "claude observe must enforce read-only dontAsk + disallowedTools Write, got: {log}"
+        );
+        assert!(
+            log.contains("codex|") && log.contains("-s read-only"),
+            "codex observe must enforce -s read-only, got: {log}"
+        );
+        assert!(log.contains("agy|acp"), "antigravity observe must launch acp, got: {log}");
+        assert_eq!(agent_kanban_core::acp::map_approval_mode_to_acp(Some("plan_only")), "plan");
+    }
+
+    #[test]
+    fn test_auto_resume_blocks_new_impl_and_prelaunch_guards() {
+        let (_root, repo) = init_git_repo_with_mock_codex("chiabots-guards");
+        let other_repo = make_temp_dir("chiabots-guards-other");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects.push(make_project("proj-ar", "AutoResume Repo", &repo, true, ResidentPermission::AutoResume, "codex"));
+            reg.projects.push(make_project("proj-other", "Other Repo", &other_repo, true, ResidentPermission::AutoFix, "codex"));
+        }
+
+        let proj_ar = lock_or_recover(&state.project_registry)
+            .projects
+            .iter()
+            .find(|p| p.id == "proj-ar")
+            .cloned()
+            .expect("proj-ar");
+        let proj_other = lock_or_recover(&state.project_registry)
+            .projects
+            .iter()
+            .find(|p| p.id == "proj-other")
+            .cloned()
+            .expect("proj-other");
+
+        // 1. AutoResume must NOT generate Developer (new implementation) tasks
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            let tasks = mgr
+                .chia
+                .bots
+                .auto_delegate(&proj_ar, "chia-proj-ar", "新機能を実装して", "orchestrator", None, None, 0, 100)
+                .expect("delegate ar");
+            assert!(
+                !tasks.iter().any(|t| t.role == ChiaBotRole::Developer),
+                "AutoResume must not spawn Developer role: {tasks:?}"
+            );
+        }
+
+        // 2. Cross-project existing session & foreign chia-* request rejected; own chia-* allowed
+        state.register_session_project_origin("sess-foreign-1", &other_repo.to_string_lossy());
+        assert!(state.validate_chia_delegation_target(&proj_ar, "sess-foreign-1").is_err());
+        assert!(state.validate_chia_delegation_target(&proj_ar, "chia-proj-other").is_err());
+        assert!(state.validate_chia_delegation_target(&proj_ar, "chia-proj-ar").is_ok());
+
+        // 3. Manually stopped or pendingApproval session rejected
+        let chiasma_home = state.chiasma_home_dir();
+        let ar_storage = crate::projects::ProjectRegistryStore::storage_root_for_project(&chiasma_home, &proj_ar);
+        let ws_file = PathBuf::from(DesktopAppState::state_file_path_for_repo(&ar_storage));
+        if let Some(parent) = ws_file.parent() {
+            fs::create_dir_all(parent).expect("mkdir .chiasma");
+        }
+        fs::write(
+            &ws_file,
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"q-stopped","manuallyStopped":true},{"id":"q-approval","pendingApproval":{"tool":"Bash"}}]}"#,
+        )
+        .expect("write ws");
+        assert!(state.validate_chia_delegation_target(&proj_ar, "q-stopped").is_err());
+        assert!(state.validate_chia_delegation_target(&proj_ar, "q-approval").is_err());
+
+        // 4. Queued Developer task is blocked at dispatch if permission is downgraded from AutoFix to AutoResume
+        let dev_task_id = {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            let tasks = mgr
+                .chia
+                .bots
+                .auto_delegate(&proj_other, "chia-proj-other", "機能を追加する", "orchestrator", None, None, 0, 200)
+                .expect("delegate other");
+            tasks.iter().find(|t| t.role == ChiaBotRole::Developer).expect("dev").id.clone()
+        };
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            if let Some(p) = reg.projects.iter_mut().find(|p| p.id == "proj-other") {
+                p.resident_agent.permission = ResidentPermission::AutoResume;
+            }
+        }
+        state.reconcile_and_dispatch_chia_bots();
+        let mgr = lock_or_recover(&state.resident_agent);
+        let dev_task = mgr.chia.bots.tasks.iter().find(|t| t.id == dev_task_id).expect("dev task");
+        assert_eq!(dev_task.status, "failed");
+        let _ = fs::remove_dir_all(&other_repo);
     }
 }
