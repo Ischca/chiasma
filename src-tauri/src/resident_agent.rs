@@ -5847,11 +5847,18 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(llm_calls_after_run, 1, "LLM should run once for changed state");
 
-        let launches: Vec<String> = fs::read_to_string(&launch_log)
-            .unwrap_or_default()
-            .lines()
-            .map(ToString::to_string)
-            .collect();
+        let mut launches: Vec<String> = Vec::new();
+        for _ in 0..60 {
+            launches = fs::read_to_string(&launch_log)
+                .unwrap_or_default()
+                .lines()
+                .map(ToString::to_string)
+                .collect();
+            if launches.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         assert_eq!(launches, vec!["q-second".to_string(), "q-first".to_string()]);
 
         let _ = fs::remove_dir_all(&root);
