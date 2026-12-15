@@ -421,6 +421,7 @@ export interface AutoResumeState {
   lastStopReason?: string | undefined;
   escalatedToHuman?: boolean | undefined;
   probeFailures?: number | undefined;
+  pendingTurnSeq?: number | undefined;
 }
 
 /** PR 自動対応のモード。既定は off。 */
@@ -443,6 +444,10 @@ export interface PrAutopilotLastAction {
   /** 行動を決めた時点の PR head SHA。 */
   headSha: string;
   at: number;
+  localHeadSha?: string | undefined;
+  prNumber?: number | undefined;
+  repoPath?: string | undefined;
+  turnSeq?: number | undefined;
 }
 
 export interface PrAutopilotEscalation {
@@ -1057,6 +1062,11 @@ export interface SpaceRecord {
   sortOrder: number;
   runningCount?: number | undefined;
   awaitingApprovalCount?: number | undefined;
+  residentAgent?: {
+    enabled: boolean;
+    permission: "observe" | "auto_resume" | "auto_fix";
+    autoWorktreeReclaim: boolean;
+  } | undefined;
 }
 
 export type ProjectKnowledgeKind = "note" | "doc_path" | "decision" | "url";
@@ -1094,6 +1104,11 @@ export interface ProjectRecord {
   repoExists?: boolean | undefined;
   runningCount?: number | undefined;
   awaitingApprovalCount?: number | undefined;
+  residentAgent?: {
+    enabled: boolean;
+    permission: "observe" | "auto_resume" | "auto_fix";
+    autoWorktreeReclaim: boolean;
+  } | undefined;
 }
 
 export interface ProjectActivityEntry {

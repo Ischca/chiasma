@@ -12,6 +12,7 @@ use agent_kanban_core::{
     lock_or_recover,
     models::{AgentKind, SessionStatus, StructuredSessionEvent},
     runner::{SessionOrigin, SessionStreamSnapshot},
+    worktree::WorktreeManager,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -521,13 +522,30 @@ impl DesktopAppState {
                     .unwrap_or_else(|| registry.active_space_id.clone()),
             )
         };
+        self.register_session_project_origin_explicit(
+            session_id,
+            &project_id,
+            &space_id,
+            &storage_root,
+            repo_path,
+        );
+    }
+
+    pub fn register_session_project_origin_explicit(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        space_id: &str,
+        storage_root: &str,
+        repo_path: &str,
+    ) {
         let mut origins = lock_or_recover(&self.session_project_origins);
         origins.insert(
             session_id.to_string(),
             SessionProjectOrigin {
-                project_id,
-                space_id,
-                storage_root,
+                project_id: project_id.to_string(),
+                space_id: space_id.to_string(),
+                storage_root: storage_root.to_string(),
                 repo_path: repo_path.to_string(),
             },
         );
@@ -589,7 +607,7 @@ impl DesktopAppState {
         map.into_values().collect()
     }
 
-    pub fn tick_background_engines(&self) {
+    pub fn tick_background_engines(self: &std::sync::Arc<Self>) {
         let bg_goals: Vec<std::sync::Arc<goals::GoalStore>> = {
             lock_or_recover(&self.background_goals)
                 .values()
@@ -608,6 +626,7 @@ impl DesktopAppState {
         for store in bg_orchs {
             store.tick(self);
         }
+        DesktopAppState::tick_resident_agents_async(self);
     }
 
     #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
@@ -752,12 +771,50 @@ impl DesktopAppState {
         is_resume_turn: bool,
         worktree_path: &str,
     ) -> (String, u64, u64) {
-        let linked_epic_id = self.resolve_linked_epic_id(session_id);
+        let storage_root = self.current_repo_path();
+        self.peek_spine_delta_capsule_for_storage(
+            &storage_root,
+            &storage_root,
+            None,
+            session_id,
+            agent_slug,
+            is_resume_turn,
+            worktree_path,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "非アクティブプロジェクトのストレージルートを明示指定して L3/L4 を取得するため")]
+    pub fn peek_spine_delta_capsule_for_storage(
+        &self,
+        storage_root: &str,
+        repo_path: &str,
+        explicit_epic_id: Option<&str>,
+        session_id: &str,
+        agent_slug: &str,
+        is_resume_turn: bool,
+        worktree_path: &str,
+    ) -> (String, u64, u64) {
+        let active_repo = self.current_repo_path();
+        let is_active = storage_root == active_repo || storage_root.trim().is_empty();
+        let linked_epic_id = explicit_epic_id
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                if is_active {
+                    self.resolve_linked_epic_id(session_id)
+                } else {
+                    None
+                }
+            });
         let modified_files: Vec<String> =
             if worktree_path.trim().is_empty() && session_id.trim().is_empty() {
                 Vec::new()
             } else {
-                let mgr = self.current_worktree_mgr();
+                let mgr = if is_active || repo_path.trim().is_empty() {
+                    self.current_worktree_mgr()
+                } else {
+                    WorktreeManager::new(repo_path, format!("{}/.worktrees", repo_path))
+                };
                 mgr.list_worktrees()
                     .into_iter()
                     .find(|wt| {
@@ -769,8 +826,7 @@ impl DesktopAppState {
                     .map(|wt| wt.modified_files)
                     .unwrap_or_default()
             };
-        let (cap, target_seq, target_epic_rev) = {
-            let spine = lock_or_recover(&self.context_spine);
+        let extract_from_spine = |spine: &ContextSpineStore| -> (String, u64, u64) {
             let epic_board = linked_epic_id
                 .as_deref()
                 .and_then(|eid| spine.epics.get(eid))
@@ -796,6 +852,16 @@ impl DesktopAppState {
                 (String::new(), 0, 0)
             }
         };
+        let (cap, target_seq, target_epic_rev) = if is_active {
+            let spine = lock_or_recover(&self.context_spine);
+            extract_from_spine(&spine)
+        } else {
+            let mut bg_spines = lock_or_recover(&self.background_spines);
+            let spine = bg_spines
+                .entry(storage_root.to_string())
+                .or_insert_with(|| ContextSpineStore::load_from_repo(storage_root));
+            extract_from_spine(spine)
+        };
         let bounded = if cap.len() > 2400 {
             agent_kanban_core::truncate_utf8_bytes(&cap, 2400).to_string()
         } else {
@@ -811,18 +877,54 @@ impl DesktopAppState {
         target_seq: u64,
         target_epic_rev: u64,
     ) {
+        let storage_root = self.current_repo_path();
+        self.commit_spine_provider_sync_for_storage(
+            &storage_root,
+            session_id,
+            agent_slug,
+            target_seq,
+            target_epic_rev,
+        );
+    }
+
+    pub fn commit_spine_provider_sync_for_storage(
+        &self,
+        storage_root: &str,
+        session_id: &str,
+        agent_slug: &str,
+        target_seq: u64,
+        target_epic_rev: u64,
+    ) {
         if target_seq == 0 && target_epic_rev == 0 {
             return;
         }
-        {
-            let mut spine = lock_or_recover(&self.context_spine);
-            let ledger = spine
-                .sessions
-                .entry(session_id.to_string())
-                .or_default();
-            ledger.record_provider_sync(agent_slug, target_seq, target_epic_rev);
+        let active_repo = self.current_repo_path();
+        if storage_root == active_repo || storage_root.trim().is_empty() {
+            {
+                let mut spine = lock_or_recover(&self.context_spine);
+                let ledger = spine
+                    .sessions
+                    .entry(session_id.to_string())
+                    .or_default();
+                ledger.record_provider_sync(agent_slug, target_seq, target_epic_rev);
+            }
+            self.save_context_spine();
+        } else {
+            let snapshot_to_save = {
+                let mut bg_spines = lock_or_recover(&self.background_spines);
+                let spine = bg_spines
+                    .entry(storage_root.to_string())
+                    .or_insert_with(|| ContextSpineStore::load_from_repo(storage_root));
+                let ledger = spine
+                    .sessions
+                    .entry(session_id.to_string())
+                    .or_default();
+                ledger.record_provider_sync(agent_slug, target_seq, target_epic_rev);
+                spine.clone()
+            };
+            let _spine_io_guard = lock_or_recover(&self.context_spine_io_lock);
+            let _ = snapshot_to_save.save_to_repo(storage_root);
         }
-        self.save_context_spine();
     }
 
     pub fn consume_spine_delta_capsule(

@@ -2,14 +2,17 @@ import React from "react";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import type { AttentionQueueItem } from "../lib/sessionSupervisor";
 import type { DecisionOption } from "../types/kanban";
-import { IconCheck, IconChevronRight, IconEpic } from "./Icons";
+import { IconCheck, IconChevronRight, IconEpic, IconExternalIde } from "./Icons";
 
 export interface AttentionQueuePanelProps {
   items: AttentionQueueItem[];
   autoResumeEnabled: boolean;
   autoResumePaused: boolean;
+  residentActive?: boolean | undefined;
+  residentPaused?: boolean | undefined;
   onToggleAutoResume: () => void;
   onTogglePauseAutoResume: () => void;
+  onToggleResidentPause?: (() => void) | undefined;
   onOpenSession: (item: AttentionQueueItem) => void;
   onSelectDecisionOption: (item: AttentionQueueItem, option: DecisionOption) => void;
 }
@@ -28,8 +31,11 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
     items,
     autoResumeEnabled,
     autoResumePaused,
+    residentActive,
+    residentPaused,
     onToggleAutoResume,
     onTogglePauseAutoResume,
+    onToggleResidentPause,
     onOpenSession,
     onSelectDecisionOption,
   } = props;
@@ -42,6 +48,17 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
           <span className="attention-queue-count">{items.length}</span>
         </div>
         <div className="attention-queue-controls">
+          {residentActive && onToggleResidentPause && (
+            <button
+              type="button"
+              data-testid="attention-resident-pause-btn"
+              className={`board-sliders-btn ${residentPaused ? "is-paused" : "active"}`}
+              style={{ outline: "none" }}
+              onClick={onToggleResidentPause}
+            >
+              <span>{residentPaused ? "常駐Botを再開" : "常駐Botを停止"}</span>
+            </button>
+          )}
           <button
             type="button"
             className={`board-sliders-btn ${autoResumeEnabled ? "active" : ""}`}
@@ -73,9 +90,15 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
       ) : (
         <div className="attention-queue-list">
           {items.map((item) => (
-            <article key={item.id} className="attention-queue-card">
+            <article
+              key={`${item.projectId ?? "active"}:${item.id}:${item.prNumber ?? "none"}:${item.stopReason}`}
+              className="attention-queue-card"
+            >
               <div className="attention-queue-card-top">
                 <div className="attention-queue-meta">
+                  {item.projectName && (
+                    <span className="attention-queue-project">{item.projectName}</span>
+                  )}
                   <span className="attention-queue-epic">
                     <IconEpic />
                     <span>{item.epicName ?? "単発セッション"}</span>
@@ -91,8 +114,11 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
 
               <div className="attention-queue-card-body">
                 <div className="attention-queue-session-title">{item.title}</div>
+                {item.lastActionText && (
+                  <p className="attention-queue-action-done">実施済み: {item.lastActionText}</p>
+                )}
                 {item.questionSummary && (
-                  <p className="attention-queue-summary">{item.questionSummary}</p>
+                  <p className="attention-queue-summary">次の判断: {item.questionSummary}</p>
                 )}
               </div>
 
@@ -109,6 +135,18 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
                       {opt.label}
                     </button>
                   ))}
+                  {item.prUrl && (
+                    <a
+                      href={item.prUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="attention-option-btn"
+                      style={{ outline: "none" }}
+                    >
+                      <IconExternalIde />
+                      <span>PR #{item.prNumber ?? ""}</span>
+                    </a>
+                  )}
                 </div>
                 <button
                   type="button"

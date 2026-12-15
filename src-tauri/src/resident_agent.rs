@@ -1,0 +1,4188 @@
+//! Project-scoped resident monitoring & background execution engine (#94, #133).
+//!
+//! Runs inside the Rust background tick loop independently of UI visibility,
+//! focus, React component mounts, or the currently selected project.
+
+use crate::projects::{ProjectRecord, ProjectRegistryStore, ResidentPermission};
+use crate::resident_pr::{
+    execute_resident_pr_push, plan_resident_pr_action, FixTurnOutcome, PrAutopilotStateDoc,
+    ResidentPrPlan,
+};
+use crate::{atomic_write_string, DesktopAppState};
+use agent_kanban_core::harness2::{Harness2Engine, HarnessProfile};
+use agent_kanban_core::json::{JsonObjectBuilder, JsonValue};
+use agent_kanban_core::lock_or_recover;
+use agent_kanban_core::models::{AgentKind, HarnessMode, SessionStatus, StructuredSessionEvent};
+use agent_kanban_core::worktree::WorktreeManager;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const RESIDENT_RUNTIME_FILE: &str = "resident-agent.json";
+const DEFAULT_TICK_INTERVAL_SECS: u64 = 30;
+const PR_POLL_INTERVAL_SECS: u64 = 90;
+const MAX_BACKOFF_SECS: u64 = 1800;
+const MAX_AUTO_RESUMES_PER_DAY: u64 = 3;
+
+#[derive(Debug, Clone, Default)]
+pub struct ResidentProjectPersisted {
+    pub last_tick_epoch: u64,
+    pub last_pr_poll_epoch: u64,
+    pub last_outcome: String,
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+    pub next_allowed_tick_epoch: u64,
+    pub watched_pr_count: u32,
+    pub watched_issue_count: u32,
+    pub interrupted_count: u32,
+    pub incomplete_count: u32,
+    pub last_action_summary: Option<String>,
+}
+
+impl ResidentProjectPersisted {
+    fn to_json_value(&self) -> JsonValue {
+        let mut b = JsonObjectBuilder::new()
+            .num_u64("lastTickEpoch", self.last_tick_epoch)
+            .num_u64("lastPrPollEpoch", self.last_pr_poll_epoch)
+            .str("lastOutcome", &self.last_outcome)
+            .num_u64("consecutiveFailures", self.consecutive_failures as u64)
+            .num_u64("nextAllowedTickEpoch", self.next_allowed_tick_epoch)
+            .num_u64("watchedPrCount", self.watched_pr_count as u64)
+            .num_u64("watchedIssueCount", self.watched_issue_count as u64)
+            .num_u64("interruptedCount", self.interrupted_count as u64)
+            .num_u64("incompleteCount", self.incomplete_count as u64);
+        if let Some(ref err) = self.last_error {
+            b = b.str("lastError", err);
+        }
+        if let Some(ref act) = self.last_action_summary {
+            b = b.str("lastActionSummary", act);
+        }
+        b.build()
+    }
+
+    fn from_json_value(v: &JsonValue) -> Self {
+        Self {
+            last_tick_epoch: v.get("lastTickEpoch").and_then(JsonValue::as_u64).unwrap_or(0),
+            last_pr_poll_epoch: v.get("lastPrPollEpoch").and_then(JsonValue::as_u64).unwrap_or(0),
+            last_outcome: v
+                .get("lastOutcome")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("idle")
+                .to_string(),
+            last_error: v
+                .get("lastError")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            consecutive_failures: v
+                .get("consecutiveFailures")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            next_allowed_tick_epoch: v
+                .get("nextAllowedTickEpoch")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            watched_pr_count: v
+                .get("watchedPrCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            watched_issue_count: v
+                .get("watchedIssueCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            interrupted_count: v
+                .get("interruptedCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            incomplete_count: v
+                .get("incompleteCount")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            last_action_summary: v
+                .get("lastActionSummary")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResidentRuntimeStore {
+    pub global_paused: bool,
+    pub projects: BTreeMap<String, ResidentProjectPersisted>,
+}
+
+impl ResidentRuntimeStore {
+    pub fn file_path(chiasma_home: &Path) -> PathBuf {
+        chiasma_home.join(RESIDENT_RUNTIME_FILE)
+    }
+
+    pub fn load(chiasma_home: &Path) -> Self {
+        let path = Self::file_path(chiasma_home);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(v) = JsonValue::parse(&raw) else {
+            return Self::default();
+        };
+        let global_paused = v
+            .get("globalPaused")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let mut projects = BTreeMap::new();
+        if let Some(obj) = v.get("projects").and_then(JsonValue::as_object) {
+            for (pid, pval) in obj {
+                projects.insert(pid.clone(), ResidentProjectPersisted::from_json_value(pval));
+            }
+        }
+        Self {
+            global_paused,
+            projects,
+        }
+    }
+
+    pub fn save(&self, chiasma_home: &Path) -> Result<(), String> {
+        let mut proj_map = BTreeMap::new();
+        for (pid, p) in &self.projects {
+            proj_map.insert(pid.clone(), p.to_json_value());
+        }
+        let payload = JsonObjectBuilder::new()
+            .num_u64("schemaVersion", 1)
+            .bool_val("globalPaused", self.global_paused)
+            .val("projects", JsonValue::Object(proj_map))
+            .build_string();
+        atomic_write_string(&Self::file_path(chiasma_home), &payload)
+            .map_err(|e| format!("常駐エージェント状態の保存に失敗しました: {e}"))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResidentAttentionItem {
+    pub project_id: String,
+    pub project_name: String,
+    pub session_id: String,
+    pub kind: String,
+    pub epic_id: Option<String>,
+    pub epic_name: Option<String>,
+    pub title: String,
+    pub agent: String,
+    pub stop_reason: String,
+    pub reason_label: String,
+    pub question_summary: String,
+    pub last_action_text: Option<String>,
+    pub pr_number: Option<u64>,
+    pub pr_url: Option<String>,
+    pub waiting_ms: u64,
+    pub blocked_work_count: u32,
+    pub priority_score: u64,
+}
+
+impl ResidentAttentionItem {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut b = JsonObjectBuilder::new()
+            .str("projectId", &self.project_id)
+            .str("projectName", &self.project_name)
+            .str("id", &self.session_id)
+            .str("kind", &self.kind)
+            .str("title", &self.title)
+            .str("agent", &self.agent)
+            .str("stopReason", &self.stop_reason)
+            .str("reasonLabel", &self.reason_label)
+            .str("questionSummary", &self.question_summary)
+            .num_u64("waitingMs", self.waiting_ms)
+            .num_u64("blockedWorkCount", self.blocked_work_count as u64)
+            .num_u64("priorityScore", self.priority_score);
+        if let Some(ref eid) = self.epic_id {
+            b = b.str("epicId", eid);
+        }
+        if let Some(ref ename) = self.epic_name {
+            b = b.str("epicName", ename);
+        }
+        if let Some(ref act) = self.last_action_text {
+            b = b.str("lastActionText", act);
+        }
+        if let Some(num) = self.pr_number {
+            b = b.num_u64("prNumber", num);
+        }
+        if let Some(ref url) = self.pr_url {
+            b = b.str("prUrl", url);
+        }
+        b.build()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ResidentAgentManager {
+    pub runtime: ResidentRuntimeStore,
+    pub in_flight_projects: HashSet<String>,
+    pub in_flight_sessions: HashSet<String>,
+    pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
+    pub pr_attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
+    pub notified_keys: HashSet<String>,
+}
+
+impl ResidentAgentManager {
+    pub fn load(chiasma_home: &Path) -> Self {
+        Self {
+            runtime: ResidentRuntimeStore::load(chiasma_home),
+            ..Default::default()
+        }
+    }
+
+    pub fn build_status_json(&self, projects: &[ProjectRecord]) -> String {
+        let mut arr = Vec::new();
+        for proj in projects {
+            if proj.archived {
+                continue;
+            }
+            let rt = self.runtime.projects.get(&proj.id).cloned().unwrap_or_default();
+            let att_count = self
+                .attention_by_project
+                .get(&proj.id)
+                .map(|v| v.len() as u64)
+                .unwrap_or(0);
+            let mut b = JsonObjectBuilder::new()
+                .str("projectId", &proj.id)
+                .str("projectName", &proj.name)
+                .bool_val("enabled", proj.resident_agent.enabled)
+                .str("permission", proj.resident_agent.permission.as_str())
+                .bool_val("autoWorktreeReclaim", proj.resident_agent.auto_worktree_reclaim)
+                .bool_val("inFlight", self.in_flight_projects.contains(&proj.id))
+                .num_u64("lastTickEpoch", rt.last_tick_epoch)
+                .str("lastOutcome", if proj.resident_agent.enabled { &rt.last_outcome } else { "disabled" })
+                .num_u64("consecutiveFailures", rt.consecutive_failures as u64)
+                .num_u64("nextAllowedTickEpoch", rt.next_allowed_tick_epoch)
+                .num_u64("watchedPrCount", rt.watched_pr_count as u64)
+                .num_u64("watchedIssueCount", rt.watched_issue_count as u64)
+                .num_u64("interruptedCount", rt.interrupted_count as u64)
+                .num_u64("incompleteCount", rt.incomplete_count as u64)
+                .num_u64("attentionCount", att_count);
+            if let Some(ref err) = rt.last_error {
+                b = b.str("lastError", err);
+            }
+            if let Some(ref act) = rt.last_action_summary {
+                b = b.str("lastActionSummary", act);
+            }
+            arr.push(b.build());
+        }
+        JsonObjectBuilder::new()
+            .str("status", "ok")
+            .bool_val("paused", self.runtime.global_paused)
+            .val("projects", JsonValue::Array(arr))
+            .build_string()
+    }
+
+    pub fn build_attention_json(&self) -> String {
+        let mut all: Vec<&ResidentAttentionItem> = self
+            .attention_by_project
+            .values()
+            .flat_map(|v| v.iter())
+            .collect();
+        all.sort_by_key(|item| std::cmp::Reverse(item.priority_score));
+        let arr = all.into_iter().map(ResidentAttentionItem::to_json_value).collect();
+        JsonObjectBuilder::new()
+            .str("status", "ok")
+            .val("items", JsonValue::Array(arr))
+            .build_string()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SessionScanTarget {
+    session_id: String,
+    kind: String,
+    epic_id: Option<String>,
+    epic_name: Option<String>,
+    title: String,
+    agent_slug: String,
+    model_variant: Option<String>,
+    approval_mode: Option<String>,
+    external_session_id: Option<String>,
+    worktree_path: Option<String>,
+    worktree_branch: Option<String>,
+    worktree_mode: Option<String>,
+    base_branch: String,
+    pr_number: Option<u64>,
+    pr_url: Option<String>,
+    open_prs: Vec<(u64, Option<String>)>,
+    open_issue_numbers: Vec<u64>,
+    pr_autopilot_mode: String,
+    pr_autopilot_state_json: Option<JsonValue>,
+    stop_reason: String,
+    manually_stopped: bool,
+    has_pending_approval: bool,
+    question_summary: String,
+    has_queued_turn: bool,
+    auto_resume_count_today: u64,
+    auto_resume_date_key: String,
+    auto_resume_last_reason: String,
+    auto_resume_last_attempt_ms: u64,
+    auto_resume_escalated: bool,
+    blocked_work_count: u32,
+}
+
+#[derive(Debug, Default)]
+struct ProjectScanResult {
+    watched_pr_count: u32,
+    watched_issue_count: u32,
+    interrupted_count: u32,
+    incomplete_count: u32,
+    targets: Vec<SessionScanTarget>,
+    attention_items: Vec<ResidentAttentionItem>,
+}
+
+fn is_session_done(session: &JsonValue) -> bool {
+    let stage = session
+        .get("stage")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let status = session
+        .get("status")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let health = session
+        .get("health")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    stage == "done"
+        || matches!(status.as_str(), "done" | "completed" | "archived")
+        || matches!(
+            health.as_str(),
+            "done" | "completed" | "merged" | "merged_unreleased" | "archived"
+        )
+}
+
+fn merged_prs_from_session(session: &JsonValue) -> Vec<(u64, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_pr = |pr: &JsonValue| {
+        let state = pr.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        if !state.eq_ignore_ascii_case("MERGED") {
+            return;
+        }
+        if let Some(num) = pr.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0) {
+            if seen.insert(num) {
+                let url = pr
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                out.push((num, url));
+            }
+        }
+    };
+    if let Some(arr) = session.get("linkedPrs").and_then(JsonValue::as_array) {
+        for pr in arr {
+            push_pr(pr);
+        }
+    }
+    if let Some(pr) = session.get("linkedPr") {
+        push_pr(pr);
+    }
+    out
+}
+
+fn open_prs_from_session(session: &JsonValue) -> Vec<(u64, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_pr = |pr: &JsonValue| {
+        let state = pr.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        if state.eq_ignore_ascii_case("MERGED") || state.eq_ignore_ascii_case("CLOSED") {
+            return;
+        }
+        if let Some(num) = pr.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0) {
+            if seen.insert(num) {
+                let url = pr
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                out.push((num, url));
+            }
+        }
+    };
+    if let Some(arr) = session.get("linkedPrs").and_then(JsonValue::as_array) {
+        for pr in arr {
+            push_pr(pr);
+        }
+    }
+    if let Some(pr) = session.get("linkedPr") {
+        push_pr(pr);
+    }
+    out
+}
+
+fn open_issue_numbers_from_session(session: &JsonValue) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_issue = |iss: &JsonValue| {
+        let state = iss.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+        if state.eq_ignore_ascii_case("closed") {
+            return;
+        }
+        if let Some(num) = iss.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0) {
+            if seen.insert(num) {
+                out.push(num);
+            }
+        }
+    };
+    if let Some(arr) = session.get("linkedIssues").and_then(JsonValue::as_array) {
+        for iss in arr {
+            push_issue(iss);
+        }
+    }
+    if let Some(iss) = session.get("linkedIssue") {
+        push_issue(iss);
+    }
+    out
+}
+
+pub(crate) fn is_manual_stop_session(session: &JsonValue) -> bool {
+    if session
+        .get("manuallyStopped")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let blocker = session
+        .get("pulseDigest")
+        .and_then(|d| d.get("blockerReason"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let summary = session
+        .get("stateSummary")
+        .or_else(|| session.get("summary"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if blocker == "手動停止済み" || summary.contains("実行停止") {
+        return true;
+    }
+    let stop = session
+        .get("stopReason")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    matches!(stop, "stopped" | "cancelled")
+}
+
+fn classify_error_log_tail(session: &JsonValue) -> Option<(&'static str, &'static str)> {
+    let logs = session.get("sessionLogs").and_then(JsonValue::as_array)?;
+    for entry in logs.iter().rev().take(6) {
+        let kind = entry.get("eventKind").and_then(JsonValue::as_str).unwrap_or("");
+        let role = entry.get("role").and_then(JsonValue::as_str).unwrap_or("");
+        let is_err = entry.get("isError").and_then(JsonValue::as_bool).unwrap_or(false);
+        if !is_err && (kind == "turn_completed" || role == "assistant") {
+            return None;
+        }
+        if kind != "turn_failed" && !is_err {
+            continue;
+        }
+        let lower = entry
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if lower.contains("rate limit")
+            || lower.contains("429")
+            || lower.contains("quota")
+            || lower.contains("overloaded")
+            || lower.contains("usage limit")
+        {
+            return Some(("rate_limit", "レート制限・クォータ"));
+        }
+        if lower.contains("auth") || lower.contains("login") || lower.contains("unauthorized") {
+            return Some(("auth_required", "認証待ち"));
+        }
+        return Some(("cli_error", "CLIエラー"));
+    }
+    None
+}
+
+fn classify_session_stop(session: &JsonValue) -> (&'static str, &'static str) {
+    if is_manual_stop_session(session) {
+        return ("stopped", "手動停止済み");
+    }
+    if let Some(pa) = session.get("pendingApproval") {
+        if !pa.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
+            && !matches!(pa, JsonValue::Null)
+        {
+            return ("approval_wait", "承認待ち");
+        }
+    }
+    let health = session.get("health").and_then(JsonValue::as_str).unwrap_or("");
+    let status = session.get("status").and_then(JsonValue::as_str).unwrap_or("");
+    if matches!(health, "draft_conflict") {
+        return ("ci_or_conflict", "コンフリクト");
+    }
+    if matches!(health, "draft_ci_failed") {
+        return ("ci_or_conflict", "CI失敗");
+    }
+    let final_status = session.get("finalStatus").and_then(JsonValue::as_str).unwrap_or("");
+    let summary = session
+        .get("stateSummary")
+        .or_else(|| session.get("summary"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let blocker = session
+        .get("pulseDigest")
+        .and_then(|d| d.get("blockerReason"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if matches!(final_status, "disconnected" | "not_found")
+        || summary.contains("接続を確認")
+        || summary.contains("接続確認")
+        || blocker == "接続切れ"
+    {
+        return ("disconnected", "接続切れ");
+    }
+    let stop = session
+        .get("stopReason")
+        .and_then(JsonValue::as_str)
+        .or_else(|| session.get("pulseDigest").and_then(|d| d.get("stopReason")).and_then(JsonValue::as_str))
+        .unwrap_or("");
+    match stop {
+        "disconnected" => return ("disconnected", "接続切れ"),
+        "rate_limit" | "quota" | "overloaded" => return ("rate_limit", "レート制限・クォータ"),
+        "auth_required" => return ("auth_required", "認証待ち"),
+        "needs_input" => return ("needs_input", "返答待ち"),
+        "approval_wait" => return ("approval_wait", "承認待ち"),
+        "error" => return ("cli_error", "CLIエラー"),
+        _ => {}
+    }
+    if final_status == "completed" {
+        return ("none", "");
+    }
+    if let Some(err) = classify_error_log_tail(session) {
+        return err;
+    }
+    if final_status == "failed" {
+        return ("cli_error", "CLIエラー");
+    }
+    if health == "needs_decision" || status == "needs_decision" {
+        return ("needs_input", "要確認");
+    }
+    ("none", "")
+}
+
+fn has_pending_queued_turn(session: &JsonValue) -> bool {
+    session
+        .get("sessionLogs")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|logs| {
+            logs.iter().any(|l| {
+                l.get("queuedTurn").is_some_and(|q| !matches!(q, JsonValue::Null))
+                    && !l.get("cancelledBeforeStart").and_then(JsonValue::as_bool).unwrap_or(false)
+            })
+        })
+}
+
+fn is_broken_resume_log(logs: &[JsonValue], ext_id: &str) -> bool {
+    if logs.is_empty() || ext_id.is_empty() {
+        return false;
+    }
+    let start = logs.len().saturating_sub(24);
+    let recent = &logs[start..];
+    for (idx, entry) in recent.iter().enumerate() {
+        if entry.get("managedRun").and_then(JsonValue::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let kind = entry.get("eventKind").and_then(JsonValue::as_str).unwrap_or("");
+        let is_err = entry.get("isError").and_then(JsonValue::as_bool).unwrap_or(false)
+            || matches!(kind, "stderr_line" | "turn_failed");
+        if !is_err {
+            continue;
+        }
+        let content = entry.get("content").and_then(JsonValue::as_str).unwrap_or("");
+        let lower = content.to_lowercase();
+        let not_found = lower.contains("no conversation found with session id")
+            || lower.contains("no rollout found for thread id")
+            || lower.contains("no session found")
+            || lower.contains("thread/resume failed")
+            || lower.contains("session not found");
+        if !not_found {
+            continue;
+        }
+        if content.contains(ext_id) {
+            return true;
+        }
+        let prev_cmd_match = recent[..idx]
+            .iter()
+            .rev()
+            .take_while(|p| p.get("role").and_then(JsonValue::as_str) != Some("user"))
+            .any(|p| {
+                p.get("eventKind").and_then(JsonValue::as_str) == Some("tool_call")
+                    && p.get("toolCommand")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|c| c.contains(ext_id))
+            });
+        if prev_cmd_match {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_external_session_id_for_agent(session: &JsonValue, target_agent: &str) -> Option<String> {
+    let logs = session
+        .get("sessionLogs")
+        .and_then(JsonValue::as_array)
+        .unwrap_or(&[]);
+    let last_user_turn = logs
+        .iter()
+        .rev()
+        .find(|e| e.get("role").and_then(JsonValue::as_str) == Some("user"));
+    let after_managed = last_user_turn.is_some_and(|e| {
+        let managed_run = e.get("managedRun").and_then(JsonValue::as_bool).unwrap_or(false);
+        let id = e.get("id").and_then(JsonValue::as_str).unwrap_or("");
+        managed_run || id.contains("-orch-") || id.contains("-goal-")
+    });
+    if after_managed
+        && !last_user_turn
+            .and_then(|e| e.get("managedRun"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    if let Some(scoped) = session
+        .get("externalSessionIds")
+        .and_then(|m| m.get(target_agent))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (!is_broken_resume_log(logs, scoped)).then(|| scoped.to_string());
+    }
+    if after_managed {
+        return None;
+    }
+    let legacy = session
+        .get("externalSessionId")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let owner = session
+        .get("externalSessionAgent")
+        .or_else(|| session.get("agent"))
+        .or_else(|| session.get("assignedAgent"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if owner != target_agent || is_broken_resume_log(logs, legacy) {
+        None
+    } else {
+        Some(legacy.to_string())
+    }
+}
+
+fn scan_one_session(
+    proj: &ProjectRecord,
+    session: &JsonValue,
+    kind: &str,
+    epic_id: Option<&str>,
+    epic_name: Option<&str>,
+    blocked_work_count: u32,
+    scan: &mut ProjectScanResult,
+) {
+    let Some(sid) = session.get("id").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if is_session_done(session) {
+        return;
+    }
+    scan.incomplete_count += 1;
+    let open_prs = open_prs_from_session(session);
+    let merged_prs = merged_prs_from_session(session);
+    let pr_number = open_prs
+        .first()
+        .or_else(|| merged_prs.first())
+        .map(|(n, _)| *n);
+    let pr_url = open_prs
+        .first()
+        .or_else(|| merged_prs.first())
+        .and_then(|(_, u)| u.clone());
+    scan.watched_pr_count += open_prs.len() as u32;
+    let open_issue_numbers = open_issue_numbers_from_session(session);
+    let issue_count = open_issue_numbers.len() as u32;
+    scan.watched_issue_count += issue_count;
+
+    let (stop_reason, reason_label) = classify_session_stop(session);
+    if stop_reason != "none" {
+        scan.interrupted_count += 1;
+    }
+
+    if open_prs.is_empty() && merged_prs.is_empty() && issue_count == 0 && stop_reason == "none" {
+        return;
+    }
+
+    let title = session
+        .get("title")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(sid)
+        .to_string();
+    let agent_slug = session
+        .get("assignedAgent")
+        .or_else(|| session.get("agent"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("codex")
+        .to_string();
+    let question_summary = session
+        .get("pulseDigest")
+        .and_then(|d| d.get("blockerReason"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| session.get("stateSummary").and_then(JsonValue::as_str))
+        .unwrap_or(reason_label)
+        .to_string();
+
+    let ar = session.get("autoResumeState");
+    let ar_count_today = ar
+        .and_then(|x| x.get("countToday"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    if stop_reason != "none"
+        && (!proj.resident_agent.permission.allows_auto_resume()
+            || !matches!(stop_reason, "disconnected" | "rate_limit"))
+    {
+        let last_action_text = if ar_count_today > 0 {
+            Some(format!("自動再開を {ar_count_today} 回試行済み"))
+        } else {
+            None
+        };
+        scan.attention_items.push(ResidentAttentionItem {
+            project_id: proj.id.clone(),
+            project_name: proj.name.clone(),
+            session_id: sid.to_string(),
+            kind: kind.to_string(),
+            epic_id: epic_id.map(ToString::to_string),
+            epic_name: epic_name.map(ToString::to_string),
+            title: title.clone(),
+            agent: agent_slug.clone(),
+            stop_reason: stop_reason.to_string(),
+            reason_label: reason_label.to_string(),
+            question_summary: question_summary.clone(),
+            last_action_text,
+            pr_number,
+            pr_url: pr_url.clone(),
+            waiting_ms: 0,
+            blocked_work_count,
+            priority_score: (blocked_work_count as u64) * 300_000,
+        });
+    }
+
+    for (m_num, m_url) in &merged_prs {
+        scan.attention_items.push(ResidentAttentionItem {
+            project_id: proj.id.clone(),
+            project_name: proj.name.clone(),
+            session_id: sid.to_string(),
+            kind: kind.to_string(),
+            epic_id: epic_id.map(ToString::to_string),
+            epic_name: epic_name.map(ToString::to_string),
+            title: title.clone(),
+            agent: agent_slug.clone(),
+            stop_reason: "no_diff_confirm".to_string(),
+            reason_label: "PR マージ済み（確認待ち）".to_string(),
+            question_summary: format!(
+                "PR #{m_num} がマージされました。完了処理・後続確認を行ってください"
+            ),
+            last_action_text: Some(format!("PR #{m_num} のマージを検出")),
+            pr_number: Some(*m_num),
+            pr_url: m_url.clone(),
+            waiting_ms: 0,
+            blocked_work_count,
+            priority_score: (blocked_work_count as u64) * 300_000 + 8_000,
+        });
+    }
+
+    let pa_cfg = session.get("prAutopilot");
+    let pa_mode = pa_cfg
+        .and_then(|c| c.get("mode"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("off")
+        .to_string();
+    let pa_state_json = pa_cfg.and_then(|c| c.get("state")).cloned();
+    let manually_stopped = is_manual_stop_session(session);
+    let has_pending_approval = session.get("pendingApproval").is_some_and(|pa| {
+        !matches!(pa, JsonValue::Null)
+            && !pa.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
+    });
+    let model_id = session
+        .get("modelId")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort = session
+        .get("effort")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model_variant = model_id.map(|m| match effort {
+        Some(e) if !m.contains('@') => format!("{m}@{e}"),
+        _ => m.to_string(),
+    });
+    let approval_mode = session
+        .get("approvalMode")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let external_session_id = resolve_external_session_id_for_agent(session, &agent_slug);
+
+    scan.targets.push(SessionScanTarget {
+        session_id: sid.to_string(),
+        kind: kind.to_string(),
+        epic_id: epic_id.map(ToString::to_string),
+        epic_name: epic_name.map(ToString::to_string),
+        title,
+        agent_slug,
+        model_variant,
+        approval_mode,
+        external_session_id,
+        worktree_path: session.get("worktreePath").and_then(JsonValue::as_str).map(ToString::to_string),
+        worktree_branch: session.get("worktreeBranch").and_then(JsonValue::as_str).map(ToString::to_string),
+        worktree_mode: session.get("worktreeMode").and_then(JsonValue::as_str).map(ToString::to_string),
+        base_branch: session
+            .get("baseBranch")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("main")
+            .to_string(),
+        pr_number,
+        pr_url,
+        open_prs,
+        open_issue_numbers,
+        pr_autopilot_mode: pa_mode,
+        pr_autopilot_state_json: pa_state_json,
+        stop_reason: stop_reason.to_string(),
+        manually_stopped,
+        has_pending_approval,
+        question_summary,
+        has_queued_turn: has_pending_queued_turn(session),
+        auto_resume_count_today: ar.and_then(|x| x.get("countToday")).and_then(JsonValue::as_u64).unwrap_or(0),
+        auto_resume_date_key: ar
+            .and_then(|x| x.get("dateKey"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        auto_resume_last_reason: ar
+            .and_then(|x| x.get("lastStopReason"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        auto_resume_last_attempt_ms: ar
+            .and_then(|x| x.get("lastAttemptAt"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+        auto_resume_escalated: ar
+            .and_then(|x| x.get("escalatedToHuman"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        blocked_work_count,
+    });
+}
+
+fn scan_project_workspace_state(proj: &ProjectRecord, parsed: &JsonValue) -> ProjectScanResult {
+    let mut scan = ProjectScanResult::default();
+    if let Some(epics) = parsed.get("epics").and_then(JsonValue::as_array) {
+        for ep in epics {
+            let epic_id = ep.get("id").and_then(JsonValue::as_str);
+            let epic_name = ep.get("name").and_then(JsonValue::as_str);
+            if let Some(items) = ep.get("items").and_then(JsonValue::as_array) {
+                let incomplete_in_epic = items.iter().filter(|i| !is_session_done(i)).count().max(1) as u32;
+                for item in items {
+                    scan_one_session(
+                        proj,
+                        item,
+                        "epic_sub_item",
+                        epic_id,
+                        epic_name,
+                        incomplete_in_epic,
+                        &mut scan,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(quicks) = parsed.get("quickSessions").and_then(JsonValue::as_array) {
+        for qs in quicks {
+            scan_one_session(proj, qs, "quick_session", None, None, 1, &mut scan);
+        }
+    }
+    scan
+}
+
+fn utc_date_key(epoch_secs: u64) -> String {
+    let iso = agent_kanban_core::format_unix_secs_iso8601_utc(
+        i64::try_from(epoch_secs).unwrap_or(i64::MAX),
+    );
+    iso.get(..10).unwrap_or(&iso).to_string()
+}
+
+fn backoff_secs(consecutive_failures: u32) -> u64 {
+    let exp = consecutive_failures.saturating_sub(1).min(6);
+    (30u64.saturating_mul(1u64 << exp)).min(MAX_BACKOFF_SECS)
+}
+
+fn has_active_orch_run(
+    orch: &crate::orchestrator::OrchestratorStore,
+    state: &DesktopAppState,
+    session_id: &str,
+) -> bool {
+    let Ok(runs) = orch.list(state, Some(session_id)) else {
+        return false;
+    };
+    runs.as_array().is_some_and(|arr| {
+        arr.iter().any(|r| {
+            let st = r.get("status").and_then(JsonValue::as_str).unwrap_or("");
+            !matches!(st, "completed" | "complete" | "failed" | "stopped" | "cancelled")
+        })
+    })
+}
+
+fn is_session_busy_in_app(state: &DesktopAppState, session_id: &str) -> bool {
+    if let Some(snap) = state.runner.snapshot(session_id) {
+        if matches!(snap.status, SessionStatus::Running | SessionStatus::AwaitingApproval) {
+            return true;
+        }
+    }
+    if state.goals.has_active_run_in(Some(session_id)) {
+        return true;
+    }
+    let bg_goals: Vec<std::sync::Arc<crate::goals::GoalStore>> = lock_or_recover(&state.background_goals)
+        .values()
+        .cloned()
+        .collect();
+    if bg_goals.iter().any(|g| g.has_active_run_in(Some(session_id))) {
+        return true;
+    }
+    if has_active_orch_run(&state.orchestrator, state, session_id) {
+        return true;
+    }
+    let bg_orchs: Vec<std::sync::Arc<crate::orchestrator::OrchestratorStore>> =
+        lock_or_recover(&state.background_orchestrators)
+            .values()
+            .cloned()
+            .collect();
+    bg_orchs
+        .iter()
+        .any(|o| has_active_orch_run(o, state, session_id))
+}
+
+fn parse_agent_kind(slug: &str) -> AgentKind {
+    match slug {
+        "claude_code" => AgentKind::ClaudeCode,
+        "antigravity" => AgentKind::Antigravity,
+        _ => AgentKind::Codex,
+    }
+}
+
+fn is_provider_in_cooldown(state: &DesktopAppState, agent_slug: &str, now_epoch: u64) -> bool {
+    let cooldowns = lock_or_recover(&state.model_cooldowns);
+    cooldowns
+        .values()
+        .any(|c| c.agent == agent_slug && !c.model_scoped && c.until_epoch > now_epoch)
+}
+
+fn last_turn_failed_reason(events: &[StructuredSessionEvent]) -> Option<String> {
+    for ev in events.iter().rev() {
+        match ev {
+            StructuredSessionEvent::TurnFailed { error } => return Some(error.clone()),
+            StructuredSessionEvent::TurnCompleted { .. } => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn evaluate_fix_turn_outcome(
+    state: &DesktopAppState,
+    primary_repo: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_head_sha: &str,
+    last_action: &crate::resident_pr::PrLastAction,
+) -> FixTurnOutcome {
+    if last_action.pr_number.is_some_and(|n| n != pr_num) {
+        return FixTurnOutcome::Interrupted {
+            reason: "対象 PR が修正開始時と一致しないため push を中止しました".to_string(),
+        };
+    }
+    if last_action
+        .repo_path
+        .as_deref()
+        .is_some_and(|rp| rp != primary_repo)
+    {
+        return FixTurnOutcome::Interrupted {
+            reason: "対象リポジトリが修正開始時と一致しないため push を中止しました".to_string(),
+        };
+    }
+    let Some(snap) = state.runner.snapshot(&target.session_id) else {
+        return FixTurnOutcome::Interrupted {
+            reason: "再起動等により修正ターンの実行履歴が失われたため push を中止しました".to_string(),
+        };
+    };
+    let Some(expected_seq) = last_action.turn_seq else {
+        return FixTurnOutcome::Interrupted {
+            reason: "修正ターンの識別子が未記録のため push を中止しました".to_string(),
+        };
+    };
+    if snap.turn_seq != expected_seq {
+        return FixTurnOutcome::Interrupted {
+            reason: format!(
+                "修正ターン後に別ターンが実行されたため push を中止しました (expected={expected_seq}, actual={})",
+                snap.turn_seq
+            ),
+        };
+    }
+    match snap.status {
+        SessionStatus::Running | SessionStatus::AwaitingApproval => return FixTurnOutcome::InProgress,
+        SessionStatus::Failed => {
+            let reason = last_turn_failed_reason(&snap.events)
+                .unwrap_or_else(|| "修正ターンが失敗しました".to_string());
+            return FixTurnOutcome::Failed { reason };
+        }
+        SessionStatus::Idle => {
+            return FixTurnOutcome::Interrupted {
+                reason: "修正ターンが中断されたため push を中止しました".to_string(),
+            };
+        }
+        SessionStatus::Completed => {}
+    }
+    if let Some(err) = last_turn_failed_reason(&snap.events) {
+        return FixTurnOutcome::Failed { reason: err };
+    }
+    if target.manually_stopped || target.has_pending_approval {
+        return FixTurnOutcome::Interrupted {
+            reason: "手動停止または承認待ちのため push を中止しました".to_string(),
+        };
+    }
+    if !target.stop_reason.is_empty()
+        && !matches!(
+            target.stop_reason.as_str(),
+            "none" | "completed" | "ci_or_conflict"
+        )
+    {
+        return FixTurnOutcome::Failed {
+            reason: target.stop_reason.clone(),
+        };
+    }
+    let Some(ref wt_path) = target.worktree_path else {
+        return FixTurnOutcome::Interrupted {
+            reason: "ワークツリー経路が不明のため push を中止しました".to_string(),
+        };
+    };
+    let Some(ref wt_branch) = target.worktree_branch else {
+        return FixTurnOutcome::Interrupted {
+            reason: "ワークツリーブランチが不明のため push を中止しました".to_string(),
+        };
+    };
+    let wt = Path::new(wt_path);
+    let Ok(head_out) = WorktreeManager::run_git(wt, &["rev-parse", "HEAD"]) else {
+        return FixTurnOutcome::Interrupted {
+            reason: "ローカル HEAD を取得できないため push を中止しました".to_string(),
+        };
+    };
+    if !head_out.status.success() {
+        return FixTurnOutcome::Interrupted {
+            reason: "ローカル HEAD を取得できないため push を中止しました".to_string(),
+        };
+    }
+    let local_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if local_head == pr_head_sha {
+        return FixTurnOutcome::NoChanges;
+    }
+    let Some(base_sha) = last_action
+        .local_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return FixTurnOutcome::Interrupted {
+            reason: "修正開始時のローカル HEAD が未記録のため push を中止しました".to_string(),
+        };
+    };
+    if local_head == base_sha {
+        return FixTurnOutcome::Interrupted {
+            reason: "この修正ターンで新規コミットが生成されなかったため（既存の未Pushコミットのみ）push を中止しました".to_string(),
+        };
+    }
+    if !pr_head_sha.trim().is_empty() && base_sha != pr_head_sha.trim() {
+        return FixTurnOutcome::Interrupted {
+            reason: "修正開始時のローカル HEAD と PR head が一致しないため（既存の未Pushコミットを含む可能性）push を中止しました".to_string(),
+        };
+    }
+    let anc_ok = WorktreeManager::run_git(
+        wt,
+        &["merge-base", "--is-ancestor", base_sha, "HEAD"],
+    )
+    .is_ok_and(|o| o.status.success());
+    if !anc_ok {
+        return FixTurnOutcome::Interrupted {
+            reason: "修正開始時 HEAD からの派生コミットが確認できないため push を中止しました".to_string(),
+        };
+    }
+    let mgr = WorktreeManager::new(primary_repo, format!("{primary_repo}/.worktrees"));
+    let repo_name = Path::new(primary_repo)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project");
+    let mut profile = HarnessProfile::auto_profile_repo(Path::new(primary_repo), repo_name);
+    let verify = Harness2Engine::verify_worktree_with_scope(
+        &mut profile,
+        &target.session_id,
+        &target.title,
+        wt_branch,
+        wt_path,
+        "fast",
+        &mgr,
+        &crate::now_iso8601_utc(),
+    );
+    if !verify.passed || verify.has_conflicts {
+        let detail = verify
+            .findings
+            .first()
+            .cloned()
+            .or_else(|| verify.diagnostics.first().cloned())
+            .unwrap_or_else(|| "ワークツリー検証に失敗しました".to_string());
+        return FixTurnOutcome::Failed { reason: detail };
+    }
+    FixTurnOutcome::Succeeded {
+        verified_head_sha: local_head,
+    }
+}
+
+fn patch_session_json_in_workspace_with_kind<F>(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    mut mutate: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&mut BTreeMap<String, JsonValue>, bool) -> bool,
+{
+    let io_guard = lock_or_recover(&state.state_io_lock);
+    let Some((_, mut parsed)) = state.read_workspace_state_for_repo_cached(&io_guard, storage_root)? else {
+        return Err("workspace-state.json が見つかりません".to_string());
+    };
+    let mut updated = false;
+    let mut patch_arr = |arr: &mut Vec<JsonValue>, is_epic_item: bool| {
+        for item in arr.iter_mut() {
+            if item.get("id").and_then(JsonValue::as_str) == Some(session_id) {
+                if let JsonValue::Object(ref mut obj) = item {
+                    let before = JsonValue::Object(obj.clone()).to_json_string();
+                    if mutate(obj, is_epic_item) {
+                        let after = JsonValue::Object(obj.clone()).to_json_string();
+                        if before != after {
+                            updated = true;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if let JsonValue::Object(ref mut root) = parsed {
+        if let Some(JsonValue::Array(ref mut quicks)) = root.get_mut("quickSessions") {
+            patch_arr(quicks, false);
+        }
+        if let Some(JsonValue::Array(ref mut epics)) = root.get_mut("epics") {
+            for ep in epics.iter_mut() {
+                if let JsonValue::Object(ref mut ep_obj) = ep {
+                    if let Some(JsonValue::Array(ref mut items)) = ep_obj.get_mut("items") {
+                        patch_arr(items, true);
+                    }
+                }
+            }
+        }
+        if updated {
+            let next_ver = root
+                .get("workspaceSaveVersion")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0)
+                + 1;
+            root.insert("workspaceSaveVersion".to_string(), JsonValue::Uint(next_ver));
+        }
+    }
+    if !updated {
+        return Ok(false);
+    }
+    let serialized = parsed.to_json_string();
+    let path_str = DesktopAppState::state_file_path_for_repo(storage_root);
+    atomic_write_string(Path::new(&path_str), &serialized).map_err(|e| e.to_string())?;
+    state.store_workspace_state_cache_locked(storage_root, &serialized, &parsed);
+    state.update_workspace_metadata_locked(storage_root, Some(&parsed), None);
+    if storage_root == state.current_repo_path() {
+        state.sync_harness_from_parsed(&parsed);
+    }
+    Ok(true)
+}
+
+fn patch_session_json_in_workspace<F>(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    mut mutate: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&mut BTreeMap<String, JsonValue>) -> bool,
+{
+    patch_session_json_in_workspace_with_kind(state, storage_root, session_id, |obj, _| mutate(obj))
+}
+
+fn sync_linked_pr_in_workspace(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    pr_number: u64,
+    pr_state: &str,
+    pr_url: Option<&str>,
+) -> Result<bool, String> {
+    let update_entry = |obj: &mut BTreeMap<String, JsonValue>| {
+        obj.insert("state".to_string(), JsonValue::Str(pr_state.to_string()));
+        if let Some(url) = pr_url.filter(|u| !u.trim().is_empty()) {
+            obj.insert("url".to_string(), JsonValue::Str(url.to_string()));
+        }
+    };
+    patch_session_json_in_workspace(state, storage_root, session_id, |sess| {
+        let mut changed = false;
+        if let Some(JsonValue::Array(ref mut prs)) = sess.get_mut("linkedPrs") {
+            for pr in prs.iter_mut() {
+                if pr.get("number").and_then(JsonValue::as_u64) == Some(pr_number) {
+                    if let JsonValue::Object(ref mut obj) = pr {
+                        update_entry(obj);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(JsonValue::Object(ref mut pr_obj)) = sess.get_mut("linkedPr") {
+            if pr_obj.get("number").and_then(JsonValue::as_u64) == Some(pr_number) {
+                update_entry(pr_obj);
+                changed = true;
+            }
+        }
+        changed
+    })
+}
+
+fn sync_linked_issue_in_workspace(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    issue_number: u64,
+    issue_state: &str,
+    issue_url: Option<&str>,
+) -> Result<bool, String> {
+    let update_entry = |obj: &mut BTreeMap<String, JsonValue>| {
+        obj.insert("state".to_string(), JsonValue::Str(issue_state.to_string()));
+        if let Some(url) = issue_url.filter(|u| !u.trim().is_empty()) {
+            obj.insert("url".to_string(), JsonValue::Str(url.to_string()));
+        }
+    };
+    patch_session_json_in_workspace(state, storage_root, session_id, |sess| {
+        let mut changed = false;
+        if let Some(JsonValue::Array(ref mut issues)) = sess.get_mut("linkedIssues") {
+            for iss in issues.iter_mut() {
+                if iss.get("number").and_then(JsonValue::as_u64) == Some(issue_number) {
+                    if let JsonValue::Object(ref mut obj) = iss {
+                        update_entry(obj);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(JsonValue::Object(ref mut iss_obj)) = sess.get_mut("linkedIssue") {
+            if iss_obj.get("number").and_then(JsonValue::as_u64) == Some(issue_number) {
+                update_entry(iss_obj);
+                changed = true;
+            }
+        }
+        changed
+    })
+}
+
+#[expect(clippy::too_many_arguments, reason = "autoResumeState の各フィールドを明示して永続化するため")]
+fn patch_auto_resume_state(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    date_key: &str,
+    count_today: u64,
+    stop_reason: &str,
+    escalated: bool,
+    now_epoch: u64,
+    pending_turn_seq: Option<u64>,
+) -> Result<(), String> {
+    let mut b = JsonObjectBuilder::new()
+        .str("dateKey", date_key)
+        .num_u64("countToday", count_today)
+        .num_u64("lastAttemptAt", now_epoch.saturating_mul(1000))
+        .str("lastStopReason", stop_reason)
+        .bool_val("escalatedToHuman", escalated);
+    if let Some(seq) = pending_turn_seq {
+        b = b.num_u64("pendingTurnSeq", seq);
+    }
+    let ar_val = b.build();
+    let saved = patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
+        obj.insert("autoResumeState".to_string(), ar_val.clone());
+        true
+    })?;
+    if !saved {
+        return Err(format!("セッション {session_id} の autoResumeState 保存先が見つかりません"));
+    }
+    Ok(())
+}
+
+fn classify_failure_reason(err: &str) -> (&'static str, &'static str) {
+    let lower = err.to_lowercase();
+    if lower.contains("rate limit")
+        || lower.contains("429")
+        || lower.contains("quota")
+        || lower.contains("overloaded")
+        || lower.contains("usage limit")
+    {
+        ("rate_limit", "レート制限・クォータ")
+    } else if lower.contains("auth") || lower.contains("login") || lower.contains("unauthorized") {
+        ("auth_required", "認証待ち")
+    } else if lower.contains("disconnect") || lower.contains("network") || lower.contains("timeout") {
+        ("disconnected", "接続切れ")
+    } else {
+        ("cli_error", "CLIエラー")
+    }
+}
+
+fn collect_pending_auto_resume_sessions(parsed: &JsonValue) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut push_from = |s: &JsonValue| {
+        let Some(sid) = s.get("id").and_then(JsonValue::as_str) else {
+            return;
+        };
+        if let Some(seq) = s
+            .get("autoResumeState")
+            .and_then(|ar| ar.get("pendingTurnSeq"))
+            .and_then(JsonValue::as_u64)
+            .filter(|&n| n > 0)
+        {
+            out.push((sid.to_string(), seq));
+        }
+    };
+    if let Some(quicks) = parsed.get("quickSessions").and_then(JsonValue::as_array) {
+        for q in quicks {
+            push_from(q);
+        }
+    }
+    if let Some(epics) = parsed.get("epics").and_then(JsonValue::as_array) {
+        for ep in epics {
+            if let Some(items) = ep.get("items").and_then(JsonValue::as_array) {
+                for item in items {
+                    push_from(item);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_protected_reconcile_state(obj: &BTreeMap<String, JsonValue>) -> bool {
+    let sess_val = JsonValue::Object(obj.clone());
+    let has_pending_approval = sess_val.get("pendingApproval").is_some_and(|pa| {
+        !matches!(pa, JsonValue::Null)
+            && !pa.get("resolved").and_then(JsonValue::as_bool).unwrap_or(false)
+    });
+    is_manual_stop_session(&sess_val)
+        || has_pending_approval
+        || obj.get("stopReason").and_then(JsonValue::as_str) == Some("approval_wait")
+}
+
+fn set_session_summary_field(
+    obj: &mut BTreeMap<String, JsonValue>,
+    is_epic_item: bool,
+    text: &str,
+) {
+    if is_epic_item {
+        obj.insert("stateSummary".to_string(), JsonValue::Str(text.to_string()));
+    } else {
+        obj.remove("stateSummary");
+        obj.insert("summary".to_string(), JsonValue::Str(text.to_string()));
+    }
+}
+
+fn apply_auto_resume_success(
+    obj: &mut BTreeMap<String, JsonValue>,
+    is_epic_item: bool,
+) {
+    obj.insert("finalStatus".to_string(), JsonValue::Str("completed".to_string()));
+    obj.remove("stopReason");
+    if is_epic_item {
+        let health = obj.get("health").and_then(JsonValue::as_str).unwrap_or("");
+        if matches!(health, "needs_decision" | "blocked" | "in_progress" | "") {
+            obj.insert("health".to_string(), JsonValue::Str("ready_for_review".to_string()));
+        }
+    } else {
+        let status = obj.get("status").and_then(JsonValue::as_str).unwrap_or("");
+        if status != "done" {
+            obj.insert("status".to_string(), JsonValue::Str("idle".to_string()));
+        }
+    }
+    set_session_summary_field(obj, is_epic_item, "自動再開で完了");
+    if let Some(JsonValue::Object(ref mut pd)) = obj.get_mut("pulseDigest") {
+        pd.remove("stopReason");
+        pd.insert(
+            "blockerReason".to_string(),
+            JsonValue::Str("実行完了（レビュー可能）".to_string()),
+        );
+    }
+}
+
+fn apply_auto_resume_failure(
+    obj: &mut BTreeMap<String, JsonValue>,
+    is_epic_item: bool,
+    err: &str,
+) {
+    let (new_stop, _) = classify_failure_reason(err);
+    obj.insert("finalStatus".to_string(), JsonValue::Str("failed".to_string()));
+    obj.insert("stopReason".to_string(), JsonValue::Str(new_stop.to_string()));
+    if is_epic_item {
+        obj.insert("health".to_string(), JsonValue::Str("needs_decision".to_string()));
+    } else {
+        obj.insert("status".to_string(), JsonValue::Str("needs_decision".to_string()));
+    }
+    set_session_summary_field(obj, is_epic_item, err);
+    if let Some(JsonValue::Object(ref mut pd)) = obj.get_mut("pulseDigest") {
+        pd.insert("blockerReason".to_string(), JsonValue::Str(err.to_string()));
+        pd.insert("stopReason".to_string(), JsonValue::Str(new_stop.to_string()));
+    }
+}
+
+fn apply_auto_resume_reconcile_to_session(
+    obj: &mut BTreeMap<String, JsonValue>,
+    is_epic_item: bool,
+    succeeded: bool,
+    err_reason: Option<&str>,
+    ext_id: Option<&str>,
+    restarted_lost: bool,
+) -> bool {
+    if let Some(eid) = ext_id.filter(|s| !s.trim().is_empty()) {
+        obj.insert("externalSessionId".to_string(), JsonValue::Str(eid.to_string()));
+    }
+    let protected = is_protected_reconcile_state(obj);
+    if let Some(JsonValue::Object(ref mut ar)) = obj.get_mut("autoResumeState") {
+        ar.remove("pendingTurnSeq");
+        if !protected && succeeded {
+            ar.insert("lastStopReason".to_string(), JsonValue::Str(String::new()));
+            ar.insert("escalatedToHuman".to_string(), JsonValue::Bool(false));
+        } else if restarted_lost {
+            ar.insert("escalatedToHuman".to_string(), JsonValue::Bool(true));
+        }
+    }
+    if protected {
+        return true;
+    }
+    if succeeded {
+        apply_auto_resume_success(obj, is_epic_item);
+        return true;
+    }
+    if restarted_lost {
+        let final_status = obj.get("finalStatus").and_then(JsonValue::as_str).unwrap_or("");
+        if !matches!(final_status, "failed" | "completed") {
+            set_session_summary_field(obj, is_epic_item, "再起動により自動再開の結果が未確認");
+        }
+        return true;
+    }
+    if let Some(err) = err_reason {
+        apply_auto_resume_failure(obj, is_epic_item, err);
+    }
+    true
+}
+
+fn reconcile_pending_auto_resumes_for_project(
+    state: &DesktopAppState,
+    storage_root: &str,
+    parsed: &JsonValue,
+) -> bool {
+    let pending = collect_pending_auto_resume_sessions(parsed);
+    if pending.is_empty() {
+        return false;
+    }
+    let mut any_updated = false;
+    for (sid, expected_seq) in pending {
+        let Some(snap_seq) = state.runner.snapshot_with_seq(&sid) else {
+            let _ = patch_session_json_in_workspace_with_kind(
+                state,
+                storage_root,
+                &sid,
+                |obj, is_epic| apply_auto_resume_reconcile_to_session(obj, is_epic, false, None, None, true),
+            );
+            any_updated = true;
+            continue;
+        };
+        let snap = &snap_seq.snapshot;
+        if snap.turn_seq == expected_seq
+            && matches!(snap.status, SessionStatus::Running | SessionStatus::AwaitingApproval)
+        {
+            continue;
+        }
+        state.reconcile_direct_turn_spine(&sid, snap, snap_seq.base_event_seq);
+        if snap.turn_seq != expected_seq {
+            let _ = patch_session_json_in_workspace_with_kind(
+                state,
+                storage_root,
+                &sid,
+                |obj, is_epic| {
+                    apply_auto_resume_reconcile_to_session(
+                        obj,
+                        is_epic,
+                        false,
+                        None,
+                        snap.external_session_id.as_deref(),
+                        true,
+                    )
+                },
+            );
+            any_updated = true;
+            continue;
+        }
+        let failed_reason = if snap.status == SessionStatus::Failed {
+            Some(
+                last_turn_failed_reason(&snap.events)
+                    .unwrap_or_else(|| "自動再開ターンが失敗しました".to_string()),
+            )
+        } else {
+            last_turn_failed_reason(&snap.events)
+        };
+        let succeeded = snap.status == SessionStatus::Completed && failed_reason.is_none();
+        let ext_id = snap.external_session_id.clone();
+        let _ = patch_session_json_in_workspace_with_kind(state, storage_root, &sid, |obj, is_epic| {
+            apply_auto_resume_reconcile_to_session(
+                obj,
+                is_epic,
+                succeeded,
+                failed_reason.as_deref(),
+                ext_id.as_deref(),
+                false,
+            )
+        });
+        any_updated = true;
+    }
+    any_updated
+}
+
+fn patch_pr_autopilot_state(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    next_state: &PrAutopilotStateDoc,
+) -> Result<bool, String> {
+    let state_val = next_state.to_json_value();
+    patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
+        let Some(mut pa_obj) = obj
+            .get("prAutopilot")
+            .and_then(JsonValue::as_object)
+            .cloned()
+        else {
+            return false;
+        };
+        let mode = pa_obj.get("mode").and_then(JsonValue::as_str).unwrap_or("off");
+        if !matches!(mode, "auto_fix" | "auto_fix_merge") {
+            return false;
+        }
+        pa_obj.insert("state".to_string(), state_val.clone());
+        obj.insert("prAutopilot".to_string(), JsonValue::Object(pa_obj));
+        true
+    })
+}
+
+fn clear_pr_last_action_in_workspace(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+) -> Result<bool, String> {
+    patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
+        let Some(mut pa_obj) = obj
+            .get("prAutopilot")
+            .and_then(JsonValue::as_object)
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(mut st_obj) = pa_obj
+            .get("state")
+            .and_then(JsonValue::as_object)
+            .cloned()
+        else {
+            return false;
+        };
+        if st_obj.remove("lastAction").is_none() {
+            return false;
+        }
+        pa_obj.insert("state".to_string(), JsonValue::Object(st_obj));
+        obj.insert("prAutopilot".to_string(), JsonValue::Object(pa_obj));
+        true
+    })
+}
+
+fn find_session_in_workspace<'a>(parsed: &'a JsonValue, session_id: &str) -> Option<&'a JsonValue> {
+    if let Some(quicks) = parsed.get("quickSessions").and_then(JsonValue::as_array) {
+        if let Some(found) = quicks
+            .iter()
+            .find(|s| s.get("id").and_then(JsonValue::as_str) == Some(session_id))
+        {
+            return Some(found);
+        }
+    }
+    if let Some(epics) = parsed.get("epics").and_then(JsonValue::as_array) {
+        for ep in epics {
+            if let Some(items) = ep.get("items").and_then(JsonValue::as_array) {
+                if let Some(found) = items
+                    .iter()
+                    .find(|s| s.get("id").and_then(JsonValue::as_str) == Some(session_id))
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn confirm_execution_allowed(
+    state: &DesktopAppState,
+    project_id: &str,
+    storage_root: &str,
+    session_id: &str,
+    required_perm: ResidentPermission,
+) -> Option<ProjectRecord> {
+    if lock_or_recover(&state.resident_agent).runtime.global_paused {
+        return None;
+    }
+    let proj = {
+        let registry = lock_or_recover(&state.project_registry);
+        registry.find_by_id(project_id).cloned()?
+    };
+    if proj.archived || !proj.resident_agent.enabled {
+        return None;
+    }
+    let perm_ok = match required_perm {
+        ResidentPermission::Observe => true,
+        ResidentPermission::AutoResume => proj.resident_agent.permission.allows_auto_resume(),
+        ResidentPermission::AutoFix => proj.resident_agent.permission.allows_auto_fix(),
+    };
+    if !perm_ok {
+        return None;
+    }
+    if let Some(ref primary) = proj.primary_repo_path {
+        if !Path::new(primary).is_dir() {
+            return None;
+        }
+    }
+    if is_session_busy_in_app(state, session_id) {
+        return None;
+    }
+    let mut parsed = {
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        let Ok(Some((_, v))) = state.read_workspace_state_for_repo_cached(&io_guard, storage_root)
+        else {
+            return None;
+        };
+        v
+    };
+    DesktopAppState::hydrate_session_logs_value(storage_root, &mut parsed, false);
+    let sess = find_session_in_workspace(&parsed, session_id)?;
+    if is_session_done(sess) || has_pending_queued_turn(sess) {
+        return None;
+    }
+    let manually_stopped = sess
+        .get("manuallyStopped")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let (stop_reason, _) = classify_session_stop(sess);
+    if manually_stopped
+        || matches!(
+            stop_reason,
+            "stopped" | "cancelled" | "approval_wait" | "needs_input" | "auth_required"
+        )
+    {
+        return None;
+    }
+    if required_perm == ResidentPermission::AutoFix {
+        let pa_mode = sess
+            .get("prAutopilot")
+            .and_then(|c| c.get("mode"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("off");
+        let wt_mode = sess.get("worktreeMode").and_then(JsonValue::as_str);
+        let wt_path = sess
+            .get("worktreePath")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !matches!(pa_mode, "auto_fix" | "auto_fix_merge")
+            || wt_mode == Some("current_branch")
+            || wt_path.is_none()
+        {
+            return None;
+        }
+    }
+    Some(proj)
+}
+
+fn carry_forward_session_pr_attention(
+    session_id: &str,
+    prev_pr_attention: &[ResidentAttentionItem],
+    pr_attention_out: &mut Vec<ResidentAttentionItem>,
+) {
+    for item in prev_pr_attention {
+        if item.session_id == session_id {
+            pr_attention_out.push(item.clone());
+        }
+    }
+}
+
+fn merge_pr_attention_items(
+    attention_items: &mut Vec<ResidentAttentionItem>,
+    pr_attention_items: &[ResidentAttentionItem],
+) {
+    for pr_item in pr_attention_items {
+        if !attention_items.iter().any(|a| {
+            a.session_id == pr_item.session_id
+                && a.pr_number == pr_item.pr_number
+                && a.stop_reason == pr_item.stop_reason
+        }) {
+            attention_items.push(pr_item.clone());
+        }
+    }
+}
+
+fn evaluate_single_project(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    now_epoch: u64,
+    prev_runtime: &ResidentProjectPersisted,
+    prev_pr_attention: &[ResidentAttentionItem],
+) -> (ResidentProjectPersisted, Vec<ResidentAttentionItem>, Vec<ResidentAttentionItem>) {
+    let mut next_rt = prev_runtime.clone();
+    next_rt.last_tick_epoch = now_epoch;
+
+    let mut parsed = {
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        match state.read_workspace_state_for_repo_cached(&io_guard, storage_root) {
+            Ok(Some((_, v))) => v,
+            Ok(None) => {
+                next_rt.last_outcome = "idle_no_state".to_string();
+                next_rt.last_error = None;
+                next_rt.consecutive_failures = 0;
+                return (next_rt, Vec::new(), Vec::new());
+            }
+            Err(e) => {
+                next_rt.consecutive_failures += 1;
+                next_rt.next_allowed_tick_epoch = now_epoch + backoff_secs(next_rt.consecutive_failures);
+                next_rt.last_outcome = "error".to_string();
+                next_rt.last_error = Some(e);
+                return (next_rt, prev_pr_attention.to_vec(), prev_pr_attention.to_vec());
+            }
+        }
+    };
+    if reconcile_pending_auto_resumes_for_project(state, storage_root, &parsed) {
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        if let Ok(Some((_, fresh))) =
+            state.read_workspace_state_for_repo_cached(&io_guard, storage_root)
+        {
+            parsed = fresh;
+        }
+    }
+    DesktopAppState::hydrate_session_logs_value(storage_root, &mut parsed, false);
+
+    let mut scan = scan_project_workspace_state(proj, &parsed);
+    next_rt.watched_pr_count = scan.watched_pr_count;
+    next_rt.watched_issue_count = scan.watched_issue_count;
+    next_rt.interrupted_count = scan.interrupted_count;
+    next_rt.incomplete_count = scan.incomplete_count;
+
+    if scan.targets.is_empty() {
+        next_rt.last_outcome = "idle_no_targets".to_string();
+        next_rt.last_error = None;
+        next_rt.consecutive_failures = 0;
+        return (next_rt, scan.attention_items, Vec::new());
+    }
+
+    let today = utc_date_key(now_epoch);
+    let mut had_error = false;
+    let mut last_err_msg: Option<String> = None;
+    let mut action_summary: Option<String> = None;
+    let should_poll_pr = now_epoch.saturating_sub(prev_runtime.last_pr_poll_epoch) >= PR_POLL_INTERVAL_SECS;
+    let mut next_pr_attention: Vec<ResidentAttentionItem> = Vec::new();
+
+    for target in &scan.targets {
+        if target.has_queued_turn || is_session_busy_in_app(state, &target.session_id) {
+            carry_forward_session_pr_attention(
+                &target.session_id,
+                prev_pr_attention,
+                &mut next_pr_attention,
+            );
+            continue;
+        }
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            if !mgr.in_flight_sessions.insert(target.session_id.clone()) {
+                carry_forward_session_pr_attention(
+                    &target.session_id,
+                    prev_pr_attention,
+                    &mut next_pr_attention,
+                );
+                continue;
+            }
+        }
+        let mut session_pr_att = Vec::new();
+        let session_result = process_target_session(
+            state,
+            proj,
+            storage_root,
+            target,
+            &today,
+            now_epoch,
+            should_poll_pr,
+            &mut scan.attention_items,
+            &mut session_pr_att,
+            &mut action_summary,
+        );
+        lock_or_recover(&state.resident_agent)
+            .in_flight_sessions
+            .remove(&target.session_id);
+        match session_result {
+            Ok(()) => {
+                if should_poll_pr {
+                    next_pr_attention.extend(session_pr_att);
+                } else {
+                    carry_forward_session_pr_attention(
+                        &target.session_id,
+                        prev_pr_attention,
+                        &mut next_pr_attention,
+                    );
+                }
+            }
+            Err(err) => {
+                had_error = true;
+                last_err_msg = Some(err);
+                carry_forward_session_pr_attention(
+                    &target.session_id,
+                    prev_pr_attention,
+                    &mut next_pr_attention,
+                );
+            }
+        }
+    }
+
+    merge_pr_attention_items(&mut scan.attention_items, &next_pr_attention);
+
+    if should_poll_pr && !had_error && (scan.watched_pr_count > 0 || scan.watched_issue_count > 0) {
+        next_rt.last_pr_poll_epoch = now_epoch;
+    }
+
+    if had_error {
+        next_rt.consecutive_failures += 1;
+        next_rt.next_allowed_tick_epoch = now_epoch + backoff_secs(next_rt.consecutive_failures);
+        next_rt.last_outcome = "error_backoff".to_string();
+        next_rt.last_error = last_err_msg;
+    } else {
+        next_rt.consecutive_failures = 0;
+        next_rt.next_allowed_tick_epoch = 0;
+        next_rt.last_outcome = if action_summary.is_some() {
+            "acted".to_string()
+        } else {
+            "ok".to_string()
+        };
+        next_rt.last_error = None;
+        if action_summary.is_some() {
+            next_rt.last_action_summary = action_summary;
+        }
+    }
+    (next_rt, scan.attention_items, next_pr_attention)
+}
+
+#[expect(clippy::too_many_arguments, reason = "要対応項目の構築に必要なセッションメタデータを明示的に渡すため")]
+fn make_pr_attention_item(
+    proj: &ProjectRecord,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_url: Option<String>,
+    stop_reason: &str,
+    reason_label: String,
+    question_summary: String,
+    last_action_text: Option<String>,
+    priority_bonus: u64,
+) -> ResidentAttentionItem {
+    ResidentAttentionItem {
+        project_id: proj.id.clone(),
+        project_name: proj.name.clone(),
+        session_id: target.session_id.clone(),
+        kind: target.kind.clone(),
+        epic_id: target.epic_id.clone(),
+        epic_name: target.epic_name.clone(),
+        title: target.title.clone(),
+        agent: target.agent_slug.clone(),
+        stop_reason: stop_reason.to_string(),
+        reason_label,
+        question_summary,
+        last_action_text,
+        pr_number: Some(pr_num),
+        pr_url,
+        waiting_ms: 0,
+        blocked_work_count: target.blocked_work_count,
+        priority_score: (target.blocked_work_count as u64) * 300_000 + priority_bonus,
+    }
+}
+
+fn sync_target_issues(
+    state: &DesktopAppState,
+    storage_root: &str,
+    primary: &str,
+    target: &SessionScanTarget,
+) -> Result<(), String> {
+    for &issue_num in &target.open_issue_numbers {
+        let iss_json = crate::server::pr_watch_routes::fetch_issue_snapshot_for_repo(
+            Path::new(primary),
+            issue_num,
+        )
+        .map_err(|(_, msg)| msg)?;
+        let iss_state = iss_json
+            .get("state")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("OPEN");
+        let iss_url = iss_json.get("url").and_then(JsonValue::as_str);
+        sync_linked_issue_in_workspace(
+            state,
+            storage_root,
+            &target.session_id,
+            issue_num,
+            iss_state,
+            iss_url,
+        )?;
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "セッション評価の文脈を明示的に渡すため")]
+fn process_target_session(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    target: &SessionScanTarget,
+    today: &str,
+    now_epoch: u64,
+    should_poll_pr: bool,
+    attention_items: &mut Vec<ResidentAttentionItem>,
+    pr_attention_items: &mut Vec<ResidentAttentionItem>,
+    action_summary: &mut Option<String>,
+) -> Result<(), String> {
+    if target.manually_stopped
+        || target.has_pending_approval
+        || matches!(target.stop_reason.as_str(), "needs_input" | "auth_required")
+    {
+        return Ok(());
+    }
+
+    if matches!(target.stop_reason.as_str(), "disconnected" | "rate_limit")
+        && proj.resident_agent.permission.allows_auto_resume()
+    {
+        if target.stop_reason == "rate_limit"
+            && is_provider_in_cooldown(state, &target.agent_slug, now_epoch)
+        {
+            return Ok(());
+        }
+        let count_today = if target.auto_resume_date_key == today {
+            target.auto_resume_count_today
+        } else {
+            0
+        };
+        let backoff_ms = 15_000u64.saturating_mul(1u64 << count_today.min(10));
+        let now_ms = now_epoch.saturating_mul(1000);
+        if target.auto_resume_last_attempt_ms > 0
+            && now_ms.saturating_sub(target.auto_resume_last_attempt_ms) < backoff_ms
+        {
+            return Ok(());
+        }
+        let same_reason =
+            !target.auto_resume_last_reason.is_empty() && target.auto_resume_last_reason == target.stop_reason;
+        if target.auto_resume_escalated || count_today >= MAX_AUTO_RESUMES_PER_DAY || same_reason {
+            patch_auto_resume_state(
+                state,
+                storage_root,
+                &target.session_id,
+                today,
+                count_today,
+                &target.stop_reason,
+                true,
+                now_epoch,
+                None,
+            )?;
+            attention_items.push(ResidentAttentionItem {
+                project_id: proj.id.clone(),
+                project_name: proj.name.clone(),
+                session_id: target.session_id.clone(),
+                kind: target.kind.clone(),
+                epic_id: target.epic_id.clone(),
+                epic_name: target.epic_name.clone(),
+                title: target.title.clone(),
+                agent: target.agent_slug.clone(),
+                stop_reason: target.stop_reason.clone(),
+                reason_label: "自動再開上限到達（要確認）".to_string(),
+                question_summary: target.question_summary.clone(),
+                last_action_text: Some(format!("自動再開を {count_today} 回試行済み")),
+                pr_number: target.pr_number,
+                pr_url: target.pr_url.clone(),
+                waiting_ms: 0,
+                blocked_work_count: target.blocked_work_count,
+                priority_score: (target.blocked_work_count as u64) * 300_000,
+            });
+            return Ok(());
+        }
+        let Some(fresh_proj) = confirm_execution_allowed(
+            state,
+            &proj.id,
+            storage_root,
+            &target.session_id,
+            ResidentPermission::AutoResume,
+        ) else {
+            return Ok(());
+        };
+        let pre_turn_seq = state
+            .runner
+            .snapshot(&target.session_id)
+            .map_or(0, |s| s.turn_seq);
+        patch_auto_resume_state(
+            state,
+            storage_root,
+            &target.session_id,
+            today,
+            count_today + 1,
+            &target.stop_reason,
+            false,
+            now_epoch,
+            Some(pre_turn_seq + 1),
+        )?;
+        let prompt = if target.stop_reason == "disconnected" {
+            "接続が切断されたため、前回の作業の続きから再開してください。"
+        } else {
+            "レート制限解除後に自動再開しました。前回の続きから作業を進めてください。"
+        };
+        let agent = parse_agent_kind(&target.agent_slug);
+        if let Err(err) = state.spawn_direct_worktree_session_for_project(
+            storage_root,
+            &fresh_proj,
+            &target.session_id,
+            target.epic_id.as_deref(),
+            &target.title,
+            &target.base_branch,
+            agent,
+            prompt,
+            target.model_variant.as_deref(),
+            target.approval_mode.as_deref(),
+            target.external_session_id.as_deref(),
+            HarnessMode::NativeFirst,
+            target.worktree_mode.as_deref(),
+            target.worktree_path.as_deref(),
+        ) {
+            let _ = patch_auto_resume_state(
+                state,
+                storage_root,
+                &target.session_id,
+                today,
+                count_today + 1,
+                &target.stop_reason,
+                false,
+                now_epoch,
+                None,
+            );
+            if err.contains("利用できない") || err.contains("モックが見つからない") {
+                attention_items.push(ResidentAttentionItem {
+                    project_id: proj.id.clone(),
+                    project_name: proj.name.clone(),
+                    session_id: target.session_id.clone(),
+                    kind: target.kind.clone(),
+                    epic_id: target.epic_id.clone(),
+                    epic_name: target.epic_name.clone(),
+                    title: target.title.clone(),
+                    agent: target.agent_slug.clone(),
+                    stop_reason: "cli_error".to_string(),
+                    reason_label: "エージェント CLI 未検出".to_string(),
+                    question_summary: err.clone(),
+                    last_action_text: None,
+                    pr_number: target.pr_number,
+                    pr_url: target.pr_url.clone(),
+                    waiting_ms: 0,
+                    blocked_work_count: target.blocked_work_count,
+                    priority_score: (target.blocked_work_count as u64) * 300_000 + 20_000,
+                });
+            }
+            return Err(err);
+        }
+        if let Some(actual_seq) = state.runner.snapshot(&target.session_id).map(|s| s.turn_seq) {
+            if actual_seq != pre_turn_seq + 1 {
+                let _ = patch_auto_resume_state(
+                    state,
+                    storage_root,
+                    &target.session_id,
+                    today,
+                    count_today + 1,
+                    &target.stop_reason,
+                    false,
+                    now_epoch,
+                    Some(actual_seq),
+                );
+            }
+        }
+        *action_summary = Some(format!("自動再開: {}", target.title));
+        return Ok(());
+    }
+
+    if should_poll_pr {
+        if let Some(ref primary) = proj.primary_repo_path {
+            for (pr_num, pr_url_hint) in &target.open_prs {
+                sync_single_pr_for_target(
+                    state,
+                    proj,
+                    storage_root,
+                    primary,
+                    target,
+                    *pr_num,
+                    pr_url_hint.as_deref(),
+                    today,
+                    now_epoch,
+                    pr_attention_items,
+                    action_summary,
+                )?;
+            }
+            if !target.open_issue_numbers.is_empty() {
+                sync_target_issues(state, storage_root, primary, target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "単一PRの同期・自動対応・要対応項目生成に全コンテキストが必要なため")]
+fn sync_single_pr_for_target(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_url_hint: Option<&str>,
+    today: &str,
+    now_epoch: u64,
+    pr_attention_items: &mut Vec<ResidentAttentionItem>,
+    action_summary: &mut Option<String>,
+) -> Result<(), String> {
+    let pr_json = crate::server::pr_watch_routes::fetch_pr_snapshot_for_repo(
+        Path::new(primary),
+        pr_num,
+    )
+    .map_err(|(_, msg)| msg)?;
+    let pr_state = pr_json.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
+    let pr_url = pr_json
+        .get("url")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| pr_url_hint.map(ToString::to_string));
+    sync_linked_pr_in_workspace(
+        state,
+        storage_root,
+        &target.session_id,
+        pr_num,
+        pr_state,
+        pr_url.as_deref(),
+    )?;
+    if pr_state.eq_ignore_ascii_case("MERGED") {
+        pr_attention_items.push(make_pr_attention_item(
+            proj,
+            target,
+            pr_num,
+            pr_url,
+            "no_diff_confirm",
+            "PR マージ済み（確認待ち）".to_string(),
+            format!("PR #{pr_num} がマージされました。完了処理・後続確認を行ってください"),
+            Some(format!("PR #{pr_num} のマージを検出")),
+            8_000,
+        ));
+        return Ok(());
+    }
+    if pr_state.eq_ignore_ascii_case("CLOSED") {
+        return Ok(());
+    }
+    let head_ref = pr_json
+        .get("headRefName")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let pr_head_sha = pr_json
+        .get("headRefOid")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let is_cross_repo = pr_json
+        .get("isCrossRepository")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let own_branch = target.worktree_branch.as_deref() == Some(head_ref) && !head_ref.is_empty();
+    let session_allows_fix =
+        matches!(target.pr_autopilot_mode.as_str(), "auto_fix" | "auto_fix_merge");
+    let has_worktree = target
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let can_act = proj.resident_agent.permission.allows_auto_fix()
+        && session_allows_fix
+        && target.worktree_mode.as_deref() != Some("current_branch")
+        && has_worktree
+        && !is_cross_repo
+        && own_branch;
+    let prev_pa = PrAutopilotStateDoc::from_json(
+        target.pr_autopilot_state_json.as_ref(),
+        today,
+    );
+    let fix_outcome = match prev_pa.last_action.as_ref() {
+        Some(la) if la.kind == "enqueue_fix" && la.head_sha == pr_head_sha => {
+            evaluate_fix_turn_outcome(state, primary, target, pr_num, pr_head_sha, la)
+        }
+        _ => FixTurnOutcome::Interrupted {
+            reason: "修正ターンの記録が見つからないため push を中止しました".to_string(),
+        },
+    };
+    let plan = plan_resident_pr_action(
+        &pr_json,
+        &prev_pa,
+        can_act,
+        now_epoch,
+        &[],
+        &fix_outcome,
+    );
+    execute_resident_pr_plan(
+        state,
+        proj,
+        storage_root,
+        primary,
+        target,
+        pr_num,
+        pr_url,
+        &pr_json,
+        &prev_pa,
+        can_act,
+        plan,
+        pr_attention_items,
+        action_summary,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "PRアクション計画の実行に必要なコンテキストを明示的に渡すため")]
+fn execute_resident_pr_plan(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_url: Option<String>,
+    pr_json: &JsonValue,
+    prev_pa: &PrAutopilotStateDoc,
+    can_act: bool,
+    plan: ResidentPrPlan,
+    pr_attention_items: &mut Vec<ResidentAttentionItem>,
+    action_summary: &mut Option<String>,
+) -> Result<(), String> {
+    match plan {
+        ResidentPrPlan::None { next_state, .. } => {
+            if can_act {
+                let _ = patch_pr_autopilot_state(
+                    state,
+                    storage_root,
+                    &target.session_id,
+                    &next_state,
+                )?;
+            } else if prev_pa.last_action.is_some() && next_state.last_action.is_none() {
+                let _ = clear_pr_last_action_in_workspace(state, storage_root, &target.session_id);
+            }
+            let merge_state = pr_json
+                .get("mergeStateStatus")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let review_decision = pr_json
+                .get("reviewDecision")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if matches!(merge_state, "BLOCKED" | "BEHIND" | "UNSTABLE")
+                || review_decision == "CHANGES_REQUESTED"
+            {
+                let label = if review_decision == "CHANGES_REQUESTED" {
+                    "変更要求あり（確認待ち）"
+                } else {
+                    "PR 停滞（確認待ち）"
+                };
+                pr_attention_items.push(make_pr_attention_item(
+                    proj,
+                    target,
+                    pr_num,
+                    pr_url,
+                    "ci_or_conflict",
+                    label.to_string(),
+                    format!("PR #{pr_num} が {merge_state} 状態です。状態を確認してください"),
+                    (!next_state.status.is_empty()).then_some(next_state.status),
+                    6_000,
+                ));
+            }
+        }
+        ResidentPrPlan::Push {
+            head_sha,
+            verified_head_sha,
+            next_state,
+        } => {
+            if confirm_execution_allowed(
+                state,
+                &proj.id,
+                storage_root,
+                &target.session_id,
+                ResidentPermission::AutoFix,
+            )
+            .is_none()
+            {
+                let _ = clear_pr_last_action_in_workspace(state, storage_root, &target.session_id);
+                pr_attention_items.push(make_pr_attention_item(
+                    proj,
+                    target,
+                    pr_num,
+                    pr_url,
+                    "ci_or_conflict",
+                    "実行直前確認で push を中止".to_string(),
+                    format!("PR #{pr_num}: 権限・停止状態・未消化ターン確認により push を中止しました"),
+                    Some("自動 push 中止".to_string()),
+                    10_000,
+                ));
+                return Ok(());
+            }
+            if !patch_pr_autopilot_state(
+                state,
+                storage_root,
+                &target.session_id,
+                &next_state,
+            )? {
+                return Ok(());
+            }
+            if let (Some(wt), Some(br)) = (&target.worktree_path, &target.worktree_branch) {
+                let local_base = prev_pa
+                    .last_action
+                    .as_ref()
+                    .and_then(|la| la.local_head_sha.as_deref());
+                let after = execute_resident_pr_push(
+                    Some(Path::new(primary)),
+                    Path::new(wt),
+                    br,
+                    &head_sha,
+                    local_base,
+                    Some(verified_head_sha.as_str()),
+                    &next_state,
+                );
+                let _ = patch_pr_autopilot_state(
+                    state,
+                    storage_root,
+                    &target.session_id,
+                    &after,
+                )?;
+                if after.status.contains("push 済み") {
+                    *action_summary = Some(format!("PR #{pr_num} 修正を push"));
+                } else {
+                    pr_attention_items.push(make_pr_attention_item(
+                        proj,
+                        target,
+                        pr_num,
+                        pr_url,
+                        "ci_or_conflict",
+                        after.status.clone(),
+                        format!("PR #{pr_num}: {}", after.status),
+                        Some("自動 push 中止".to_string()),
+                        10_000,
+                    ));
+                }
+            }
+        }
+        ResidentPrPlan::Fix {
+            prompt,
+            summary,
+            next_state,
+            ..
+        } => {
+            execute_resident_pr_fix_plan(
+                state,
+                proj,
+                storage_root,
+                primary,
+                target,
+                pr_num,
+                pr_url,
+                pr_json,
+                prev_pa,
+                &prompt,
+                summary,
+                next_state,
+                pr_attention_items,
+                action_summary,
+            )?;
+        }
+        ResidentPrPlan::Escalate {
+            reason,
+            next_state,
+            ..
+        } => {
+            if can_act {
+                let _ = patch_pr_autopilot_state(
+                    state,
+                    storage_root,
+                    &target.session_id,
+                    &next_state,
+                )?;
+            } else if prev_pa.last_action.is_some() && next_state.last_action.is_none() {
+                let _ = clear_pr_last_action_in_workspace(state, storage_root, &target.session_id);
+            }
+            let last_action_text = (!prev_pa.status.is_empty()).then_some(prev_pa.status.clone());
+            pr_attention_items.push(make_pr_attention_item(
+                proj,
+                target,
+                pr_num,
+                pr_url,
+                "ci_or_conflict",
+                reason.clone(),
+                format!("PR #{pr_num}: {reason}"),
+                last_action_text,
+                10_000,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "PR修正プランの開始前検証と起動に必要なコンテキストを渡すため")]
+fn execute_resident_pr_fix_plan(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_url: Option<String>,
+    pr_json: &JsonValue,
+    prev_pa: &PrAutopilotStateDoc,
+    prompt: &str,
+    summary: String,
+    mut next_state: PrAutopilotStateDoc,
+    pr_attention_items: &mut Vec<ResidentAttentionItem>,
+    action_summary: &mut Option<String>,
+) -> Result<(), String> {
+    let Some(fresh_proj) = confirm_execution_allowed(
+        state,
+        &proj.id,
+        storage_root,
+        &target.session_id,
+        ResidentPermission::AutoFix,
+    ) else {
+        return Ok(());
+    };
+    let pr_head_sha = pr_json
+        .get("headRefOid")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let pre_local_head = target.worktree_path.as_deref().and_then(|wt| {
+        let out = WorktreeManager::run_git(Path::new(wt), &["rev-parse", "HEAD"]).ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let abort_reason = match pre_local_head.as_deref() {
+        None => Some("ローカル HEAD を取得できないため自動修正・push を中止しました".to_string()),
+        Some(_) if pr_head_sha.is_empty() => {
+            Some("PR の head SHA を取得できないため自動修正・push を中止しました".to_string())
+        }
+        Some(local_head) if local_head != pr_head_sha => Some(
+            "修正開始時のローカル HEAD と PR head が一致しないため（既存の未Pushコミットを含む可能性）自動修正・push を中止しました"
+                .to_string(),
+        ),
+        _ => None,
+    };
+    if let Some(reason) = abort_reason {
+        let mut paused = prev_pa.clone();
+        paused.last_action = None;
+        paused.status = reason.clone();
+        let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &paused)?;
+        pr_attention_items.push(make_pr_attention_item(
+            proj,
+            target,
+            pr_num,
+            pr_url,
+            "ci_or_conflict",
+            "自動修正・push を中止".to_string(),
+            format!("PR #{pr_num}: {reason}"),
+            Some("要手動確認".to_string()),
+            10_000,
+        ));
+        return Ok(());
+    }
+    let pre_turn_seq = state
+        .runner
+        .snapshot(&target.session_id)
+        .map_or(0, |s| s.turn_seq);
+    if let Some(ref mut la) = next_state.last_action {
+        la.local_head_sha = pre_local_head;
+        la.pr_number = Some(pr_num);
+        la.repo_path = Some(primary.to_string());
+        la.turn_seq = Some(pre_turn_seq + 1);
+    }
+    if !patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state)? {
+        return Err("prAutopilot 状態の永続化に失敗したため修正起動を中止しました".to_string());
+    }
+    let agent = parse_agent_kind(&target.agent_slug);
+    if let Err(err) = state.spawn_direct_worktree_session_for_project(
+        storage_root,
+        &fresh_proj,
+        &target.session_id,
+        target.epic_id.as_deref(),
+        &target.title,
+        &target.base_branch,
+        agent,
+        prompt,
+        target.model_variant.as_deref(),
+        target.approval_mode.as_deref(),
+        target.external_session_id.as_deref(),
+        HarnessMode::NativeFirst,
+        target.worktree_mode.as_deref(),
+        target.worktree_path.as_deref(),
+    ) {
+        let mut rollback = next_state;
+        rollback.last_action = None;
+        rollback.status = format!("修正起動失敗: {err}");
+        let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &rollback);
+        if err.contains("利用できない") || err.contains("モックが見つからない") {
+            pr_attention_items.push(make_pr_attention_item(
+                proj,
+                target,
+                pr_num,
+                pr_url,
+                "cli_error",
+                "エージェント CLI 未検出".to_string(),
+                err.clone(),
+                None,
+                20_000,
+            ));
+        }
+        return Err(err);
+    }
+    if let Some(actual_seq) = state.runner.snapshot(&target.session_id).map(|s| s.turn_seq) {
+        if actual_seq != pre_turn_seq + 1 {
+            if let Some(ref mut la) = next_state.last_action {
+                la.turn_seq = Some(actual_seq);
+            }
+            let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+        }
+    }
+    *action_summary = Some(summary);
+    Ok(())
+}
+
+fn run_resident_project_tick(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    storage_root: &str,
+    chiasma_home: &Path,
+    now_epoch: u64,
+    prev_rt: &ResidentProjectPersisted,
+    prev_pr_att: &[ResidentAttentionItem],
+) {
+    let (next_rt, attention, next_pr_att) = evaluate_single_project(
+        state,
+        proj,
+        storage_root,
+        now_epoch,
+        prev_rt,
+        prev_pr_att,
+    );
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    mgr.in_flight_projects.remove(&proj.id);
+    mgr.runtime.projects.insert(proj.id.clone(), next_rt);
+    mgr.attention_by_project.insert(proj.id.clone(), attention);
+    mgr.pr_attention_by_project
+        .insert(proj.id.clone(), next_pr_att);
+    let _ = mgr.runtime.save(chiasma_home);
+}
+
+impl DesktopAppState {
+    pub fn tick_resident_agents(&self) {
+        self.tick_resident_agents_inner(None);
+    }
+
+    pub fn tick_resident_agents_async(state: &std::sync::Arc<Self>) {
+        state.tick_resident_agents_inner(Some(std::sync::Arc::clone(state)));
+    }
+
+    fn tick_resident_agents_inner(&self, async_arc: Option<std::sync::Arc<Self>>) {
+        let now_epoch = crate::now_epoch_secs();
+        let chiasma_home = self.chiasma_home_dir();
+        let enabled_projects: Vec<(ProjectRecord, String)> = {
+            let registry = lock_or_recover(&self.project_registry);
+            registry
+                .projects
+                .iter()
+                .filter(|p| !p.archived && p.resident_agent.enabled)
+                .map(|p| {
+                    let sr = ProjectRegistryStore::storage_root_for_project(&chiasma_home, p);
+                    (p.clone(), sr)
+                })
+                .collect()
+        };
+        let enabled_ids: HashSet<String> =
+            enabled_projects.iter().map(|(p, _)| p.id.clone()).collect();
+        {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            mgr.attention_by_project
+                .retain(|pid, _| enabled_ids.contains(pid));
+            mgr.pr_attention_by_project
+                .retain(|pid, _| enabled_ids.contains(pid));
+            if enabled_projects.is_empty() || mgr.runtime.global_paused {
+                return;
+            }
+        }
+        for (proj, storage_root) in enabled_projects {
+            let (prev_rt, prev_pr_att) = {
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                let rt = mgr.runtime.projects.get(&proj.id).cloned().unwrap_or_default();
+                if now_epoch.saturating_sub(rt.last_tick_epoch) < DEFAULT_TICK_INTERVAL_SECS {
+                    continue;
+                }
+                if rt.next_allowed_tick_epoch > now_epoch {
+                    continue;
+                }
+                if !mgr.in_flight_projects.insert(proj.id.clone()) {
+                    continue;
+                }
+                let pr_att = mgr
+                    .pr_attention_by_project
+                    .get(&proj.id)
+                    .cloned()
+                    .unwrap_or_default();
+                (rt, pr_att)
+            };
+
+            if let Some(ref bg_arc) = async_arc {
+                let bg_state = std::sync::Arc::clone(bg_arc);
+                let bg_home = chiasma_home.clone();
+                let proj_id = proj.id.clone();
+                let thread_name = format!("chiasma-resident-{proj_id}");
+                if std::thread::Builder::new()
+                    .name(thread_name)
+                    .spawn(move || {
+                        run_resident_project_tick(
+                            &bg_state,
+                            &proj,
+                            &storage_root,
+                            &bg_home,
+                            now_epoch,
+                            &prev_rt,
+                            &prev_pr_att,
+                        );
+                    })
+                    .is_err()
+                {
+                    lock_or_recover(&self.resident_agent)
+                        .in_flight_projects
+                        .remove(&proj_id);
+                }
+            } else {
+                run_resident_project_tick(
+                    self,
+                    &proj,
+                    &storage_root,
+                    &chiasma_home,
+                    now_epoch,
+                    &prev_rt,
+                    &prev_pr_att,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projects::{ProjectRecord, ResidentAgentConfig, ResidentPermission};
+    use crate::server::LocalBridgeServer;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn test_legacy_project_json_migrates_to_resident_disabled() {
+        let legacy_json = JsonValue::parse(
+            r##"{
+                "id": "legacy-proj",
+                "spaceId": "work",
+                "name": "Legacy",
+                "accentColor": "#60a5fa",
+                "primaryRepoPath": null,
+                "linkedRepoPaths": [],
+                "instructions": "",
+                "knowledge": [],
+                "pinned": false,
+                "archived": false,
+                "lastOpenedAtEpoch": 100
+            }"##,
+        )
+        .expect("valid json");
+        let rec = ProjectRecord::from_json_value(&legacy_json).expect("project record");
+        assert!(!rec.resident_agent.enabled);
+        assert_eq!(rec.resident_agent.permission, ResidentPermission::Observe);
+        assert!(!rec.resident_agent.auto_worktree_reclaim);
+    }
+
+    #[test]
+    fn test_disabled_project_is_never_evaluated() {
+        let root = make_temp_dir("chiasma-resident-disabled");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"q-1","title":"Q1","agent":"codex","status":"needs_decision","stopReason":"disconnected","linkedPrs":[{"number":42,"state":"OPEN"}]}]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        state.tick_resident_agents();
+
+        let status_raw = LocalBridgeServer::route_request(&state, "GET", "/api/resident/status", "");
+        let status = JsonValue::parse(&status_raw).expect("status json");
+        let projects = status.get("projects").and_then(JsonValue::as_array).expect("projects");
+        assert!(!projects.is_empty());
+        assert_eq!(projects[0].get("enabled").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(projects[0].get("lastOutcome").and_then(JsonValue::as_str), Some("disabled"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_idle_project_without_targets_sets_idle_no_targets() {
+        let root = make_temp_dir("chiasma-resident-idle");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"q-done","title":"Done","agent":"codex","status":"done"}]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let active_id = state.active_project_id();
+        let update_body = format!(
+            r#"{{"id":"{}","residentAgent":{{"enabled":true,"permission":"observe"}}}}"#,
+            active_id
+        );
+        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/projects/update", &update_body);
+        state.tick_resident_agents();
+
+        let status_raw = LocalBridgeServer::route_request(&state, "GET", "/api/resident/status", "");
+        let status = JsonValue::parse(&status_raw).expect("status json");
+        let projects = status.get("projects").and_then(JsonValue::as_array).expect("projects");
+        let target = projects
+            .iter()
+            .find(|p| p.get("projectId").and_then(JsonValue::as_str) == Some(active_id.as_str()))
+            .expect("active proj");
+        assert_eq!(target.get("lastOutcome").and_then(JsonValue::as_str), Some("idle_no_targets"));
+        assert_eq!(target.get("watchedPrCount").and_then(JsonValue::as_u64), Some(0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_multi_project_isolation_and_attention_aggregation() {
+        let root = make_temp_dir("chiasma-resident-multi");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        fs::create_dir_all(repo_a.join(".chiasma")).expect("mkdir a");
+        fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir b");
+        fs::write(
+            repo_a.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"qa-1","title":"Task A","agent":"codex","status":"needs_decision","stopReason":"auth_required"}]}"#,
+        )
+        .expect("write a");
+        fs::write(
+            repo_b.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"qb-1","title":"Task B","agent":"claude_code","status":"needs_decision","stopReason":"approval_wait"}]}"#,
+        )
+        .expect("write b");
+
+        let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
+        let proj_a_id = state.active_project_id();
+        let proj_b_id = {
+            let chiasma_home = state.chiasma_home_dir();
+            let mut reg = lock_or_recover(&state.project_registry);
+            let id = reg.ensure_project_for_repo(&repo_b.to_string_lossy());
+            if let Some(pa) = reg.find_by_id_mut(&proj_a_id) {
+                pa.resident_agent = ResidentAgentConfig {
+                    enabled: true,
+                    permission: ResidentPermission::Observe,
+                    auto_worktree_reclaim: false,
+                };
+            }
+            if let Some(pb) = reg.find_by_id_mut(&id) {
+                pb.resident_agent = ResidentAgentConfig {
+                    enabled: true,
+                    permission: ResidentPermission::Observe,
+                    auto_worktree_reclaim: false,
+                };
+            }
+            reg.save(&chiasma_home).expect("save reg");
+            id
+        };
+        assert_ne!(proj_a_id, proj_b_id);
+        state.tick_resident_agents();
+
+        let att_raw = LocalBridgeServer::route_request(&state, "GET", "/api/resident/attention", "");
+        let att = JsonValue::parse(&att_raw).expect("att json");
+        let items = att.get("items").and_then(JsonValue::as_array).expect("items");
+        assert_eq!(items.len(), 2);
+        let has_a = items.iter().any(|i| i.get("id").and_then(JsonValue::as_str) == Some("qa-1"));
+        let has_b = items.iter().any(|i| i.get("id").and_then(JsonValue::as_str) == Some("qb-1"));
+        assert!(has_a && has_b, "both inactive and active project attention items must be collected");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_restart_preserves_pause_and_prevents_duplicate_resume() {
+        let root = make_temp_dir("chiasma-resident-restart");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        let today = utc_date_key(crate::now_epoch_secs());
+        let ws = format!(
+            r#"{{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{{"id":"q-dup","title":"Dup","agent":"codex","status":"needs_decision","stopReason":"disconnected","autoResumeState":{{"dateKey":"{}","countToday":1,"lastStopReason":"disconnected","escalatedToHuman":true}}}}]}}"#,
+            today
+        );
+        fs::write(repo.join(".chiasma/workspace-state.json"), ws).expect("write state");
+
+        let state1 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let chiasma_home = state1.chiasma_home_dir();
+        let pause_resp = LocalBridgeServer::route_request(&state1, "POST", "/api/resident/pause", r#"{"paused":true}"#);
+        assert!(pause_resp.contains(r#""paused":true"#));
+        drop(state1);
+
+        let loaded_rt = ResidentRuntimeStore::load(&chiasma_home);
+        assert!(loaded_rt.global_paused);
+
+        let proj = ProjectRecord {
+            id: "p1".to_string(),
+            space_id: "work".to_string(),
+            name: "P1".to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(repo.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: None,
+            default_model: None,
+            default_approval_mode: None,
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 0,
+            active_epic_count: 0,
+            active_session_count: 1,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: false,
+            },
+        };
+        let state2 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let (rt2, attention, _) = evaluate_single_project(
+            &state2,
+            &proj,
+            &repo.to_string_lossy(),
+            crate::now_epoch_secs(),
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        assert_eq!(rt2.last_outcome, "ok");
+        assert_eq!(attention.len(), 1);
+        assert_eq!(attention[0].session_id, "q-dup");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_backoff_secs_scales_and_caps() {
+        assert_eq!(backoff_secs(1), 30);
+        assert_eq!(backoff_secs(2), 60);
+        assert_eq!(backoff_secs(3), 120);
+        assert_eq!(backoff_secs(10), MAX_BACKOFF_SECS);
+    }
+
+    #[test]
+    fn test_manual_stop_approval_wait_and_cooldown_are_protected() {
+        let root = make_temp_dir("chiasma-resident-protections");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-manual","title":"Manual","agent":"codex","status":"needs_decision","stopReason":"disconnected","manuallyStopped":true},
+                {"id":"q-approval","title":"Approval","agent":"codex","status":"needs_decision","stopReason":"disconnected","pendingApproval":{"id":"a1","resolved":false}},
+                {"id":"q-cooldown","title":"Cooldown","agent":"claude_code","status":"needs_decision","stopReason":"rate_limit"}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let now = crate::now_epoch_secs();
+        {
+            let mut cooldowns = lock_or_recover(&state.model_cooldowns);
+            cooldowns.insert(
+                "claude_code:default".to_string(),
+                crate::ModelCooldownEntry {
+                    key: "claude_code:default".to_string(),
+                    agent: "claude_code".to_string(),
+                    model: String::new(),
+                    until_epoch: now + 600,
+                    reason: "rate_limit".to_string(),
+                    model_scoped: false,
+                    account_id: "default".to_string(),
+                },
+            );
+        }
+
+        let proj = ProjectRecord {
+            id: "p-prot".to_string(),
+            space_id: "work".to_string(),
+            name: "Prot".to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(repo.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: None,
+            default_model: None,
+            default_approval_mode: None,
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 0,
+            active_epic_count: 0,
+            active_session_count: 3,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: false,
+            },
+        };
+        let (rt, _, _) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            now,
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        // いずれも保護されて自動再開が起動しない（last_action_summary が None）
+        assert_eq!(rt.last_outcome, "ok");
+        assert!(rt.last_action_summary.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pr_autopilot_mode_watch_off_unset_and_observe_immutability() {
+        let root = make_temp_dir("chiasma-resident-pr-immutability");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-unset","title":"Unset","agent":"codex","status":"needs_decision","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/a","linkedPrs":[{"number":1,"state":"OPEN"}]},
+                {"id":"q-watch","title":"Watch","agent":"codex","status":"needs_decision","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/b","linkedPrs":[{"number":2,"state":"OPEN"}],"prAutopilot":{"mode":"watch","state":{"status":"監視中"}}},
+                {"id":"q-off","title":"Off","agent":"codex","status":"needs_decision","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/c","linkedPrs":[{"number":3,"state":"OPEN"}],"prAutopilot":{"mode":"off","state":{"status":"オフ"}}}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let next_pa = PrAutopilotStateDoc {
+            status: "書き換えテスト".to_string(),
+            ..Default::default()
+        };
+        let _ = patch_pr_autopilot_state(&state, &repo.to_string_lossy(), "q-unset", &next_pa);
+        let _ = patch_pr_autopilot_state(&state, &repo.to_string_lossy(), "q-watch", &next_pa);
+        let _ = patch_pr_autopilot_state(&state, &repo.to_string_lossy(), "q-off", &next_pa);
+
+        let after_raw = fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let after = JsonValue::parse(&after_raw).expect("parse");
+        let quicks = after.get("quickSessions").and_then(JsonValue::as_array).expect("quicks");
+        assert!(quicks[0].get("prAutopilot").is_none(), "unset prAutopilot must not be created");
+        assert_eq!(
+            quicks[1].get("prAutopilot").and_then(|p| p.get("mode")).and_then(JsonValue::as_str),
+            Some("watch")
+        );
+        assert_eq!(
+            quicks[1].get("prAutopilot").and_then(|p| p.get("state")).and_then(|s| s.get("status")).and_then(JsonValue::as_str),
+            Some("監視中")
+        );
+        assert_eq!(
+            quicks[2].get("prAutopilot").and_then(|p| p.get("state")).and_then(|s| s.get("status")).and_then(JsonValue::as_str),
+            Some("オフ")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_confirm_execution_allowed_blocks_mid_watch_pause_disable_and_states() {
+        let root = make_temp_dir("chiasma-resident-recheck");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-ok","title":"OK","agent":"codex","status":"in_progress","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/ok","prAutopilot":{"mode":"auto_fix","state":{}}},
+                {"id":"q-reply","title":"Reply","agent":"codex","status":"needs_decision","stopReason":"needs_input","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/r","prAutopilot":{"mode":"auto_fix","state":{}}},
+                {"id":"q-done","title":"Done","agent":"codex","status":"done","worktreeMode":"worktree","worktreePath":"/tmp/wt","worktreeBranch":"feat/d","prAutopilot":{"mode":"auto_fix","state":{}}}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoFix,
+                auto_worktree_reclaim: false,
+            };
+        }
+
+        // 許可状態なら q-ok のみ通過し、返答待ち(q-reply)・完了済み(q-done)は拒否される
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-ok", ResidentPermission::AutoFix).is_some());
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-reply", ResidentPermission::AutoFix).is_none());
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-done", ResidentPermission::AutoFix).is_none());
+
+        // 監視途中の停止(global_paused = true)でブロック
+        lock_or_recover(&state.resident_agent).runtime.global_paused = true;
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-ok", ResidentPermission::AutoFix).is_none());
+        lock_or_recover(&state.resident_agent).runtime.global_paused = false;
+
+        // 監視途中の権限引き下げ(Observe)で AutoFix がブロック
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.find_by_id_mut(&pid).expect("proj").resident_agent.permission = ResidentPermission::Observe;
+        }
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-ok", ResidentPermission::AutoFix).is_none());
+
+        // 監視途中のプロジェクト無効化(enabled = false)でブロック
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent.permission = ResidentPermission::AutoFix;
+            p.resident_agent.enabled = false;
+        }
+        assert!(confirm_execution_allowed(&state, &pid, &repo.to_string_lossy(), "q-ok", ResidentPermission::AutoFix).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_real_saved_format_external_logs_and_manual_stop_classification() {
+        let root = make_temp_dir("chiasma-resident-real-format");
+        let repo = root.join("repo");
+        let ext_log_path = DesktopAppState::session_logs_file_path(&repo.to_string_lossy(), "q-ext-rate");
+        fs::create_dir_all(ext_log_path.parent().expect("parent")).expect("mkdir logs");
+        fs::write(
+            &ext_log_path,
+            r#"[{"id":"l1","role":"assistant","eventKind":"turn_failed","isError":true,"content":"API error: 429 rate limit exceeded"}]"#,
+        )
+        .expect("write external log");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[{"id":"ep1","name":"E1","items":[
+                {"id":"ep-disc","title":"Disc","assignedAgent":"claude_code","stage":"in_progress","health":"needs_decision","finalStatus":"disconnected","stateSummary":"接続を確認中"},
+                {"id":"ep-manual","title":"Manual","assignedAgent":"antigravity","stage":"in_progress","health":"ready_for_review","stateSummary":"実行停止 — 再開または指示待ち","pulseDigest":{"blockerReason":"手動停止済み"}}
+            ]}],"quickSessions":[
+                {"id":"q-ext-rate","title":"Rate","agent":"codex","status":"needs_decision","externalizedLogCount":1,"logsLoaded":false,"sessionLogs":[]}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        let (_, mut parsed) = state
+            .read_workspace_state_for_repo_cached(&io_guard, &repo.to_string_lossy())
+            .expect("read")
+            .expect("some");
+        drop(io_guard);
+        DesktopAppState::hydrate_session_logs_value(&repo.to_string_lossy(), &mut parsed, false);
+
+        let proj = ProjectRecord {
+            id: "p1".to_string(),
+            space_id: "work".to_string(),
+            name: "P1".to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(repo.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: None,
+            default_model: None,
+            default_approval_mode: None,
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 0,
+            active_epic_count: 1,
+            active_session_count: 1,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: false,
+            },
+        };
+        let scan = scan_project_workspace_state(&proj, &parsed);
+        let ep_disc = scan.targets.iter().find(|t| t.session_id == "ep-disc").expect("ep-disc");
+        let ep_manual = scan.targets.iter().find(|t| t.session_id == "ep-manual").expect("ep-manual");
+        let q_rate = scan.targets.iter().find(|t| t.session_id == "q-ext-rate").expect("q-ext-rate");
+
+        assert_eq!(ep_disc.stop_reason, "disconnected");
+        assert_eq!(ep_manual.stop_reason, "stopped");
+        assert!(ep_manual.manually_stopped);
+        assert_eq!(q_rate.stop_reason, "rate_limit");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_unavailable_cli_escalates_to_attention_without_pseudo_success() {
+        let root = make_temp_dir("chiasma-resident-no-cli");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-nocli","title":"NoCLI","agent":"claude_code","status":"needs_decision","finalStatus":"disconnected","worktreeMode":"current_branch"}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            for tc in tcs.iter_mut() {
+                tc.available = false;
+                tc.binary_path = None;
+            }
+        }
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: false,
+            };
+        }
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+        let (rt, attention, _) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            crate::now_epoch_secs(),
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        assert_eq!(rt.last_outcome, "error_backoff");
+        assert!(attention.iter().any(|a| a.session_id == "q-nocli" && a.stop_reason == "cli_error"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_background_spine_isolation_across_projects_and_providers() {
+        let root = make_temp_dir("chiasma-resident-spine-iso");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        fs::create_dir_all(repo_a.join(".chiasma")).expect("mkdir a");
+        fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir b");
+
+        // repo_a（非アクティブ側）の ContextSpine に EpicSharedBoard と TurnDigest を保存
+        let mut spine_a = crate::ContextSpineStore::load_from_repo(&repo_a.to_string_lossy());
+        let mut board_a = agent_kanban_core::context_spine::EpicSharedBoardRecord::new("ep-a", "", "");
+        board_a.upsert("intent", "k1", "A-only-intent", "", "s-a");
+        spine_a.epics.insert("ep-a".to_string(), board_a);
+        let mut ledger_a = agent_kanban_core::context_spine::SessionContextLedger::new();
+        ledger_a.append_digest("codex", "", "turn", "A intent", "A digest", Vec::new(), "completed");
+        spine_a.sessions.insert("s-a".to_string(), ledger_a);
+        spine_a.save_to_repo(&repo_a.to_string_lossy()).expect("save a");
+
+        // repo_b をアクティブとして起動
+        let state = DesktopAppState::with_workspace_override(&repo_b.to_string_lossy(), true);
+
+        for provider in ["claude_code", "codex", "antigravity"] {
+            let (cap, seq, rev) = state.peek_spine_delta_capsule_for_storage(
+                &repo_a.to_string_lossy(),
+                &repo_a.to_string_lossy(),
+                Some("ep-a"),
+                "s-a",
+                provider,
+                false,
+                "",
+            );
+            assert!(cap.contains("A-only-intent"), "provider {provider} must see inactive project's L3 intent");
+            assert!(rev > 0);
+            state.commit_spine_provider_sync_for_storage(
+                &repo_a.to_string_lossy(),
+                "s-a",
+                provider,
+                seq,
+                rev,
+            );
+        }
+
+        // アクティブ側の repo_b には repo_a の情報が混入していないこと
+        let (cap_b, _, _) = state.peek_spine_delta_capsule("s-a", "claude_code", false, "");
+        assert!(!cap_b.contains("A-only-intent"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_utc_date_key_and_persistence_failure_propagation() {
+        assert_eq!(utc_date_key(0), "1970-01-01");
+        assert_eq!(utc_date_key(1_765_670_400), "2025-12-14");
+
+        let root = make_temp_dir("chiasma-resident-persist-err");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        // workspace-state.json が存在しない場合は Err を返し、失敗を握りつぶさない
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pa = PrAutopilotStateDoc::from_json(None, &utc_date_key(1_765_670_400));
+        assert!(patch_pr_autopilot_state(&state, &repo.to_string_lossy(), "missing", &pa).is_err());
+        assert!(patch_auto_resume_state(
+            &state,
+            &repo.to_string_lossy(),
+            "missing",
+            "2025-12-14",
+            1,
+            "disconnected",
+            false,
+            1_765_670_400,
+            None,
+        )
+        .is_err());
+
+        // 壊れた JSON でも Err を返す
+        fs::write(repo.join(".chiasma/workspace-state.json"), "{invalid-json").expect("write");
+        assert!(patch_pr_autopilot_state(&state, &repo.to_string_lossy(), "q1", &pa).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_evaluate_fix_turn_outcome_blocks_unverified_or_restarted_turns() {
+        let root = make_temp_dir("chiasma-resident-fix-outcome");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        assert!(WorktreeManager::run_git(&repo, &["init", "-b", "feat/fix"]).expect("init").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["config", "user.name", "Test"]).expect("cfg").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["config", "user.email", "t@example.com"]).expect("cfg").status.success());
+        fs::write(repo.join("f.txt"), "v1\n").expect("write");
+        assert!(WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["commit", "-m", "init"]).expect("commit").status.success());
+        let sha1 = String::from_utf8_lossy(
+            &WorktreeManager::run_git(&repo, &["rev-parse", "HEAD"]).expect("sha1").stdout,
+        )
+        .trim()
+        .to_string();
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let target = SessionScanTarget {
+            session_id: "s-fix".to_string(),
+            kind: "quick".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "Fix".to_string(),
+            agent_slug: "codex".to_string(),
+            model_variant: None,
+            approval_mode: None,
+            external_session_id: None,
+            worktree_path: Some(repo.to_string_lossy().to_string()),
+            worktree_branch: Some("feat/fix".to_string()),
+            worktree_mode: Some("worktree".to_string()),
+            base_branch: "main".to_string(),
+            pr_number: Some(10),
+            pr_url: None,
+            open_prs: vec![(10, None)],
+            open_issue_numbers: Vec::new(),
+            pr_autopilot_mode: "auto_fix".to_string(),
+            pr_autopilot_state_json: None,
+            stop_reason: String::new(),
+            manually_stopped: false,
+            has_pending_approval: false,
+            question_summary: String::new(),
+            has_queued_turn: false,
+            auto_resume_count_today: 0,
+            auto_resume_date_key: String::new(),
+            auto_resume_last_reason: String::new(),
+            auto_resume_last_attempt_ms: 0,
+            auto_resume_escalated: false,
+            blocked_work_count: 0,
+        };
+
+        let la = crate::resident_pr::PrLastAction {
+            kind: "enqueue_fix".to_string(),
+            trigger: "ci_failure".to_string(),
+            head_sha: sha1.clone(),
+            at_epoch: 1000,
+            local_head_sha: Some(sha1.clone()),
+            pr_number: Some(10),
+            repo_path: Some(repo.to_string_lossy().to_string()),
+            turn_seq: Some(1),
+        };
+
+        // 1. ランナー履歴なし（再起動後など）は Interrupted として扱い push しない
+        assert!(matches!(
+            evaluate_fix_turn_outcome(&state, &repo.to_string_lossy(), &target, 10, &sha1, &la),
+            FixTurnOutcome::Interrupted { .. }
+        ));
+
+        // 2. 既存の未Pushコミットがある場合も、修正ターンで新規コミットが増えていなければ Interrupted
+        fs::write(repo.join("f.txt"), "preexisting\n").expect("write");
+        assert!(WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["commit", "-m", "preexisting"]).expect("commit").status.success());
+        let sha_pre = String::from_utf8_lossy(
+            &WorktreeManager::run_git(&repo, &["rev-parse", "HEAD"]).expect("sha_pre").stdout,
+        )
+        .trim()
+        .to_string();
+        let mut la_pre = la.clone();
+        la_pre.local_head_sha = Some(sha_pre.clone());
+        let mut target_pre = target.clone();
+        target_pre.stop_reason = "ci_or_conflict".to_string(); // draft_ci_failed / draft_conflict 残存ケース
+
+        // ランナーに同一ターン完了がなければ Interrupted
+        assert!(matches!(
+            evaluate_fix_turn_outcome(&state, &repo.to_string_lossy(), &target_pre, 10, &sha1, &la_pre),
+            FixTurnOutcome::Interrupted { .. }
+        ));
+
+        // 3. clear_pr_last_action_in_workspace は watch モードでも lastAction を破棄し、再有効化で復活しない
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-fix","title":"Fix","agent":"codex","status":"in_progress","prAutopilot":{"mode":"watch","state":{"status":"監視中","lastAction":{"kind":"enqueue_fix","trigger":"ci_failure","headSha":"sha1","at":1000}}}}
+            ]}"#,
+        )
+        .expect("write");
+        let state2 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        assert!(clear_pr_last_action_in_workspace(&state2, &repo.to_string_lossy(), "s-fix").expect("clear"));
+        let raw_after = fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let parsed_after = JsonValue::parse(&raw_after).expect("parse");
+        let pa_after = parsed_after
+            .pointer("/quickSessions/0/prAutopilot")
+            .expect("pa");
+        assert_eq!(pa_after.get("mode").and_then(JsonValue::as_str), Some("watch"));
+        assert!(pa_after.get("state").and_then(|s| s.get("lastAction")).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_auto_resume_reconcile_clears_stale_state_and_handles_failure_reoccurrence() {
+        let root = make_temp_dir("chiasma-resident-ar-reconcile");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-ok","title":"OK","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","stateSummary":"接続を確認中","pulseDigest":{"blockerReason":"接続切れ","stopReason":"disconnected"},"sessionLogs":[{"id":"e1","role":"assistant","eventKind":"turn_failed","isError":true,"content":"429 rate limit exceeded"}],"autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastStopReason":"disconnected","escalatedToHuman":false,"pendingTurnSeq":1}},
+                {"id":"q-fail","title":"Fail","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastStopReason":"disconnected","escalatedToHuman":false,"pendingTurnSeq":1}}
+            ]}"#,
+        )
+        .expect("write");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        let (_, parsed) = state
+            .read_workspace_state_for_repo_cached(&io_guard, &repo.to_string_lossy())
+            .expect("read")
+            .expect("some");
+        drop(io_guard);
+
+        // 1. ランナー履歴なし（再起動等）の場合は pendingTurnSeq をクリアし escalatedToHuman = true
+        assert!(reconcile_pending_auto_resumes_for_project(
+            &state,
+            &repo.to_string_lossy(),
+            &parsed
+        ));
+        let raw_after_lost = fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let parsed_lost = JsonValue::parse(&raw_after_lost).expect("parse");
+        let q_ok_lost = find_session_in_workspace(&parsed_lost, "q-ok").expect("q-ok");
+        assert!(q_ok_lost
+            .pointer("/autoResumeState/pendingTurnSeq")
+            .is_none());
+        assert_eq!(
+            q_ok_lost
+                .pointer("/autoResumeState/escalatedToHuman")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // 2. apply_auto_resume_reconcile_to_session の成功・失敗判定（Quick / Epic 契約統一）と保護状態を検証
+        let mut ok_obj = parsed
+            .pointer("/quickSessions/0")
+            .and_then(JsonValue::as_object)
+            .expect("obj")
+            .clone();
+        assert!(apply_auto_resume_reconcile_to_session(
+            &mut ok_obj,
+            false,
+            true,
+            None,
+            Some("ext-2"),
+            false
+        ));
+        let ok_val = JsonValue::Object(ok_obj);
+        assert_eq!(ok_val.get("finalStatus").and_then(JsonValue::as_str), Some("completed"));
+        assert_eq!(ok_val.get("status").and_then(JsonValue::as_str), Some("idle"));
+        assert_eq!(ok_val.get("summary").and_then(JsonValue::as_str), Some("自動再開で完了"));
+        assert!(ok_val.get("health").is_none());
+        assert_eq!(
+            ok_val.pointer("/pulseDigest/blockerReason").and_then(JsonValue::as_str),
+            Some("実行完了（レビュー可能）")
+        );
+        assert!(ok_val.pointer("/autoResumeState/pendingTurnSeq").is_none());
+        assert_eq!(
+            ok_val
+                .pointer("/autoResumeState/lastStopReason")
+                .and_then(JsonValue::as_str),
+            Some("")
+        );
+        assert_eq!(classify_session_stop(&ok_val).0, "none");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_auto_resume_reconcile_failure_reoccurrence_and_new_failure_protection() {
+        let mut fail_val = JsonObjectBuilder::new()
+            .str("id", "q-fail")
+            .str("title", "Fail")
+            .str("agent", "codex")
+            .str("status", "needs_decision")
+            .str("finalStatus", "disconnected")
+            .str("stopReason", "disconnected")
+            .val(
+                "autoResumeState",
+                JsonObjectBuilder::new()
+                    .str("dateKey", "2026-12-14")
+                    .num_u64("countToday", 1)
+                    .str("lastStopReason", "disconnected")
+                    .bool_val("escalatedToHuman", false)
+                    .num_u64("pendingTurnSeq", 1)
+                    .build(),
+            )
+            .build();
+        let JsonValue::Object(ref mut fail_obj) = fail_val else {
+            panic!("object");
+        };
+        assert!(apply_auto_resume_reconcile_to_session(
+            fail_obj,
+            false,
+            false,
+            Some("network disconnect timeout"),
+            None,
+            false
+        ));
+        assert!(apply_auto_resume_reconcile_to_session(
+            fail_obj,
+            false,
+            false,
+            None,
+            None,
+            true
+        ));
+        assert_eq!(fail_val.get("status").and_then(JsonValue::as_str), Some("needs_decision"));
+        assert_eq!(fail_val.get("summary").and_then(JsonValue::as_str), Some("network disconnect timeout"));
+        assert_eq!(fail_val.get("stopReason").and_then(JsonValue::as_str), Some("disconnected"));
+        assert_eq!(classify_session_stop(&fail_val).0, "disconnected");
+    }
+
+    #[test]
+    fn test_auto_resume_reconcile_epic_and_protected_states() {
+        let mut epic_obj = JsonObjectBuilder::new()
+            .str("id", "ep-item-1")
+            .str("title", "Epic Item")
+            .str("health", "needs_decision")
+            .str("stateSummary", "接続を確認中")
+            .str("finalStatus", "disconnected")
+            .str("stopReason", "disconnected")
+            .val(
+                "pulseDigest",
+                JsonObjectBuilder::new()
+                    .str("blockerReason", "接続切れ")
+                    .str("stopReason", "disconnected")
+                    .build(),
+            )
+            .val(
+                "autoResumeState",
+                JsonObjectBuilder::new().num_u64("pendingTurnSeq", 2).build(),
+            )
+            .build();
+        let JsonValue::Object(ref mut epic_map) = epic_obj else {
+            panic!("object");
+        };
+        assert!(apply_auto_resume_reconcile_to_session(
+            epic_map,
+            true,
+            true,
+            None,
+            Some("ext-ep"),
+            false
+        ));
+        assert_eq!(epic_obj.get("health").and_then(JsonValue::as_str), Some("ready_for_review"));
+        assert_eq!(epic_obj.get("stateSummary").and_then(JsonValue::as_str), Some("自動再開で完了"));
+        assert!(epic_obj.get("status").is_none());
+        assert_eq!(classify_session_stop(&epic_obj).0, "none");
+
+        // 手動停止・承認待ちを上書きしない
+        let mut manual_map = BTreeMap::new();
+        manual_map.insert("id".to_string(), JsonValue::Str("q-man".to_string()));
+        manual_map.insert("manuallyStopped".to_string(), JsonValue::Bool(true));
+        manual_map.insert("status".to_string(), JsonValue::Str("needs_decision".to_string()));
+        manual_map.insert("summary".to_string(), JsonValue::Str("手動停止".to_string()));
+        assert!(apply_auto_resume_reconcile_to_session(&mut manual_map, false, true, None, None, false));
+        assert_eq!(manual_map.get("status").and_then(JsonValue::as_str), Some("needs_decision"));
+        assert_eq!(manual_map.get("summary").and_then(JsonValue::as_str), Some("手動停止"));
+
+        let mut approval_map = epic_obj.as_object().expect("map").clone();
+        approval_map.insert("health".to_string(), JsonValue::Str("needs_decision".to_string()));
+        approval_map.insert(
+            "pendingApproval".to_string(),
+            JsonObjectBuilder::new().bool_val("resolved", false).build(),
+        );
+        assert!(apply_auto_resume_reconcile_to_session(&mut approval_map, true, true, None, None, false));
+        assert_eq!(approval_map.get("health").and_then(JsonValue::as_str), Some("needs_decision"));
+    }
+
+    #[test]
+    fn test_merged_pr_persists_across_ticks_restart_and_clears_when_done_and_multi_pr_distinct() {
+        let root = make_temp_dir("chiasma-resident-merged-multi");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-merged-only","title":"Merged Only","agent":"codex","status":"ready_for_review","linkedPrs":[{"number":91,"state":"MERGED","url":"https://github.com/o/r/pull/91"}]},
+                {"id":"q-two-prs","title":"Two PRs","agent":"codex","status":"in_progress","linkedPrs":[{"number":92,"state":"OPEN","url":"https://github.com/o/r/pull/92"},{"number":93,"state":"OPEN","url":"https://github.com/o/r/pull/93"}]}
+            ]}"#,
+        )
+        .expect("write");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::Observe,
+                auto_worktree_reclaim: false,
+            };
+        }
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+
+        let now = crate::now_epoch_secs();
+        let (_, att1, _) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            now,
+            &ResidentProjectPersisted {
+                last_pr_poll_epoch: now - 10,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert!(att1
+            .iter()
+            .any(|a| a.session_id == "q-merged-only" && a.pr_number == Some(91) && a.stop_reason == "no_diff_confirm"));
+
+        let state_restarted = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let (_, att_restart, _) = evaluate_single_project(
+            &state_restarted,
+            &proj,
+            &repo.to_string_lossy(),
+            now + 30,
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        assert!(att_restart
+            .iter()
+            .any(|a| a.session_id == "q-merged-only" && a.pr_number == Some(91)));
+
+        let mut att_multi = att1.clone();
+        let pr92_item = ResidentAttentionItem {
+            project_id: pid.clone(),
+            project_name: proj.name.clone(),
+            session_id: "q-two-prs".to_string(),
+            kind: "quick_session".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "Two PRs".to_string(),
+            agent: "codex".to_string(),
+            stop_reason: "ci_or_conflict".to_string(),
+            reason_label: "CI 失敗".to_string(),
+            question_summary: "PR #92: CI 失敗".to_string(),
+            last_action_text: None,
+            pr_number: Some(92),
+            pr_url: Some("https://github.com/o/r/pull/92".to_string()),
+            waiting_ms: 0,
+            blocked_work_count: 1,
+            priority_score: 310_000,
+        };
+        let pr93_item = ResidentAttentionItem {
+            pr_number: Some(93),
+            pr_url: Some("https://github.com/o/r/pull/93".to_string()),
+            reason_label: "PR 停滞（確認待ち）".to_string(),
+            question_summary: "PR #93: BLOCKED".to_string(),
+            ..pr92_item.clone()
+        };
+        merge_pr_attention_items(&mut att_multi, &[pr92_item, pr93_item]);
+        assert!(att_multi.iter().any(|a| a.session_id == "q-two-prs" && a.pr_number == Some(92)));
+        assert!(att_multi.iter().any(|a| a.session_id == "q-two-prs" && a.pr_number == Some(93)));
+
+        assert!(patch_session_json_in_workspace(&state, &repo.to_string_lossy(), "q-merged-only", |obj| {
+            obj.insert("status".to_string(), JsonValue::Str("done".to_string()));
+            true
+        })
+        .expect("mark done"));
+        let (_, att_done, _) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            now + 60,
+            &ResidentProjectPersisted {
+                last_pr_poll_epoch: now,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert!(!att_done.iter().any(|a| a.session_id == "q-merged-only"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_multi_pr_issue_sync_noop_write_prevention_and_attention_carry_forward() {
+        let root = make_temp_dir("chiasma-resident-gh-sync");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":5,"epics":[],"quickSessions":[
+                {"id":"q-multi","title":"Multi PR","agent":"codex","status":"in_progress",
+                 "linkedPrs":[{"number":10,"state":"OPEN"},{"number":11,"state":"OPEN"}],
+                 "linkedIssues":[{"number":20,"state":"OPEN"},{"number":21,"state":"CLOSED"}]}
+            ]}"#,
+        )
+        .expect("write state");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::Observe,
+                auto_worktree_reclaim: false,
+            };
+        }
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+
+        // 1. 複数 PR / Issue の抽出と状態同期
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        let (_, parsed) = state
+            .read_workspace_state_for_repo_cached(&io_guard, &repo.to_string_lossy())
+            .expect("read")
+            .expect("some");
+        drop(io_guard);
+        let scan = scan_project_workspace_state(&proj, &parsed);
+        assert_eq!(scan.watched_pr_count, 2);
+        assert_eq!(scan.watched_issue_count, 1);
+        assert_eq!(scan.targets[0].open_prs.len(), 2);
+        assert_eq!(scan.targets[0].open_issue_numbers, vec![20]);
+
+        assert!(sync_linked_pr_in_workspace(
+            &state,
+            &repo.to_string_lossy(),
+            "q-multi",
+            11,
+            "MERGED",
+            Some("https://github.com/o/r/pull/11"),
+        )
+        .expect("sync pr"));
+        assert!(sync_linked_issue_in_workspace(
+            &state,
+            &repo.to_string_lossy(),
+            "q-multi",
+            20,
+            "CLOSED",
+            Some("https://github.com/o/r/issues/20"),
+        )
+        .expect("sync issue"));
+        let after_sync_raw =
+            fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let after_sync = JsonValue::parse(&after_sync_raw).expect("parse");
+        let ver_after_sync = after_sync
+            .get("workspaceSaveVersion")
+            .and_then(JsonValue::as_u64)
+            .expect("ver");
+        assert_eq!(ver_after_sync, 7);
+
+        // 変更がない同一値の同期では workspaceSaveVersion を増やさない（反復書き込み防止）
+        assert!(!sync_linked_pr_in_workspace(
+            &state,
+            &repo.to_string_lossy(),
+            "q-multi",
+            11,
+            "MERGED",
+            Some("https://github.com/o/r/pull/11"),
+        )
+        .expect("noop sync pr"));
+        let after_noop_raw =
+            fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read");
+        let after_noop = JsonValue::parse(&after_noop_raw).expect("parse");
+        assert_eq!(
+            after_noop.get("workspaceSaveVersion").and_then(JsonValue::as_u64),
+            Some(7)
+        );
+
+        // 2. PR 監視周期外（should_poll_pr = false）でも要対応項目が消滅しない
+        let pr_att = ResidentAttentionItem {
+            project_id: pid.clone(),
+            project_name: proj.name.clone(),
+            session_id: "q-multi".to_string(),
+            kind: "quick_session".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "Multi PR".to_string(),
+            agent: "codex".to_string(),
+            stop_reason: "ci_or_conflict".to_string(),
+            reason_label: "CI 失敗".to_string(),
+            question_summary: "PR #10: CI 失敗".to_string(),
+            last_action_text: Some("CI 失敗を検出".to_string()),
+            pr_number: Some(10),
+            pr_url: Some("https://github.com/o/r/pull/10".to_string()),
+            waiting_ms: 0,
+            blocked_work_count: 1,
+            priority_score: 310_000,
+        };
+        let now = crate::now_epoch_secs();
+        let prev_rt = ResidentProjectPersisted {
+            last_pr_poll_epoch: now - 10,
+            ..Default::default()
+        };
+        let (_, total_att, carried_pr_att) = evaluate_single_project(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            now,
+            &prev_rt,
+            &[pr_att],
+        );
+        assert_eq!(carried_pr_att.len(), 1);
+        assert!(total_att.iter().any(|a| a.pr_number == Some(10) && a.pr_url.is_some()));
+
+        // 3. プロジェクト無効化で要対応項目がクリアされる
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.find_by_id_mut(&pid).expect("proj").resident_agent.enabled = false;
+        }
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.attention_by_project.insert(pid.clone(), total_att);
+        }
+        state.tick_resident_agents();
+        let att_after_disable = LocalBridgeServer::route_request(&state, "GET", "/api/resident/attention", "");
+        let att_json = JsonValue::parse(&att_after_disable).expect("att json");
+        assert_eq!(
+            att_json
+                .get("items")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(0)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn commit_test_file_and_sha(dir: &Path, file: &str, content: &str, msg: &str) -> String {
+        fs::write(dir.join(file), content).expect("write");
+        assert!(WorktreeManager::run_git(dir, &["add", file]).expect("add").status.success());
+        assert!(WorktreeManager::run_git(dir, &["commit", "-m", msg]).expect("commit").status.success());
+        String::from_utf8_lossy(&WorktreeManager::run_git(dir, &["rev-parse", "HEAD"]).expect("sha").stdout)
+            .trim()
+            .to_string()
+    }
+
+    fn git_ref_sha(dir: &Path, rev: &str) -> String {
+        String::from_utf8_lossy(&WorktreeManager::run_git(dir, &["rev-parse", rev]).expect("rev-parse").stdout)
+            .trim()
+            .to_string()
+    }
+
+    fn setup_abc_pr_fixture(
+        name: &str,
+    ) -> (PathBuf, PathBuf, PathBuf, String, String, DesktopAppState, ProjectRecord, SessionScanTarget) {
+        let root = make_temp_dir(name);
+        let bare = root.join("bare.git");
+        let repo = root.join("repo");
+        fs::create_dir_all(&bare).expect("mkdir bare");
+        assert!(WorktreeManager::run_git(&bare, &["init", "--bare"]).expect("bare init").status.success());
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir repo");
+        assert!(WorktreeManager::run_git(&repo, &["init", "-b", "feat/abc"]).expect("init").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["config", "user.name", "Test"]).expect("cfg").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["config", "user.email", "t@example.com"]).expect("cfg").status.success());
+        let sha_a = commit_test_file_and_sha(&repo, "a.txt", "A\n", "commit A");
+        assert!(WorktreeManager::run_git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]).expect("remote").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["push", "-u", "origin", "feat/abc"]).expect("push A").status.success());
+        let sha_b = commit_test_file_and_sha(&repo, "b.txt", "B\n", "unpushed B");
+        let repo_esc = repo.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            format!(
+                r#"{{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                    {{"id":"q-abc","title":"ABC","agent":"codex","status":"in_progress","worktreeMode":"worktree","worktreeBranch":"feat/abc","worktreePath":"{repo_esc}","prAutopilot":{{"mode":"auto_fix","state":{{"status":"監視中"}}}}}}
+                ]}}"#
+            ),
+        )
+        .expect("write ws");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let entry = reg.find_by_id_mut(&pid).expect("entry");
+            entry.resident_agent.enabled = true;
+            entry.resident_agent.permission = ResidentPermission::AutoFix;
+        }
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+        let target = SessionScanTarget {
+            session_id: "q-abc".to_string(),
+            kind: "quick".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "ABC".to_string(),
+            agent_slug: "codex".to_string(),
+            model_variant: None,
+            approval_mode: None,
+            external_session_id: None,
+            worktree_path: Some(repo.to_string_lossy().to_string()),
+            worktree_branch: Some("feat/abc".to_string()),
+            worktree_mode: Some("worktree".to_string()),
+            base_branch: "main".to_string(),
+            pr_number: Some(42),
+            pr_url: Some("https://github.com/o/r/pull/42".to_string()),
+            open_prs: vec![(42, Some("https://github.com/o/r/pull/42".to_string()))],
+            open_issue_numbers: Vec::new(),
+            pr_autopilot_mode: "auto_fix".to_string(),
+            pr_autopilot_state_json: None,
+            stop_reason: String::new(),
+            manually_stopped: false,
+            has_pending_approval: false,
+            question_summary: String::new(),
+            has_queued_turn: false,
+            auto_resume_count_today: 0,
+            auto_resume_date_key: String::new(),
+            auto_resume_last_reason: String::new(),
+            auto_resume_last_attempt_ms: 0,
+            auto_resume_escalated: false,
+            blocked_work_count: 0,
+        };
+        (root, bare, repo, sha_a, sha_b, state, proj, target)
+    }
+
+    #[test]
+    fn test_resident_pr_plan_prevents_preexisting_unpushed_commits_and_allows_clean_a_to_c() {
+        let (root, bare, repo, sha_a, sha_b, state, proj, target) =
+            setup_abc_pr_fixture("chiasma-resident-unpushed-abc");
+        let pr_json = JsonObjectBuilder::new()
+            .num_u64("number", 42)
+            .str("state", "OPEN")
+            .str("headRefOid", &sha_a)
+            .str("headRefName", "feat/abc")
+            .build();
+        let prev_pa = PrAutopilotStateDoc::from_json(None, "2026-12-14");
+
+        // 1. PR head A に対しローカル HEAD が B のまま ResidentPrPlan::Fix を実行すると中止され要対応キューに入る
+        let mut att_fix = Vec::new();
+        let mut sum_fix = None;
+        execute_resident_pr_plan(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &repo.to_string_lossy(),
+            &target,
+            42,
+            Some("https://github.com/o/r/pull/42".to_string()),
+            &pr_json,
+            &prev_pa,
+            true,
+            ResidentPrPlan::Fix {
+                trigger: "ci_failure".to_string(),
+                prompt: "fix".to_string(),
+                summary: "fix".to_string(),
+                next_state: prev_pa.clone(),
+            },
+            &mut att_fix,
+            &mut sum_fix,
+        )
+        .expect("abort fix");
+        assert!(sum_fix.is_none());
+        assert_eq!(att_fix.len(), 1);
+        assert!(att_fix[0].question_summary.contains("既存の未Pushコミット"));
+        assert_eq!(git_ref_sha(&bare, "refs/heads/feat/abc"), sha_a);
+
+        // 2. Bot 修正 C を積んだ状態で ResidentPrPlan::Push が呼ばれても、開始時 HEAD が B (!= A) なら B/C は push されない
+        let sha_c = commit_test_file_and_sha(&repo, "c.txt", "C\n", "bot fix C");
+        let mut prev_mismatch = prev_pa.clone();
+        prev_mismatch.last_action = Some(crate::resident_pr::PrLastAction {
+            kind: "enqueue_fix".to_string(),
+            trigger: "ci_failure".to_string(),
+            head_sha: sha_a.clone(),
+            at_epoch: 1000,
+            local_head_sha: Some(sha_b),
+            pr_number: Some(42),
+            repo_path: Some(repo.to_string_lossy().to_string()),
+            turn_seq: Some(1),
+        });
+        let mut att_push_block = Vec::new();
+        let mut sum_push_block = None;
+        execute_resident_pr_plan(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &repo.to_string_lossy(),
+            &target,
+            42,
+            Some("https://github.com/o/r/pull/42".to_string()),
+            &pr_json,
+            &prev_mismatch,
+            true,
+            ResidentPrPlan::Push {
+                head_sha: sha_a.clone(),
+                verified_head_sha: sha_c,
+                next_state: prev_mismatch.clone(),
+            },
+            &mut att_push_block,
+            &mut sum_push_block,
+        )
+        .expect("block push");
+        assert!(sum_push_block.is_none());
+        assert_eq!(att_push_block.len(), 1);
+        assert!(att_push_block[0].question_summary.contains("一致しない"));
+        assert_eq!(git_ref_sha(&bare, "refs/heads/feat/abc"), sha_a);
+
+        // 3. 通常の A -> C は成功して bare リモートが C に更新される
+        assert!(WorktreeManager::run_git(&repo, &["reset", "--hard", &sha_a]).expect("reset A").status.success());
+        let sha_c_clean = commit_test_file_and_sha(&repo, "c_clean.txt", "C_CLEAN\n", "bot fix C clean");
+        let mut prev_clean = prev_pa;
+        prev_clean.last_action = Some(crate::resident_pr::PrLastAction {
+            kind: "enqueue_fix".to_string(),
+            trigger: "ci_failure".to_string(),
+            head_sha: sha_a.clone(),
+            at_epoch: 1000,
+            local_head_sha: Some(sha_a.clone()),
+            pr_number: Some(42),
+            repo_path: Some(repo.to_string_lossy().to_string()),
+            turn_seq: Some(1),
+        });
+        let mut att_ok = Vec::new();
+        let mut sum_ok = None;
+        execute_resident_pr_plan(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &repo.to_string_lossy(),
+            &target,
+            42,
+            Some("https://github.com/o/r/pull/42".to_string()),
+            &pr_json,
+            &prev_clean,
+            true,
+            ResidentPrPlan::Push {
+                head_sha: sha_a,
+                verified_head_sha: sha_c_clean.clone(),
+                next_state: prev_clean.clone(),
+            },
+            &mut att_ok,
+            &mut sum_ok,
+        )
+        .expect("ok push");
+        assert!(att_ok.is_empty(), "att_ok={att_ok:?}");
+        assert!(sum_ok.as_deref().is_some_and(|s| s.contains("push")));
+        assert_eq!(git_ref_sha(&bare, "refs/heads/feat/abc"), sha_c_clean);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_save_workspace_state_preserves_backend_last_action_and_pending_turn() {
+        let root = make_temp_dir("chiasma-resident-ws-conflict");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-keep","title":"Keep","agent":"codex","status":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":1000,"lastStopReason":"disconnected","pendingTurnSeq":2},"prAutopilot":{"mode":"auto_fix","state":{"handledCommentIds":[],"attemptsByKey":{},"streakByTrigger":{},"dailyDateKey":"2026-12-14","dailyCountByTrigger":{},"status":"修正中","lastAction":{"kind":"enqueue_fix","trigger":"ci_failure","headSha":"sha_a","at":2000,"localHeadSha":"sha_a","prNumber":42,"repoPath":"/tmp/r","turnSeq":3}}}}
+            ]}"#,
+        )
+        .expect("write");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        // UI 側が古いスナップショット（lastAction なし、pendingTurnSeq なし、workspaceSaveVersion が大きい）で保存しても保護される
+        let stale_ui_save = r#"{"workspaceSaveVersion":999999999999,"epics":[],"quickSessions":[
+            {"id":"q-keep","title":"Keep","agent":"codex","status":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":1000,"lastStopReason":"disconnected"},"prAutopilot":{"mode":"auto_fix","state":{"handledCommentIds":[],"attemptsByKey":{},"streakByTrigger":{},"dailyDateKey":"2026-12-14","dailyCountByTrigger":{},"status":"監視中"}}}
+        ]}"#;
+        assert!(state.save_workspace_state_json(stale_ui_save).expect("save"));
+
+        let reloaded = state.load_workspace_state_json().expect("reload");
+        let parsed = JsonValue::parse(&reloaded).expect("parse");
+        let qs = find_session_in_workspace(&parsed, "q-keep").expect("q-keep");
+        let pa = PrAutopilotStateDoc::from_json(qs.pointer("/prAutopilot/state"), "2026-12-14");
+        let la = pa.last_action.expect("lastAction preserved");
+        assert_eq!(la.local_head_sha.as_deref(), Some("sha_a"));
+        assert_eq!(la.pr_number, Some(42));
+        assert_eq!(la.repo_path.as_deref(), Some("/tmp/r"));
+        assert_eq!(la.turn_seq, Some(3));
+        assert_eq!(
+            qs.pointer("/autoResumeState/pendingTurnSeq").and_then(JsonValue::as_u64),
+            Some(2)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_save_workspace_state_protects_auto_resume_across_quick_and_epic() {
+        let root = make_temp_dir("chiasma-resident-ar-protect");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[{"id":"ep1","title":"E","items":[
+                {"id":"e-unset","title":"EU","assignedAgent":"codex","health":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":2,"lastAttemptAt":2000,"lastStopReason":"rate_limit","pendingTurnSeq":4}},
+                {"id":"e-done","title":"ED","assignedAgent":"codex","health":"ready_for_review","finalStatus":"completed","stateSummary":"自動再開で完了","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":"","escalatedToHuman":false}}
+            ]}],"quickSessions":[
+                {"id":"q-prev","title":"QP","agent":"codex","status":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":2,"lastAttemptAt":2000,"lastStopReason":"rate_limit","pendingTurnSeq":3}},
+                {"id":"q-done","title":"QD","agent":"codex","status":"idle","finalStatus":"completed","summary":"自動再開で完了","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":"","escalatedToHuman":false}},
+                {"id":"q-man","title":"QM","agent":"codex","status":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"pendingTurnSeq":5}}
+            ]}"#,
+        )
+        .expect("write");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let stale_ui_save = r#"{"workspaceSaveVersion":999999999999,"epics":[{"id":"ep1","title":"E","items":[
+            {"id":"e-unset","title":"EU","assignedAgent":"codex","health":"needs_decision"},
+            {"id":"e-done","title":"ED","assignedAgent":"codex","health":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","stateSummary":"接続を確認中","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":"disconnected","pendingTurnSeq":2}}
+        ]}],"quickSessions":[
+            {"id":"q-prev","title":"QP","agent":"codex","status":"needs_decision","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":1000,"lastStopReason":"disconnected"}},
+            {"id":"q-done","title":"QD","assignedAgent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続を確認中","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":"disconnected","pendingTurnSeq":3}},
+            {"id":"q-man","title":"QM","assignedAgent":"codex","status":"needs_decision","manuallyStopped":true,"stopReason":"stopped"}
+        ]}"#;
+        assert!(state.save_workspace_state_json(stale_ui_save).expect("save"));
+
+        let parsed = JsonValue::parse(&state.load_workspace_state_json().expect("reload")).expect("parse");
+        let e_unset = find_session_in_workspace(&parsed, "e-unset").expect("e-unset");
+        assert_eq!(e_unset.pointer("/autoResumeState/pendingTurnSeq").and_then(JsonValue::as_u64), Some(4));
+        assert_eq!(e_unset.pointer("/autoResumeState/countToday").and_then(JsonValue::as_u64), Some(2));
+
+        let q_prev = find_session_in_workspace(&parsed, "q-prev").expect("q-prev");
+        assert_eq!(q_prev.pointer("/autoResumeState/pendingTurnSeq").and_then(JsonValue::as_u64), Some(3));
+        assert_eq!(q_prev.pointer("/autoResumeState/lastStopReason").and_then(JsonValue::as_str), Some("rate_limit"));
+
+        let e_done = find_session_in_workspace(&parsed, "e-done").expect("e-done");
+        assert!(e_done.pointer("/autoResumeState/pendingTurnSeq").is_none());
+        assert_eq!(e_done.get("health").and_then(JsonValue::as_str), Some("ready_for_review"));
+
+        let q_done = find_session_in_workspace(&parsed, "q-done").expect("q-done");
+        assert!(q_done.pointer("/autoResumeState/pendingTurnSeq").is_none());
+        assert_eq!(q_done.get("status").and_then(JsonValue::as_str), Some("idle"));
+
+        let q_man = find_session_in_workspace(&parsed, "q-man").expect("q-man");
+        assert_eq!(q_man.get("manuallyStopped").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(q_man.get("stopReason").and_then(JsonValue::as_str), Some("stopped"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_save_workspace_state_respects_real_ui_manual_stop_and_epic_running_in_worktree() {
+        let root = make_temp_dir("chiasma-resident-ui-stop-run");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[{"id":"ep1","title":"E","items":[
+                {"id":"e-stop","title":"ES","assignedAgent":"codex","health":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","stateSummary":"接続を確認中","autoResumeState":{"dateKey":"2026-12-14","countToday":2,"lastAttemptAt":2000,"lastStopReason":"disconnected","pendingTurnSeq":4}},
+                {"id":"e-run","title":"ER","assignedAgent":"codex","health":"ready_for_review","finalStatus":"completed","stateSummary":"自動再開で完了","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000,"lastStopReason":""}}
+            ]}],"quickSessions":[
+                {"id":"q-stop","title":"QS","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続を確認中","autoResumeState":{"dateKey":"2026-12-14","countToday":2,"lastAttemptAt":2000,"lastStopReason":"disconnected","pendingTurnSeq":3}}
+            ]}"#,
+        )
+        .expect("write");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        // App.tsx:7338-7380 の実際の手動停止形式と App.tsx:5917 の Epic running_in_worktree 形式を保存
+        let ui_save = r#"{"workspaceSaveVersion":999999999999,"epics":[{"id":"ep1","title":"E","items":[
+            {"id":"e-stop","title":"ES","assignedAgent":"codex","health":"ready_for_review","stateSummary":"実行停止 — 再開または指示待ち","pulseDigest":{"blockerReason":"手動停止済み"},"autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":1000,"pendingTurnSeq":1}},
+            {"id":"e-run","title":"ER","assignedAgent":"codex","health":"running_in_worktree","stateSummary":"実行中","autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":2000}}
+        ]}],"quickSessions":[
+            {"id":"q-stop","title":"QS","agent":"codex","status":"idle","summary":"実行停止 — 再開または指示待ち","pulseDigest":{"blockerReason":"手動停止済み"},"autoResumeState":{"dateKey":"2026-12-14","countToday":1,"lastAttemptAt":1000,"pendingTurnSeq":1}}
+        ]}"#;
+        assert!(state.save_workspace_state_json(ui_save).expect("save"));
+
+        let parsed = JsonValue::parse(&state.load_workspace_state_json().expect("reload")).expect("parse");
+        let e_stop = find_session_in_workspace(&parsed, "e-stop").expect("e-stop");
+        assert_eq!(e_stop.get("stateSummary").and_then(JsonValue::as_str), Some("実行停止 — 再開または指示待ち"));
+        assert_eq!(e_stop.pointer("/pulseDigest/blockerReason").and_then(JsonValue::as_str), Some("手動停止済み"));
+        assert!(e_stop.pointer("/autoResumeState/pendingTurnSeq").is_none());
+
+        let q_stop = find_session_in_workspace(&parsed, "q-stop").expect("q-stop");
+        assert_eq!(q_stop.get("summary").and_then(JsonValue::as_str), Some("実行停止 — 再開または指示待ち"));
+        assert_eq!(q_stop.pointer("/pulseDigest/blockerReason").and_then(JsonValue::as_str), Some("手動停止済み"));
+        assert!(q_stop.pointer("/autoResumeState/pendingTurnSeq").is_none());
+
+        let e_run = find_session_in_workspace(&parsed, "e-run").expect("e-run");
+        assert_eq!(e_run.get("health").and_then(JsonValue::as_str), Some("running_in_worktree"));
+        assert_eq!(e_run.get("stateSummary").and_then(JsonValue::as_str), Some("実行中"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
