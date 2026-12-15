@@ -2711,28 +2711,366 @@ impl DesktopAppState {
         total
     }
 
+    fn chia_effective_model_and_effort(&self) -> (String, String) {
+        let spec = self.resolve_chia_model_spec(None);
+        let model = if spec.model.trim().is_empty() || spec.model.trim() == "default" {
+            match spec.agent.as_str() {
+                "claude_code" => "claude-opus-5.5".to_string(),
+                "antigravity" => "gemini-4-hydrogen".to_string(),
+                _ => "gpt-6.3-astra".to_string(),
+            }
+        } else {
+            spec.model
+        };
+        let effort = if spec.effort.trim().is_empty() {
+            "high".to_string()
+        } else {
+            spec.effort
+        };
+        (model, effort)
+    }
+
+    pub(crate) fn invoke_chia_llm(
+        &self,
+        prompt: &str,
+        system_prompt: &str,
+    ) -> Result<String, String> {
+        let (model_id, effort) = self.chia_effective_model_and_effort();
+        self.invoke_cli_llm(&crate::cli_llm::CliLlmRequest {
+            model_id: &model_id,
+            effort: &effort,
+            prompt,
+            system_prompt: if system_prompt.trim().is_empty() {
+                None
+            } else {
+                Some(system_prompt)
+            },
+            cwd: None,
+            timeout: std::time::Duration::from_secs(30),
+            isolated: true,
+        })
+        .map_err(|e| format!("Chia LLM 推論エラー ({}): model={model_id}", e.code()))
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "API委任パラメータと安全検証コンテキストを受け取るため")]
+    pub(crate) fn plan_and_delegate_chia_bots(
+        &self,
+        proj: &ProjectRecord,
+        session_id: &str,
+        objective: &str,
+        engine_kind: &str,
+        agent_override: Option<&str>,
+        worktree_path: Option<&str>,
+        parent_depth: u8,
+    ) -> Result<(String, Vec<crate::chia_bots::ChiaBotTask>), String> {
+        self.validate_chia_delegation_target(proj, session_id)?;
+        let (karte_hint, growth_desc) = {
+            let mgr = lock_or_recover(&self.resident_agent);
+            let kh = mgr
+                .chia
+                .karte
+                .active_efficiency_hint()
+                .unwrap_or_default();
+            let gd = mgr
+                .chia
+                .growth
+                .policies
+                .iter()
+                .find(|p| p.active)
+                .map(|p| p.description.clone())
+                .unwrap_or_default();
+            (kh, gd)
+        };
+        let system_prompt = "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
+        let prompt = format!(
+            "次の依頼を解釈し、必要な派生 Bot タスク計画を JSON のみで返してください。\n\
+             プロジェクト: {}\n\
+             許可権限: {}\n\
+             対象セッション: {}\n\
+             カルテ指針: {}\n\
+             成長ポリシー: {}\n\
+             依頼内容: {}\n\n\
+             制約:\n\
+             - role は researcher / developer / qa / coordinator のいずれか\n\
+             - 許可権限が observe または auto_resume の場合、developer は絶対に計画しないこと\n\
+             - dependsOnIndices は自分より小さいインデックスの配列（例: [0]）\n\
+             出力JSON例:\n\
+             {{\"intentSummary\":\"要約\",\"tasks\":[{{\"role\":\"researcher\",\"objective\":\"原因調査\",\"dependsOnIndices\":[]}}]}}",
+            proj.name,
+            proj.resident_agent.permission.as_str(),
+            session_id,
+            karte_hint,
+            growth_desc,
+            objective
+        );
+        let raw = self.invoke_chia_llm(&prompt, system_prompt)?;
+        let plan = crate::chia_bots::parse_and_validate_delegation_plan(
+            &raw,
+            proj.resident_agent.permission,
+        )?;
+        let chiasma_home = self.chiasma_home_dir();
+        let now_epoch = crate::now_epoch_secs();
+        let created_ids: Vec<String> = {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            if mgr.runtime.global_paused {
+                return Err("Chia が一時停止中のため委任できません".to_string());
+            }
+            let tasks = mgr.chia.bots.auto_delegate_with_plan(
+                proj,
+                session_id,
+                &plan,
+                engine_kind,
+                agent_override,
+                worktree_path,
+                parent_depth,
+                now_epoch,
+            )?;
+            if !tasks.is_empty() {
+                mgr.chia.push_history(
+                    now_epoch,
+                    "bot_delegated",
+                    Some(&proj.id),
+                    Some(&proj.name),
+                    Some(session_id),
+                    "delegate_bots",
+                    &format!(
+                        "Chia が {} 件の派生Botタスクを計画しました: {}",
+                        tasks.len(),
+                        plan.intent_summary
+                    ),
+                    objective,
+                    "acted",
+                );
+            }
+            mgr.chia.save(&chiasma_home)?;
+            tasks.into_iter().map(|t| t.id).collect()
+        };
+        self.reconcile_and_dispatch_chia_bots();
+        let mgr = lock_or_recover(&self.resident_agent);
+        let tasks = created_ids
+            .iter()
+            .filter_map(|id| mgr.chia.bots.tasks.iter().find(|t| &t.id == id).cloned())
+            .collect();
+        Ok((plan.intent_summary, tasks))
+    }
+
     pub fn evaluate_chia_now(&self) -> String {
+        self.evaluate_chia_with_llm(true)
+    }
+
+    pub fn evaluate_chia_with_llm(&self, force: bool) -> String {
         self.reconcile_and_dispatch_chia_bots();
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
         let all_projects = lock_or_recover(&self.project_registry).projects.clone();
         let real_harness_lessons = self.count_real_harness_lessons(&all_projects);
-        let mut mgr = lock_or_recover(&self.resident_agent);
-        let runtime_projects = mgr.runtime.projects.clone();
-        let attention_snapshot = mgr.attention_by_project.clone();
-        let in_flight_snapshot = mgr.in_flight_projects.clone();
-        let paused = mgr.runtime.global_paused;
-        mgr.chia.evaluate_cross_project_with_lessons(
-            &all_projects,
-            &runtime_projects,
-            &attention_snapshot,
-            &in_flight_snapshot,
-            real_harness_lessons,
-            paused,
-            now_epoch,
+        let (runtime_projects, in_flight_snapshot, paused, fp, candidates, prev_fp, karte_hint) = {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            let rt = mgr.runtime.projects.clone();
+            let att = mgr.attention_by_project.clone();
+            let inf = mgr.in_flight_projects.clone();
+            let paused = mgr.runtime.global_paused;
+            let prev_fp = mgr.chia.last_llm_fingerprint.clone();
+            let snap = mgr.chia.collect_llm_evaluation_snapshot(
+                &all_projects,
+                &rt,
+                &att,
+                &inf,
+                real_harness_lessons,
+                paused,
+                now_epoch,
+            );
+            let Some((fp, candidates)) = snap else {
+                let _ = mgr.chia.save(&chiasma_home);
+                return mgr.chia.build_status_json(paused);
+            };
+            let kh = mgr
+                .chia
+                .karte
+                .active_efficiency_hint()
+                .unwrap_or_default();
+            (rt, inf, paused, fp, candidates, prev_fp, kh)
+        };
+        if !force && prev_fp.as_deref() == Some(fp.as_str()) {
+            let mgr = lock_or_recover(&self.resident_agent);
+            return mgr.chia.build_status_json(paused);
+        }
+        let cand_lines: Vec<String> = candidates
+            .iter()
+            .take(8)
+            .map(|c| {
+                format!(
+                    "- sessionId={} project={}({}) perm={} kind={} stopReason={} title={}",
+                    c.session_id,
+                    c.project_name,
+                    c.project_id,
+                    c.permission,
+                    c.kind,
+                    c.stop_reason,
+                    c.title
+                )
+            })
+            .collect();
+        let system_prompt = "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
+        let prompt = format!(
+            "以下の候補一覧を評価し、最優先候補と次の行動を JSON のみで返してください。\n\
+             カルテ指針: {karte_hint}\n\
+             候補一覧:\n{}\n\n\
+             制約:\n\
+             - selectedSessionId は候補一覧に存在する sessionId のいずれか\n\
+             - actionKind は auto_fix_pr / auto_resume / confirm_near_completion / escalate_attention / monitor のいずれか（observe 権限では auto_fix_pr と auto_resume 禁止）\n\
+             出力JSON例:\n\
+             {{\"summary\":\"要約\",\"selectedSessionId\":\"s1\",\"actionKind\":\"escalate_attention\",\"reason\":\"判断理由\",\"orderedSessionIds\":[\"s1\"]}}",
+            cand_lines.join("\n")
         );
+        let llm_res = self.invoke_chia_llm(&prompt, system_prompt);
+        let mut mgr = lock_or_recover(&self.resident_agent);
+        match llm_res {
+            Ok(raw) => {
+                if let Err(err) = mgr.chia.apply_llm_evaluation(
+                    &raw,
+                    &all_projects,
+                    &runtime_projects,
+                    &in_flight_snapshot,
+                    candidates.clone(),
+                    fp,
+                    paused,
+                    now_epoch,
+                ) {
+                    mgr.chia.apply_llm_evaluation_failure(
+                        &all_projects,
+                        candidates,
+                        &err,
+                        paused,
+                        now_epoch,
+                    );
+                }
+            }
+            Err(err) => {
+                mgr.chia.apply_llm_evaluation_failure(
+                    &all_projects,
+                    candidates,
+                    &err,
+                    paused,
+                    now_epoch,
+                );
+            }
+        }
         let _ = mgr.chia.save(&chiasma_home);
         mgr.chia.build_status_json(paused)
+    }
+
+    pub(crate) fn try_synthesize_completed_chia_session(
+        &self,
+        project_id: &str,
+        session_id: &str,
+    ) {
+        let key = format!("{project_id}::{session_id}");
+        let (should_run, task_lines) = {
+            let mgr = lock_or_recover(&self.resident_agent);
+            if mgr.chia.integrated_session_keys.contains(&key) {
+                return;
+            }
+            let related: Vec<&crate::chia_bots::ChiaBotTask> = mgr
+                .chia
+                .bots
+                .tasks
+                .iter()
+                .filter(|t| t.project_id == project_id && t.session_id == session_id)
+                .collect();
+            if related.is_empty()
+                || related
+                    .iter()
+                    .any(|t| !matches!(t.status.as_str(), "completed" | "failed"))
+            {
+                return;
+            }
+            let lines: Vec<String> = related
+                .iter()
+                .map(|t| {
+                    let out = t
+                        .result_summary
+                        .as_deref()
+                        .or(t.error_message.as_deref())
+                        .unwrap_or("(要約なし)");
+                    format!(
+                        "- role={} status={} objective={} output={}",
+                        t.role.as_str(),
+                        t.status,
+                        t.objective,
+                        out
+                    )
+                })
+                .collect();
+            (true, lines)
+        };
+        if !should_run {
+            return;
+        }
+        let prompt = format!(
+            "派生 Bot の実行結果を統合し、最終要約と判断理由を JSON のみで返してください。\n\
+             対象セッション: {session_id}\n\
+             各Botの結果:\n{}\n\
+             出力JSON例: {{\"summary\":\"統合要約\",\"reason\":\"次の判断・推奨事項\"}}",
+            task_lines.join("\n")
+        );
+        let llm_res = self.invoke_chia_llm(
+            &prompt,
+            "あなたは Chiasma の統括 Bot Chia です。必ず JSON のみを出力してください。",
+        );
+        let now_epoch = crate::now_epoch_secs();
+        let chiasma_home = self.chiasma_home_dir();
+        let mut mgr = lock_or_recover(&self.resident_agent);
+        mgr.chia.integrated_session_keys.insert(key);
+        match llm_res.and_then(|raw| {
+            let json = crate::chia::extract_json_object_from_text(&raw)
+                .ok_or_else(|| "統合判断 JSON を抽出できませんでした".to_string())?;
+            let summary = json
+                .get("summary")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "統合判断に summary がありません".to_string())?
+                .to_string();
+            let reason = json
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("全派生Botの結果を統合しました")
+                .to_string();
+            Ok((summary, reason))
+        }) {
+            Ok((summary, reason)) => {
+                mgr.chia.decision.summary = summary.clone();
+                mgr.chia.push_history(
+                    now_epoch,
+                    "synthesis",
+                    Some(project_id),
+                    None,
+                    Some(session_id),
+                    "synthesize_bots",
+                    &summary,
+                    &reason,
+                    "ok",
+                );
+            }
+            Err(err) => {
+                let msg = format!("統合判断の LLM 推論に失敗したため個別結果を表示中: {err}");
+                mgr.chia.push_history(
+                    now_epoch,
+                    "synthesis_failed",
+                    Some(project_id),
+                    None,
+                    Some(session_id),
+                    "synthesize_bots",
+                    &msg,
+                    &err,
+                    "failed",
+                );
+            }
+        }
+        let _ = mgr.chia.save(&chiasma_home);
     }
 
     fn check_workspace_session_delegatable(sess: &JsonValue) -> Result<(), String> {
@@ -2872,6 +3210,7 @@ impl DesktopAppState {
                 .cloned()
                 .collect()
         };
+        let mut finished_sessions: Vec<(String, String)> = Vec::new();
         for task in active_tasks {
             let Some(ref exec_sid) = task.execution_session_id else {
                 let mut mgr = lock_or_recover(&self.resident_agent);
@@ -2918,6 +3257,7 @@ impl DesktopAppState {
                         let summary = extract_last_reply_summary(&snap.events);
                         let _ = mgr.chia.bots.complete_task(&task.id, true, &summary, now_epoch);
                     }
+                    finished_sessions.push((task.project_id.clone(), task.session_id.clone()));
                 }
                 Some(_) => {
                     let mut mgr = lock_or_recover(&self.resident_agent);
@@ -2927,6 +3267,7 @@ impl DesktopAppState {
                         "実行プロセスが失敗またはキャンセルされました",
                         now_epoch,
                     );
+                    finished_sessions.push((task.project_id.clone(), task.session_id.clone()));
                 }
                 None => {
                     let mut mgr = lock_or_recover(&self.resident_agent);
@@ -2936,8 +3277,12 @@ impl DesktopAppState {
                         "実行プロセスが存在しないため終了しました",
                         now_epoch,
                     );
+                    finished_sessions.push((task.project_id.clone(), task.session_id.clone()));
                 }
             }
+        }
+        for (pid, sid) in finished_sessions {
+            self.try_synthesize_completed_chia_session(&pid, &sid);
         }
     }
 
@@ -3024,11 +3369,31 @@ impl DesktopAppState {
             } else {
                 proj.default_approval_mode.as_deref()
             };
+            let handoff_notes: Vec<String> = {
+                let mgr = lock_or_recover(&self.resident_agent);
+                task.depends_on
+                    .iter()
+                    .filter_map(|dep_id| mgr.chia.bots.tasks.iter().find(|t| &t.id == dep_id))
+                    .map(|dep| {
+                        let summary = dep
+                            .result_summary
+                            .as_deref()
+                            .unwrap_or("(要約なし)");
+                        format!("- [{}] {}: {}", dep.role.label_ja(), dep.objective, summary)
+                    })
+                    .collect()
+            };
+            let handoff_section = if handoff_notes.is_empty() {
+                String::new()
+            } else {
+                format!("\n【先行Botからの引き継ぎ成果】\n{}\n", handoff_notes.join("\n"))
+            };
             let prompt = format!(
-                "あなたは Chia から委任された {} 担当 Bot です。\n対象プロジェクト: {}\n目的: {}\n安全境界に従い、完了条件を満たす結果を簡潔に報告してください。",
+                "あなたは Chia から委任された {} 担当 Bot です。\n対象プロジェクト: {}\n目的: {}{}\n安全境界に従い、完了条件を満たす結果を簡潔に報告してください。",
                 task.role.label_ja(),
                 proj.name,
-                task.objective
+                task.objective,
+                handoff_section
             );
             match self.spawn_direct_worktree_session_for_project(
                 &storage_root,

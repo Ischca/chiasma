@@ -478,6 +478,8 @@ pub struct ChiaCoordinator {
     pub appearance: ChiaAppearanceConfig,
     pub next_seq: u64,
     pub last_recorded_signature: Option<String>,
+    pub last_llm_fingerprint: Option<String>,
+    pub integrated_session_keys: HashSet<String>,
 }
 
 impl ChiaCoordinator {
@@ -547,6 +549,8 @@ impl ChiaCoordinator {
             appearance,
             next_seq,
             last_recorded_signature,
+            last_llm_fingerprint: None,
+            integrated_session_keys: HashSet::new(),
         }
     }
 
@@ -639,6 +643,283 @@ impl ChiaCoordinator {
                 "ok",
             );
         }
+    }
+
+    pub fn collect_llm_evaluation_snapshot(
+        &mut self,
+        projects: &[ProjectRecord],
+        runtime_projects: &BTreeMap<String, ResidentProjectPersisted>,
+        attention_by_project: &BTreeMap<String, Vec<ResidentAttentionItem>>,
+        in_flight_projects: &HashSet<String>,
+        real_harness_lesson_count: usize,
+        global_paused: bool,
+        now_epoch: u64,
+    ) -> Option<(String, Vec<ChiaCandidate>)> {
+        let permitted: Vec<&ProjectRecord> = projects
+            .iter()
+            .filter(|p| !p.archived && p.resident_agent.enabled)
+            .collect();
+        if permitted.is_empty() {
+            self.candidates.clear();
+            self.decision = ChiaDecision {
+                evaluated_at_epoch: now_epoch,
+                state: ChiaLifecycleState::Disabled,
+                summary: "常駐監視が有効なプロジェクトがありません。".to_string(),
+                top_candidate: None,
+                candidate_count: 0,
+                permitted_project_count: 0,
+            };
+            self.last_llm_fingerprint = None;
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for proj in &permitted {
+            let rt = runtime_projects.get(&proj.id);
+            let items = attention_by_project
+                .get(&proj.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for item in items {
+                candidates.push(score_attention_candidate(proj, item, rt));
+            }
+            if items.is_empty() {
+                if let Some(proj_candidate) = score_project_momentum_candidate(proj, rt) {
+                    candidates.push(proj_candidate);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            let state = determine_lifecycle_state(
+                global_paused,
+                &permitted,
+                runtime_projects,
+                in_flight_projects,
+                &candidates,
+            );
+            let summary = build_decision_summary(state, &permitted, &candidates, runtime_projects);
+            self.candidates.clear();
+            self.decision = ChiaDecision {
+                evaluated_at_epoch: now_epoch,
+                state,
+                summary,
+                top_candidate: None,
+                candidate_count: 0,
+                permitted_project_count: permitted.len(),
+            };
+            self.last_llm_fingerprint = None;
+            return None;
+        }
+        if !global_paused {
+            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
+            self.apply_growth_and_boost(&mut candidates, real_harness_lesson_count, now_epoch);
+        }
+        let mut parts: Vec<String> = candidates
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}:{}:{}:{}:{}:{}",
+                    c.project_id,
+                    c.session_id,
+                    c.kind,
+                    c.stop_reason,
+                    c.permission,
+                    c.pr_number.unwrap_or(0)
+                )
+            })
+            .collect();
+        parts.sort();
+        let fp = format!(
+            "paused={}|karte={}|{}",
+            global_paused,
+            self.karte.updated_at_epoch,
+            parts.join(";")
+        );
+        Some((fp, candidates))
+    }
+
+    pub fn apply_llm_evaluation(
+        &mut self,
+        raw_llm_output: &str,
+        projects: &[ProjectRecord],
+        runtime_projects: &BTreeMap<String, ResidentProjectPersisted>,
+        in_flight_projects: &HashSet<String>,
+        mut candidates: Vec<ChiaCandidate>,
+        fp: String,
+        global_paused: bool,
+        now_epoch: u64,
+    ) -> Result<(), String> {
+        let json = extract_json_object_from_text(raw_llm_output)
+            .ok_or_else(|| "Chia 評価の構造化 JSON を抽出できませんでした".to_string())?;
+        let summary = json
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Chia 評価に summary が含まれていません".to_string())?
+            .to_string();
+        let selected_sid = json
+            .get("selectedSessionId")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Chia 評価に selectedSessionId が含まれていません".to_string())?;
+        let action_str = json
+            .get("actionKind")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .ok_or_else(|| "Chia 評価に actionKind が含まれていません".to_string())?;
+        let action_kind = parse_action_kind(action_str)
+            .ok_or_else(|| format!("不正な actionKind です: {action_str}"))?;
+        let reason = json
+            .get("reason")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Chia 評価に reason が含まれていません".to_string())?
+            .to_string();
+
+        let selected_idx = candidates
+            .iter()
+            .position(|c| c.session_id == selected_sid)
+            .ok_or_else(|| format!("実在しない候補セッションが指定されました: {selected_sid}"))?;
+
+        let selected_perm = candidates[selected_idx].permission.as_str();
+        let perm_allowed = match action_kind {
+            ChiaActionKind::AutoFixPr => selected_perm == "auto_fix",
+            ChiaActionKind::AutoResume => matches!(selected_perm, "auto_resume" | "auto_fix"),
+            _ => true,
+        };
+        if !perm_allowed {
+            return Err(format!(
+                "権限 '{selected_perm}' に対して許可されない行動 '{}' が指定されました",
+                action_kind.as_str()
+            ));
+        }
+
+        if let Some(order_arr) = json.get("orderedSessionIds").and_then(JsonValue::as_array) {
+            let ordered_ids: Vec<&str> = order_arr.iter().filter_map(JsonValue::as_str).collect();
+            candidates.sort_by_key(|c| {
+                if c.session_id == selected_sid {
+                    0
+                } else {
+                    ordered_ids
+                        .iter()
+                        .position(|id| *id == c.session_id)
+                        .map_or(usize::MAX, |i| i + 1)
+                }
+            });
+        } else if selected_idx > 0 {
+            let chosen = candidates.remove(selected_idx);
+            candidates.insert(0, chosen);
+        }
+
+        if let Some(top) = candidates.first_mut() {
+            top.action_kind = action_kind;
+            top.reason = reason.clone();
+            top.executable_autonomously = matches!(
+                action_kind,
+                ChiaActionKind::AutoFixPr | ChiaActionKind::AutoResume
+            );
+        }
+
+        let permitted: Vec<&ProjectRecord> = projects
+            .iter()
+            .filter(|p| !p.archived && p.resident_agent.enabled)
+            .collect();
+        let top = candidates.first().cloned();
+        let state = determine_lifecycle_state(
+            global_paused,
+            &permitted,
+            runtime_projects,
+            in_flight_projects,
+            &candidates,
+        );
+        self.decision = ChiaDecision {
+            evaluated_at_epoch: now_epoch,
+            state,
+            summary: summary.clone(),
+            top_candidate: top.clone(),
+            candidate_count: candidates.len(),
+            permitted_project_count: permitted.len(),
+        };
+        self.candidates = candidates;
+        self.last_llm_fingerprint = Some(fp);
+
+        let sig = format!(
+            "{}:{}:{}",
+            state.as_str(),
+            top.as_ref().map(|c| c.project_id.as_str()).unwrap_or(""),
+            top.as_ref().map(|c| c.session_id.as_str()).unwrap_or("")
+        );
+        if !global_paused && self.last_recorded_signature.as_deref() != Some(sig.as_str()) {
+            self.last_recorded_signature = Some(sig);
+            if let Some(ref c) = top {
+                let outcome = if c.executable_autonomously {
+                    "planned"
+                } else {
+                    "waiting_human"
+                };
+                self.push_history(
+                    now_epoch,
+                    "decision",
+                    Some(&c.project_id),
+                    Some(&c.project_name),
+                    Some(&c.session_id),
+                    c.action_kind.as_str(),
+                    &summary,
+                    &reason,
+                    outcome,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_llm_evaluation_failure(
+        &mut self,
+        projects: &[ProjectRecord],
+        mut candidates: Vec<ChiaCandidate>,
+        err: &str,
+        global_paused: bool,
+        now_epoch: u64,
+    ) {
+        let permitted_count = projects
+            .iter()
+            .filter(|p| !p.archived && p.resident_agent.enabled)
+            .count();
+        for c in &mut candidates {
+            c.executable_autonomously = false;
+            c.action_kind = ChiaActionKind::EscalateAttention;
+        }
+        let reason = format!("Chia の LLM 推論に失敗したためルール判定での自動実行を保留しました: {err}");
+        if let Some(top) = candidates.first_mut() {
+            top.reason = reason.clone();
+        }
+        let top = candidates.first().cloned();
+        self.decision = ChiaDecision {
+            evaluated_at_epoch: now_epoch,
+            state: if global_paused {
+                ChiaLifecycleState::Paused
+            } else {
+                ChiaLifecycleState::WaitingHuman
+            },
+            summary: format!("LLM 推論失敗のため自動判断を保留中 ({err})"),
+            top_candidate: top.clone(),
+            candidate_count: candidates.len(),
+            permitted_project_count: permitted_count,
+        };
+        self.candidates = candidates;
+        self.push_history(
+            now_epoch,
+            "evaluation_failed",
+            top.as_ref().map(|c| c.project_id.as_str()),
+            top.as_ref().map(|c| c.project_name.as_str()),
+            top.as_ref().map(|c| c.session_id.as_str()),
+            "escalate_attention",
+            &self.decision.summary.clone(),
+            &reason,
+            "failed",
+        );
     }
 
     pub fn evaluate_cross_project(
@@ -952,6 +1233,55 @@ fn observe_karte_from_evaluation(
             &evidence_key,
             now_epoch,
         );
+    }
+}
+
+fn parse_json_object_slice(s: &str) -> Option<JsonValue> {
+    JsonValue::parse(s).ok().filter(|v| matches!(v, JsonValue::Object(_)))
+}
+
+pub fn extract_json_object_from_text(raw: &str) -> Option<JsonValue> {
+    let trimmed = raw.trim();
+    if let Some(v) = parse_json_object_slice(trimmed) {
+        return Some(v);
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if start < end {
+            if let Some(v) = parse_json_object_slice(&trimmed[start..=end]) {
+                return Some(v);
+            }
+        }
+    }
+    for (start, _) in trimmed.match_indices('{') {
+        let mut depth = 0usize;
+        for (offset, ch) in trimmed[start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if let Some(v) = parse_json_object_slice(&trimmed[start..=start + offset]) {
+                            return Some(v);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_action_kind(s: &str) -> Option<ChiaActionKind> {
+    match s.trim() {
+        "auto_fix_pr" => Some(ChiaActionKind::AutoFixPr),
+        "auto_resume" => Some(ChiaActionKind::AutoResume),
+        "confirm_near_completion" => Some(ChiaActionKind::ConfirmNearCompletion),
+        "escalate_attention" => Some(ChiaActionKind::EscalateAttention),
+        "monitor" => Some(ChiaActionKind::Monitor),
+        "none" => Some(ChiaActionKind::None),
+        _ => None,
     }
 }
 
@@ -1382,6 +1712,7 @@ mod tests {
         fs::write(repo_c.join(".chiasma/workspace-state.json"), state_c).expect("write c");
 
         let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
+        let _mock_llm = crate::chia_bots::tests::install_mock_chia_llm_for_test(&state, "chia-prio-llm");
         {
             let mut reg = lock_or_recover(&state.project_registry);
             reg.projects.push(make_project(
@@ -1536,6 +1867,7 @@ mod tests {
         let repo = make_temp_dir("chia-perm-repo");
         fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
         let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let _mock_llm = crate::chia_bots::tests::install_mock_chia_llm_for_test(&state, "chia-dedup-llm");
         {
             let mut reg = lock_or_recover(&state.project_registry);
             reg.projects.push(make_project(
@@ -1636,6 +1968,7 @@ mod tests {
         fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir b");
 
         let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
+        let _mock_llm = crate::chia_bots::tests::install_mock_chia_llm_for_test(&state, "chia-e2e-llm");
         let chiasma_home = state.chiasma_home_dir();
         {
             let mut reg = lock_or_recover(&state.project_registry);
@@ -1782,6 +2115,7 @@ mod tests {
         let repo = make_temp_dir("chia-real-signals");
         fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
         let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let _mock_llm = crate::chia_bots::tests::install_mock_chia_llm_for_test(&state, "chia-signals-llm");
         {
             let mut reg = lock_or_recover(&state.project_registry);
             let mut proj = make_project(

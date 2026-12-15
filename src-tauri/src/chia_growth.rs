@@ -562,6 +562,7 @@ mod tests {
         let repo = make_temp_dir("chiagrowth-perm");
         fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
         let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let _mock_llm = crate::chia_bots::tests::install_mock_chia_llm_for_test(&state, "chia-growth-llm");
         {
             let mut reg = lock_or_recover(&state.project_registry);
             reg.projects.push(ProjectRecord {

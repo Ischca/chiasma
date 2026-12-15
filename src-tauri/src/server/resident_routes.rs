@@ -219,62 +219,28 @@ fn handle_bots_delegate(state: &DesktopAppState, body: &str) -> String {
         return json_err("対象プロジェクトが見つかりません");
     };
 
-    if let Err(e) = state.validate_chia_delegation_target(&proj, session_id) {
-        return json_err(&e);
+    match state.plan_and_delegate_chia_bots(
+        &proj,
+        session_id,
+        objective,
+        engine_kind,
+        agent_override,
+        worktree_path,
+        parent_depth,
+    ) {
+        Ok((intent_summary, tasks)) => {
+            let arr = tasks
+                .iter()
+                .map(crate::chia_bots::ChiaBotTask::to_json_value)
+                .collect();
+            JsonObjectBuilder::new()
+                .str("status", "ok")
+                .str("intentSummary", &intent_summary)
+                .val("tasks", JsonValue::Array(arr))
+                .build_string()
+        }
+        Err(e) => json_err(&e),
     }
-
-    let chiasma_home = state.chiasma_home_dir();
-    let now_epoch = crate::now_epoch_secs();
-    let created_ids: Vec<String> = {
-        let mut mgr = lock_or_recover(&state.resident_agent);
-        if mgr.runtime.global_paused {
-            return json_err("Chia が一時停止中のため委任できません");
-        }
-        match mgr.chia.bots.auto_delegate(
-            &proj,
-            session_id,
-            objective,
-            engine_kind,
-            agent_override,
-            worktree_path,
-            parent_depth,
-            now_epoch,
-        ) {
-            Ok(tasks) => {
-                if !tasks.is_empty() {
-                    mgr.chia.push_history(
-                        now_epoch,
-                        "bot_delegated",
-                        Some(&proj.id),
-                        Some(&proj.name),
-                        Some(session_id),
-                        "delegate_bots",
-                        &format!("{}件の派生Botタスクを自動割り当てしました", tasks.len()),
-                        objective,
-                        "acted",
-                    );
-                }
-                if let Err(e) = mgr.chia.save(&chiasma_home) {
-                    return json_err(&e);
-                }
-                tasks.into_iter().map(|t| t.id).collect()
-            }
-            Err(e) => return json_err(&e),
-        }
-    };
-
-    state.reconcile_and_dispatch_chia_bots();
-
-    let mgr = lock_or_recover(&state.resident_agent);
-    let arr = created_ids
-        .iter()
-        .filter_map(|id| mgr.chia.bots.tasks.iter().find(|t| &t.id == id))
-        .map(crate::chia_bots::ChiaBotTask::to_json_value)
-        .collect();
-    JsonObjectBuilder::new()
-        .str("status", "ok")
-        .val("tasks", JsonValue::Array(arr))
-        .build_string()
 }
 
 fn handle_bots_complete(state: &DesktopAppState, body: &str) -> String {
@@ -347,6 +313,16 @@ fn handle_bots_complete(state: &DesktopAppState, body: &str) -> String {
         }
     };
     state.reconcile_and_dispatch_chia_bots();
+    let task_meta = lock_or_recover(&state.resident_agent)
+        .chia
+        .bots
+        .tasks
+        .iter()
+        .find(|t| t.id == task_id)
+        .map(|t| (t.project_id.clone(), t.session_id.clone()));
+    if let Some((pid, sid)) = task_meta {
+        state.try_synthesize_completed_chia_session(&pid, &sid);
+    }
     result_json
 }
 

@@ -330,6 +330,89 @@ impl ChiaBotTask {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedBotTask {
+    pub role: ChiaBotRole,
+    pub objective: String,
+    pub depends_on_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChiaDelegationPlan {
+    pub intent_summary: String,
+    pub tasks: Vec<PlannedBotTask>,
+}
+
+pub fn parse_and_validate_delegation_plan(
+    raw_llm_output: &str,
+    perm: ResidentPermission,
+) -> Result<ChiaDelegationPlan, String> {
+    let json = crate::chia::extract_json_object_from_text(raw_llm_output)
+        .ok_or_else(|| "委任計画の構造化 JSON を抽出できませんでした".to_string())?;
+    let intent_summary = json
+        .get("intentSummary")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("LLM 計画に基づく派生 Bot 委任")
+        .to_string();
+    let tasks_arr = json
+        .get("tasks")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "委任計画に tasks 配列が含まれていません".to_string())?;
+    if tasks_arr.is_empty() {
+        return Err("委任計画の tasks が空です".to_string());
+    }
+    let mut tasks = Vec::new();
+    for (idx, item) in tasks_arr.iter().enumerate() {
+        let role_str = item
+            .get("role")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("tasks[{idx}] に role がありません"))?;
+        let role = ChiaBotRole::parse(role_str)
+            .ok_or_else(|| format!("tasks[{idx}] の role が不正です: {role_str}"))?;
+        if !perm.allows_auto_fix() && role == ChiaBotRole::Developer {
+            return Err(format!(
+                "現在の権限 '{}' では developer ロールを計画できません",
+                perm.as_str()
+            ));
+        }
+        let objective = item
+            .get("objective")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("tasks[{idx}] に objective がありません"))?
+            .to_string();
+        let mut depends_on_indices = Vec::new();
+        if let Some(deps_arr) = item.get("dependsOnIndices").and_then(JsonValue::as_array) {
+            for dep in deps_arr {
+                let dep_idx = dep
+                    .as_u64()
+                    .ok_or_else(|| format!("tasks[{idx}] の dependsOnIndices が数値ではありません"))?
+                    as usize;
+                if dep_idx >= idx {
+                    return Err(format!(
+                        "tasks[{idx}] の依存先インデックス {dep_idx} が自己参照または循環しています"
+                    ));
+                }
+                if !depends_on_indices.contains(&dep_idx) {
+                    depends_on_indices.push(dep_idx);
+                }
+            }
+        }
+        tasks.push(PlannedBotTask {
+            role,
+            objective,
+            depends_on_indices,
+        });
+    }
+    Ok(ChiaDelegationPlan {
+        intent_summary,
+        tasks,
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ChiaBotPool {
     pub bots: Vec<ChiaBotInstance>,
@@ -404,12 +487,54 @@ impl ChiaBotPool {
     /// without requiring user bot creation or role configuration.
     /// Tasks start as `"queued"` and only transition to `"running"` after real
     /// agent process launch succeeds.
-    #[expect(clippy::too_many_arguments, reason = "プロジェクト権限・ワークツリー・委任深度の検証に必要なコンテキストを明示的に渡すため")]
+    #[expect(clippy::too_many_arguments, reason = "テスト互換用の自動委任エントリーポイント")]
     pub fn auto_delegate(
         &mut self,
         proj: &ProjectRecord,
         session_id: &str,
         objective: &str,
+        engine_kind: &str,
+        agent_override: Option<&str>,
+        worktree_path: Option<&str>,
+        parent_depth: u8,
+        now_epoch: u64,
+    ) -> Result<Vec<ChiaBotTask>, String> {
+        let plan_roles = select_roles_for_objective(objective, proj.resident_agent.permission);
+        let mut tasks = Vec::with_capacity(plan_roles.len());
+        for (idx, (role, role_objective, serial_after_prev)) in plan_roles.into_iter().enumerate() {
+            let deps = if serial_after_prev && idx > 0 {
+                vec![idx - 1]
+            } else {
+                Vec::new()
+            };
+            tasks.push(PlannedBotTask {
+                role,
+                objective: role_objective,
+                depends_on_indices: deps,
+            });
+        }
+        let plan = ChiaDelegationPlan {
+            intent_summary: objective.to_string(),
+            tasks,
+        };
+        self.auto_delegate_with_plan(
+            proj,
+            session_id,
+            &plan,
+            engine_kind,
+            agent_override,
+            worktree_path,
+            parent_depth,
+            now_epoch,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "プロジェクト権限・ワークツリー・委任深度の検証に必要なコンテキストを明示的に渡すため")]
+    pub fn auto_delegate_with_plan(
+        &mut self,
+        proj: &ProjectRecord,
+        session_id: &str,
+        plan: &ChiaDelegationPlan,
         engine_kind: &str,
         agent_override: Option<&str>,
         worktree_path: Option<&str>,
@@ -439,47 +564,52 @@ impl ChiaBotPool {
             .as_deref()
             .or_else(|| proj.default_agent.as_deref().filter(|a| supported_agent(a)))
             .unwrap_or("codex");
-        let plan_roles = select_roles_for_objective(objective, proj.resident_agent.permission);
         let mut created_tasks = Vec::new();
-        let mut prev_task_id: Option<String> = None;
+        let mut index_to_task_id: Vec<Option<String>> = vec![None; plan.tasks.len()];
 
-        for (role, role_objective, serial_after_prev) in plan_roles {
-            let effective_perm = cap_permission_for_role(proj.resident_agent.permission, role);
-            // Deduplicate ONLY identical active/queued requests; distinct objectives with the same role are allowed.
-            if self.tasks.iter().any(|t| {
+        for (idx, planned) in plan.tasks.iter().enumerate() {
+            if !proj.resident_agent.permission.allows_auto_fix()
+                && planned.role == ChiaBotRole::Developer
+            {
+                return Err("現在の権限では新規実装（developer）を実行できません".to_string());
+            }
+            let effective_perm =
+                cap_permission_for_role(proj.resident_agent.permission, planned.role);
+            if let Some(existing) = self.tasks.iter().find(|t| {
                 t.project_id == proj.id
                     && t.session_id == session_id
-                    && t.role == role
-                    && t.objective == role_objective
+                    && t.role == planned.role
+                    && t.objective == planned.objective
                     && matches!(
                         t.status.as_str(),
                         "queued" | "running" | "paused" | "awaiting_approval"
                     )
             }) {
+                index_to_task_id[idx] = Some(existing.id.clone());
                 continue;
             }
             let bot_id = self.acquire_or_spawn_bot(
                 &proj.id,
-                role,
+                planned.role,
                 agent,
                 effective_perm,
                 worktree_path,
                 engine_kind,
                 now_epoch,
             );
-            let deps = if serial_after_prev {
-                prev_task_id.iter().cloned().collect()
-            } else {
-                Vec::new()
-            };
+            let deps: Vec<String> = planned
+                .depends_on_indices
+                .iter()
+                .filter_map(|&dep_idx| index_to_task_id.get(dep_idx).and_then(|o| o.clone()))
+                .collect();
             self.next_seq += 1;
             let task = ChiaBotTask {
                 id: format!("chiabot-task-{}", self.next_seq),
                 bot_id,
                 project_id: proj.id.clone(),
                 session_id: session_id.to_string(),
-                role,
-                objective: role_objective,
+                role: planned.role,
+                objective: planned.objective.clone(),
                 depends_on: deps,
                 status: "queued".to_string(),
                 retry_count: 0,
@@ -495,7 +625,7 @@ impl ChiaBotPool {
                 error_message: None,
                 updated_at_epoch: now_epoch,
             };
-            prev_task_id = Some(task.id.clone());
+            index_to_task_id[idx] = Some(task.id.clone());
             self.tasks.insert(0, task.clone());
             created_tasks.push(task);
         }
@@ -861,7 +991,7 @@ fn select_roles_for_objective(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::lock_or_recover;
     use crate::projects::{ProjectRecord, ResidentAgentConfig, ResidentPermission};
@@ -940,11 +1070,54 @@ mod tests {
             .current_dir(&repo)
             .output();
         let mock_codex = bin_dir.join("codex");
-        fs::write(
-            &mock_codex,
-            "#!/bin/sh\necho '{\"type\":\"thread.started\",\"thread_id\":\"mock-thread-1\"}'\necho '{\"type\":\"turn.started\"}'\necho '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"mock bot done\"}}'\necho '{\"type\":\"turn.completed\"}'\n",
-        )
-        .expect("write mock codex");
+        let script = r#"#!/bin/sh
+if echo "$*" | grep -q -- "--json"; then
+  echo '{"type":"thread.started","thread_id":"mock-thread-1"}'
+  echo '{"type":"turn.started"}'
+  echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"mock bot done"}}'
+  echo '{"type":"turn.completed"}'
+  exit 0
+fi
+STDIN_DATA=""
+if [ ! -t 0 ]; then
+  STDIN_DATA=$(cat)
+fi
+ARGS="$* $STDIN_DATA"
+if echo "$ARGS" | grep -q "派生 Bot タスク計画"; then
+  if echo "$ARGS" | grep -q "許可権限: auto_fix" && echo "$ARGS" | grep -q "修正"; then
+    echo '{"intentSummary":"CI失敗の調査・修正・検証","tasks":[{"role":"researcher","objective":"原因調査","dependsOnIndices":[]},{"role":"developer","objective":"修正実装","dependsOnIndices":[0]},{"role":"qa","objective":"品質・検証確認","dependsOnIndices":[1]}]}'
+  elif echo "$ARGS" | grep -q "品質"; then
+    echo '{"intentSummary":"品質検証","tasks":[{"role":"qa","objective":"品質検証を実行する","dependsOnIndices":[]}]}'
+  elif echo "$ARGS" | grep -q "原因B"; then
+    echo '{"intentSummary":"原因B調査","tasks":[{"role":"researcher","objective":"原因Bを調査","dependsOnIndices":[]}]}'
+  elif echo "$ARGS" | grep -q "原因A"; then
+    echo '{"intentSummary":"原因A調査","tasks":[{"role":"researcher","objective":"原因Aを調査","dependsOnIndices":[]}]}'
+  else
+    echo '{"intentSummary":"調査計画","tasks":[{"role":"researcher","objective":"原因調査と整理","dependsOnIndices":[]}]}'
+  fi
+  exit 0
+fi
+if echo "$ARGS" | grep -q "候補一覧"; then
+  if echo "$ARGS" | grep -q "(proj-b)" && echo "$ARGS" | grep -q "perm=auto_fix"; then
+    SB=$(printf "%s\n" "$ARGS" | grep "(proj-b)" | sed -n 's/.*sessionId=\([^ ]*\).*/\1/p' | head -n 1)
+    SA=$(printf "%s\n" "$ARGS" | grep "(proj-a)" | sed -n 's/.*sessionId=\([^ ]*\).*/\1/p' | head -n 1)
+    echo "{\"summary\":\"proj-b を最優先対応\",\"selectedSessionId\":\"$SB\",\"actionKind\":\"auto_fix_pr\",\"reason\":\"自動修正可能なPRを優先\",\"orderedSessionIds\":[\"$SB\",\"$SA\"]}"
+  elif echo "$ARGS" | grep -q "stopReason=ci_or_conflict"; then
+    SCI=$(printf "%s\n" "$ARGS" | grep "stopReason=ci_or_conflict" | sed -n 's/.*sessionId=\([^ ]*\).*/\1/p' | head -n 1)
+    echo "{\"summary\":\"CI失敗PRを自動修復\",\"selectedSessionId\":\"$SCI\",\"actionKind\":\"auto_fix_pr\",\"reason\":\"CI失敗を自動修復\",\"orderedSessionIds\":[\"$SCI\"]}"
+  elif echo "$ARGS" | grep -q "stopReason=pr_merged"; then
+    SNEAR=$(printf "%s\n" "$ARGS" | grep "stopReason=pr_merged" | sed -n 's/.*sessionId=\([^ ]*\).*/\1/p' | head -n 1)
+    echo "{\"summary\":\"マージ済みPRの完了確認（完了間近を優先）\",\"selectedSessionId\":\"$SNEAR\",\"actionKind\":\"confirm_near_completion\",\"reason\":\"完了確認待ちを優先\",\"orderedSessionIds\":[\"$SNEAR\"]}"
+  else
+    SID=$(printf "%s\n" "$ARGS" | sed -n 's/.*sessionId=\([^ ]*\).*/\1/p' | head -n 1)
+    [ -z "$SID" ] && SID="s1"
+    echo "{\"summary\":\"優先候補を確認\",\"selectedSessionId\":\"$SID\",\"actionKind\":\"escalate_attention\",\"reason\":\"LLM評価結果\",\"orderedSessionIds\":[\"$SID\"]}"
+  fi
+  exit 0
+fi
+echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しました"}'
+"#;
+        fs::write(&mock_codex, script).expect("write mock codex");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1024,11 +1197,28 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    pub(crate) fn install_mock_chia_llm_for_test(state: &DesktopAppState, prefix: &str) -> PathBuf {
+        let (root, _) = init_git_repo_with_mock_codex(prefix);
+        let mock_codex = root.join("bin/codex");
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high"}"#,
+        );
+        root
+    }
+
     #[test]
     fn test_chia_bots_allows_distinct_objectives_for_same_role_and_rejects_unverified_complete() {
         let repo = make_temp_dir("chiabots-distinct");
         fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
         let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let mock_root = install_mock_chia_llm_for_test(&state, "chiabots-distinct-llm");
         {
             let mut reg = lock_or_recover(&state.project_registry);
             reg.projects.push(make_project(
@@ -1090,6 +1280,7 @@ mod tests {
             Some("error")
         );
 
+        let _ = fs::remove_dir_all(&mock_root);
         let _ = fs::remove_dir_all(&repo);
     }
 
@@ -1098,6 +1289,7 @@ mod tests {
         let repo = make_temp_dir("chiabots-safety");
         fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
         let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let mock_root = install_mock_chia_llm_for_test(&state, "chiabots-safety-llm");
         {
             let mut reg = lock_or_recover(&state.project_registry);
             reg.projects.push(make_project(
@@ -1145,6 +1337,7 @@ mod tests {
         let j_rec = JsonValue::parse(&r_rec).expect("j_rec");
         assert_eq!(j_rec.get("status").and_then(JsonValue::as_str), Some("error"));
 
+        let _ = fs::remove_dir_all(&mock_root);
         let _ = fs::remove_dir_all(&repo);
     }
 
@@ -1676,5 +1869,235 @@ mod tests {
         let dev_task = mgr.chia.bots.tasks.iter().find(|t| t.id == dev_task_id).expect("dev task");
         assert_eq!(dev_task.status, "failed");
         let _ = fs::remove_dir_all(&other_repo);
+    }
+
+    #[test]
+    fn test_chia_llm_planning_evaluation_failure_guard_and_handoff() {
+        let (root, repo) = init_git_repo_with_mock_codex("chiabots-llm-e2e");
+        let bin_dir = root.join("bin");
+        let llm_call_count = root.join("llm-calls.log");
+        let llm_mode_flag = root.join("llm-mode.txt");
+        let bot_prompts_log = root.join("bot-prompts.log");
+
+        // Mock codex CLI handles both:
+        // 1) one-shot `invoke_cli_llm` (no `--json` flag, or stdout text JSON)
+        // 2) `exec --json` agent turn for derived bots
+        let mock_codex = bin_dir.join("codex");
+        let script = format!(
+            r#"#!/bin/sh
+if echo "$*" | grep -q -- "--json"; then
+  echo "$*" >> "{bot_prompts}"
+  echo '{{"type":"thread.started","thread_id":"thr-1"}}'
+  echo '{{"type":"turn.started"}}'
+  echo '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"先行調査の成果: auth.rs にバグ発見"}}}}'
+  echo '{{"type":"turn.completed"}}'
+  exit 0
+fi
+echo "call" >> "{call_log}"
+MODE=$(cat "{mode_flag}" 2>/dev/null || echo "plan_serial")
+if [ "$MODE" = "fail" ]; then
+  echo "not valid json at all"
+  exit 0
+fi
+if [ "$MODE" = "plan_parallel" ]; then
+  echo '{{"intentSummary":"並行品質確認","tasks":[{{"role":"qa","objective":"テスト検証","dependsOnIndices":[]}},{{"role":"coordinator","objective":"進行整理","dependsOnIndices":[]}}]}}'
+  exit 0
+fi
+if [ "$MODE" = "eval_b" ]; then
+  echo '{{"summary":"候補Bを最優先で対応","selectedSessionId":"s-b","actionKind":"escalate_attention","reason":"LLMが候補Bの依存解消を優先判断","orderedSessionIds":["s-b","s-a"]}}'
+  exit 0
+fi
+if [ "$MODE" = "synth" ]; then
+  echo '{{"summary":"調査と修正を統合完了","reason":"次の確認事項はありません"}}'
+  exit 0
+fi
+echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","objective":"原因調査","dependsOnIndices":[]}},{{"role":"developer","objective":"バグ修正","dependsOnIndices":[0]}}]}}'
+"#,
+            bot_prompts = bot_prompts_log.display(),
+            call_log = llm_call_count.display(),
+            mode_flag = llm_mode_flag.display(),
+        );
+        fs::write(&mock_codex, script).expect("write mock codex");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mock_codex).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_codex, perms).expect("chmod");
+        }
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects.push(make_project(
+                "proj-llm",
+                "LLM Repo",
+                &repo,
+                true,
+                ResidentPermission::AutoFix,
+                "codex",
+            ));
+        }
+        state
+            .save_global_settings_json(
+                r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high","defaultWorkerAgent":"codex","defaultWorkerModelId":"gpt-6.3-astra","defaultWorkerEffort":"high"}"#,
+            )
+            .expect("save settings");
+        let proj = lock_or_recover(&state.project_registry)
+            .projects
+            .iter()
+            .find(|p| p.id == "proj-llm")
+            .cloned()
+            .expect("proj-llm");
+
+        // 1. Failure must NOT fall back to rule-based execution
+        fs::write(&llm_mode_flag, "fail").expect("set fail");
+        let fail_res = state.plan_and_delegate_chia_bots(
+            &proj,
+            "chia-proj-llm",
+            "CI失敗を修正して",
+            "orchestrator",
+            None,
+            None,
+            0,
+        );
+        assert!(fail_res.is_err(), "invalid LLM output must fail without rule fallback");
+        assert!(
+            lock_or_recover(&state.resident_agent).chia.bots.tasks.is_empty(),
+            "no tasks should be created when LLM planning fails"
+        );
+
+        // 2. Different model responses produce different task plans & dependencies
+        fs::write(&llm_mode_flag, "plan_parallel").expect("set parallel");
+        let (summary_p, tasks_p) = state
+            .plan_and_delegate_chia_bots(
+                &proj,
+                "chia-proj-llm-p",
+                "曖昧な依頼",
+                "orchestrator",
+                None,
+                None,
+                0,
+            )
+            .expect("parallel plan");
+        assert_eq!(summary_p, "並行品質確認");
+        assert_eq!(tasks_p.len(), 2);
+        assert!(tasks_p.iter().all(|t| t.depends_on.is_empty()));
+
+        // 3. Serial plan + handoff from Researcher to Developer + synthesis
+        fs::write(&llm_mode_flag, "plan_serial").expect("set serial");
+        let (_, tasks_s) = state
+            .plan_and_delegate_chia_bots(
+                &proj,
+                "chia-proj-llm-s",
+                "調査して修正",
+                "orchestrator",
+                None,
+                None,
+                0,
+            )
+            .expect("serial plan");
+        assert_eq!(tasks_s.len(), 2);
+        let dev_id = tasks_s
+            .iter()
+            .find(|t| t.role == ChiaBotRole::Developer)
+            .expect("dev")
+            .id
+            .clone();
+        assert!(!tasks_s.iter().find(|t| t.id == dev_id).expect("dev").depends_on.is_empty());
+
+        fs::write(&llm_mode_flag, "synth").expect("set synth");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            state.reconcile_and_dispatch_chia_bots();
+            let done = lock_or_recover(&state.resident_agent)
+                .chia
+                .bots
+                .tasks
+                .iter()
+                .filter(|t| t.session_id == "chia-proj-llm-s")
+                .all(|t| t.status == "completed");
+            if done || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let prompts_text = fs::read_to_string(&bot_prompts_log).unwrap_or_default();
+        assert!(
+            prompts_text.contains("先行Botからの引き継ぎ成果") && prompts_text.contains("auth.rs にバグ発見"),
+            "successor bot prompt must receive predecessor handoff summary, got: {prompts_text}"
+        );
+        let has_synthesis = lock_or_recover(&state.resident_agent)
+            .chia
+            .history
+            .iter()
+            .any(|h| h.event_type == "synthesis" && h.summary.contains("統合完了"));
+        assert!(has_synthesis, "expected Chia LLM synthesis history entry");
+
+        // 4. Cross-project LLM evaluation: reflects LLM choice & skips unchanged ticks
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.attention_by_project.insert(
+                "proj-llm".to_string(),
+                vec![
+                    crate::resident_agent::ResidentAttentionItem {
+                        project_id: "proj-llm".to_string(),
+                        project_name: "LLM Repo".to_string(),
+                        session_id: "s-a".to_string(),
+                        kind: "session".to_string(),
+                        epic_id: None,
+                        epic_name: None,
+                        title: "Session A".to_string(),
+                        agent: "codex".to_string(),
+                        stop_reason: "disconnected".to_string(),
+                        reason_label: "A".to_string(),
+                        question_summary: "A?".to_string(),
+                        last_action_text: None,
+                        pr_number: None,
+                        pr_url: None,
+                        waiting_ms: 1000,
+                        blocked_work_count: 0,
+                        priority_score: 50,
+                    },
+                    crate::resident_agent::ResidentAttentionItem {
+                        project_id: "proj-llm".to_string(),
+                        project_name: "LLM Repo".to_string(),
+                        session_id: "s-b".to_string(),
+                        kind: "session".to_string(),
+                        epic_id: None,
+                        epic_name: None,
+                        title: "Session B".to_string(),
+                        agent: "codex".to_string(),
+                        stop_reason: "disconnected".to_string(),
+                        reason_label: "B".to_string(),
+                        question_summary: "B?".to_string(),
+                        last_action_text: None,
+                        pr_number: None,
+                        pr_url: None,
+                        waiting_ms: 1000,
+                        blocked_work_count: 0,
+                        priority_score: 40,
+                    },
+                ],
+            );
+        }
+        fs::write(&llm_call_count, "").expect("reset call log");
+        fs::write(&llm_mode_flag, "eval_b").expect("set eval_b");
+        let eval1 = state.evaluate_chia_with_llm(false);
+        assert!(eval1.contains("s-b") && eval1.contains("LLMが候補Bの依存解消を優先判断"));
+        let calls_after_1 = fs::read_to_string(&llm_call_count).unwrap_or_default().lines().count();
+        assert_eq!(calls_after_1, 1);
+
+        // Second evaluation without state change must NOT call LLM again
+        let _eval2 = state.evaluate_chia_with_llm(false);
+        let calls_after_2 = fs::read_to_string(&llm_call_count).unwrap_or_default().lines().count();
+        assert_eq!(calls_after_2, 1, "unchanged state must not trigger redundant LLM call");
     }
 }
