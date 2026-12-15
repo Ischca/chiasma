@@ -22,6 +22,7 @@ export const SettingsLeftRail = React.memo<SettingsLeftRailProps>(
       { id: "general", label: "一般・ショートカット" },
       { id: "reply_display", label: "応答の表示" },
       { id: "agents", label: "エージェント & CLI" },
+      { id: "chia", label: "Chia" },
       { id: "browser", label: "ブラウザ" },
       { id: "computer_use", label: "コンピューターの使用" },
       { id: "worktree_pr", label: "Worktree & 自動修復" },
@@ -84,6 +85,7 @@ const TAB_SUBTITLES: Record<Exclude<SettingsTabId, "browser">, string> = {
   general: "ワークスペースの基本挙動・通知ポリシー・キーボードショートカット",
   reply_display: "エージェントの応答を読みやすい形と言語にそろえて表示します",
   agents: "役割別のデフォルト担当エージェントとローカルCLIバイナリの検出状態",
+  chia: "標準統括 Bot Chia の使用モデル・カルテ学習・外見設定（Bot作成や役割設定は不要です）",
   computer_use:
     "エージェントによる macOS デスクトップ・ネイティブアプリの常時利用ツール (Computer Use / cua-driver) 設定",
   worktree_pr: "ブランチ分離ポリシーとCI失敗・マージ競合時の異種エージェント自動修復",
@@ -96,6 +98,7 @@ const TAB_TITLES: Record<Exclude<SettingsTabId, "browser">, string> = {
   general: "一般・ショートカット",
   reply_display: "応答の表示",
   agents: "エージェント & CLI ツールチェーン",
+  chia: "Chia (標準統括 Bot)",
   computer_use: "コンピューターの使用",
   worktree_pr: "Git Worktree & Self-Healing PR",
   smart_archive: "スマートセッション圧縮 (Arc-style Archive)",

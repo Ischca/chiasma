@@ -1023,6 +1023,7 @@ export type SettingsTabId =
   | "general"
   | "reply_display"
   | "agents"
+  | "chia"
   | "browser"
   | "computer_use"
   | "worktree_pr"

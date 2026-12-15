@@ -502,6 +502,13 @@ export function App() {
   const [defaultConductorEffort, setDefaultConductorEffort] =
     useState<ReasoningEffort>("xhigh");
 
+  const [chiaModelMode, setChiaModelMode] = useState<"follow_conductor" | "custom">(
+    "follow_conductor"
+  );
+  const [chiaAgent, setChiaAgent] = useState<AgentKind>("claude_code");
+  const [chiaModelId, setChiaModelId] = useState<string>("claude-opus-5-5");
+  const [chiaEffort, setChiaEffort] = useState<ReasoningEffort>("xhigh");
+
   const [defaultReviewerAgent, setDefaultReviewerAgent] =
     useState<AgentKind>("codex");
   const [defaultReviewerModelId, setDefaultReviewerModelId] =
@@ -2307,6 +2314,26 @@ export function App() {
     if (roleEfforts.conductor !== undefined) {
       setDefaultConductorEffort(roleEfforts.conductor);
     }
+    if (data.chiaModelMode === "custom" || data.chiaModelMode === "follow_conductor") {
+      setChiaModelMode(data.chiaModelMode);
+    }
+    if (
+      data.chiaAgent === "claude_code" ||
+      data.chiaAgent === "codex" ||
+      data.chiaAgent === "antigravity"
+    ) {
+      setChiaAgent(data.chiaAgent);
+    }
+    if (typeof data.chiaModelId === "string" && data.chiaModelId) {
+      const cAgent: AgentKind =
+        data.chiaAgent === "codex" || data.chiaAgent === "antigravity"
+          ? data.chiaAgent
+          : "claude_code";
+      setChiaModelId(getModelSpecById(data.chiaModelId, cAgent).id);
+    }
+    if (data.chiaEffort) {
+      setChiaEffort(data.chiaEffort);
+    }
     if (
       data.defaultReviewerAgent === "claude_code" ||
       data.defaultReviewerAgent === "codex" ||
@@ -3340,6 +3367,10 @@ export function App() {
       defaultConductorAgent,
       defaultConductorModelId,
       defaultConductorEffort,
+      chiaModelMode,
+      chiaAgent,
+      chiaModelId,
+      chiaEffort,
       defaultReviewerAgent,
       defaultReviewerModelId,
       defaultReviewerEffort,
@@ -3419,6 +3450,10 @@ export function App() {
     defaultConductorAgent,
     defaultConductorModelId,
     defaultConductorEffort,
+    chiaModelMode,
+    chiaAgent,
+    chiaModelId,
+    chiaEffort,
     defaultReviewerAgent,
     defaultReviewerModelId,
     defaultReviewerEffort,
@@ -11135,6 +11170,22 @@ export function App() {
         setDefaultConductorModelId={setDefaultConductorModelId}
         defaultConductorEffort={defaultConductorEffort}
         setDefaultConductorEffort={setDefaultConductorEffort}
+        chiaModelMode={chiaModelMode}
+        setChiaModelMode={setChiaModelMode}
+        chiaAgent={chiaAgent}
+        setChiaAgent={setChiaAgent}
+        chiaModelId={chiaModelId}
+        setChiaModelId={setChiaModelId}
+        chiaEffort={chiaEffort}
+        setChiaEffort={setChiaEffort}
+        chiaKarte={chiaKarte}
+        onToggleChiaKarteLearning={() => void handleToggleChiaKarteLearning()}
+        chiaAppearance={chiaStatus?.appearance}
+        onUpdateChiaAppearance={(patch) => void handleUpdateChiaAppearance(patch)}
+        onOpenProjectHubFromSettings={() => {
+          setIsSettingsOpen(false);
+          setCenterMode("project_hub");
+        }}
         defaultWorkerAgent={defaultWorkerAgent}
         setDefaultWorkerAgent={setDefaultWorkerAgent}
         defaultWorkerModelId={defaultWorkerModelId}

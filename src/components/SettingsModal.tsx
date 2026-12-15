@@ -18,7 +18,9 @@ import type {
 } from "../types/kanban";
 import { SettingsSystemTabs } from "./SettingsSystemTabs";
 import { SettingsAgentsTab } from "./SettingsAgentsTab";
+import { SettingsChiaTab } from "./SettingsChiaTab";
 import { SettingsBrowserTab } from "./SettingsBrowserTab";
+import type { ChiaAppearanceConfig, ChiaKarteResponse } from "../lib/chia";
 import { SettingsReplyDisplayTab } from "./SettingsReplyDisplayTab";
 import type { ResolvedReplyPolishModel } from "../lib/replyHooks/model";
 import type { ReplyPolishSettings } from "../lib/replyHooks/settings";
@@ -88,6 +90,19 @@ export interface SettingsModalProps {
   setDefaultConductorModelId: React.Dispatch<React.SetStateAction<string>>;
   defaultConductorEffort: ReasoningEffort;
   setDefaultConductorEffort: React.Dispatch<React.SetStateAction<ReasoningEffort>>;
+  chiaModelMode: "follow_conductor" | "custom";
+  setChiaModelMode: React.Dispatch<React.SetStateAction<"follow_conductor" | "custom">>;
+  chiaAgent: AgentKind;
+  setChiaAgent: React.Dispatch<React.SetStateAction<AgentKind>>;
+  chiaModelId: string;
+  setChiaModelId: React.Dispatch<React.SetStateAction<string>>;
+  chiaEffort: ReasoningEffort;
+  setChiaEffort: React.Dispatch<React.SetStateAction<ReasoningEffort>>;
+  chiaKarte?: ChiaKarteResponse | null | undefined;
+  onToggleChiaKarteLearning?: (() => void) | undefined;
+  chiaAppearance?: ChiaAppearanceConfig | undefined;
+  onUpdateChiaAppearance?: ((patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => void) | undefined;
+  onOpenProjectHubFromSettings?: (() => void) | undefined;
   defaultWorkerAgent: AgentKind;
   setDefaultWorkerAgent: React.Dispatch<React.SetStateAction<AgentKind>>;
   defaultWorkerModelId: string;
@@ -459,6 +474,26 @@ export const SettingsModal = React.memo<SettingsModalProps>((props) => {
               />
             )}
             {props.settingsTab === "agents" && renderAgentsTab(props)}
+            {props.settingsTab === "chia" && (
+              <SettingsChiaTab
+                chiaModelMode={props.chiaModelMode}
+                setChiaModelMode={props.setChiaModelMode}
+                chiaAgent={props.chiaAgent}
+                setChiaAgent={props.setChiaAgent}
+                chiaModelId={props.chiaModelId}
+                setChiaModelId={props.setChiaModelId}
+                chiaEffort={props.chiaEffort}
+                setChiaEffort={props.setChiaEffort}
+                defaultConductorAgent={props.defaultConductorAgent}
+                defaultConductorModelId={props.defaultConductorModelId}
+                defaultConductorEffort={props.defaultConductorEffort}
+                chiaKarte={props.chiaKarte}
+                onToggleChiaKarteLearning={props.onToggleChiaKarteLearning}
+                chiaAppearance={props.chiaAppearance}
+                onUpdateChiaAppearance={props.onUpdateChiaAppearance}
+                onOpenProjectHubFromSettings={props.onOpenProjectHubFromSettings}
+              />
+            )}
             {props.settingsTab === "browser" && renderBrowserTab(props)}
           </div>
         </section>
