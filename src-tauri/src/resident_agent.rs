@@ -3657,6 +3657,7 @@ impl DesktopAppState {
 
     fn collect_task_handoff_context(
         &self,
+        plan_key: &str,
         depends_on: &[String],
     ) -> (Vec<String>, Option<String>, Option<String>) {
         let mgr = lock_or_recover(&self.resident_agent);
@@ -3667,6 +3668,9 @@ impl DesktopAppState {
             let Some(dep) = mgr.chia.bots.tasks.iter().find(|t| &t.id == dep_id) else {
                 continue;
             };
+            if dep.effective_plan_key() != plan_key {
+                continue;
+            }
             if let Some(ref wt) = dep.worktree_path {
                 if wt_out.is_none() || dep.role == crate::chia_bots::ChiaBotRole::Developer {
                     wt_out = Some(wt.clone());
@@ -3789,7 +3793,7 @@ impl DesktopAppState {
         let is_read_only = task.required_permission == ResidentPermission::Observe
             || !proj.resident_agent.permission.allows_auto_fix();
         let (handoff_notes, inherited_wt, inherited_branch) =
-            self.collect_task_handoff_context(&task.depends_on);
+            self.collect_task_handoff_context(&task.effective_plan_key(), &task.depends_on);
         let effective_wt = task.worktree_path.as_deref().or(inherited_wt.as_deref());
         let wt_mode = if effective_wt.is_some() {
             None

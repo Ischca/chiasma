@@ -492,18 +492,27 @@ impl ChiaBotPool {
                 b.status = ChiaBotStatus::Idle;
             }
         }
+        let mut interrupted_ids = Vec::new();
         for t in &mut tasks {
             if t.status == "running" {
                 t.status = "failed".to_string();
                 t.error_message = Some("再起動により実行プロセスが中断されました".to_string());
+                interrupted_ids.push((t.id.clone(), t.updated_at_epoch));
             }
         }
         let next_seq = v.get("nextSeq").and_then(JsonValue::as_u64).unwrap_or(0);
-        Self {
+        let mut pool = Self {
             bots,
             tasks,
             next_seq,
+        };
+        for (tid, ts) in interrupted_ids {
+            let reason = format!(
+                "依存タスク {tid} が再起動により中断されたため中止しました"
+            );
+            pool.fail_dependent_tasks(&tid, &reason, ts);
         }
+        pool
     }
 
     pub fn save(&self, chiasma_home: &Path) -> Result<(), String> {
@@ -600,32 +609,24 @@ impl ChiaBotPool {
             .as_deref()
             .or_else(|| proj.default_agent.as_deref().filter(|a| supported_agent(a)))
             .unwrap_or("codex");
+        for planned in &plan.tasks {
+            if !proj.resident_agent.permission.allows_auto_fix()
+                && planned.role == ChiaBotRole::Developer
+            {
+                return Err("現在の権限では新規実装（developer）を実行できません".to_string());
+            }
+        }
+        if has_active_duplicate_plan(&self.tasks, &proj.id, session_id, &plan.tasks) {
+            return Ok(Vec::new());
+        }
         self.next_seq += 1;
         let plan_id = format!("chiaplan-{}-{}", now_epoch, self.next_seq);
         let mut created_tasks = Vec::new();
         let mut index_to_task_id: Vec<Option<String>> = vec![None; plan.tasks.len()];
 
         for (idx, planned) in plan.tasks.iter().enumerate() {
-            if !proj.resident_agent.permission.allows_auto_fix()
-                && planned.role == ChiaBotRole::Developer
-            {
-                return Err("現在の権限では新規実装（developer）を実行できません".to_string());
-            }
             let effective_perm =
                 cap_permission_for_role(proj.resident_agent.permission, planned.role);
-            if let Some(existing) = self.tasks.iter().find(|t| {
-                t.project_id == proj.id
-                    && t.session_id == session_id
-                    && t.role == planned.role
-                    && t.objective == planned.objective
-                    && matches!(
-                        t.status.as_str(),
-                        "queued" | "running" | "paused" | "awaiting_approval"
-                    )
-            }) {
-                index_to_task_id[idx] = Some(existing.id.clone());
-                continue;
-            }
             let bot_id = self.acquire_or_spawn_bot(
                 &proj.id,
                 planned.role,
@@ -745,6 +746,8 @@ impl ChiaBotPool {
         self.tasks[idx].status = "failed".to_string();
         self.tasks[idx].error_message = Some(err.to_string());
         self.tasks[idx].updated_at_epoch = now_epoch;
+        let dep_reason = format!("依存タスク {task_id} が起動拒否されたため中止: {err}");
+        self.fail_dependent_tasks(task_id, &dep_reason, now_epoch);
         self.release_bot_if_idle(&bot_id, now_epoch);
     }
 
@@ -758,6 +761,9 @@ impl ChiaBotPool {
         self.tasks[idx].updated_at_epoch = now_epoch;
         if self.tasks[idx].retry_count > MAX_BOT_RETRIES {
             self.tasks[idx].status = "failed".to_string();
+            let dep_reason =
+                format!("依存タスク {task_id} が起動失敗上限到達により中止: {err}");
+            self.fail_dependent_tasks(task_id, &dep_reason, now_epoch);
         } else {
             self.tasks[idx].status = "queued".to_string();
         }
@@ -1076,6 +1082,38 @@ impl ChiaBotPool {
             .val("tasks", JsonValue::Array(tasks_arr))
             .build_string()
     }
+}
+
+fn has_active_duplicate_plan(
+    tasks: &[ChiaBotTask],
+    project_id: &str,
+    session_id: &str,
+    planned: &[PlannedBotTask],
+) -> bool {
+    if planned.is_empty() {
+        return false;
+    }
+    let mut groups: std::collections::BTreeMap<String, Vec<&ChiaBotTask>> =
+        std::collections::BTreeMap::new();
+    for t in tasks {
+        if t.project_id == project_id
+            && t.session_id == session_id
+            && matches!(
+                t.status.as_str(),
+                "queued" | "running" | "paused" | "awaiting_approval"
+            )
+        {
+            groups.entry(t.effective_plan_key()).or_default().push(t);
+        }
+    }
+    groups.values().any(|group| {
+        group.len() == planned.len()
+            && planned.iter().all(|p| {
+                group
+                    .iter()
+                    .any(|t| t.role == p.role && t.objective == p.objective)
+            })
+    })
 }
 
 fn cap_permission_for_role(
@@ -2827,5 +2865,184 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
             mgr.chia.bots.bots.iter().any(|b| b.id == bot_b_id && b.status == ChiaBotStatus::Paused && !b.paused_by_global),
             "Bot B must remain individually paused"
         );
+    }
+
+    fn setup_plan_isolation_git_env() -> (PathBuf, DesktopAppState, String) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chia-dependents-and-plan-isolation");
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::write(repo.join("README.md"), "init\n").expect("readme");
+        assert!(crate::WorktreeManager::run_git(&repo, &["init", "-b", "main"]).expect("git init").status.success());
+        assert!(crate::WorktreeManager::run_git(&repo, &["add", "."]).expect("git add").status.success());
+        assert!(crate::WorktreeManager::run_git(
+            &repo,
+            &["-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "init"]
+        )
+        .expect("commit")
+        .status
+        .success());
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"s-multi","title":"Multi","agent":"codex","status":"idle"}]}"#,
+        )
+        .expect("ws");
+
+        let mock_codex = bin_dir.join("codex");
+        let script = "#!/bin/sh\nSTDIN_DATA=\"\"\nif [ ! -t 0 ]; then\n  STDIN_DATA=$(cat)\nfi\nARGS=\"$* $STDIN_DATA\"\nif echo \"$ARGS\" | grep -q \"派生 Bot の実行結果を統合\"; then\n  if echo \"$ARGS\" | grep -q \"実装A\"; then\n    echo '{\"summary\":\"計画A統合完了\",\"reason\":\"A ok\"}'\n  else\n    echo '{\"summary\":\"計画B統合完了\",\"reason\":\"B ok\"}'\n  fi\n  exit 0\nfi\nif echo \"$ARGS\" | grep -q \"dependsOnIndices\"; then\n  if echo \"$ARGS\" | grep -q \"計画A\"; then\n    echo '{\"intentSummary\":\"A\",\"tasks\":[{\"role\":\"developer\",\"objective\":\"実装A\",\"dependsOnIndices\":[]},{\"role\":\"qa\",\"objective\":\"共通QA検証\",\"dependsOnIndices\":[0]}]}'\n  else\n    echo '{\"intentSummary\":\"B\",\"tasks\":[{\"role\":\"developer\",\"objective\":\"実装B\",\"dependsOnIndices\":[]},{\"role\":\"qa\",\"objective\":\"共通QA検証\",\"dependsOnIndices\":[0]}]}'\n  fi\n  exit 0\nfi\nif echo \"$ARGS\" | grep -q \"実装A\"; then\n  echo \"A\" > plan_a.txt && git add plan_a.txt && git -c user.name=T -c user.email=t@e.com commit -m \"plan A\" >/dev/null 2>&1 || true\n  echo 'done A'\nelif echo \"$ARGS\" | grep -q \"実装B\"; then\n  echo \"B\" > plan_b.txt && git add plan_b.txt && git -c user.name=T -c user.email=t@e.com commit -m \"plan B\" >/dev/null 2>&1 || true\n  echo 'done B'\nelse\n  echo 'qa ok'\nfi\necho '{\"type\":\"thread.started\",\"thread_id\":\"t1\"}'\necho '{\"type\":\"turn.completed\"}'\n";
+        fs::write(&mock_codex, script).expect("write mock");
+        let mut perms = fs::metadata(&mock_codex).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_codex, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut tcs = crate::lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high"}"#,
+        );
+        let pid = state.active_project_id();
+        {
+            let mut reg = crate::lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("p");
+            p.resident_agent.enabled = true;
+            p.resident_agent.permission = ResidentPermission::AutoFix;
+        }
+        (root, state, pid)
+    }
+
+    fn assert_concurrent_plans_isolated(state: &DesktopAppState, pid: &str) {
+        let del_a = JsonObjectBuilder::new()
+            .str("projectId", pid)
+            .str("sessionId", "s-multi")
+            .str("objective", "計画Aを実行")
+            .build_string();
+        let del_b = JsonObjectBuilder::new()
+            .str("projectId", pid)
+            .str("sessionId", "s-multi")
+            .str("objective", "計画Bを実行")
+            .build_string();
+        let ja = JsonValue::parse(&LocalBridgeServer::route_request(state, "POST", "/api/chia/bots/delegate", &del_a)).expect("ja");
+        let jb = JsonValue::parse(&LocalBridgeServer::route_request(state, "POST", "/api/chia/bots/delegate", &del_b)).expect("jb");
+        let dup_a = JsonValue::parse(&LocalBridgeServer::route_request(state, "POST", "/api/chia/bots/delegate", &del_a)).expect("dup_a");
+        assert_eq!(ja.get("tasks").and_then(JsonValue::as_array).map(<[_]>::len), Some(2));
+        assert_eq!(jb.get("tasks").and_then(JsonValue::as_array).map(<[_]>::len), Some(2));
+        assert_eq!(dup_a.get("tasks").and_then(JsonValue::as_array).map(<[_]>::len), Some(0));
+
+        let plan_a_id = ja.pointer("/tasks/0/planId").and_then(JsonValue::as_str).expect("pa").to_string();
+        let plan_b_id = jb.pointer("/tasks/0/planId").and_then(JsonValue::as_str).expect("pb").to_string();
+        assert_ne!(plan_a_id, plan_b_id);
+        let qa_a_id = ja.pointer("/tasks/1/id").and_then(JsonValue::as_str).expect("qa_a").to_string();
+        let qa_b_id = jb.pointer("/tasks/1/id").and_then(JsonValue::as_str).expect("qa_b").to_string();
+        assert_ne!(qa_a_id, qa_b_id);
+
+        for _ in 0..80 {
+            state.reconcile_and_dispatch_chia_bots();
+            let mgr = crate::lock_or_recover(&state.resident_agent);
+            let both_done = mgr.chia.integrated_session_keys.contains(&plan_a_id)
+                && mgr.chia.integrated_session_keys.contains(&plan_b_id);
+            drop(mgr);
+            if both_done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mgr = crate::lock_or_recover(&state.resident_agent);
+        assert!(mgr.chia.integrated_session_keys.contains(&plan_a_id));
+        assert!(mgr.chia.integrated_session_keys.contains(&plan_b_id));
+        let qa_a = mgr.chia.bots.tasks.iter().find(|t| t.id == qa_a_id).expect("qa_a");
+        let qa_b = mgr.chia.bots.tasks.iter().find(|t| t.id == qa_b_id).expect("qa_b");
+        assert_eq!(qa_a.status, "completed");
+        assert_eq!(qa_b.status, "completed");
+        assert_ne!(qa_a.worktree_path, qa_b.worktree_path);
+    }
+
+    fn assert_permission_downgrade_fails_dependents(state: &DesktopAppState, pid: &str, proj_snap: &ProjectRecord) {
+        let rej_tasks = {
+            let mut mgr = crate::lock_or_recover(&state.resident_agent);
+            mgr.chia
+                .bots
+                .auto_delegate(proj_snap, "s-multi", "権限降格テスト", "orchestrator", None, None, 0, 200)
+                .expect("rej")
+        };
+        {
+            let mut reg = crate::lock_or_recover(&state.project_registry);
+            reg.find_by_id_mut(pid).expect("p").resident_agent.permission = ResidentPermission::Observe;
+        }
+        state.reconcile_and_dispatch_chia_bots();
+        let mgr = crate::lock_or_recover(&state.resident_agent);
+        assert_eq!(mgr.chia.bots.tasks.iter().find(|t| t.id == rej_tasks[0].id).map(|t| t.status.as_str()), Some("failed"));
+        assert_eq!(mgr.chia.bots.tasks.iter().find(|t| t.id == rej_tasks[1].id).map(|t| t.status.as_str()), Some("failed"));
+    }
+
+    fn two_step_plan(summary: &str, dev_obj: &str, qa_obj: &str) -> ChiaDelegationPlan {
+        ChiaDelegationPlan {
+            intent_summary: summary.to_string(),
+            tasks: vec![
+                PlannedBotTask {
+                    role: ChiaBotRole::Developer,
+                    objective: dev_obj.to_string(),
+                    depends_on_indices: Vec::new(),
+                },
+                PlannedBotTask {
+                    role: ChiaBotRole::Qa,
+                    objective: qa_obj.to_string(),
+                    depends_on_indices: vec![0],
+                },
+            ],
+        }
+    }
+
+    fn assert_launch_failure_and_restart_fail_dependents(chiasma_home: &Path, proj_snap: ProjectRecord) {
+        let mut pool = ChiaBotPool::default();
+        let proj_fix = ProjectRecord {
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoFix,
+                auto_worktree_reclaim: false,
+            },
+            ..proj_snap
+        };
+        let fail_plan = two_step_plan("起動失敗上限", "起動失敗タスク", "起動失敗の依存QA");
+        let fail_tasks = pool
+            .auto_delegate_with_plan(&proj_fix, "s-multi", &fail_plan, "orchestrator", None, None, 0, 300)
+            .expect("fail_tasks");
+        for _ in 0..=MAX_BOT_RETRIES {
+            pool.mark_task_launch_failed(&fail_tasks[0].id, "spawn error", 301);
+        }
+        assert_eq!(pool.tasks.iter().find(|t| t.id == fail_tasks[0].id).map(|t| t.status.as_str()), Some("failed"));
+        assert_eq!(pool.tasks.iter().find(|t| t.id == fail_tasks[1].id).map(|t| t.status.as_str()), Some("failed"));
+
+        let rst_plan = two_step_plan("再起動中断", "再起動中断タスク", "再起動中断の依存QA");
+        let rst_tasks = pool
+            .auto_delegate_with_plan(&proj_fix, "s-multi", &rst_plan, "orchestrator", None, None, 0, 400)
+            .expect("rst_tasks");
+        pool.mark_task_launched(&rst_tasks[0].id, "exec-rst", 999, "/tmp/wt", "feat/x", 1, 401);
+        pool.save(chiasma_home).expect("save");
+        let reloaded = ChiaBotPool::load(chiasma_home);
+        assert_eq!(reloaded.tasks.iter().find(|t| t.id == rst_tasks[0].id).map(|t| t.status.as_str()), Some("failed"));
+        assert_eq!(reloaded.tasks.iter().find(|t| t.id == rst_tasks[1].id).map(|t| t.status.as_str()), Some("failed"));
+    }
+
+    #[test]
+    fn test_all_failure_paths_fail_dependents_and_concurrent_plans_stay_isolated_in_git() {
+        let (root, state, pid) = setup_plan_isolation_git_env();
+        let chiasma_home = state.chiasma_home_dir();
+        assert_concurrent_plans_isolated(&state, &pid);
+        let proj_snap = {
+            let reg = crate::lock_or_recover(&state.project_registry);
+            reg.find_by_id(&pid).expect("p").clone()
+        };
+        assert_permission_downgrade_fails_dependents(&state, &pid, &proj_snap);
+        assert_launch_failure_and_restart_fail_dependents(&chiasma_home, proj_snap);
+        let _ = fs::remove_dir_all(&root);
     }
 }
