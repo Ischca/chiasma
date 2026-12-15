@@ -719,39 +719,30 @@ impl ChiaKarteStore {
         if !self.learning_enabled || bot_tasks.is_empty() {
             return;
         }
-        let completed_clean: Vec<&str> = bot_tasks
-            .iter()
-            .filter(|t| t.status == "completed" && t.retry_count == 0)
-            .map(|t| t.id.as_str())
-            .collect();
-        if !completed_clean.is_empty() {
-            let key = format!("outcome:clean:{}", completed_clean.join(","));
-            self.learn_inferred_with_key(
-                KarteCategory::Strength,
-                "verification_first",
-                "",
-                "",
-                "",
-                &key,
-                now_epoch,
-            );
-        }
-        if rework_rate_pct >= 30 {
-            let failed_or_retried: Vec<&str> = bot_tasks
-                .iter()
-                .filter(|t| t.status == "failed" || t.retry_count > 0)
-                .map(|t| t.id.as_str())
-                .collect();
-            let key = format!("outcome:rework:{}", failed_or_retried.join(","));
-            self.learn_inferred_with_key(
-                KarteCategory::GrowthArea,
-                "careful_triage",
-                "",
-                "",
-                "",
-                &key,
-                now_epoch,
-            );
+        for t in bot_tasks {
+            if t.status == "completed" && t.retry_count == 0 {
+                let key = format!("outcome:clean:{}", t.id);
+                self.learn_inferred_with_key(
+                    KarteCategory::Strength,
+                    "verification_first",
+                    "",
+                    "",
+                    "",
+                    &key,
+                    now_epoch,
+                );
+            } else if rework_rate_pct >= 30 && (t.status == "failed" || t.retry_count > 0) {
+                let key = format!("outcome:rework:{}", t.id);
+                self.learn_inferred_with_key(
+                    KarteCategory::GrowthArea,
+                    "careful_triage",
+                    "",
+                    "",
+                    "",
+                    &key,
+                    now_epoch,
+                );
+            }
         }
     }
 
@@ -765,6 +756,41 @@ impl ChiaKarteStore {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|e| e.guidance_strategy.clone())
+    }
+
+    /// Returns abstracted, sanitized guidance strategies only (never raw observations,
+    /// evidence summaries, PII, or full Karte entries) for LLM decision prompts.
+    pub fn abstracted_guidance_for_llm(&self, max_items: usize) -> Vec<String> {
+        let mut eligible: Vec<&KarteEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.confidence >= 0.4 && !e.guidance_strategy.is_empty())
+            .collect();
+        eligible.sort_by(|a, b| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.updated_at_epoch.cmp(&a.updated_at_epoch))
+        });
+        let mut out = Vec::new();
+        for e in eligible {
+            if out.len() >= max_items {
+                break;
+            }
+            let Ok(clean_topic) = sanitize_karte_text(&e.topic) else {
+                continue;
+            };
+            let Ok(clean_guide) = sanitize_karte_text(&e.guidance_strategy) else {
+                continue;
+            };
+            out.push(format!(
+                "[{} / {}] {}",
+                e.category.as_str(),
+                clean_topic,
+                clean_guide
+            ));
+        }
+        out
     }
 
     pub fn build_json(&self) -> String {

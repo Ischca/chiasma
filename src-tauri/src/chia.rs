@@ -717,26 +717,31 @@ impl ChiaCoordinator {
             .iter()
             .map(|c| {
                 format!(
-                    "{}:{}:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}:{}:{}",
                     c.project_id,
                     c.session_id,
                     c.kind,
                     c.stop_reason,
                     c.permission,
-                    c.pr_number.unwrap_or(0)
+                    c.pr_number.unwrap_or(0),
+                    c.waiting_ms / 60_000
                 )
             })
             .collect();
         parts.sort();
+        let active_policies = self.growth.policies.iter().filter(|p| p.active).count();
         let fp = format!(
-            "paused={}|karte={}|{}",
+            "paused={}|karte={}|wait={}|pol={}|{}",
             global_paused,
             self.karte.updated_at_epoch,
+            self.growth.metrics.max_wait_ms / 60_000,
+            active_policies,
             parts.join(";")
         );
         Some((fp, candidates))
     }
 
+    #[expect(clippy::too_many_arguments, reason = "LLM評価結果・実績成長・安全検証文脈を受け取るため")]
     pub fn apply_llm_evaluation(
         &mut self,
         raw_llm_output: &str,
@@ -745,6 +750,7 @@ impl ChiaCoordinator {
         in_flight_projects: &HashSet<String>,
         mut candidates: Vec<ChiaCandidate>,
         fp: String,
+        real_harness_lesson_count: usize,
         global_paused: bool,
         now_epoch: u64,
     ) -> Result<(), String> {
@@ -822,6 +828,16 @@ impl ChiaCoordinator {
             );
         }
 
+        if !global_paused {
+            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
+            self.apply_growth_and_boost_inner(
+                &mut candidates,
+                real_harness_lesson_count,
+                now_epoch,
+                false,
+            );
+        }
+
         let permitted: Vec<&ProjectRecord> = projects
             .iter()
             .filter(|p| !p.archived && p.resident_agent.enabled)
@@ -846,10 +862,11 @@ impl ChiaCoordinator {
         self.last_llm_fingerprint = Some(fp);
 
         let sig = format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
             state.as_str(),
             top.as_ref().map(|c| c.project_id.as_str()).unwrap_or(""),
-            top.as_ref().map(|c| c.session_id.as_str()).unwrap_or("")
+            top.as_ref().map(|c| c.session_id.as_str()).unwrap_or(""),
+            top.as_ref().map(|c| c.action_kind.as_str()).unwrap_or("")
         );
         if !global_paused && self.last_recorded_signature.as_deref() != Some(sig.as_str()) {
             self.last_recorded_signature = Some(sig);
@@ -1071,10 +1088,30 @@ impl ChiaCoordinator {
         real_harness_lesson_count: usize,
         now_epoch: u64,
     ) {
-        let human_prompt_count = candidates
+        self.apply_growth_and_boost_inner(candidates, real_harness_lesson_count, now_epoch, true);
+    }
+
+    fn apply_growth_and_boost_inner(
+        &mut self,
+        candidates: &mut [ChiaCandidate],
+        real_harness_lesson_count: usize,
+        now_epoch: u64,
+        resort: bool,
+    ) {
+        let prompt_keys: Vec<String> = candidates
             .iter()
             .filter(|c| !c.executable_autonomously && c.action_kind != ChiaActionKind::Monitor)
-            .count() as u64;
+            .map(|c| {
+                format!(
+                    "prompt:{}:{}:{}",
+                    c.project_id,
+                    c.session_id,
+                    c.stop_reason
+                )
+            })
+            .collect();
+        self.growth.record_unique_human_prompts(&prompt_keys);
+        let human_prompt_count = self.growth.metrics.human_prompt_count;
         let stalled_count = candidates
             .iter()
             .filter(|c| {
@@ -1126,13 +1163,15 @@ impl ChiaCoordinator {
                 c.factors.total_score += boost;
             }
         }
-        candidates.sort_by(|a, b| {
-            b.factors
-                .total_score
-                .cmp(&a.factors.total_score)
-                .then_with(|| a.project_id.cmp(&b.project_id))
-                .then_with(|| a.session_id.cmp(&b.session_id))
-        });
+        if resort {
+            candidates.sort_by(|a, b| {
+                b.factors
+                    .total_score
+                    .cmp(&a.factors.total_score)
+                    .then_with(|| a.project_id.cmp(&b.project_id))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+        }
     }
 
     pub fn project_priority_order(&self, project_id: &str) -> u64 {
@@ -1188,11 +1227,12 @@ fn observe_karte_from_evaluation(
     now_epoch: u64,
 ) {
     use crate::chia_karte::KarteCategory;
-    let evidence_key: String = candidates
+    let mut keys: Vec<String> = candidates
         .iter()
         .map(|c| format!("{}:{}:{}", c.project_id, c.session_id, c.action_kind.as_str()))
-        .collect::<Vec<_>>()
-        .join("|");
+        .collect();
+    keys.sort();
+    let evidence_key = keys.join("|");
     let stalled_count = candidates
         .iter()
         .filter(|c| {
@@ -1202,7 +1242,10 @@ fn observe_karte_from_evaluation(
             )
         })
         .count();
-    if stalled_count >= 3 {
+    let long_wait_stalled = candidates
+        .iter()
+        .any(|c| c.waiting_ms >= 180_000 && c.action_kind != ChiaActionKind::Monitor);
+    if stalled_count >= 3 || (stalled_count >= 1 && long_wait_stalled) {
         karte.learn_inferred_with_key(
             KarteCategory::ImprovableHabit,
             "parallel_task_load",

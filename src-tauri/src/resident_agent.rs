@@ -109,6 +109,7 @@ impl ResidentProjectPersisted {
 pub struct ResidentRuntimeStore {
     pub global_paused: bool,
     pub projects: BTreeMap<String, ResidentProjectPersisted>,
+    pub attention_wait_started_at: BTreeMap<String, u64>,
 }
 
 impl ResidentRuntimeStore {
@@ -134,9 +135,18 @@ impl ResidentRuntimeStore {
                 projects.insert(pid.clone(), ResidentProjectPersisted::from_json_value(pval));
             }
         }
+        let mut attention_wait_started_at = BTreeMap::new();
+        if let Some(obj) = v.get("attentionWaitStartedAt").and_then(JsonValue::as_object) {
+            for (k, val) in obj {
+                if let Some(ts) = val.as_u64() {
+                    attention_wait_started_at.insert(k.clone(), ts);
+                }
+            }
+        }
         Self {
             global_paused,
             projects,
+            attention_wait_started_at,
         }
     }
 
@@ -145,10 +155,15 @@ impl ResidentRuntimeStore {
         for (pid, p) in &self.projects {
             proj_map.insert(pid.clone(), p.to_json_value());
         }
+        let mut wait_map = BTreeMap::new();
+        for (k, ts) in &self.attention_wait_started_at {
+            wait_map.insert(k.clone(), JsonValue::Number((*ts) as f64));
+        }
         let payload = JsonObjectBuilder::new()
             .num_u64("schemaVersion", 1)
             .bool_val("globalPaused", self.global_paused)
             .val("projects", JsonValue::Object(proj_map))
+            .val("attentionWaitStartedAt", JsonValue::Object(wait_map))
             .build_string();
         atomic_write_string(&Self::file_path(chiasma_home), &payload)
             .map_err(|e| format!("常駐エージェント状態の保存に失敗しました: {e}"))
@@ -2621,6 +2636,41 @@ fn execute_resident_pr_fix_plan(
     Ok(())
 }
 
+fn update_attention_wait_timings(
+    wait_started: &mut BTreeMap<String, u64>,
+    project_id: &str,
+    items: &mut [ResidentAttentionItem],
+    pr_items: &mut [ResidentAttentionItem],
+    now_epoch: u64,
+) -> Vec<(String, u64, u64)> {
+    let mut active_keys = HashSet::new();
+    for item in items.iter_mut().chain(pr_items.iter_mut()) {
+        let key = format!("{}:{}:{}", item.project_id, item.session_id, item.stop_reason);
+        active_keys.insert(key.clone());
+        let initial_started = if item.waiting_ms > 0 {
+            now_epoch.saturating_sub(item.waiting_ms / 1000)
+        } else {
+            now_epoch
+        };
+        let started = *wait_started.entry(key).or_insert(initial_started);
+        item.waiting_ms = now_epoch.saturating_sub(started).saturating_mul(1000);
+    }
+    let prefix = format!("{project_id}:");
+    let resolved_keys: Vec<String> = wait_started
+        .keys()
+        .filter(|k| k.starts_with(&prefix) && !active_keys.contains(*k))
+        .cloned()
+        .collect();
+    let mut resolved = Vec::new();
+    for key in resolved_keys {
+        if let Some(started) = wait_started.remove(&key) {
+            let elapsed = now_epoch.saturating_sub(started);
+            resolved.push((key, started, elapsed));
+        }
+    }
+    resolved
+}
+
 fn run_resident_project_tick(
     state: &DesktopAppState,
     proj: &ProjectRecord,
@@ -2630,7 +2680,7 @@ fn run_resident_project_tick(
     prev_rt: &ResidentProjectPersisted,
     prev_pr_att: &[ResidentAttentionItem],
 ) {
-    let (next_rt, attention, next_pr_att) = evaluate_single_project(
+    let (next_rt, mut attention, mut next_pr_att) = evaluate_single_project(
         state,
         proj,
         storage_root,
@@ -2642,7 +2692,24 @@ fn run_resident_project_tick(
     let real_harness_lessons = state.count_real_harness_lessons(&all_projects);
     let mut mgr = lock_or_recover(&state.resident_agent);
     mgr.in_flight_projects.remove(&proj.id);
+    let resolved_waits = update_attention_wait_timings(
+        &mut mgr.runtime.attention_wait_started_at,
+        &proj.id,
+        &mut attention,
+        &mut next_pr_att,
+        now_epoch,
+    );
+    for (key, started, elapsed_secs) in resolved_waits {
+        mgr.chia
+            .growth
+            .record_completion_sample(&format!("wait-resolved:{key}:{started}"), elapsed_secs);
+    }
     if next_rt.last_outcome == "acted" {
+        mgr.chia.growth.record_outcome_observation(
+            &format!("tick-acted:{}:{now_epoch}", proj.id),
+            false,
+            false,
+        );
         if let Some(ref summary) = next_rt.last_action_summary {
             if prev_rt.last_action_summary.as_deref() != Some(summary.as_str()) {
                 mgr.chia.push_history(
@@ -2658,6 +2725,12 @@ fn run_resident_project_tick(
                 );
             }
         }
+    } else if next_rt.last_outcome == "error" {
+        mgr.chia.growth.record_outcome_observation(
+            &format!("tick-error:{}:{now_epoch}", proj.id),
+            false,
+            true,
+        );
     }
     let runtime_projects = {
         mgr.runtime.projects.insert(proj.id.clone(), next_rt);
@@ -2766,19 +2839,21 @@ impl DesktopAppState {
         self.validate_chia_delegation_target(proj, session_id)?;
         let (karte_hint, growth_desc) = {
             let mgr = lock_or_recover(&self.resident_agent);
-            let kh = mgr
-                .chia
-                .karte
-                .active_efficiency_hint()
-                .unwrap_or_default();
+            let guides = mgr.chia.karte.abstracted_guidance_for_llm(5);
+            let kh = if guides.is_empty() {
+                "なし".to_string()
+            } else {
+                guides.join(" / ")
+            };
             let gd = mgr
                 .chia
                 .growth
                 .policies
                 .iter()
-                .find(|p| p.active)
+                .filter(|p| p.active)
                 .map(|p| p.description.clone())
-                .unwrap_or_default();
+                .collect::<Vec<_>>()
+                .join(" / ");
             (kh, gd)
         };
         let system_prompt = "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
@@ -2864,7 +2939,16 @@ impl DesktopAppState {
         let chiasma_home = self.chiasma_home_dir();
         let all_projects = lock_or_recover(&self.project_registry).projects.clone();
         let real_harness_lessons = self.count_real_harness_lessons(&all_projects);
-        let (runtime_projects, in_flight_snapshot, paused, fp, candidates, prev_fp, karte_hint) = {
+        let (
+            runtime_projects,
+            in_flight_snapshot,
+            paused,
+            fp,
+            candidates,
+            prev_fp,
+            karte_guides,
+            growth_summary,
+        ) = {
             let mut mgr = lock_or_recover(&self.resident_agent);
             let rt = mgr.runtime.projects.clone();
             let att = mgr.attention_by_project.clone();
@@ -2884,12 +2968,14 @@ impl DesktopAppState {
                 let _ = mgr.chia.save(&chiasma_home);
                 return mgr.chia.build_status_json(paused);
             };
-            let kh = mgr
-                .chia
-                .karte
-                .active_efficiency_hint()
-                .unwrap_or_default();
-            (rt, inf, paused, fp, candidates, prev_fp, kh)
+            let guides = mgr.chia.karte.abstracted_guidance_for_llm(5);
+            let kh = if guides.is_empty() {
+                "なし".to_string()
+            } else {
+                guides.join(" / ")
+            };
+            let gs = mgr.chia.growth.format_summary_for_llm();
+            (rt, inf, paused, fp, candidates, prev_fp, kh, gs)
         };
         if !force && prev_fp.as_deref() == Some(fp.as_str()) {
             let mgr = lock_or_recover(&self.resident_agent);
@@ -2900,13 +2986,16 @@ impl DesktopAppState {
             .take(8)
             .map(|c| {
                 format!(
-                    "- sessionId={} project={}({}) perm={} kind={} stopReason={} title={}",
+                    "- sessionId={} project={}({}) perm={} kind={} stopReason={} waitingMs={} blocked={} nearScore={} title={}",
                     c.session_id,
                     c.project_name,
                     c.project_id,
                     c.permission,
                     c.kind,
                     c.stop_reason,
+                    c.waiting_ms,
+                    c.blocked_work_count,
+                    c.factors.near_completion_score,
                     c.title
                 )
             })
@@ -2914,9 +3003,11 @@ impl DesktopAppState {
         let system_prompt = "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
         let prompt = format!(
             "以下の候補一覧を評価し、最優先候補と次の行動を JSON のみで返してください。\n\
-             カルテ指針: {karte_hint}\n\
+             カルテ支援方針（抽象化済み）: {karte_guides}\n\
+             実績・成長サマリー: {growth_summary}\n\
              候補一覧:\n{}\n\n\
              制約:\n\
+             - カルテの支援方針と実績を踏まえ、悪い習慣（同時並行の広げすぎ・未完了放置）を助長せず、待機時間が長い案件や完了間近の案件を優先して完了促進・業務効率化を導くこと\n\
              - selectedSessionId は候補一覧に存在する sessionId のいずれか\n\
              - actionKind は auto_fix_pr / auto_resume / confirm_near_completion / escalate_attention / monitor のいずれか（observe 権限では auto_fix_pr と auto_resume 禁止）\n\
              出力JSON例:\n\
@@ -2934,6 +3025,7 @@ impl DesktopAppState {
                     &in_flight_snapshot,
                     candidates.clone(),
                     fp,
+                    real_harness_lessons,
                     paused,
                     now_epoch,
                 ) {
@@ -5006,6 +5098,221 @@ mod tests {
         let e_run = find_session_in_workspace(&parsed, "e-run").expect("e-run");
         assert_eq!(e_run.get("health").and_then(JsonValue::as_str), Some("running_in_worktree"));
         assert_eq!(e_run.get("stateSummary").and_then(JsonValue::as_str), Some("実行中"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn setup_wait_growth_test_fixture(
+        root: &Path,
+        repo: &Path,
+        prompt_log: &Path,
+    ) -> (DesktopAppState, ProjectRecord) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(repo)
+            .output();
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"q-wait","title":"Wait Target","agent":"codex","status":"needs_decision","finalStatus":"no_diff_confirm","stopReason":"no_diff_confirm","summary":"完了確認待ち"}
+            ]}"#,
+        )
+        .expect("write ws");
+
+        let mock_codex = bin_dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\nSTDIN_DATA=\"\"\nif [ ! -t 0 ]; then\n  STDIN_DATA=$(cat)\nfi\nARGS=\"$* $STDIN_DATA\"\nprintf '%s\\n---\\n' \"$ARGS\" >> \"{}\"\nif echo \"$ARGS\" | grep -q \"waitingMs=240000\"; then\n  echo '{{\"summary\":\"待機増とカルテ方針により完了確認を最優先\",\"selectedSessionId\":\"q-wait\",\"actionKind\":\"confirm_near_completion\",\"reason\":\"240秒待機のため完了促進\",\"orderedSessionIds\":[\"q-wait\"]}}'\nelse\n  echo '{{\"summary\":\"初回監視で要確認をエスカレート\",\"selectedSessionId\":\"q-wait\",\"actionKind\":\"escalate_attention\",\"reason\":\"初回検出\",\"orderedSessionIds\":[\"q-wait\"]}}'\nfi\n",
+            prompt_log.display()
+        );
+        fs::write(&mock_codex, script).expect("write mock");
+        let mut perms = fs::metadata(&mock_codex).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_codex, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high"}"#,
+        );
+        let proj = ProjectRecord {
+            id: "proj-wait".to_string(),
+            space_id: "work".to_string(),
+            name: "Wait Repo".to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(repo.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: Some("codex".to_string()),
+            default_model: None,
+            default_approval_mode: Some("ask".to_string()),
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 100,
+            active_epic_count: 0,
+            active_session_count: 0,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::Observe,
+                auto_worktree_reclaim: false,
+            },
+        };
+        lock_or_recover(&state.project_registry)
+            .projects
+            .push(proj.clone());
+        lock_or_recover(&state.harness_profile)
+            .lessons
+            .push(agent_kanban_core::harness2::HarnessLesson {
+                id: "lesson-wait-1".to_string(),
+                target_component: agent_kanban_core::harness2::HarnessComponentKind::Guardrails,
+                trigger_source: "test".to_string(),
+                summary: "完了間近を先に片付ける".to_string(),
+                applied_patch: String::new(),
+                created_at: "2026-12-16T00:00:00Z".to_string(),
+            });
+        lock_or_recover(&state.resident_agent)
+            .chia
+            .karte
+            .upsert_explicit_entry(
+                crate::chia_karte::KarteCategory::ImprovableHabit,
+                "parallel_task_load",
+                "SECRET_INTERNAL_RAW_KARTE_OBS",
+                "SECRET_INTERNAL_EVIDENCE",
+                "広げすぎず完了間近の作業を先に片付ける",
+                900,
+            )
+            .expect("upsert");
+        (state, proj)
+    }
+
+    fn assert_wait_growth_phase2_and_prompts(
+        state: &DesktopAppState,
+        prompt_log: &Path,
+    ) {
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            let att = mgr.attention_by_project.get("proj-wait").expect("att");
+            assert_eq!(att[0].waiting_ms, 240_000);
+            assert_eq!(mgr.chia.growth.metrics.avg_wait_ms, 240_000);
+            assert_eq!(mgr.chia.growth.metrics.max_wait_ms, 240_000);
+            assert_eq!(mgr.chia.growth.metrics.human_prompt_count, 1);
+            assert_eq!(mgr.chia.growth.policies.len(), 1);
+            assert!(mgr.chia.growth.policies[0].active);
+        }
+        let eval2 = JsonValue::parse(&state.evaluate_chia_with_llm(false)).expect("eval2");
+        assert_eq!(
+            eval2
+                .pointer("/decision/topCandidate/actionKind")
+                .and_then(JsonValue::as_str),
+            Some("confirm_near_completion")
+        );
+        let logged_prompts = fs::read_to_string(prompt_log).expect("prompt log");
+        assert!(logged_prompts.contains("waitingMs=240000"));
+        assert!(logged_prompts.contains("最大待機=240秒"));
+        assert!(logged_prompts.contains("広げすぎず完了間近の作業を先に片付ける"));
+        assert!(!logged_prompts.contains("SECRET_INTERNAL_RAW_KARTE_OBS"));
+        assert!(!logged_prompts.contains("SECRET_INTERNAL_EVIDENCE"));
+    }
+
+    #[test]
+    fn test_real_monitoring_wait_growth_dedup_and_karte_llm_reflection() {
+        let root = make_temp_dir("chiasma-resident-wait-growth");
+        let repo = root.join("repo");
+        let prompt_log = root.join("prompts.log");
+        let (state, proj) = setup_wait_growth_test_fixture(&root, &repo, &prompt_log);
+        let chiasma_home = state.chiasma_home_dir();
+
+        // Tick 1 at t=1000: records initial wait_started=1000 (waiting_ms=0)
+        run_resident_project_tick(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &chiasma_home,
+            1000,
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        let eval1 = JsonValue::parse(&state.evaluate_chia_with_llm(false)).expect("eval1");
+        assert_eq!(
+            eval1
+                .pointer("/decision/topCandidate/actionKind")
+                .and_then(JsonValue::as_str),
+            Some("escalate_attention")
+        );
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(mgr.chia.growth.metrics.human_prompt_count, 1);
+            assert_eq!(
+                mgr.runtime
+                    .attention_wait_started_at
+                    .get("proj-wait:q-wait:needs_input")
+                    .copied(),
+                Some(1000)
+            );
+        }
+
+        // Tick 2 at t=1240: real wait grows to 240_000ms, no duplicate human_prompt_count, policy activates, LLM re-evaluates!
+        let prev_rt = lock_or_recover(&state.resident_agent)
+            .runtime
+            .projects
+            .get("proj-wait")
+            .cloned()
+            .unwrap_or_default();
+        run_resident_project_tick(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &chiasma_home,
+            1240,
+            &prev_rt,
+            &[],
+        );
+        assert_wait_growth_phase2_and_prompts(&state, &prompt_log);
+
+        // Tick 3 at t=1300: session completes -> wait resolves and completion_samples=1, avg_completion_secs=300
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":2,"epics":[],"quickSessions":[
+                {"id":"q-wait","title":"Wait Target","agent":"codex","status":"completed","finalStatus":"completed","summary":"完了"}
+            ]}"#,
+        )
+        .expect("write completed ws");
+        let prev_rt2 = lock_or_recover(&state.resident_agent)
+            .runtime
+            .projects
+            .get("proj-wait")
+            .cloned()
+            .unwrap_or_default();
+        run_resident_project_tick(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &chiasma_home,
+            1300,
+            &prev_rt2,
+            &[],
+        );
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(!mgr
+                .runtime
+                .attention_wait_started_at
+                .contains_key("proj-wait:q-wait:needs_input"));
+            assert_eq!(mgr.chia.growth.metrics.completion_samples, 1);
+            assert_eq!(mgr.chia.growth.metrics.avg_completion_secs, 300);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

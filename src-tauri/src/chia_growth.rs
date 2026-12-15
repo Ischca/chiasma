@@ -182,6 +182,11 @@ pub struct ChiaGrowthStore {
     pub metrics: ChiaOutcomeMetrics,
     pub policies: Vec<ChiaPolicyAdjustment>,
     pub sampled_completion_ids: Vec<String>,
+    pub recorded_prompt_keys: Vec<String>,
+    pub recorded_outcome_keys: Vec<String>,
+    pub observed_outcome_total: u64,
+    pub observed_rework_count: u64,
+    pub observed_failure_count: u64,
     pub next_seq: u64,
 }
 
@@ -194,6 +199,11 @@ impl Default for ChiaGrowthStore {
             },
             policies: Vec::new(),
             sampled_completion_ids: Vec::new(),
+            recorded_prompt_keys: Vec::new(),
+            recorded_outcome_keys: Vec::new(),
+            observed_outcome_total: 0,
+            observed_rework_count: 0,
+            observed_failure_count: 0,
             next_seq: 0,
         }
     }
@@ -235,11 +245,48 @@ impl ChiaGrowthStore {
                     .collect()
             })
             .unwrap_or_default();
+        let recorded_prompt_keys = v
+            .get("recordedPromptKeys")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let recorded_outcome_keys = v
+            .get("recordedOutcomeKeys")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let observed_outcome_total = v
+            .get("observedOutcomeTotal")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let observed_rework_count = v
+            .get("observedReworkCount")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let observed_failure_count = v
+            .get("observedFailureCount")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
         let next_seq = v.get("nextSeq").and_then(JsonValue::as_u64).unwrap_or(0);
         Self {
             metrics,
             policies,
             sampled_completion_ids,
+            recorded_prompt_keys,
+            recorded_outcome_keys,
+            observed_outcome_total,
+            observed_rework_count,
+            observed_failure_count,
             next_seq,
         }
     }
@@ -255,12 +302,27 @@ impl ChiaGrowthStore {
             .iter()
             .map(|id| JsonValue::Str(id.clone()))
             .collect();
+        let prompt_keys_arr = self
+            .recorded_prompt_keys
+            .iter()
+            .map(|id| JsonValue::Str(id.clone()))
+            .collect();
+        let outcome_keys_arr = self
+            .recorded_outcome_keys
+            .iter()
+            .map(|id| JsonValue::Str(id.clone()))
+            .collect();
         let payload = JsonObjectBuilder::new()
-            .num_u64("schemaVersion", 2)
+            .num_u64("schemaVersion", 3)
             .num_u64("nextSeq", self.next_seq)
             .val("metrics", self.metrics.to_json_value())
             .val("policies", JsonValue::Array(policies_arr))
             .val("sampledCompletionIds", JsonValue::Array(sampled_arr))
+            .val("recordedPromptKeys", JsonValue::Array(prompt_keys_arr))
+            .val("recordedOutcomeKeys", JsonValue::Array(outcome_keys_arr))
+            .num_u64("observedOutcomeTotal", self.observed_outcome_total)
+            .num_u64("observedReworkCount", self.observed_rework_count)
+            .num_u64("observedFailureCount", self.observed_failure_count)
             .build_string();
         atomic_write_string(&Self::file_path(chiasma_home), &payload)
             .map_err(|e| format!("chia-growth.json 保存エラー: {e}"))
@@ -318,9 +380,11 @@ impl ChiaGrowthStore {
             self.metrics.avg_completion_secs = total / self.metrics.completion_samples;
         }
 
-        let total_tasks = bot_tasks.len() as u64;
-        let retried = bot_tasks.iter().filter(|t| t.retry_count > 0).count() as u64;
-        let failed = bot_tasks.iter().filter(|t| t.status == "failed").count() as u64;
+        let total_tasks = (bot_tasks.len() as u64).saturating_add(self.observed_outcome_total);
+        let retried = (bot_tasks.iter().filter(|t| t.retry_count > 0).count() as u64)
+            .saturating_add(self.observed_rework_count);
+        let failed = (bot_tasks.iter().filter(|t| t.status == "failed").count() as u64)
+            .saturating_add(self.observed_failure_count);
         if let (Some(rework), Some(fail)) = (
             (retried * 100).checked_div(total_tasks),
             (failed * 100).checked_div(total_tasks),
@@ -330,6 +394,94 @@ impl ChiaGrowthStore {
             let penalty = (fail * 2 + rework) / 2;
             self.metrics.quality_score_pct = 100u64.saturating_sub(penalty);
         }
+    }
+
+    /// Records unique human-prompt events without double-counting recurring ticks for the same event.
+    pub fn record_unique_human_prompts(&mut self, event_keys: &[String]) {
+        for key in event_keys {
+            if key.is_empty() || self.recorded_prompt_keys.iter().any(|k| k == key) {
+                continue;
+            }
+            self.recorded_prompt_keys.insert(0, key.clone());
+            if self.recorded_prompt_keys.len() > 200 {
+                self.recorded_prompt_keys.truncate(200);
+            }
+            self.metrics.human_prompt_count = self.metrics.human_prompt_count.saturating_add(1);
+        }
+    }
+
+    /// Records a unique session/task completion duration sample without double-counting.
+    pub fn record_completion_sample(&mut self, completion_key: &str, elapsed_secs: u64) {
+        if completion_key.is_empty()
+            || self.sampled_completion_ids.iter().any(|id| id == completion_key)
+        {
+            return;
+        }
+        let total = self
+            .metrics
+            .avg_completion_secs
+            .saturating_mul(self.metrics.completion_samples)
+            .saturating_add(elapsed_secs);
+        self.metrics.completion_samples = self.metrics.completion_samples.saturating_add(1);
+        self.metrics.avg_completion_secs = total / self.metrics.completion_samples;
+        self.sampled_completion_ids
+            .insert(0, completion_key.to_string());
+        if self.sampled_completion_ids.len() > 200 {
+            self.sampled_completion_ids.truncate(200);
+        }
+    }
+
+    /// Records a unique real execution/rework/failure outcome without double-counting.
+    pub fn record_outcome_observation(
+        &mut self,
+        outcome_key: &str,
+        is_rework: bool,
+        is_failure: bool,
+    ) {
+        if outcome_key.is_empty()
+            || self.recorded_outcome_keys.iter().any(|k| k == outcome_key)
+        {
+            return;
+        }
+        self.recorded_outcome_keys
+            .insert(0, outcome_key.to_string());
+        if self.recorded_outcome_keys.len() > 200 {
+            self.recorded_outcome_keys.truncate(200);
+        }
+        self.observed_outcome_total = self.observed_outcome_total.saturating_add(1);
+        if is_rework {
+            self.observed_rework_count = self.observed_rework_count.saturating_add(1);
+        }
+        if is_failure {
+            self.observed_failure_count = self.observed_failure_count.saturating_add(1);
+        }
+    }
+
+    pub fn format_summary_for_llm(&self) -> String {
+        let active_policies: Vec<&str> = self
+            .policies
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| p.description.as_str())
+            .collect();
+        let policy_text = if active_policies.is_empty() {
+            "なし".to_string()
+        } else {
+            active_policies.join(" / ")
+        };
+        format!(
+            "平均待機={}秒 最大待機={}秒 平均完了={}秒(標本{}) 判断要求={}件 滞留={}件 手戻り率={}% 失敗率={}% 品質={}% 有効方針=[{}]",
+            self.metrics.avg_wait_ms / 1000,
+            self.metrics.max_wait_ms / 1000,
+            self.metrics.avg_completion_secs,
+            self.metrics.completion_samples,
+            self.metrics.human_prompt_count,
+            self.metrics.stalled_count,
+            self.metrics.rework_rate_pct,
+            self.metrics.failure_rate_pct,
+            self.metrics.quality_score_pct,
+            policy_text
+        )
     }
 
     /// Evaluates active policies against current metrics and rolls back any policy
@@ -387,8 +539,11 @@ impl ChiaGrowthStore {
                 && e.topic == "parallel_task_load"
                 && e.confidence >= 0.4
         });
-        let should_activate =
-            (has_parallel_habit || self.metrics.stalled_count >= 2) && harness_lesson_count > 0;
+        let should_activate = (has_parallel_habit
+            || self.metrics.stalled_count >= 2
+            || self.metrics.max_wait_ms >= 180_000
+            || self.metrics.avg_wait_ms >= 120_000)
+            && harness_lesson_count > 0;
         if !should_activate {
             return;
         }
@@ -406,8 +561,9 @@ impl ChiaGrowthStore {
             policy_key: policy_key.to_string(),
             description: "完了間近の作業を優先しつつ、独立した調査タスクを並行委任する".to_string(),
             rationale: format!(
-                "カルテの作業傾向・滞留 {}件・Harness²経験 {}件・品質 {}% を統合して効率化方針を適用",
+                "カルテの作業傾向・滞留 {}件・最大待機 {}秒・Harness²経験 {}件・品質 {}% を統合して効率化方針を適用",
                 self.metrics.stalled_count,
+                self.metrics.max_wait_ms / 1000,
                 harness_lesson_count,
                 self.metrics.quality_score_pct
             ),
