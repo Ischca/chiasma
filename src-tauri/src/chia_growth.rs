@@ -262,12 +262,15 @@ impl ChiaGrowthStore {
         }
 
         let total_tasks = bot_tasks.len() as u64;
-        if total_tasks > 0 {
-            let retried = bot_tasks.iter().filter(|t| t.retry_count > 0).count() as u64;
-            let failed = bot_tasks.iter().filter(|t| t.status == "failed").count() as u64;
-            self.metrics.rework_rate_pct = (retried * 100) / total_tasks;
-            self.metrics.failure_rate_pct = (failed * 100) / total_tasks;
-            let penalty = (self.metrics.failure_rate_pct * 2 + self.metrics.rework_rate_pct) / 2;
+        let retried = bot_tasks.iter().filter(|t| t.retry_count > 0).count() as u64;
+        let failed = bot_tasks.iter().filter(|t| t.status == "failed").count() as u64;
+        if let (Some(rework), Some(fail)) = (
+            (retried * 100).checked_div(total_tasks),
+            (failed * 100).checked_div(total_tasks),
+        ) {
+            self.metrics.rework_rate_pct = rework;
+            self.metrics.failure_rate_pct = fail;
+            let penalty = (fail * 2 + rework) / 2;
             self.metrics.quality_score_pct = 100u64.saturating_sub(penalty);
         }
     }
