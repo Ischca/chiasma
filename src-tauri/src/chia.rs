@@ -1503,5 +1503,141 @@ mod tests {
 
         let _ = fs::remove_dir_all(&repo);
     }
+
+    #[test]
+    fn test_chia_e2e_autonomous_delegation_karte_growth_and_boundaries() {
+        let repo_a = make_temp_dir("chia-e2e-a");
+        let repo_b = make_temp_dir("chia-e2e-b");
+        fs::create_dir_all(repo_a.join(".chiasma")).expect("mkdir a");
+        fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir b");
+
+        let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
+        let chiasma_home = state.chiasma_home_dir();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let mut pa = make_project(
+                "e2e-a",
+                "Project A",
+                &repo_a,
+                true,
+                ResidentPermission::AutoFix,
+            );
+            pa.instructions = "Run tests before PR".to_string();
+            reg.projects.push(pa);
+            reg.projects.push(make_project(
+                "e2e-b",
+                "Project B (Observe)",
+                &repo_b,
+                true,
+                ResidentPermission::Observe,
+            ));
+        }
+
+        // 1. UI-disconnected tick + objective intake -> auto role assignment (researcher -> developer -> qa)
+        state.tick_resident_agents();
+        let d_raw = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/delegate",
+            r#"{"projectId":"e2e-a","sessionId":"s-e2e-1","objective":"CI失敗を修正する"}"#,
+        );
+        let d_json = JsonValue::parse(&d_raw).expect("delegate");
+        let tasks = d_json.get("tasks").and_then(JsonValue::as_array).expect("tasks");
+        assert_eq!(tasks.len(), 3);
+
+        // 2. Duplicate delegation is prevented
+        let d_dup = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/delegate",
+            r#"{"projectId":"e2e-a","sessionId":"s-e2e-1","objective":"CI失敗を修正する"}"#,
+        );
+        assert_eq!(
+            JsonValue::parse(&d_dup)
+                .expect("dup")
+                .get("tasks")
+                .and_then(JsonValue::as_array)
+                .expect("arr")
+                .len(),
+            0
+        );
+
+        // 3. Complete tasks -> aggregated summary
+        for t in tasks {
+            let tid = t.get("id").and_then(JsonValue::as_str).expect("tid");
+            let body = JsonObjectBuilder::new()
+                .str("taskId", tid)
+                .bool_val("success", true)
+                .str("summary", "完了")
+                .build_string();
+            let c_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &body);
+            assert_eq!(
+                JsonValue::parse(&c_raw)
+                    .expect("c")
+                    .get("status")
+                    .and_then(JsonValue::as_str),
+                Some("ok")
+            );
+        }
+
+        // 4. Permission downgrade on Project A (AutoFix -> Observe) restricts new delegation to read-only Researcher
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            if let Some(pa) = reg.projects.iter_mut().find(|p| p.id == "e2e-a") {
+                pa.resident_agent.permission = ResidentPermission::Observe;
+            }
+        }
+        let d_down = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/delegate",
+            r#"{"projectId":"e2e-a","sessionId":"s-e2e-2","objective":"CI失敗を修正する"}"#,
+        );
+        let down_json = JsonValue::parse(&d_down).expect("down");
+        let down_tasks = down_json
+            .get("tasks")
+            .and_then(JsonValue::as_array)
+            .expect("arr");
+        assert_eq!(down_tasks.len(), 1);
+        assert_eq!(
+            down_tasks[0].get("role").and_then(JsonValue::as_str),
+            Some("researcher")
+        );
+
+        // 5. Karte update, learning stop, deletion, and growth policy evaluation
+        let k_raw = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/karte/entry",
+            r#"{"category":"good_habit","topic":"e2e_habit","observation":"小単位で検証する習慣"}"#,
+        );
+        let kid = JsonValue::parse(&k_raw)
+            .expect("k")
+            .pointer("/entry/id")
+            .and_then(JsonValue::as_str)
+            .expect("kid")
+            .to_string();
+        let _ = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/karte/learning",
+            r#"{"enabled":false}"#,
+        );
+        let del_body = JsonObjectBuilder::new().str("id", &kid).build_string();
+        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/chia/karte/delete", &del_body);
+
+        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/chia/pause", r#"{"paused":true}"#);
+        drop(state);
+
+        // 6. Restart persistence check
+        let reloaded = crate::resident_agent::ResidentAgentManager::load(&chiasma_home);
+        assert!(reloaded.runtime.global_paused);
+        assert!(!reloaded.chia.karte.learning_enabled);
+        assert!(reloaded.chia.karte.entries.is_empty());
+        assert!(!reloaded.chia.bots.tasks.is_empty());
+
+        let _ = fs::remove_dir_all(&repo_a);
+        let _ = fs::remove_dir_all(&repo_b);
+    }
 }
 
