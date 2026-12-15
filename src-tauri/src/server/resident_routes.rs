@@ -178,6 +178,144 @@ fn handle_karte_learning(state: &DesktopAppState, body: &str) -> String {
         .build_string()
 }
 
+fn handle_bots_delegate(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(project_id) = parsed.get("projectId").and_then(JsonValue::as_str) else {
+        return json_err("projectId が必要です");
+    };
+    let Some(session_id) = parsed.get("sessionId").and_then(JsonValue::as_str) else {
+        return json_err("sessionId が必要です");
+    };
+    let objective = parsed
+        .get("objective")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("作業の進行・確認");
+    let engine_kind = parsed
+        .get("engineKind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("orchestrator");
+    let agent_override = parsed.get("agent").and_then(JsonValue::as_str);
+    let worktree_path = parsed.get("worktreePath").and_then(JsonValue::as_str);
+    let parent_depth = parsed
+        .get("parentDepth")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0) as u8;
+
+    let Some(proj) = lock_or_recover(&state.project_registry)
+        .projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .cloned()
+    else {
+        return json_err("対象プロジェクトが見つかりません");
+    };
+
+    let chiasma_home = state.chiasma_home_dir();
+    let now_epoch = crate::now_epoch_secs();
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    if mgr.runtime.global_paused {
+        return json_err("Chia が一時停止中のため委任できません");
+    }
+    match mgr.chia.bots.auto_delegate(
+        &proj,
+        session_id,
+        objective,
+        engine_kind,
+        agent_override,
+        worktree_path,
+        parent_depth,
+        now_epoch,
+    ) {
+        Ok(tasks) => {
+            if !tasks.is_empty() {
+                mgr.chia.push_history(
+                    now_epoch,
+                    "bot_delegated",
+                    Some(&proj.id),
+                    Some(&proj.name),
+                    Some(session_id),
+                    "delegate_bots",
+                    &format!("{}件の派生Botタスクを自動割り当てしました", tasks.len()),
+                    objective,
+                    "acted",
+                );
+            }
+            if let Err(e) = mgr.chia.save(&chiasma_home) {
+                return json_err(&e);
+            }
+            let arr = tasks
+                .iter()
+                .map(crate::chia_bots::ChiaBotTask::to_json_value)
+                .collect();
+            JsonObjectBuilder::new()
+                .str("status", "ok")
+                .val("tasks", JsonValue::Array(arr))
+                .build_string()
+        }
+        Err(e) => json_err(&e),
+    }
+}
+
+fn handle_bots_complete(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(task_id) = parsed.get("taskId").and_then(JsonValue::as_str) else {
+        return json_err("taskId が必要です");
+    };
+    let success = parsed
+        .get("success")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let summary = parsed
+        .get("summary")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let chiasma_home = state.chiasma_home_dir();
+    let now_epoch = crate::now_epoch_secs();
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    match mgr.chia.bots.complete_task(task_id, success, summary, now_epoch) {
+        Ok(task) => {
+            let agg = mgr
+                .chia
+                .bots
+                .aggregated_summary_for_session(&task.project_id, &task.session_id);
+            if let Err(e) = mgr.chia.save(&chiasma_home) {
+                return json_err(&e);
+            }
+            JsonObjectBuilder::new()
+                .str("status", "ok")
+                .val("task", task.to_json_value())
+                .str("aggregatedSummary", &agg)
+                .build_string()
+        }
+        Err(e) => json_err(&e),
+    }
+}
+
+fn handle_bots_control(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(bot_id) = parsed.get("botId").and_then(JsonValue::as_str) else {
+        return json_err("botId が必要です");
+    };
+    let Some(action) = parsed.get("action").and_then(JsonValue::as_str) else {
+        return json_err("action が必要です");
+    };
+    let chiasma_home = state.chiasma_home_dir();
+    let now_epoch = crate::now_epoch_secs();
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    match mgr.chia.bots.control_bot(bot_id, action, now_epoch) {
+        Ok(bot) => {
+            if let Err(e) = mgr.chia.bots.save(&chiasma_home) {
+                return json_err(&e);
+            }
+            JsonObjectBuilder::new()
+                .str("status", "ok")
+                .val("bot", bot.to_json_value())
+                .build_string()
+        }
+        Err(e) => json_err(&e),
+    }
+}
+
 impl LocalBridgeServer {
     pub(super) fn route_resident(
         state: &DesktopAppState,
@@ -216,6 +354,13 @@ impl LocalBridgeServer {
             ("POST", "/api/chia/karte/correct") => handle_karte_correct(state, body),
             ("POST", "/api/chia/karte/delete") => handle_karte_delete(state, body),
             ("POST", "/api/chia/karte/learning") => handle_karte_learning(state, body),
+            ("GET", "/api/chia/bots") => {
+                let mgr = lock_or_recover(&state.resident_agent);
+                mgr.chia.bots.build_json()
+            }
+            ("POST", "/api/chia/bots/delegate") => handle_bots_delegate(state, body),
+            ("POST", "/api/chia/bots/complete") => handle_bots_complete(state, body),
+            ("POST", "/api/chia/bots/control") => handle_bots_control(state, body),
             _ => return None,
         })
     }

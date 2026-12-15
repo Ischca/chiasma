@@ -111,6 +111,45 @@ export interface ChiaKarteResponse {
   entries: ChiaKarteEntry[];
 }
 
+export type ChiaBotRole = "developer" | "qa" | "researcher" | "coordinator";
+export type ChiaBotStatus = "idle" | "running" | "paused" | "retired";
+
+export interface ChiaBotInstance {
+  id: string;
+  role: ChiaBotRole;
+  roleLabel: string;
+  projectId: string;
+  agent: string;
+  effectivePermission: string;
+  status: ChiaBotStatus;
+  depth: number;
+  reuseCount: number;
+  worktreePath?: string | undefined;
+  engineKind: string;
+  updatedAtEpoch: number;
+}
+
+export interface ChiaBotTask {
+  id: string;
+  botId: string;
+  projectId: string;
+  sessionId: string;
+  role: ChiaBotRole;
+  objective: string;
+  dependsOn: string[];
+  status: string;
+  retryCount: number;
+  resultSummary?: string | undefined;
+  errorMessage?: string | undefined;
+  updatedAtEpoch: number;
+}
+
+export interface ChiaBotsResponse {
+  status: string;
+  bots: ChiaBotInstance[];
+  tasks: ChiaBotTask[];
+}
+
 function strOr(rec: Record<string, unknown>, key: string, fallback = ""): string {
   const val = rec[key];
   return typeof val === "string" ? val : fallback;
@@ -394,4 +433,145 @@ export async function setChiaKarteLearning(enabled: boolean): Promise<boolean> {
   });
   const data = await readJsonRecord(res);
   return data?.["status"] === "ok";
+}
+
+function toBotRole(raw: unknown): ChiaBotRole {
+  switch (raw) {
+    case "developer":
+    case "qa":
+    case "researcher":
+    case "coordinator":
+      return raw;
+    default:
+      return "coordinator";
+  }
+}
+
+function toBotStatus(raw: unknown): ChiaBotStatus {
+  switch (raw) {
+    case "running":
+    case "paused":
+    case "retired":
+      return raw;
+    default:
+      return "idle";
+  }
+}
+
+function parseBotInstance(raw: unknown): ChiaBotInstance | null {
+  if (!isJsonRecord(raw)) return null;
+  const id = strOr(raw, "id");
+  const projectId = strOr(raw, "projectId");
+  if (!id || !projectId) return null;
+  return {
+    id,
+    role: toBotRole(raw["role"]),
+    roleLabel: strOr(raw, "roleLabel"),
+    projectId,
+    agent: strOr(raw, "agent", "codex"),
+    effectivePermission: strOr(raw, "effectivePermission", "observe"),
+    status: toBotStatus(raw["status"]),
+    depth: numOr(raw, "depth", 1),
+    reuseCount: numOr(raw, "reuseCount"),
+    worktreePath: typeof raw["worktreePath"] === "string" ? raw["worktreePath"] : undefined,
+    engineKind: strOr(raw, "engineKind", "orchestrator"),
+    updatedAtEpoch: numOr(raw, "updatedAtEpoch"),
+  };
+}
+
+function parseBotTask(raw: unknown): ChiaBotTask | null {
+  if (!isJsonRecord(raw)) return null;
+  const id = strOr(raw, "id");
+  const botId = strOr(raw, "botId");
+  const projectId = strOr(raw, "projectId");
+  const sessionId = strOr(raw, "sessionId");
+  if (!id || !botId || !projectId || !sessionId) return null;
+  const deps = Array.isArray(raw["dependsOn"])
+    ? raw["dependsOn"].filter((d): d is string => typeof d === "string")
+    : [];
+  return {
+    id,
+    botId,
+    projectId,
+    sessionId,
+    role: toBotRole(raw["role"]),
+    objective: strOr(raw, "objective"),
+    dependsOn: deps,
+    status: strOr(raw, "status", "queued"),
+    retryCount: numOr(raw, "retryCount"),
+    resultSummary: typeof raw["resultSummary"] === "string" ? raw["resultSummary"] : undefined,
+    errorMessage: typeof raw["errorMessage"] === "string" ? raw["errorMessage"] : undefined,
+    updatedAtEpoch: numOr(raw, "updatedAtEpoch"),
+  };
+}
+
+export async function fetchChiaBots(): Promise<ChiaBotsResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/bots`);
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") return null;
+  const botsRaw = Array.isArray(data["bots"]) ? data["bots"] : [];
+  const tasksRaw = Array.isArray(data["tasks"]) ? data["tasks"] : [];
+  return {
+    status: "ok",
+    bots: botsRaw
+      .map(parseBotInstance)
+      .filter((b): b is ChiaBotInstance => b !== null),
+    tasks: tasksRaw
+      .map(parseBotTask)
+      .filter((t): t is ChiaBotTask => t !== null),
+  };
+}
+
+export async function delegateChiaBots(payload: {
+  projectId: string;
+  sessionId: string;
+  objective: string;
+  engineKind?: string;
+  agent?: string;
+  worktreePath?: string;
+}): Promise<ChiaBotTask[]> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/bots/delegate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok" || !Array.isArray(data["tasks"])) return [];
+  return data["tasks"]
+    .map(parseBotTask)
+    .filter((t): t is ChiaBotTask => t !== null);
+}
+
+export async function completeChiaBotTask(payload: {
+  taskId: string;
+  success: boolean;
+  summary: string;
+}): Promise<{ task: ChiaBotTask; aggregatedSummary: string } | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/bots/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") return null;
+  const task = parseBotTask(data["task"]);
+  if (!task) return null;
+  return {
+    task,
+    aggregatedSummary: strOr(data, "aggregatedSummary"),
+  };
+}
+
+export async function controlChiaBot(
+  botId: string,
+  action: "pause" | "resume" | "retire"
+): Promise<ChiaBotInstance | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/bots/control`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ botId, action }),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") return null;
+  return parseBotInstance(data["bot"]);
 }

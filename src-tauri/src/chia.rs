@@ -404,6 +404,7 @@ pub struct ChiaCoordinator {
     pub candidates: Vec<ChiaCandidate>,
     pub history: Vec<ChiaHistoryEntry>,
     pub karte: crate::chia_karte::ChiaKarteStore,
+    pub bots: crate::chia_bots::ChiaBotPool,
     pub next_seq: u64,
     pub last_recorded_signature: Option<String>,
 }
@@ -415,16 +416,19 @@ impl ChiaCoordinator {
 
     pub fn load(chiasma_home: &Path) -> Self {
         let karte = crate::chia_karte::ChiaKarteStore::load(chiasma_home);
+        let bots = crate::chia_bots::ChiaBotPool::load(chiasma_home);
         let path = Self::file_path(chiasma_home);
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self {
                 karte,
+                bots,
                 ..Default::default()
             };
         };
         let Ok(v) = JsonValue::parse(&raw) else {
             return Self {
                 karte,
+                bots,
                 ..Default::default()
             };
         };
@@ -460,6 +464,7 @@ impl ChiaCoordinator {
             candidates,
             history,
             karte,
+            bots,
             next_seq,
             last_recorded_signature,
         }
@@ -467,6 +472,7 @@ impl ChiaCoordinator {
 
     pub fn save(&self, chiasma_home: &Path) -> Result<(), String> {
         self.karte.save(chiasma_home)?;
+        self.bots.save(chiasma_home)?;
         let candidates_arr = self
             .candidates
             .iter()
@@ -524,6 +530,7 @@ impl ChiaCoordinator {
 
     pub fn record_pause_change(&mut self, paused: bool, now_epoch: u64) {
         if paused {
+            self.bots.pause_all_running(now_epoch);
             self.decision.state = ChiaLifecycleState::Paused;
             self.decision.summary = "Chia は手動で一時停止中です。".to_string();
             self.push_history(
