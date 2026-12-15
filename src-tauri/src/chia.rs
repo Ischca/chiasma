@@ -748,6 +748,9 @@ impl ChiaCoordinator {
             }
         }
         if candidates.is_empty() {
+            if !global_paused {
+                self.record_human_prompt_episodes(&[]);
+            }
             let state = determine_lifecycle_state(
                 global_paused,
                 &permitted,
@@ -868,6 +871,7 @@ impl ChiaCoordinator {
         );
 
         if !global_paused {
+            self.record_human_prompt_episodes(&candidates);
             observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
             self.apply_growth_and_boost_inner(
                 &mut candidates,
@@ -946,6 +950,9 @@ impl ChiaCoordinator {
         for c in &mut candidates {
             c.executable_autonomously = false;
             c.action_kind = ChiaActionKind::EscalateAttention;
+        }
+        if !global_paused {
+            self.record_human_prompt_episodes(&candidates);
         }
         let reason = format!("Chia の LLM 推論に失敗したためルール判定での自動実行を保留しました: {err}");
         if let Some(top) = candidates.first_mut() {
@@ -1164,6 +1171,9 @@ impl ChiaCoordinator {
             }
         }
         if !global_paused {
+            if candidates.is_empty() {
+                self.record_human_prompt_episodes(&[]);
+            }
             observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
             self.apply_growth_and_boost_inner(&mut candidates, real_harness_lesson_count, now_epoch, false);
         }
@@ -1185,19 +1195,13 @@ impl ChiaCoordinator {
         self.apply_growth_and_boost_inner(candidates, real_harness_lesson_count, now_epoch, true);
     }
 
-    fn apply_growth_and_boost_inner(
-        &mut self,
-        candidates: &mut [ChiaCandidate],
-        real_harness_lesson_count: usize,
-        now_epoch: u64,
-        resort: bool,
-    ) {
+    pub(crate) fn record_human_prompt_episodes(&mut self, candidates: &[ChiaCandidate]) {
         let mut active_base_keys = HashSet::new();
         let mut prompt_keys = Vec::new();
-        for c in candidates
-            .iter()
-            .filter(|c| !c.executable_autonomously && c.action_kind != ChiaActionKind::Monitor)
-        {
+        for c in candidates.iter().filter(|c| {
+            !c.executable_autonomously
+                && !matches!(c.action_kind, ChiaActionKind::Monitor | ChiaActionKind::None)
+        }) {
             let base_key = format!(
                 "{}:{}:{}:pr{}",
                 c.project_id,
@@ -1219,6 +1223,15 @@ impl ChiaCoordinator {
         self.active_prompt_episodes
             .retain(|k, _| active_base_keys.contains(k));
         self.growth.record_unique_human_prompts(&prompt_keys);
+    }
+
+    fn apply_growth_and_boost_inner(
+        &mut self,
+        candidates: &mut [ChiaCandidate],
+        real_harness_lesson_count: usize,
+        now_epoch: u64,
+        resort: bool,
+    ) {
         let human_prompt_count = self.growth.metrics.human_prompt_count;
         let stalled_count = candidates
             .iter()
