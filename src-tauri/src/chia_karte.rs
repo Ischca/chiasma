@@ -884,14 +884,14 @@ impl ChiaKarteStore {
             return;
         }
         for t in bot_tasks {
-            if t.status == "completed" && t.retry_count == 0 {
+            // Bot's own clean completion must NOT fabricate a human user's Strength ("verification_first").
+            // Instead, sustained low-rework clean completions provide counter-evidence against "careful_triage".
+            if t.status == "completed" && t.retry_count == 0 && rework_rate_pct < 20 {
                 let key = format!("outcome:clean:{}", t.id);
-                self.learn_inferred_with_key(
-                    KarteCategory::Strength,
-                    "verification_first",
-                    "",
-                    "",
-                    "",
+                self.record_counter_evidence_with_key(
+                    KarteCategory::GrowthArea,
+                    "careful_triage",
+                    "手戻りなく完了した実績により課題傾向を下方修正",
                     &key,
                     now_epoch,
                 );
@@ -1355,7 +1355,7 @@ mod tests {
         );
         assert!(reloaded.entries.is_empty(), "deleted entry must not resurrect on same evidence");
 
-        // 3. Real bot outcomes update Strength and GrowthArea
+        // 3. Bot's own retry-free completion must NOT assert user Strength ("verification_first")
         let clean_task = crate::chia_bots::ChiaBotTask {
             id: "chiabot-task-1".to_string(),
             plan_id: String::new(),
@@ -1381,7 +1381,7 @@ mod tests {
             updated_at_epoch: 1200,
         };
         reloaded.learn_from_real_outcomes(&[clean_task], 0, 1200);
-        assert!(reloaded
+        assert!(!reloaded
             .entries
             .iter()
             .any(|e| e.category == KarteCategory::Strength && e.topic == "verification_first"));

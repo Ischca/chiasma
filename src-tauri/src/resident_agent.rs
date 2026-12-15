@@ -568,6 +568,7 @@ fn classify_session_stop(session: &JsonValue) -> (&'static str, &'static str) {
         "auth_required" => return ("auth_required", "認証待ち"),
         "needs_input" => return ("needs_input", "返答待ち"),
         "approval_wait" => return ("approval_wait", "承認待ち"),
+        "no_diff_confirm" => return ("no_diff_confirm", "完了確認待ち"),
         "error" => return ("cli_error", "CLIエラー"),
         _ => {}
     }
@@ -1802,6 +1803,18 @@ fn merge_pr_attention_items(
     }
 }
 
+struct ResidentOutcomeSample {
+    key: String,
+    is_rework: bool,
+    is_failure: bool,
+}
+
+#[derive(Default)]
+struct ProjectTickContext {
+    action_summary: Option<String>,
+    outcome_samples: Vec<ResidentOutcomeSample>,
+}
+
 fn evaluate_single_project(
     state: &DesktopAppState,
     proj: &ProjectRecord,
@@ -1810,7 +1823,7 @@ fn evaluate_single_project(
     prev_runtime: &ResidentProjectPersisted,
     prev_pr_attention: &[ResidentAttentionItem],
 ) -> (ResidentProjectPersisted, Vec<ResidentAttentionItem>, Vec<ResidentAttentionItem>) {
-    evaluate_single_project_with_mode(
+    let (rt, att, pr_att, _) = evaluate_single_project_with_mode(
         state,
         proj,
         storage_root,
@@ -1818,7 +1831,8 @@ fn evaluate_single_project(
         prev_runtime,
         prev_pr_attention,
         false,
-    )
+    );
+    (rt, att, pr_att)
 }
 
 fn evaluate_single_project_with_mode(
@@ -1829,7 +1843,12 @@ fn evaluate_single_project_with_mode(
     prev_runtime: &ResidentProjectPersisted,
     prev_pr_attention: &[ResidentAttentionItem],
     collect_only: bool,
-) -> (ResidentProjectPersisted, Vec<ResidentAttentionItem>, Vec<ResidentAttentionItem>) {
+) -> (
+    ResidentProjectPersisted,
+    Vec<ResidentAttentionItem>,
+    Vec<ResidentAttentionItem>,
+    Vec<ResidentOutcomeSample>,
+) {
     let mut next_rt = prev_runtime.clone();
     next_rt.last_tick_epoch = now_epoch;
 
@@ -1841,14 +1860,19 @@ fn evaluate_single_project_with_mode(
                 next_rt.last_outcome = "idle_no_state".to_string();
                 next_rt.last_error = None;
                 next_rt.consecutive_failures = 0;
-                return (next_rt, Vec::new(), Vec::new());
+                return (next_rt, Vec::new(), Vec::new(), Vec::new());
             }
             Err(e) => {
                 next_rt.consecutive_failures += 1;
                 next_rt.next_allowed_tick_epoch = now_epoch + backoff_secs(next_rt.consecutive_failures);
                 next_rt.last_outcome = "error".to_string();
                 next_rt.last_error = Some(e);
-                return (next_rt, prev_pr_attention.to_vec(), prev_pr_attention.to_vec());
+                return (
+                    next_rt,
+                    prev_pr_attention.to_vec(),
+                    prev_pr_attention.to_vec(),
+                    Vec::new(),
+                );
             }
         }
     };
@@ -1872,13 +1896,13 @@ fn evaluate_single_project_with_mode(
         next_rt.last_outcome = "idle_no_targets".to_string();
         next_rt.last_error = None;
         next_rt.consecutive_failures = 0;
-        return (next_rt, scan.attention_items, Vec::new());
+        return (next_rt, scan.attention_items, Vec::new(), Vec::new());
     }
 
     let today = utc_date_key(now_epoch);
     let mut had_error = false;
     let mut last_err_msg: Option<String> = None;
-    let mut action_summary: Option<String> = None;
+    let mut tick_ctx = ProjectTickContext::default();
     let should_poll_pr = now_epoch.saturating_sub(prev_runtime.last_pr_poll_epoch) >= PR_POLL_INTERVAL_SECS;
     let mut next_pr_attention: Vec<ResidentAttentionItem> = Vec::new();
 
@@ -1914,7 +1938,7 @@ fn evaluate_single_project_with_mode(
             collect_only,
             &mut scan.attention_items,
             &mut session_pr_att,
-            &mut action_summary,
+            &mut tick_ctx,
         );
         lock_or_recover(&state.resident_agent)
             .in_flight_sessions
@@ -1957,17 +1981,22 @@ fn evaluate_single_project_with_mode(
     } else {
         next_rt.consecutive_failures = 0;
         next_rt.next_allowed_tick_epoch = 0;
-        next_rt.last_outcome = if action_summary.is_some() {
+        next_rt.last_outcome = if tick_ctx.action_summary.is_some() {
             "acted".to_string()
         } else {
             "ok".to_string()
         };
         next_rt.last_error = None;
-        if action_summary.is_some() {
-            next_rt.last_action_summary = action_summary;
+        if tick_ctx.action_summary.is_some() {
+            next_rt.last_action_summary = tick_ctx.action_summary;
         }
     }
-    (next_rt, scan.attention_items, next_pr_attention)
+    (
+        next_rt,
+        scan.attention_items,
+        next_pr_attention,
+        tick_ctx.outcome_samples,
+    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "要対応項目の構築に必要なセッションメタデータを明示的に渡すため")]
@@ -2044,7 +2073,7 @@ fn process_target_session(
     collect_only: bool,
     attention_items: &mut Vec<ResidentAttentionItem>,
     pr_attention_items: &mut Vec<ResidentAttentionItem>,
-    action_summary: &mut Option<String>,
+    tick_ctx: &mut ProjectTickContext,
 ) -> Result<(), String> {
     if target.manually_stopped
         || target.has_pending_approval
@@ -2114,6 +2143,14 @@ fn process_target_session(
                 waiting_ms: 0,
                 blocked_work_count: target.blocked_work_count,
                 priority_score: (target.blocked_work_count as u64) * 300_000,
+            });
+            tick_ctx.outcome_samples.push(ResidentOutcomeSample {
+                key: format!(
+                    "auto-resume-escalated:{}:{}:{today}:{count_today}",
+                    proj.id, target.session_id
+                ),
+                is_rework: true,
+                is_failure: true,
             });
             return Ok(());
         }
@@ -2215,7 +2252,19 @@ fn process_target_session(
                 );
             }
         }
-        *action_summary = Some(format!("自動再開: {}", target.title));
+        if count_today > 0 {
+            tick_ctx.outcome_samples.push(ResidentOutcomeSample {
+                key: format!(
+                    "auto-resume-retry:{}:{}:{today}:{}",
+                    proj.id,
+                    target.session_id,
+                    count_today + 1
+                ),
+                is_rework: true,
+                is_failure: false,
+            });
+        }
+        tick_ctx.action_summary = Some(format!("自動再開: {}", target.title));
         return Ok(());
     }
 
@@ -2234,7 +2283,7 @@ fn process_target_session(
                     now_epoch,
                     collect_only,
                     pr_attention_items,
-                    action_summary,
+                    tick_ctx,
                 )?;
             }
             if !target.open_issue_numbers.is_empty() {
@@ -2258,7 +2307,7 @@ fn sync_single_pr_for_target(
     now_epoch: u64,
     collect_only: bool,
     pr_attention_items: &mut Vec<ResidentAttentionItem>,
-    action_summary: &mut Option<String>,
+    tick_ctx: &mut ProjectTickContext,
 ) -> Result<(), String> {
     let pr_json = crate::server::pr_watch_routes::fetch_pr_snapshot_for_repo(
         Path::new(primary),
@@ -2373,7 +2422,7 @@ fn sync_single_pr_for_target(
         can_act,
         plan,
         pr_attention_items,
-        action_summary,
+        tick_ctx,
     )
 }
 
@@ -2391,7 +2440,7 @@ fn execute_resident_pr_plan(
     can_act: bool,
     plan: ResidentPrPlan,
     pr_attention_items: &mut Vec<ResidentAttentionItem>,
-    action_summary: &mut Option<String>,
+    tick_ctx: &mut ProjectTickContext,
 ) -> Result<(), String> {
     match plan {
         ResidentPrPlan::None { next_state, .. } => {
@@ -2491,8 +2540,18 @@ fn execute_resident_pr_plan(
                     &after,
                 )?;
                 if after.status.contains("push 済み") {
-                    *action_summary = Some(format!("PR #{pr_num} 修正を push"));
+                    tick_ctx.action_summary = Some(format!("PR #{pr_num} 修正を push"));
+                    tick_ctx.outcome_samples.push(ResidentOutcomeSample {
+                        key: format!("pr-push-ok:{}:pr{pr_num}:{head_sha}", proj.id),
+                        is_rework: false,
+                        is_failure: false,
+                    });
                 } else {
+                    tick_ctx.outcome_samples.push(ResidentOutcomeSample {
+                        key: format!("pr-push-fail:{}:pr{pr_num}:{head_sha}", proj.id),
+                        is_rework: false,
+                        is_failure: true,
+                    });
                     pr_attention_items.push(make_pr_attention_item(
                         proj,
                         target,
@@ -2527,7 +2586,7 @@ fn execute_resident_pr_plan(
                 summary,
                 next_state,
                 pr_attention_items,
-                action_summary,
+                tick_ctx,
             )?;
         }
         ResidentPrPlan::Escalate {
@@ -2542,6 +2601,17 @@ fn execute_resident_pr_plan(
                     &target.session_id,
                     &next_state,
                 )?;
+                if prev_pa.last_action.is_some() {
+                    let total_attempts: u64 = prev_pa.attempts_by_key.values().copied().sum();
+                    tick_ctx.outcome_samples.push(ResidentOutcomeSample {
+                        key: format!(
+                            "pr-fix-escalated:{}:pr{pr_num}:{total_attempts}",
+                            proj.id
+                        ),
+                        is_rework: true,
+                        is_failure: true,
+                    });
+                }
             } else if prev_pa.last_action.is_some() && next_state.last_action.is_none() {
                 let _ = clear_pr_last_action_in_workspace(state, storage_root, &target.session_id);
             }
@@ -2577,7 +2647,7 @@ fn execute_resident_pr_fix_plan(
     summary: String,
     mut next_state: PrAutopilotStateDoc,
     pr_attention_items: &mut Vec<ResidentAttentionItem>,
-    action_summary: &mut Option<String>,
+    tick_ctx: &mut ProjectTickContext,
 ) -> Result<(), String> {
     let Some(fresh_proj) = confirm_execution_allowed(
         state,
@@ -2686,7 +2756,15 @@ fn execute_resident_pr_fix_plan(
             let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
         }
     }
-    *action_summary = Some(summary);
+    let total_attempts: u64 = next_state.attempts_by_key.values().copied().sum();
+    if total_attempts > 1 {
+        tick_ctx.outcome_samples.push(ResidentOutcomeSample {
+            key: format!("pr-fix-retry:{}:pr{pr_num}:{total_attempts}", proj.id),
+            is_rework: true,
+            is_failure: false,
+        });
+    }
+    tick_ctx.action_summary = Some(summary);
     Ok(())
 }
 
@@ -2699,7 +2777,14 @@ fn update_attention_wait_timings(
 ) -> Vec<(String, u64, u64)> {
     let mut active_keys = HashSet::new();
     for item in items.iter_mut().chain(pr_items.iter_mut()) {
-        let key = format!("{}:{}:{}", item.project_id, item.session_id, item.stop_reason);
+        let key = if let Some(pr) = item.pr_number {
+            format!(
+                "{}:{}:{}:pr{}",
+                item.project_id, item.session_id, item.stop_reason, pr
+            )
+        } else {
+            format!("{}:{}:{}", item.project_id, item.session_id, item.stop_reason)
+        };
         active_keys.insert(key.clone());
         let initial_started = if item.waiting_ms > 0 {
             now_epoch.saturating_sub(item.waiting_ms / 1000)
@@ -2757,7 +2842,7 @@ fn run_resident_project_tick_with_mode(
     prev_pr_att: &[ResidentAttentionItem],
     collect_only: bool,
 ) {
-    let (next_rt, mut attention, mut next_pr_att) = evaluate_single_project_with_mode(
+    let (next_rt, mut attention, mut next_pr_att, outcome_samples) = evaluate_single_project_with_mode(
         state,
         proj,
         storage_root,
@@ -2782,12 +2867,12 @@ fn run_resident_project_tick_with_mode(
             .growth
             .record_completion_sample(&format!("wait-resolved:{key}:{started}"), elapsed_secs);
     }
+    for sample in &outcome_samples {
+        mgr.chia
+            .growth
+            .record_outcome_observation(&sample.key, sample.is_rework, sample.is_failure);
+    }
     if next_rt.last_outcome == "acted" {
-        mgr.chia.growth.record_outcome_observation(
-            &format!("tick-acted:{}:{now_epoch}", proj.id),
-            false,
-            false,
-        );
         if let Some(ref summary) = next_rt.last_action_summary {
             if prev_rt.last_action_summary.as_deref() != Some(summary.as_str()) {
                 mgr.chia.push_history(
@@ -2798,12 +2883,12 @@ fn run_resident_project_tick_with_mode(
                     None,
                     "resident_tick",
                     summary,
-                    "許可済みプロジェクトでの自動実行完了",
+                    "許可済みプロジェクトでの自動実行を起動",
                     "acted",
                 );
             }
         }
-    } else if next_rt.last_outcome == "error" {
+    } else if matches!(next_rt.last_outcome.as_str(), "error" | "error_backoff") {
         mgr.chia.growth.record_outcome_observation(
             &format!("tick-error:{}:{now_epoch}", proj.id),
             false,
@@ -4011,7 +4096,7 @@ fn execute_planned_auto_resume(
     }
     let mut att = Vec::new();
     let mut pr_att = Vec::new();
-    let mut summary = None;
+    let mut tick_ctx = ProjectTickContext::default();
     let res = process_target_session(
         state,
         proj,
@@ -4023,11 +4108,11 @@ fn execute_planned_auto_resume(
         false,
         &mut att,
         &mut pr_att,
-        &mut summary,
+        &mut tick_ctx,
     );
     match res {
         Ok(()) => {
-            if let Some(sum) = summary {
+            if let Some(sum) = tick_ctx.action_summary {
                 record_planned_execution_outcome(
                     state,
                     proj,
@@ -4088,7 +4173,7 @@ fn execute_planned_pr_fix(
         .find(|(n, _)| *n == pr_num)
         .and_then(|(_, u)| u.as_deref());
     let mut pr_att = Vec::new();
-    let mut summary = None;
+    let mut tick_ctx = ProjectTickContext::default();
     let res = sync_single_pr_for_target(
         state,
         proj,
@@ -4101,11 +4186,11 @@ fn execute_planned_pr_fix(
         now_epoch,
         false,
         &mut pr_att,
-        &mut summary,
+        &mut tick_ctx,
     );
     match res {
         Ok(()) => {
-            if let Some(sum) = summary {
+            if let Some(sum) = tick_ctx.action_summary {
                 record_planned_execution_outcome(
                     state,
                     proj,
@@ -5362,7 +5447,7 @@ mod tests {
 
         // 1. PR head A に対しローカル HEAD が B のまま ResidentPrPlan::Fix を実行すると中止され要対応キューに入る
         let mut att_fix = Vec::new();
-        let mut sum_fix = None;
+        let mut ctx_fix = ProjectTickContext::default();
         execute_resident_pr_plan(
             &state,
             &proj,
@@ -5381,10 +5466,10 @@ mod tests {
                 next_state: prev_pa.clone(),
             },
             &mut att_fix,
-            &mut sum_fix,
+            &mut ctx_fix,
         )
         .expect("abort fix");
-        assert!(sum_fix.is_none());
+        assert!(ctx_fix.action_summary.is_none());
         assert_eq!(att_fix.len(), 1);
         assert!(att_fix[0].question_summary.contains("既存の未Pushコミット"));
         assert_eq!(git_ref_sha(&bare, "refs/heads/feat/abc"), sha_a);
@@ -5403,7 +5488,7 @@ mod tests {
             turn_seq: Some(1),
         });
         let mut att_push_block = Vec::new();
-        let mut sum_push_block = None;
+        let mut ctx_push_block = ProjectTickContext::default();
         execute_resident_pr_plan(
             &state,
             &proj,
@@ -5421,10 +5506,10 @@ mod tests {
                 next_state: prev_mismatch.clone(),
             },
             &mut att_push_block,
-            &mut sum_push_block,
+            &mut ctx_push_block,
         )
         .expect("block push");
-        assert!(sum_push_block.is_none());
+        assert!(ctx_push_block.action_summary.is_none());
         assert_eq!(att_push_block.len(), 1);
         assert!(att_push_block[0].question_summary.contains("一致しない"));
         assert_eq!(git_ref_sha(&bare, "refs/heads/feat/abc"), sha_a);
@@ -5444,7 +5529,7 @@ mod tests {
             turn_seq: Some(1),
         });
         let mut att_ok = Vec::new();
-        let mut sum_ok = None;
+        let mut ctx_ok = ProjectTickContext::default();
         execute_resident_pr_plan(
             &state,
             &proj,
@@ -5462,11 +5547,11 @@ mod tests {
                 next_state: prev_clean.clone(),
             },
             &mut att_ok,
-            &mut sum_ok,
+            &mut ctx_ok,
         )
         .expect("ok push");
         assert!(att_ok.is_empty(), "att_ok={att_ok:?}");
-        assert!(sum_ok.as_deref().is_some_and(|s| s.contains("push")));
+        assert!(ctx_ok.action_summary.as_deref().is_some_and(|s| s.contains("push")));
         assert_eq!(git_ref_sha(&bare, "refs/heads/feat/abc"), sha_c_clean);
 
         let _ = fs::remove_dir_all(&root);
@@ -5761,7 +5846,7 @@ mod tests {
             assert_eq!(
                 mgr.runtime
                     .attention_wait_started_at
-                    .get("proj-wait:q-wait:needs_input")
+                    .get("proj-wait:q-wait:no_diff_confirm")
                     .copied(),
                 Some(1000)
             );
@@ -5977,6 +6062,231 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(launches, vec!["q-second".to_string(), "q-first".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_resident_tick_tracks_real_outcomes_pr_episodes_counter_evidence_and_rollback() {
+        let root = make_temp_dir("chiasma-resident-accurate-growth");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let chiasma_home = state.chiasma_home_dir();
+
+        let proj = ProjectRecord {
+            id: "proj-acc".to_string(),
+            space_id: "work".to_string(),
+            name: "AccurateProj".to_string(),
+            accent_color: "#60a5fa".to_string(),
+            primary_repo_path: Some(repo.to_string_lossy().to_string()),
+            linked_repo_paths: Vec::new(),
+            instructions: String::new(),
+            knowledge: Vec::new(),
+            default_agent: Some("codex".to_string()),
+            default_model: None,
+            default_approval_mode: Some("ask".to_string()),
+            pinned: false,
+            archived: false,
+            archived_at_epoch: None,
+            last_opened_at_epoch: 100,
+            active_epic_count: 0,
+            active_session_count: 0,
+            archived_item_count: 0,
+            resident_agent: ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::Observe,
+                auto_worktree_reclaim: false,
+            },
+        };
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects.clear();
+            reg.projects.push(proj.clone());
+        }
+        lock_or_recover(&state.harness_profile)
+            .lessons
+            .push(agent_kanban_core::harness2::HarnessLesson {
+                id: "lesson-acc-1".to_string(),
+                target_component: agent_kanban_core::harness2::HarnessComponentKind::Guardrails,
+                trigger_source: "test".to_string(),
+                summary: "完了間近を優先".to_string(),
+                applied_patch: String::new(),
+                created_at: "2026-12-16T00:00:00Z".to_string(),
+            });
+
+        // 1. Episode 1 on s1 (PR #10) at t=1000, repeated at t=1240 -> must count once, activate policy
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"quickSessions":[
+                {"id":"s1","title":"Fix A","agent":"claude_code","status":"needs_decision","stopReason":"needs_input","linkedPrNumber":10,"summary":"確認待ち"}
+            ]}"#,
+        )
+        .expect("write");
+        run_resident_project_tick(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &chiasma_home,
+            1000,
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        run_resident_project_tick(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &chiasma_home,
+            1240,
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(mgr.chia.growth.metrics.human_prompt_count, 1);
+            assert_eq!(mgr.chia.growth.policies.len(), 1);
+            assert!(mgr.chia.growth.policies[0].active);
+            assert!(mgr.chia.karte.entries.iter().any(|e| {
+                e.category == crate::chia_karte::KarteCategory::ImprovableHabit
+                    && e.topic == "parallel_task_load"
+            }));
+        }
+
+        // 2. Episode 1 resolves at t=1300; then Episode 2 on same session with PR #11 at t=2000 -> must NOT be dropped
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":2,"quickSessions":[
+                {"id":"s1","title":"Fix A","agent":"claude_code","status":"completed","finalStatus":"completed"}
+            ]}"#,
+        )
+        .expect("write");
+        run_resident_project_tick(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &chiasma_home,
+            1300,
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":3,"quickSessions":[
+                {"id":"s1","title":"Fix A","agent":"claude_code","status":"needs_decision","stopReason":"needs_input","linkedPrNumber":11,"summary":"別の確認待ち"}
+            ]}"#,
+        )
+        .expect("write");
+        run_resident_project_tick(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &chiasma_home,
+            2000,
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(mgr.chia.growth.metrics.human_prompt_count, 2);
+        }
+
+        // 3. Bot clean completion must NOT fabricate user Strength ("verification_first"),
+        //    while counter-evidence on parallel_task_load lowers its confidence when converged cleanly.
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            let before_conf = mgr
+                .chia
+                .karte
+                .entries
+                .iter()
+                .find(|e| e.topic == "parallel_task_load")
+                .map(|e| e.confidence)
+                .unwrap_or(0.0);
+            mgr.chia.bots.tasks.push(crate::chia_bots::ChiaBotTask {
+                id: "bot-clean-1".to_string(),
+                plan_id: String::new(),
+                bot_id: "bot-1".to_string(),
+                project_id: proj.id.clone(),
+                session_id: "s1".to_string(),
+                role: crate::chia_bots::ChiaBotRole::Qa,
+                objective: "確認".to_string(),
+                depends_on: Vec::new(),
+                status: "completed".to_string(),
+                retry_count: 0,
+                required_permission: ResidentPermission::Observe,
+                agent_override: None,
+                execution_session_id: None,
+                execution_pid: None,
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                turn_seq: None,
+                started_at_epoch: Some(2050),
+                result_summary: Some("ok".to_string()),
+                error_message: None,
+                updated_at_epoch: 2100,
+            });
+            drop(mgr);
+
+            fs::write(
+                repo.join(".chiasma/workspace-state.json"),
+                r#"{"workspaceSaveVersion":4,"quickSessions":[
+                    {"id":"s2","title":"Near done","agent":"claude_code","status":"needs_decision","finalStatus":"no_diff_confirm","stopReason":"no_diff_confirm","summary":"マージ待ち"}
+                ]}"#,
+            )
+            .expect("write");
+            run_resident_project_tick(
+                &state,
+                &proj,
+                &repo.to_string_lossy(),
+                &chiasma_home,
+                2200,
+                &ResidentProjectPersisted::default(),
+                &[],
+            );
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(!mgr.chia.karte.entries.iter().any(|e| {
+                e.category == crate::chia_karte::KarteCategory::Strength
+                    && e.topic == "verification_first"
+            }));
+            let after_conf = mgr
+                .chia
+                .karte
+                .entries
+                .iter()
+                .find(|e| e.topic == "parallel_task_load")
+                .map(|e| e.confidence)
+                .unwrap_or(0.0);
+            assert!(
+                after_conf < before_conf,
+                "before={before_conf}, after={after_conf}, candidates={:?}, entries={:?}",
+                mgr.chia.candidates.iter().map(|c| (&c.session_id, c.action_kind.as_str(), &c.stop_reason)).collect::<Vec<_>>(),
+                mgr.chia.karte.entries
+            );
+        }
+
+        // 4. Resident tick error_backoff is measured as execution failure and triggers policy rollback
+        fs::write(repo.join(".chiasma").join("workspace-state.json"), "{invalid json").expect("corrupt");
+        run_resident_project_tick(
+            &state,
+            &proj,
+            &repo.to_string_lossy(),
+            &chiasma_home,
+            2300,
+            &ResidentProjectPersisted::default(),
+            &[],
+        );
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(
+                mgr.runtime.projects.get(&proj.id).map(|r| r.last_outcome.as_str()),
+                Some("error")
+            );
+            assert!(mgr.chia.growth.metrics.failure_rate_pct > 10);
+            assert!(mgr.chia.growth.metrics.quality_score_pct < 90);
+            assert!(mgr.chia.growth.policies[0].rolled_back);
+            assert!(!mgr.chia.growth.policies[0].active);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

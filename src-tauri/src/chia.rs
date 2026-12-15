@@ -490,6 +490,8 @@ pub struct ChiaCoordinator {
     pub last_recorded_signature: Option<String>,
     pub last_llm_fingerprint: Option<String>,
     pub integrated_session_keys: HashSet<String>,
+    pub active_prompt_episodes: BTreeMap<String, u64>,
+    pub next_prompt_episode_seq: u64,
 }
 
 impl ChiaCoordinator {
@@ -571,6 +573,8 @@ impl ChiaCoordinator {
             last_recorded_signature,
             last_llm_fingerprint: None,
             integrated_session_keys,
+            active_prompt_episodes: BTreeMap::new(),
+            next_prompt_episode_seq: 0,
         }
     }
 
@@ -1207,18 +1211,32 @@ impl ChiaCoordinator {
         now_epoch: u64,
         resort: bool,
     ) {
-        let prompt_keys: Vec<String> = candidates
+        let mut active_base_keys = HashSet::new();
+        let mut prompt_keys = Vec::new();
+        for c in candidates
             .iter()
             .filter(|c| !c.executable_autonomously && c.action_kind != ChiaActionKind::Monitor)
-            .map(|c| {
-                format!(
-                    "prompt:{}:{}:{}",
-                    c.project_id,
-                    c.session_id,
-                    c.stop_reason
-                )
-            })
-            .collect();
+        {
+            let base_key = format!(
+                "{}:{}:{}:pr{}",
+                c.project_id,
+                c.session_id,
+                c.stop_reason,
+                c.pr_number.unwrap_or(0)
+            );
+            active_base_keys.insert(base_key.clone());
+            let ep_seq = if let Some(&existing_seq) = self.active_prompt_episodes.get(&base_key) {
+                existing_seq
+            } else {
+                self.next_prompt_episode_seq = self.next_prompt_episode_seq.saturating_add(1);
+                let seq = self.next_prompt_episode_seq;
+                self.active_prompt_episodes.insert(base_key.clone(), seq);
+                seq
+            };
+            prompt_keys.push(format!("prompt:{base_key}:ep{ep_seq}"));
+        }
+        self.active_prompt_episodes
+            .retain(|k, _| active_base_keys.contains(k));
         self.growth.record_unique_human_prompts(&prompt_keys);
         let human_prompt_count = self.growth.metrics.human_prompt_count;
         let stalled_count = candidates
@@ -1338,7 +1356,16 @@ fn observe_karte_from_evaluation(
     use crate::chia_karte::KarteCategory;
     let mut keys: Vec<String> = candidates
         .iter()
-        .map(|c| format!("{}:{}:{}", c.project_id, c.session_id, c.action_kind.as_str()))
+        .map(|c| {
+            format!(
+                "{}:{}:{}:pr{}:{}",
+                c.project_id,
+                c.session_id,
+                c.action_kind.as_str(),
+                c.pr_number.unwrap_or(0),
+                c.stop_reason
+            )
+        })
         .collect();
     keys.sort();
     let evidence_key = keys.join("|");

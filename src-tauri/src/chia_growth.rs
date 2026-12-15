@@ -380,8 +380,15 @@ impl ChiaGrowthStore {
             self.metrics.avg_completion_secs = total / self.metrics.completion_samples;
         }
 
-        let total_tasks = (bot_tasks.len() as u64).saturating_add(self.observed_outcome_total);
-        let retried = (bot_tasks.iter().filter(|t| t.retry_count > 0).count() as u64)
+        let finished_tasks = bot_tasks
+            .iter()
+            .filter(|t| t.status == "completed" || t.status == "failed")
+            .count() as u64;
+        let total_tasks = finished_tasks.saturating_add(self.observed_outcome_total);
+        let retried = (bot_tasks
+            .iter()
+            .filter(|t| (t.status == "completed" || t.status == "failed") && t.retry_count > 0)
+            .count() as u64)
             .saturating_add(self.observed_rework_count);
         let failed = (bot_tasks.iter().filter(|t| t.status == "failed").count() as u64)
             .saturating_add(self.observed_failure_count);
@@ -389,9 +396,9 @@ impl ChiaGrowthStore {
             (retried * 100).checked_div(total_tasks),
             (failed * 100).checked_div(total_tasks),
         ) {
-            self.metrics.rework_rate_pct = rework;
-            self.metrics.failure_rate_pct = fail;
-            let penalty = (fail * 2 + rework) / 2;
+            self.metrics.rework_rate_pct = rework.min(100);
+            self.metrics.failure_rate_pct = fail.min(100);
+            let penalty = (self.metrics.failure_rate_pct * 2 + self.metrics.rework_rate_pct) / 2;
             self.metrics.quality_score_pct = 100u64.saturating_sub(penalty);
         }
     }
@@ -543,7 +550,9 @@ impl ChiaGrowthStore {
             || self.metrics.stalled_count >= 2
             || self.metrics.max_wait_ms >= 180_000
             || self.metrics.avg_wait_ms >= 120_000)
-            && harness_lesson_count > 0;
+            && harness_lesson_count > 0
+            && self.metrics.failure_rate_pct < 50
+            && self.metrics.quality_score_pct >= 60;
         if !should_activate {
             return;
         }
