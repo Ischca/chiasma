@@ -17,12 +17,14 @@ import {
   delegateChiaBots,
   deleteChiaKarteEntry,
   fetchChiaBots,
+  fetchChiaGrowth,
   fetchChiaKarte,
   fetchChiaStatus,
   setChiaKarteLearning,
   updateChiaAppearance,
   type ChiaAppearanceConfig,
   type ChiaBotsResponse,
+  type ChiaGrowthResponse,
   type ChiaKarteResponse,
   type ChiaStatusResponse,
 } from "./lib/chia";
@@ -6770,20 +6772,23 @@ export function App() {
   const [chiaStatus, setChiaStatus] = useState<ChiaStatusResponse | null>(null);
   const [chiaBots, setChiaBots] = useState<ChiaBotsResponse | null>(null);
   const [chiaKarte, setChiaKarte] = useState<ChiaKarteResponse | null>(null);
+  const [chiaGrowth, setChiaGrowth] = useState<ChiaGrowthResponse | null>(null);
 
   const refreshResidentState = useCallback(async () => {
-    const [st, att, cSt, cBots, cKarte] = await Promise.all([
+    const [st, att, cSt, cBots, cKarte, cGrowth] = await Promise.all([
       fetchResidentStatus(),
       fetchResidentAttention(),
       fetchChiaStatus(),
       fetchChiaBots(),
       fetchChiaKarte(),
+      fetchChiaGrowth(),
     ]);
     if (st) setResidentStatus(st);
     setResidentAttention(att);
     if (cSt) setChiaStatus(cSt);
     if (cBots) setChiaBots(cBots);
     if (cKarte) setChiaKarte(cKarte);
+    if (cGrowth) setChiaGrowth(cGrowth);
   }, []);
 
   useEffect(() => {
@@ -6816,20 +6821,25 @@ export function App() {
   }, [residentStatus?.paused, refreshResidentState]);
 
   const handleDelegateToChia = useCallback(
-    async (objective: string) => {
-      if (!activeProject?.id || !objective.trim()) return;
-      const tasks = await delegateChiaBots({
+    async (objective: string): Promise<boolean> => {
+      if (!activeProject?.id || !objective.trim()) return false;
+      const res = await delegateChiaBots({
         projectId: activeProject.id,
         sessionId: selectedSubItemId ?? selectedQuickId ?? `chia-${activeProject.id}`,
         objective: objective.trim(),
         engineKind: "orchestrator",
       });
-      await refreshResidentState();
-      if (tasks.length > 0) {
-        setToastMessage(`Chia が ${tasks.length} 件の派生Botタスクを割り当てました`);
-      } else {
-        setToastMessage("Chia が現在の状況を確認しました");
+      if (!res.ok) {
+        setToastMessage(`Chia への依頼に失敗しました: ${res.error}`);
+        return false;
       }
+      await refreshResidentState();
+      if (res.tasks.length > 0) {
+        setToastMessage(`Chia が ${res.tasks.length} 件の派生Botタスクを割り当てました`);
+      } else {
+        setToastMessage("Chia に委任対象となるタスクが見つかりませんでした");
+      }
+      return true;
     },
     [activeProject?.id, selectedSubItemId, selectedQuickId, refreshResidentState]
   );
@@ -10392,8 +10402,9 @@ export function App() {
               residentPaused={residentStatus?.paused ?? false}
               chiaStatus={chiaStatus}
               chiaBots={chiaBots}
+              chiaGrowth={chiaGrowth}
               canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
-              onDelegateToChia={(obj) => void handleDelegateToChia(obj)}
+              onDelegateToChia={handleDelegateToChia}
               onToggleAutoResume={() => setAutoResumeEnabled((v) => !v)}
               onTogglePauseAutoResume={() => setAutoResumePaused((v) => !v)}
               onToggleResidentPause={() => void handleToggleResidentPause()}

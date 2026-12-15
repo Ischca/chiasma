@@ -812,7 +812,10 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
             {residentCfg.enabled && chiaKarte && (
               <div className="project-hub-karte-section" data-testid="chia-karte-section">
                 <div className="project-hub-setting-row">
-                  <span>Chia カルテ学習</span>
+                  <span>
+                    Chia カルテ学習{" "}
+                    <span data-testid="chia-karte-count">({chiaKarte.entries.length}件)</span>
+                  </span>
                   {onToggleChiaKarteLearning && (
                     <button
                       type="button"
@@ -826,8 +829,8 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                   )}
                 </div>
                 {chiaKarte.entries.length > 0 && (
-                  <div className="project-hub-karte-list">
-                    {chiaKarte.entries.slice(0, 6).map((entry) => (
+                  <div className="project-hub-karte-list" data-testid="chia-karte-list">
+                    {chiaKarte.entries.map((entry) => (
                       <div
                         key={entry.id}
                         className="project-hub-karte-item"

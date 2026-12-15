@@ -1229,20 +1229,81 @@ body {
   color: #a1a1aa;
 }
 
+.chia-growth-text {
+  font-size: 12px;
+  color: #a5b4fc;
+}
+
 .chia-bots-strip {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 6px;
-  flex-wrap: wrap;
   font-size: 12px;
   color: #a1a1aa;
 }
 
+.chia-bots-strip-label {
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.chia-bot-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .chia-bot-pill {
-  padding: 2px 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 8px;
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: #d4d4d8;
+}
+
+.chia-bot-pill--running {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.chia-bot-pill--completed {
+  border-color: rgba(74, 222, 128, 0.4);
+}
+
+.chia-bot-pill--failed {
+  border-color: rgba(248, 113, 113, 0.5);
+}
+
+.chia-bot-pill--awaiting_approval {
+  border-color: rgba(251, 191, 36, 0.5);
+}
+
+.chia-bot-role {
+  font-weight: 600;
+  color: #f4f4f6;
+}
+
+.chia-bot-status {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.chia-bot-session {
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.chia-bot-detail {
+  font-size: 11px;
+  color: #d4d4d8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
 }
 
 .chia-request-row {

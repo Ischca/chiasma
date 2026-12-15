@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { isImeComposingEvent } from "../lib/ime";
-import type { ChiaBotsResponse, ChiaStatusResponse } from "../lib/chia";
+import type { ChiaBotTask, ChiaBotsResponse, ChiaGrowthResponse, ChiaStatusResponse } from "../lib/chia";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import type { AttentionQueueItem } from "../lib/sessionSupervisor";
 import type { DecisionOption } from "../types/kanban";
@@ -20,8 +20,9 @@ export interface AttentionQueuePanelProps {
   residentPaused?: boolean | undefined;
   chiaStatus?: ChiaStatusResponse | null | undefined;
   chiaBots?: ChiaBotsResponse | null | undefined;
+  chiaGrowth?: ChiaGrowthResponse | null | undefined;
   canDelegateToChia?: boolean | undefined;
-  onDelegateToChia?: ((objective: string) => void) | undefined;
+  onDelegateToChia?: ((objective: string) => Promise<boolean>) | undefined;
   onToggleAutoResume: () => void;
   onTogglePauseAutoResume: () => void;
   onToggleResidentPause?: (() => void) | undefined;
@@ -39,16 +40,26 @@ function formatWaitingDuration(ms: number): string {
 }
 
 function ChiaRequestRow(props: {
-  onDelegateToChia: (objective: string) => void;
+  onDelegateToChia: (objective: string) => Promise<boolean>;
 }) {
   const { onDelegateToChia } = props;
   const [chiaObjective, setChiaObjective] = useState("");
-  const submit = () => {
+  const [submitting, setSubmitting] = useState(false);
+
+  const submit = async () => {
     const trimmed = chiaObjective.trim();
-    if (!trimmed) return;
-    onDelegateToChia(trimmed);
-    setChiaObjective("");
+    if (!trimmed || submitting) return;
+    setSubmitting(true);
+    try {
+      const result = await onDelegateToChia(trimmed);
+      if (result) {
+        setChiaObjective("");
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
+
   return (
     <div className="chia-request-row">
       <input
@@ -57,13 +68,14 @@ function ChiaRequestRow(props: {
         className="chia-request-input"
         style={{ outline: "none" }}
         value={chiaObjective}
+        disabled={submitting}
         placeholder="Chia に目的を伝える"
         onChange={(e) => setChiaObjective(e.target.value)}
         onKeyDown={(e) => {
           if (isImeComposingEvent(e)) return;
           if (e.key === "Enter") {
             e.preventDefault();
-            submit();
+            void submit();
           }
         }}
       />
@@ -72,60 +84,146 @@ function ChiaRequestRow(props: {
         data-testid="chia-request-submit"
         className="attention-option-btn recommended"
         style={{ outline: "none" }}
-        disabled={!chiaObjective.trim()}
-        onClick={submit}
+        disabled={!chiaObjective.trim() || submitting}
+        onClick={() => void submit()}
       >
-        依頼
+        {submitting ? "送信中" : "依頼"}
       </button>
     </div>
   );
 }
 
+const BOT_STATUS_LABELS: Record<string, string> = {
+  queued: "受付",
+  running: "実行中",
+  completed: "完了",
+  failed: "失敗",
+  awaiting_approval: "判断待ち",
+};
+
+function botStatusLabel(status: string): string {
+  return BOT_STATUS_LABELS[status] ?? status;
+}
+
+function resolveBotRoleLabel(task: ChiaBotTask, chiaBots: ChiaBotsResponse): string {
+  const bot = chiaBots.bots.find((b) => b.id === task.botId);
+  return bot?.roleLabel || task.role;
+}
+
+function pickVisibleBotTasks(chiaBots: ChiaBotsResponse | null | undefined): ChiaBotTask[] {
+  if (!chiaBots || chiaBots.tasks.length === 0) return [];
+  return [...chiaBots.tasks]
+    .sort((a, b) => b.updatedAtEpoch - a.updatedAtEpoch)
+    .slice(0, 4);
+}
+
 function ChiaBotsStrip({ chiaBots }: { chiaBots: ChiaBotsResponse | null | undefined }) {
-  const activeBotTasks = chiaBots
-    ? chiaBots.tasks.filter((t) => t.status === "running" || t.status === "queued")
-    : [];
-  if (activeBotTasks.length === 0) return null;
+  const visibleTasks = pickVisibleBotTasks(chiaBots);
+  if (!chiaBots || visibleTasks.length === 0) return null;
+
   return (
     <div className="chia-bots-strip" data-testid="chia-bots-strip">
-      <span>委任中 ({activeBotTasks.length}件):</span>
-      {activeBotTasks.slice(0, 3).map((t) => (
-        <span key={t.id} className="chia-bot-pill">
-          <ChiaAvatar
-            config={deriveBotAvatarConfig(t.role)}
-            mood={botTaskStatusToMood(t.status)}
-            size={18}
-            testId={`chia-bot-avatar-${t.id}`}
-          />
-          <span>
-            {t.role}: {t.status}
-          </span>
-        </span>
-      ))}
+      <span className="chia-bots-strip-label">派生Bot ({chiaBots.tasks.length}件):</span>
+      <div className="chia-bot-task-list">
+        {visibleTasks.map((t) => {
+          const detail = t.errorMessage || t.resultSummary || t.objective;
+          return (
+            <div
+              key={t.id}
+              className={`chia-bot-pill chia-bot-pill--${t.status}`}
+              data-testid={`chia-bot-task-${t.id}`}
+            >
+              <ChiaAvatar
+                config={deriveBotAvatarConfig(t.role)}
+                mood={botTaskStatusToMood(t.status)}
+                size={18}
+                testId={`chia-bot-avatar-${t.id}`}
+              />
+              <span className="chia-bot-role">{resolveBotRoleLabel(t, chiaBots)}</span>
+              <span className="chia-bot-status" data-testid={`chia-bot-status-${t.id}`}>
+                {botStatusLabel(t.status)}
+              </span>
+              <span className="chia-bot-session" data-testid={`chia-bot-session-${t.id}`}>
+                {t.sessionId}
+              </span>
+              {detail && (
+                <span className="chia-bot-detail" title={detail}>
+                  {detail}
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
 
-function readBannerViewModel(chiaStatus: ChiaStatusResponse | null | undefined) {
-  const decision = chiaStatus?.decision;
+function deriveBannerMood(
+  chiaStatus: ChiaStatusResponse | null | undefined,
+  chiaBots: ChiaBotsResponse | null | undefined
+) {
+  const tasks = chiaBots?.tasks ?? [];
+  if (tasks.some((t) => t.status === "awaiting_approval")) return "waiting_human" as const;
+  if (tasks.some((t) => t.status === "running")) return "working" as const;
+  if (tasks.some((t) => t.status === "queued")) return "thinking" as const;
+  const baseMood = chiaLifecycleToMood(chiaStatus ? chiaStatus.decision.state : undefined);
+  if (baseMood === "idle" && tasks.some((t) => t.status === "completed")) {
+    return "success" as const;
+  }
+  return baseMood;
+}
+
+function readBannerViewModel(
+  chiaStatus: ChiaStatusResponse | null | undefined,
+  chiaBots: ChiaBotsResponse | null | undefined
+) {
+  const decision = chiaStatus ? chiaStatus.decision : undefined;
+  const top = decision ? decision.topCandidate : undefined;
+  const latestHistory = chiaStatus ? chiaStatus.history[0] : undefined;
+  const topReason = top ? top.reason : latestHistory ? latestHistory.reason : "";
   return {
-    appearance: chiaStatus?.appearance,
-    mood: chiaLifecycleToMood(decision?.state),
-    summaryText: decision?.summary ?? "待機中",
-    topReason: decision?.topCandidate?.reason ?? "",
+    appearance: chiaStatus ? chiaStatus.appearance : undefined,
+    mood: deriveBannerMood(chiaStatus, chiaBots),
+    summaryText: decision ? decision.summary : "待機中",
+    topTarget: top ? `${top.projectName} / ${top.title}` : "",
+    topReason,
+    latestOutcome: latestHistory ? `${latestHistory.summary} (${latestHistory.outcome})` : "",
   };
+}
+
+function ChiaInsightsRow({ chiaGrowth }: { chiaGrowth: ChiaGrowthResponse | null | undefined }) {
+  if (!chiaGrowth) return null;
+  const activePolicy = chiaGrowth.policies.find((p) => p.active);
+  const { qualityScorePct, completionSamples } = chiaGrowth.metrics;
+  if (!activePolicy && completionSamples === 0) return null;
+
+  return (
+    <div className="chia-growth-text" data-testid="chia-growth-summary">
+      <span>
+        学習: 品質 {qualityScorePct}% (完了 {completionSamples}件)
+      </span>
+      {activePolicy && (
+        <span>
+          {" "}
+          / 改善: {activePolicy.description}（{activePolicy.rationale}）
+        </span>
+      )}
+    </div>
+  );
 }
 
 function ChiaSummaryBanner(props: {
   chiaStatus: ChiaStatusResponse | null | undefined;
   chiaBots: ChiaBotsResponse | null | undefined;
+  chiaGrowth: ChiaGrowthResponse | null | undefined;
   canDelegateToChia: boolean;
-  onDelegateToChia: ((objective: string) => void) | undefined;
+  onDelegateToChia: ((objective: string) => Promise<boolean>) | undefined;
 }) {
-  const { chiaStatus, chiaBots, canDelegateToChia, onDelegateToChia } = props;
+  const { chiaStatus, chiaBots, chiaGrowth, canDelegateToChia, onDelegateToChia } = props;
   if (!chiaStatus && !canDelegateToChia) return null;
 
-  const vm = readBannerViewModel(chiaStatus);
+  const vm = readBannerViewModel(chiaStatus, chiaBots);
 
   return (
     <section className="chia-summary-card" data-testid="chia-summary-card">
@@ -141,11 +239,22 @@ function ChiaSummaryBanner(props: {
           {vm.summaryText}
         </span>
       </div>
+      {vm.topTarget && (
+        <div className="chia-rationale-text" data-testid="chia-top-target">
+          対象セッション: {vm.topTarget}
+        </div>
+      )}
       {vm.topReason && (
         <div className="chia-rationale-text" data-testid="chia-top-rationale">
           判断理由: {vm.topReason}
         </div>
       )}
+      {vm.latestOutcome && (
+        <div className="chia-rationale-text" data-testid="chia-latest-outcome">
+          直近結果: {vm.latestOutcome}
+        </div>
+      )}
+      <ChiaInsightsRow chiaGrowth={chiaGrowth} />
       <ChiaBotsStrip chiaBots={chiaBots} />
       {canDelegateToChia && onDelegateToChia && (
         <ChiaRequestRow onDelegateToChia={onDelegateToChia} />
@@ -163,6 +272,7 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
     residentPaused,
     chiaStatus,
     chiaBots,
+    chiaGrowth,
     canDelegateToChia,
     onDelegateToChia,
     onToggleAutoResume,
@@ -215,6 +325,7 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
       <ChiaSummaryBanner
         chiaStatus={chiaStatus}
         chiaBots={chiaBots}
+        chiaGrowth={chiaGrowth}
         canDelegateToChia={Boolean(canDelegateToChia)}
         onDelegateToChia={onDelegateToChia}
       />

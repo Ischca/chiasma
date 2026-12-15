@@ -617,6 +617,10 @@ export async function fetchChiaBots(): Promise<ChiaBotsResponse | null> {
   };
 }
 
+export type DelegateChiaResult =
+  | { ok: true; tasks: ChiaBotTask[] }
+  | { ok: false; error: string };
+
 export async function delegateChiaBots(payload: {
   projectId: string;
   sessionId: string;
@@ -624,17 +628,32 @@ export async function delegateChiaBots(payload: {
   engineKind?: string;
   agent?: string;
   worktreePath?: string;
-}): Promise<ChiaBotTask[]> {
-  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/bots/delegate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await readJsonRecord(res);
-  if (!data || data["status"] !== "ok" || !Array.isArray(data["tasks"])) return [];
-  return data["tasks"]
-    .map(parseBotTask)
-    .filter((t): t is ChiaBotTask => t !== null);
+}): Promise<DelegateChiaResult> {
+  try {
+    const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/bots/delegate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonRecord(res);
+    if (!res.ok || !data || data["status"] !== "ok" || !Array.isArray(data["tasks"])) {
+      const message =
+        (data && typeof data["error"] === "string" && data["error"]) ||
+        (res.status ? `HTTP ${res.status}` : "依頼の送信に失敗しました");
+      return { ok: false, error: message };
+    }
+    return {
+      ok: true,
+      tasks: data["tasks"]
+        .map(parseBotTask)
+        .filter((t): t is ChiaBotTask => t !== null),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "通信エラーが発生しました",
+    };
+  }
 }
 
 export async function completeChiaBotTask(payload: {
