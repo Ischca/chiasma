@@ -144,8 +144,18 @@ pub struct ChiaCandidate {
 }
 
 impl ChiaCandidate {
+    pub fn candidate_key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.project_id,
+            self.session_id,
+            self.pr_number.unwrap_or(0)
+        )
+    }
+
     pub fn to_json_value(&self) -> JsonValue {
         let mut b = JsonObjectBuilder::new()
+            .str("candidateKey", &self.candidate_key())
             .str("projectId", &self.project_id)
             .str("projectName", &self.project_name)
             .str("sessionId", &self.session_id)
@@ -763,6 +773,11 @@ impl ChiaCoordinator {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Chia 評価に summary が含まれていません".to_string())?
             .to_string();
+        let selected_key = json
+            .get("selectedCandidateKey")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let selected_sid = json
             .get("selectedSessionId")
             .and_then(JsonValue::as_str)
@@ -784,10 +799,18 @@ impl ChiaCoordinator {
             .ok_or_else(|| "Chia 評価に reason が含まれていません".to_string())?
             .to_string();
 
-        let selected_idx = candidates
-            .iter()
-            .position(|c| c.session_id == selected_sid)
-            .ok_or_else(|| format!("実在しない候補セッションが指定されました: {selected_sid}"))?;
+        let selected_idx = if let Some(key) = selected_key {
+            candidates
+                .iter()
+                .position(|c| c.candidate_key() == key)
+                .ok_or_else(|| format!("実在しない候補キーが指定されました: {key}"))?
+        } else {
+            candidates
+                .iter()
+                .position(|c| c.session_id == selected_sid)
+                .ok_or_else(|| format!("実在しない候補セッションが指定されました: {selected_sid}"))?
+        };
+        let chosen_key = candidates[selected_idx].candidate_key();
 
         let selected_perm = candidates[selected_idx].permission.as_str();
         let perm_allowed = match action_kind {
@@ -802,10 +825,26 @@ impl ChiaCoordinator {
             ));
         }
 
-        if let Some(order_arr) = json.get("orderedSessionIds").and_then(JsonValue::as_array) {
+        if let Some(order_keys) = json
+            .get("orderedCandidateKeys")
+            .and_then(JsonValue::as_array)
+        {
+            let ordered: Vec<&str> = order_keys.iter().filter_map(JsonValue::as_str).collect();
+            candidates.sort_by_key(|c| {
+                let ck = c.candidate_key();
+                if ck == chosen_key {
+                    0
+                } else {
+                    ordered
+                        .iter()
+                        .position(|k| *k == ck)
+                        .map_or(usize::MAX, |i| i + 1)
+                }
+            });
+        } else if let Some(order_arr) = json.get("orderedSessionIds").and_then(JsonValue::as_array) {
             let ordered_ids: Vec<&str> = order_arr.iter().filter_map(JsonValue::as_str).collect();
             candidates.sort_by_key(|c| {
-                if c.session_id == selected_sid {
+                if c.candidate_key() == chosen_key {
                     0
                 } else {
                     ordered_ids
@@ -1005,6 +1044,20 @@ impl ChiaCoordinator {
             }
         }
 
+        if self.last_llm_fingerprint.is_some()
+            && self.decision.top_candidate.is_some()
+            && !self.candidates.is_empty()
+        {
+            self.sync_candidates_preserving_llm_order(
+                candidates,
+                &permitted,
+                real_harness_lesson_count,
+                global_paused,
+                now_epoch,
+            );
+            return;
+        }
+
         candidates.sort_by(|a, b| {
             b.factors
                 .total_score
@@ -1079,6 +1132,46 @@ impl ChiaCoordinator {
                     outcome,
                 );
             }
+        }
+    }
+
+    fn sync_candidates_preserving_llm_order(
+        &mut self,
+        mut candidates: Vec<ChiaCandidate>,
+        permitted: &[&ProjectRecord],
+        real_harness_lesson_count: usize,
+        global_paused: bool,
+        now_epoch: u64,
+    ) {
+        let prev_order = self.candidates.clone();
+        candidates.sort_by_key(|c| {
+            let ck = c.candidate_key();
+            prev_order
+                .iter()
+                .position(|p| p.candidate_key() == ck)
+                .unwrap_or(usize::MAX)
+        });
+        for c in &mut candidates {
+            let ck = c.candidate_key();
+            if let Some(prev) = prev_order
+                .iter()
+                .find(|p| p.candidate_key() == ck && p.permission == c.permission && p.stop_reason == c.stop_reason)
+            {
+                c.action_kind = prev.action_kind;
+                c.executable_autonomously = prev.executable_autonomously;
+                c.reason = prev.reason.clone();
+            }
+        }
+        if !global_paused {
+            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
+            self.apply_growth_and_boost_inner(&mut candidates, real_harness_lesson_count, now_epoch, false);
+        }
+        self.candidates = candidates;
+        self.decision.candidate_count = self.candidates.len();
+        self.decision.permitted_project_count = permitted.len();
+        self.decision.evaluated_at_epoch = now_epoch;
+        if global_paused {
+            self.decision.state = ChiaLifecycleState::Paused;
         }
     }
 
@@ -1175,11 +1268,11 @@ impl ChiaCoordinator {
     }
 
     pub fn project_priority_order(&self, project_id: &str) -> u64 {
+        let total = self.candidates.len();
         self.candidates
             .iter()
-            .filter(|c| c.project_id == project_id)
-            .map(|c| c.factors.total_score)
-            .max()
+            .position(|c| c.project_id == project_id)
+            .map(|idx| (total - idx) as u64)
             .unwrap_or(0)
     }
 
