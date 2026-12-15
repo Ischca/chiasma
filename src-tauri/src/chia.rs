@@ -1562,15 +1562,28 @@ mod tests {
             0
         );
 
-        // 3. Complete tasks -> aggregated summary
+        // 3. Unverified complete without real process completion is rejected; aborting with success:false is allowed
         for t in tasks {
             let tid = t.get("id").and_then(JsonValue::as_str).expect("tid");
-            let body = JsonObjectBuilder::new()
+            let fake_ok = JsonObjectBuilder::new()
                 .str("taskId", tid)
                 .bool_val("success", true)
                 .str("summary", "完了")
                 .build_string();
-            let c_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &body);
+            let fc_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &fake_ok);
+            assert_eq!(
+                JsonValue::parse(&fc_raw)
+                    .expect("fc")
+                    .get("status")
+                    .and_then(JsonValue::as_str),
+                Some("error")
+            );
+            let abort_body = JsonObjectBuilder::new()
+                .str("taskId", tid)
+                .bool_val("success", false)
+                .str("summary", "中断")
+                .build_string();
+            let c_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &abort_body);
             assert_eq!(
                 JsonValue::parse(&c_raw)
                     .expect("c")

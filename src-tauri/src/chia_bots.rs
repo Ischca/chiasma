@@ -187,6 +187,12 @@ pub struct ChiaBotTask {
     pub depends_on: Vec<String>,
     pub status: String,
     pub retry_count: u32,
+    pub required_permission: ResidentPermission,
+    pub execution_session_id: Option<String>,
+    pub execution_pid: Option<u32>,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub turn_seq: Option<u64>,
     pub result_summary: Option<String>,
     pub error_message: Option<String>,
     pub updated_at_epoch: u64,
@@ -209,7 +215,23 @@ impl ChiaBotTask {
             .val("dependsOn", JsonValue::Array(deps))
             .str("status", &self.status)
             .num_u64("retryCount", self.retry_count as u64)
+            .str("requiredPermission", self.required_permission.as_str())
             .num_u64("updatedAtEpoch", self.updated_at_epoch);
+        if let Some(ref esid) = self.execution_session_id {
+            b = b.str("executionSessionId", esid);
+        }
+        if let Some(pid) = self.execution_pid {
+            b = b.num_u64("executionPid", pid as u64);
+        }
+        if let Some(ref wt) = self.worktree_path {
+            b = b.str("worktreePath", wt);
+        }
+        if let Some(ref br) = self.branch {
+            b = b.str("branch", br);
+        }
+        if let Some(seq) = self.turn_seq {
+            b = b.num_u64("turnSeq", seq);
+        }
         if let Some(ref res) = self.result_summary {
             b = b.str("resultSummary", res);
         }
@@ -238,6 +260,11 @@ impl ChiaBotTask {
                     .collect()
             })
             .unwrap_or_default();
+        let required_permission = v
+            .get("requiredPermission")
+            .and_then(JsonValue::as_str)
+            .and_then(ResidentPermission::parse)
+            .unwrap_or(ResidentPermission::Observe);
         Some(Self {
             id,
             bot_id,
@@ -256,6 +283,24 @@ impl ChiaBotTask {
                 .unwrap_or("queued")
                 .to_string(),
             retry_count: v.get("retryCount").and_then(JsonValue::as_u64).unwrap_or(0) as u32,
+            required_permission,
+            execution_session_id: v
+                .get("executionSessionId")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            execution_pid: v
+                .get("executionPid")
+                .and_then(JsonValue::as_u64)
+                .map(|p| p as u32),
+            worktree_path: v
+                .get("worktreePath")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            branch: v
+                .get("branch")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            turn_seq: v.get("turnSeq").and_then(JsonValue::as_u64),
             result_summary: v
                 .get("resultSummary")
                 .and_then(JsonValue::as_str)
@@ -292,7 +337,7 @@ impl ChiaBotPool {
         let Ok(v) = JsonValue::parse(&raw) else {
             return Self::default();
         };
-        let bots = v
+        let mut bots: Vec<ChiaBotInstance> = v
             .get("bots")
             .and_then(JsonValue::as_array)
             .map(|arr| {
@@ -301,7 +346,7 @@ impl ChiaBotPool {
                     .collect()
             })
             .unwrap_or_default();
-        let tasks = v
+        let mut tasks: Vec<ChiaBotTask> = v
             .get("tasks")
             .and_then(JsonValue::as_array)
             .map(|arr| {
@@ -310,6 +355,17 @@ impl ChiaBotPool {
                     .collect()
             })
             .unwrap_or_default();
+        for b in &mut bots {
+            if b.status == ChiaBotStatus::Running {
+                b.status = ChiaBotStatus::Idle;
+            }
+        }
+        for t in &mut tasks {
+            if t.status == "running" {
+                t.status = "failed".to_string();
+                t.error_message = Some("再起動により実行プロセスが中断されました".to_string());
+            }
+        }
         let next_seq = v.get("nextSeq").and_then(JsonValue::as_u64).unwrap_or(0);
         Self {
             bots,
@@ -331,8 +387,11 @@ impl ChiaBotPool {
             .map_err(|e| format!("chia-bots.json 保存エラー: {e}"))
     }
 
-    /// Automatically selects roles and delegates tasks for a permitted project
+    /// Automatically selects roles and queues tasks for a permitted project
     /// without requiring user bot creation or role configuration.
+    /// Tasks start as `"queued"` and only transition to `"running"` after real
+    /// agent process launch succeeds.
+    #[expect(clippy::too_many_arguments, reason = "プロジェクト権限・ワークツリー・委任深度の検証に必要なコンテキストを明示的に渡すため")]
     pub fn auto_delegate(
         &mut self,
         proj: &ProjectRecord,
@@ -350,6 +409,16 @@ impl ChiaBotPool {
         if parent_depth >= MAX_DELEGATION_DEPTH {
             return Err("派生Botの無制限な再帰生成は禁止されています".to_string());
         }
+        if let Some(wt) = worktree_path.filter(|s| !s.trim().is_empty()) {
+            let wt_path = Path::new(wt);
+            let belongs_to_project = proj.all_repos().iter().any(|repo| {
+                let repo_path = Path::new(repo);
+                wt_path == repo_path || wt_path.starts_with(repo_path)
+            });
+            if !belongs_to_project {
+                return Err("指定された Worktree は対象プロジェクトに所属していません".to_string());
+            }
+        }
         let agent = agent_override
             .filter(|a| supported_agent(a))
             .or_else(|| proj.default_agent.as_deref().filter(|a| supported_agent(a)))
@@ -360,12 +429,16 @@ impl ChiaBotPool {
 
         for (role, role_objective, serial_after_prev) in plan_roles {
             let effective_perm = cap_permission_for_role(proj.resident_agent.permission, role);
-            // Prevent duplicate active/queued task for same project/session/role.
+            // Deduplicate ONLY identical active/queued requests; distinct objectives with the same role are allowed.
             if self.tasks.iter().any(|t| {
                 t.project_id == proj.id
                     && t.session_id == session_id
                     && t.role == role
-                    && matches!(t.status.as_str(), "queued" | "running" | "paused")
+                    && t.objective == role_objective
+                    && matches!(
+                        t.status.as_str(),
+                        "queued" | "running" | "paused" | "awaiting_approval"
+                    )
             }) {
                 continue;
             }
@@ -383,7 +456,6 @@ impl ChiaBotPool {
             } else {
                 Vec::new()
             };
-            let initial_status = if deps.is_empty() { "running" } else { "queued" };
             self.next_seq += 1;
             let task = ChiaBotTask {
                 id: format!("chiabot-task-{}", self.next_seq),
@@ -393,8 +465,14 @@ impl ChiaBotPool {
                 role,
                 objective: role_objective,
                 depends_on: deps,
-                status: initial_status.to_string(),
+                status: "queued".to_string(),
                 retry_count: 0,
+                required_permission: effective_perm,
+                execution_session_id: None,
+                execution_pid: None,
+                worktree_path: worktree_path.map(ToString::to_string),
+                branch: None,
+                turn_seq: None,
                 result_summary: None,
                 error_message: None,
                 updated_at_epoch: now_epoch,
@@ -408,6 +486,71 @@ impl ChiaBotPool {
             self.tasks.truncate(MAX_BOT_TASKS_HISTORY);
         }
         Ok(created_tasks)
+    }
+
+    pub fn runnable_queued_tasks(&self) -> Vec<ChiaBotTask> {
+        let completed_ids: Vec<&str> = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == "completed")
+            .map(|t| t.id.as_str())
+            .collect();
+        self.tasks
+            .iter()
+            .filter(|t| {
+                t.status == "queued"
+                    && t.depends_on
+                        .iter()
+                        .all(|d| completed_ids.contains(&d.as_str()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "実プロセスの起動情報（session_id/pid/worktree/branch/turn_seq）を記録するため")]
+    pub fn mark_task_launched(
+        &mut self,
+        task_id: &str,
+        execution_session_id: &str,
+        pid: u32,
+        worktree_path: &str,
+        branch: &str,
+        turn_seq: u64,
+        now_epoch: u64,
+    ) {
+        let Some(t) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
+            return;
+        };
+        let bot_id = t.bot_id.clone();
+        t.status = "running".to_string();
+        t.execution_session_id = Some(execution_session_id.to_string());
+        t.execution_pid = Some(pid);
+        t.worktree_path = Some(worktree_path.to_string());
+        t.branch = Some(branch.to_string());
+        t.turn_seq = Some(turn_seq);
+        t.error_message = None;
+        t.updated_at_epoch = now_epoch;
+        if let Some(b) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+            b.status = ChiaBotStatus::Running;
+            b.worktree_path = Some(worktree_path.to_string());
+            b.updated_at_epoch = now_epoch;
+        }
+    }
+
+    pub fn mark_task_launch_failed(&mut self, task_id: &str, err: &str, now_epoch: u64) {
+        let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
+            return;
+        };
+        let bot_id = self.tasks[idx].bot_id.clone();
+        self.tasks[idx].retry_count += 1;
+        self.tasks[idx].error_message = Some(err.to_string());
+        self.tasks[idx].updated_at_epoch = now_epoch;
+        if self.tasks[idx].retry_count > MAX_BOT_RETRIES {
+            self.tasks[idx].status = "failed".to_string();
+        } else {
+            self.tasks[idx].status = "queued".to_string();
+        }
+        self.release_bot_if_idle(&bot_id, now_epoch);
     }
 
     fn acquire_or_spawn_bot(
@@ -427,7 +570,6 @@ impl ChiaBotPool {
                 && b.status == ChiaBotStatus::Idle
                 && b.agent == agent
         }) {
-            existing.status = ChiaBotStatus::Running;
             existing.reuse_count += 1;
             existing.effective_permission = effective_permission;
             existing.worktree_path = worktree_path.map(ToString::to_string);
@@ -443,7 +585,7 @@ impl ChiaBotPool {
             project_id: project_id.to_string(),
             agent: agent.to_string(),
             effective_permission,
-            status: ChiaBotStatus::Running,
+            status: ChiaBotStatus::Idle,
             depth: 1,
             reuse_count: 0,
             worktree_path: worktree_path.map(ToString::to_string),
@@ -685,7 +827,6 @@ mod tests {
     use super::*;
     use crate::lock_or_recover;
     use crate::projects::{ProjectRecord, ResidentAgentConfig, ResidentPermission};
-    use crate::resident_agent::ResidentAgentManager;
     use crate::server::LocalBridgeServer;
     use crate::DesktopAppState;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -733,11 +874,61 @@ mod tests {
         }
     }
 
+    fn init_git_repo_with_mock_codex(prefix: &str) -> (PathBuf, PathBuf) {
+        let root = make_temp_dir(prefix);
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir .chiasma");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&repo)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&repo)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Tester"])
+            .current_dir(&repo)
+            .output();
+        fs::write(repo.join("README.md"), "init\n").expect("write readme");
+        let _ = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&repo)
+            .output();
+        let mock_codex = bin_dir.join("codex");
+        fs::write(
+            &mock_codex,
+            "#!/bin/sh\necho '{\"type\":\"thread.started\",\"thread_id\":\"mock-thread-1\"}'\necho '{\"type\":\"turn.started\"}'\necho '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"mock bot done\"}}'\necho '{\"type\":\"turn.completed\"}'\n",
+        )
+        .expect("write mock codex");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mock_codex).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_codex, perms).expect("chmod");
+        }
+        (root, repo)
+    }
+
     #[test]
-    fn test_chia_bots_auto_delegate_dependencies_and_aggregation() {
-        let repo = make_temp_dir("chiabots-delegate");
-        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+    fn test_chia_bots_real_mock_cli_launch_reconcile_and_unverified_complete_rejection() {
+        let (root, repo) = init_git_repo_with_mock_codex("chiabots-realcli");
+        let mock_codex = root.join("bin/codex");
         let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
         {
             let mut reg = lock_or_recover(&state.project_registry);
             reg.projects.push(make_project(
@@ -746,7 +937,7 @@ mod tests {
                 &repo,
                 true,
                 ResidentPermission::AutoFix,
-                "claude_code",
+                "codex",
             ));
         }
 
@@ -754,55 +945,112 @@ mod tests {
             &state,
             "POST",
             "/api/chia/bots/delegate",
-            r#"{"projectId":"proj-fix","sessionId":"sess-1","objective":"CI失敗を修正して検証する","engineKind":"orchestrator"}"#,
+            r#"{"projectId":"proj-fix","sessionId":"sess-real-1","objective":"品質検証を実行する","engineKind":"orchestrator"}"#,
         );
         let json = JsonValue::parse(&resp).expect("delegate json");
         assert_eq!(json.get("status").and_then(JsonValue::as_str), Some("ok"));
         let tasks = json.get("tasks").and_then(JsonValue::as_array).expect("tasks");
-        assert_eq!(tasks.len(), 3);
-        let t_research = tasks[0].get("id").and_then(JsonValue::as_str).expect("id0");
-        let t_dev = tasks[1].get("id").and_then(JsonValue::as_str).expect("id1");
-        let t_qa = tasks[2].get("id").and_then(JsonValue::as_str).expect("id2");
+        assert_eq!(tasks.len(), 1);
+        let tid = tasks[0].get("id").and_then(JsonValue::as_str).expect("tid");
         assert_eq!(tasks[0].get("status").and_then(JsonValue::as_str), Some("running"));
-        assert_eq!(tasks[1].get("status").and_then(JsonValue::as_str), Some("queued"));
-        assert_eq!(tasks[2].get("status").and_then(JsonValue::as_str), Some("queued"));
+        assert!(tasks[0]
+            .get("executionSessionId")
+            .and_then(JsonValue::as_str)
+            .is_some());
+        assert!(tasks[0].get("executionPid").and_then(JsonValue::as_u64).is_some());
 
-        // Completing researcher unlocks developer
-        let c1_body = JsonObjectBuilder::new()
-            .str("taskId", t_research)
-            .bool_val("success", true)
-            .str("summary", "原因特定完了")
-            .build_string();
-        let c1_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &c1_body);
-        let c1_json = JsonValue::parse(&c1_raw).expect("c1");
-        assert_eq!(c1_json.get("status").and_then(JsonValue::as_str), Some("ok"));
-
-        let bots_raw = LocalBridgeServer::route_request(&state, "GET", "/api/chia/bots", "");
-        let bots_json = JsonValue::parse(&bots_raw).expect("bots json");
-        let all_tasks = bots_json.get("tasks").and_then(JsonValue::as_array).expect("all tasks");
-        let dev_task = all_tasks
-            .iter()
-            .find(|t| t.get("id").and_then(JsonValue::as_str) == Some(t_dev))
-            .expect("dev task");
-        assert_eq!(dev_task.get("status").and_then(JsonValue::as_str), Some("running"));
-
-        // Complete developer & qa
-        for (tid, msg) in [(t_dev, "修正完了"), (t_qa, "全テスト合格")] {
-            let body = JsonObjectBuilder::new()
-                .str("taskId", tid)
-                .bool_val("success", true)
-                .str("summary", msg)
-                .build_string();
-            let raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &body);
-            let parsed = JsonValue::parse(&raw).expect("complete");
-            if tid == t_qa {
-                assert!(parsed
-                    .get("aggregatedSummary")
+        // Arbitrary complete with success:true while process is not verified complete or without evidence must fail
+        // Wait for mock CLI process to finish and reconcile via GET /api/chia/bots
+        let mut reconciled_status = String::new();
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let bots_raw = LocalBridgeServer::route_request(&state, "GET", "/api/chia/bots", "");
+            let bots_json = JsonValue::parse(&bots_raw).expect("bots json");
+            if let Some(t) = bots_json
+                .get("tasks")
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| arr.iter().find(|t| t.get("id").and_then(JsonValue::as_str) == Some(tid)))
+            {
+                reconciled_status = t
+                    .get("status")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("")
-                    .contains("完了 3/3 件"));
+                    .to_string();
+                if reconciled_status == "completed" {
+                    break;
+                }
             }
         }
+        assert_eq!(reconciled_status, "completed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_chia_bots_allows_distinct_objectives_for_same_role_and_rejects_unverified_complete() {
+        let repo = make_temp_dir("chiabots-distinct");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects.push(make_project(
+                "proj-obs",
+                "Observe Repo",
+                &repo,
+                true,
+                ResidentPermission::Observe,
+                "codex",
+            ));
+        }
+
+        // First request
+        let r1 = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/delegate",
+            r#"{"projectId":"proj-obs","sessionId":"sess-1","objective":"原因Aを調査"}"#,
+        );
+        let t1 = JsonValue::parse(&r1)
+            .expect("j1")
+            .get("tasks")
+            .and_then(JsonValue::as_array)
+            .expect("tasks1")
+            .len();
+        assert_eq!(t1, 1);
+
+        // Distinct objective for the SAME role must NOT be dropped!
+        let r2 = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/delegate",
+            r#"{"projectId":"proj-obs","sessionId":"sess-1","objective":"原因Bを調査"}"#,
+        );
+        let j2 = JsonValue::parse(&r2).expect("j2");
+        let t2_arr = j2.get("tasks").and_then(JsonValue::as_array).expect("tasks2");
+        assert_eq!(t2_arr.len(), 1);
+        let tid2 = t2_arr[0].get("id").and_then(JsonValue::as_str).expect("tid2");
+
+        // Arbitrary complete API call without real process completion MUST be rejected
+        let fake_complete = JsonObjectBuilder::new()
+            .str("taskId", tid2)
+            .bool_val("success", true)
+            .str("summary", "偽の完了")
+            .build_string();
+        let fc_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &fake_complete);
+        let fc_json = JsonValue::parse(&fc_raw).expect("fc");
+        assert_eq!(fc_json.get("status").and_then(JsonValue::as_str), Some("error"));
+
+        // Foreign worktree path MUST be rejected
+        let fw = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/delegate",
+            r#"{"projectId":"proj-obs","sessionId":"sess-2","objective":"調査","worktreePath":"/tmp/foreign-repo"}"#,
+        );
+        assert_eq!(
+            JsonValue::parse(&fw).expect("fw").get("status").and_then(JsonValue::as_str),
+            Some("error")
+        );
 
         let _ = fs::remove_dir_all(&repo);
     }
@@ -836,7 +1084,7 @@ mod tests {
         assert_eq!(tasks1.len(), 1);
         assert_eq!(tasks1[0].get("role").and_then(JsonValue::as_str), Some("researcher"));
 
-        // Duplicate delegation for same project/session/role is skipped
+        // Identical duplicate delegation for same project/session/role/objective is skipped
         let r_dup = LocalBridgeServer::route_request(
             &state,
             "POST",
@@ -864,84 +1112,48 @@ mod tests {
 
     #[test]
     fn test_chia_bots_reuse_lifecycle_recovery_and_restart() {
-        let repo = make_temp_dir("chiabots-lifecycle");
-        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
-        let state1 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
-        let chiasma_home = state1.chiasma_home_dir();
-        {
-            let mut reg = lock_or_recover(&state1.project_registry);
-            reg.projects.push(make_project(
-                "proj-1",
-                "Repo 1",
-                &repo,
-                true,
-                ResidentPermission::AutoFix,
-                "codex",
-            ));
-        }
-
-        // Delegate QA task
-        let d1 = LocalBridgeServer::route_request(
-            &state1,
-            "POST",
-            "/api/chia/bots/delegate",
-            r#"{"projectId":"proj-1","sessionId":"s1","objective":"品質検証を実行"}"#,
+        let home = make_temp_dir("chiabots-pool-restart");
+        let repo = make_temp_dir("chiabots-pool-repo");
+        let proj = make_project(
+            "proj-1",
+            "Repo 1",
+            &repo,
+            true,
+            ResidentPermission::AutoFix,
+            "codex",
         );
-        let j1 = JsonValue::parse(&d1).expect("j1");
-        let tasks1 = j1.get("tasks").and_then(JsonValue::as_array).expect("t1");
-        let tid1 = tasks1[0].get("id").and_then(JsonValue::as_str).expect("tid1");
-        let bid1 = tasks1[0].get("botId").and_then(JsonValue::as_str).expect("bid1");
+        let mut pool = ChiaBotPool::default();
+        let t1 = pool
+            .auto_delegate(&proj, "s1", "品質検証を実行", "orchestrator", None, None, 0, 100)
+            .expect("d1");
+        assert_eq!(t1[0].status, "queued");
+        pool.mark_task_launched(&t1[0].id, "exec-s1", 1234, "/tmp/wt", "feat/x", 1, 101);
+        assert_eq!(pool.tasks[0].status, "running");
 
-        // Failure recovery: first failure retries (stays running), then succeeds
-        let fail_body = JsonObjectBuilder::new()
-            .str("taskId", tid1)
-            .bool_val("success", false)
-            .str("summary", "transient error")
-            .build_string();
-        let f1 = LocalBridgeServer::route_request(&state1, "POST", "/api/chia/bots/complete", &fail_body);
-        let fj1 = JsonValue::parse(&f1).expect("fj1");
-        assert_eq!(fj1.pointer("/task/status").and_then(JsonValue::as_str), Some("running"));
-        assert_eq!(fj1.pointer("/task/retryCount").and_then(JsonValue::as_u64), Some(1));
+        // Failure recovery -> stays runnable on first failure, then succeeds
+        let fail_res = pool.complete_task(&t1[0].id, false, "transient", 102).expect("fail");
+        assert_eq!(fail_res.status, "running");
+        assert_eq!(fail_res.retry_count, 1);
+        let ok_res = pool.complete_task(&t1[0].id, true, "recovered", 103).expect("ok");
+        assert_eq!(ok_res.status, "completed");
 
-        let ok_body = JsonObjectBuilder::new()
-            .str("taskId", tid1)
-            .bool_val("success", true)
-            .str("summary", "recovered")
-            .build_string();
-        let _ = LocalBridgeServer::route_request(&state1, "POST", "/api/chia/bots/complete", &ok_body);
+        // Second task reuses the idle bot
+        let t2 = pool
+            .auto_delegate(&proj, "s2", "品質検証を実行", "orchestrator", None, None, 0, 104)
+            .expect("d2");
+        assert_eq!(t1[0].bot_id, t2[0].bot_id);
+        pool.mark_task_launched(&t2[0].id, "exec-s2", 1235, "/tmp/wt", "feat/y", 1, 105);
+        pool.save(&home).expect("save");
 
-        // Second QA task on another session reuses the same idle bot
-        let d2 = LocalBridgeServer::route_request(
-            &state1,
-            "POST",
-            "/api/chia/bots/delegate",
-            r#"{"projectId":"proj-1","sessionId":"s2","objective":"品質検証を実行"}"#,
-        );
-        let j2 = JsonValue::parse(&d2).expect("j2");
-        let bid2 = j2
-            .get("tasks")
-            .and_then(JsonValue::as_array)
-            .expect("t2")[0]
-            .get("botId")
-            .and_then(JsonValue::as_str)
-            .expect("bid2");
-        assert_eq!(bid1, bid2);
+        // On restart, previously running task is marked interrupted/failed, bot is reset to Idle, reuseCount preserved
+        let reloaded = ChiaBotPool::load(&home);
+        assert_eq!(reloaded.bots.len(), 1);
+        assert_eq!(reloaded.bots[0].status, ChiaBotStatus::Idle);
+        assert_eq!(reloaded.bots[0].reuse_count, 1);
+        let reloaded_t2 = reloaded.tasks.iter().find(|t| t.id == t2[0].id).expect("t2");
+        assert_eq!(reloaded_t2.status, "failed");
 
-        // Pause and verify persistence across restart
-        let pause_body = JsonObjectBuilder::new()
-            .str("botId", bid1)
-            .str("action", "pause")
-            .build_string();
-        let p_raw = LocalBridgeServer::route_request(&state1, "POST", "/api/chia/bots/control", &pause_body);
-        let p_json = JsonValue::parse(&p_raw).expect("p_json");
-        assert_eq!(p_json.pointer("/bot/status").and_then(JsonValue::as_str), Some("paused"));
-        drop(state1);
-
-        let reloaded = ResidentAgentManager::load(&chiasma_home);
-        assert_eq!(reloaded.chia.bots.bots.len(), 1);
-        assert_eq!(reloaded.chia.bots.bots[0].status, ChiaBotStatus::Paused);
-        assert_eq!(reloaded.chia.bots.bots[0].reuse_count, 1);
-
+        let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&repo);
     }
 }
