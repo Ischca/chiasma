@@ -687,6 +687,7 @@ mod tests {
                 started_at_epoch: None,
                 result_summary: None,
                 error_message: Some("err".to_string()),
+                paused_by_global: false,
                 updated_at_epoch: 2000,
             },
             ChiaBotTask {
@@ -711,6 +712,7 @@ mod tests {
                 started_at_epoch: None,
                 result_summary: Some("ok".to_string()),
                 error_message: None,
+                paused_by_global: false,
                 updated_at_epoch: 2000,
             },
         ];

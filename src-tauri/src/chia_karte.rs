@@ -1378,6 +1378,7 @@ mod tests {
             started_at_epoch: None,
             result_summary: Some("ok".to_string()),
             error_message: None,
+            paused_by_global: false,
             updated_at_epoch: 1200,
         };
         reloaded.learn_from_real_outcomes(&[clean_task], 0, 1200);

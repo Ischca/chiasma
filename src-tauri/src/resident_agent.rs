@@ -3225,6 +3225,9 @@ impl DesktopAppState {
     ) {
         let (should_run, task_lines) = {
             let mgr = lock_or_recover(&self.resident_agent);
+            if mgr.runtime.global_paused {
+                return;
+            }
             if mgr.chia.integrated_session_keys.contains(plan_key) {
                 return;
             }
@@ -3355,7 +3358,18 @@ impl DesktopAppState {
             return Err("対象セッションが実行中または承認待ちのため委任できません".to_string());
         }
         let (stop_reason, _) = classify_session_stop(sess);
-        if matches!(stop_reason, "needs_input" | "auth_required") {
+        let raw_stop = sess
+            .get("stopReason")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let pulse_stop = sess
+            .pointer("/pulseDigest/stopReason")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if matches!(stop_reason, "needs_input" | "auth_required" | "approval_wait")
+            || raw_stop == "approval_wait"
+            || pulse_stop == "approval_wait"
+        {
             return Err("承認待ちまたは入力待ちのセッションには自動委任できません".to_string());
         }
         Ok(())
@@ -3515,15 +3529,19 @@ impl DesktopAppState {
                     && p.resident_agent.enabled
                     && permission_allows(p.resident_agent.permission, task.required_permission)
             });
-            if global_paused || !perm_ok {
+            if global_paused {
+                self.pause_task_for_global_pause(&task.id, exec_sid, now_epoch);
+                continue;
+            }
+            if !perm_ok {
                 let _ = self.runner.cancel_or_kill_session(exec_sid);
-                let reason = if global_paused {
-                    "全体一時停止により実行を中断しました"
-                } else {
-                    "権限引き下げまたは無効化により停止しました"
-                };
                 let mut mgr = lock_or_recover(&self.resident_agent);
-                let _ = mgr.chia.bots.complete_task(&task.id, false, reason, now_epoch);
+                let _ = mgr.chia.bots.complete_task(
+                    &task.id,
+                    false,
+                    "権限引き下げまたは無効化により停止しました",
+                    now_epoch,
+                );
                 continue;
             }
             match self.runner.snapshot(exec_sid) {
@@ -3591,20 +3609,49 @@ impl DesktopAppState {
                 }
             }
         }
-        // Also retry any finished plans whose synthesis previously failed (not in integrated_session_keys).
-        {
+        self.synthesize_finished_chia_plans(finished_plans);
+    }
+
+    fn synthesize_finished_chia_plans(
+        &self,
+        mut finished_plans: Vec<(String, String, String)>,
+    ) {
+        let global_paused_after = {
             let mgr = lock_or_recover(&self.resident_agent);
-            for t in &mgr.chia.bots.tasks {
-                let pk = t.effective_plan_key();
-                if !mgr.chia.integrated_session_keys.contains(&pk)
-                    && !finished_plans.iter().any(|(_, _, k)| k == &pk)
-                {
-                    finished_plans.push((t.project_id.clone(), t.session_id.clone(), pk));
+            if mgr.runtime.global_paused {
+                true
+            } else {
+                for t in &mgr.chia.bots.tasks {
+                    let pk = t.effective_plan_key();
+                    if !mgr.chia.integrated_session_keys.contains(&pk)
+                        && !finished_plans.iter().any(|(_, _, k)| k == &pk)
+                    {
+                        finished_plans.push((t.project_id.clone(), t.session_id.clone(), pk));
+                    }
                 }
+                false
             }
+        };
+        if global_paused_after {
+            return;
         }
         for (pid, sid, plan_key) in finished_plans {
             self.try_synthesize_completed_chia_plan(&pid, &sid, &plan_key);
+        }
+    }
+
+    fn pause_task_for_global_pause(&self, task_id: &str, exec_sid: &str, now_epoch: u64) {
+        let _ = self.runner.cancel_or_kill_session(exec_sid);
+        let mut mgr = lock_or_recover(&self.resident_agent);
+        mgr.chia.bots.pause_all_running(now_epoch);
+        if let Some(t) = mgr.chia.bots.tasks.iter_mut().find(|t| t.id == task_id) {
+            if matches!(t.status.as_str(), "running" | "awaiting_approval") {
+                t.status = "paused".to_string();
+                t.paused_by_global = true;
+                t.execution_session_id = None;
+                t.execution_pid = None;
+                t.updated_at_epoch = now_epoch;
+            }
         }
     }
 
@@ -6228,6 +6275,7 @@ mod tests {
                 started_at_epoch: Some(2050),
                 result_summary: Some("ok".to_string()),
                 error_message: None,
+                paused_by_global: false,
                 updated_at_epoch: 2100,
             });
             drop(mgr);

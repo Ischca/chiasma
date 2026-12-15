@@ -662,6 +662,7 @@ impl ChiaCoordinator {
                 "paused",
             );
         } else {
+            self.bots.resume_globally_paused(now_epoch);
             self.push_history(
                 now_epoch,
                 "resumed",

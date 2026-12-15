@@ -107,6 +107,7 @@ pub struct ChiaBotInstance {
     pub reuse_count: u32,
     pub worktree_path: Option<String>,
     pub engine_kind: String,
+    pub paused_by_global: bool,
     pub updated_at_epoch: u64,
 }
 
@@ -123,6 +124,7 @@ impl ChiaBotInstance {
             .num_u64("depth", self.depth as u64)
             .num_u64("reuseCount", self.reuse_count as u64)
             .str("engineKind", &self.engine_kind)
+            .bool_val("pausedByGlobal", self.paused_by_global)
             .num_u64("updatedAtEpoch", self.updated_at_epoch);
         if let Some(ref wt) = self.worktree_path {
             b = b.str("worktreePath", wt);
@@ -168,6 +170,10 @@ impl ChiaBotInstance {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("orchestrator")
                 .to_string(),
+            paused_by_global: v
+                .get("pausedByGlobal")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
             updated_at_epoch: v
                 .get("updatedAtEpoch")
                 .and_then(JsonValue::as_u64)
@@ -199,6 +205,7 @@ pub struct ChiaBotTask {
     pub started_at_epoch: Option<u64>,
     pub result_summary: Option<String>,
     pub error_message: Option<String>,
+    pub paused_by_global: bool,
     pub updated_at_epoch: u64,
 }
 
@@ -227,6 +234,7 @@ impl ChiaBotTask {
             .str("objective", &self.objective)
             .val("dependsOn", JsonValue::Array(deps))
             .str("status", &self.status)
+            .bool_val("pausedByGlobal", self.paused_by_global)
             .num_u64("retryCount", self.retry_count as u64)
             .str("requiredPermission", self.required_permission.as_str())
             .num_u64("updatedAtEpoch", self.updated_at_epoch);
@@ -346,6 +354,10 @@ impl ChiaBotTask {
                 .get("errorMessage")
                 .and_then(JsonValue::as_str)
                 .map(ToString::to_string),
+            paused_by_global: v
+                .get("pausedByGlobal")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
             updated_at_epoch: v
                 .get("updatedAtEpoch")
                 .and_then(JsonValue::as_u64)
@@ -651,6 +663,7 @@ impl ChiaBotPool {
                 started_at_epoch: None,
                 result_summary: None,
                 error_message: None,
+                paused_by_global: false,
                 updated_at_epoch: now_epoch,
             };
             index_to_task_id[idx] = Some(task.id.clone());
@@ -787,6 +800,7 @@ impl ChiaBotPool {
             reuse_count: 0,
             worktree_path: worktree_path.map(ToString::to_string),
             engine_kind: engine_kind.to_string(),
+            paused_by_global: false,
             updated_at_epoch: now_epoch,
         };
         let id = bot.id.clone();
@@ -917,12 +931,14 @@ impl ChiaBotPool {
         match action {
             "pause" => {
                 self.bots[idx].status = ChiaBotStatus::Paused;
+                self.bots[idx].paused_by_global = false;
                 self.bots[idx].updated_at_epoch = now_epoch;
                 for t in &mut self.tasks {
                     if t.bot_id == bot_id
-                        && matches!(t.status.as_str(), "running" | "awaiting_approval")
+                        && matches!(t.status.as_str(), "running" | "awaiting_approval" | "paused")
                     {
                         t.status = "paused".to_string();
+                        t.paused_by_global = false;
                         t.updated_at_epoch = now_epoch;
                     }
                 }
@@ -933,10 +949,12 @@ impl ChiaBotPool {
                 }
                 // Transition to Idle and re-queue paused tasks so real re-launch confirms "running".
                 self.bots[idx].status = ChiaBotStatus::Idle;
+                self.bots[idx].paused_by_global = false;
                 self.bots[idx].updated_at_epoch = now_epoch;
                 for t in &mut self.tasks {
                     if t.bot_id == bot_id && t.status == "paused" {
                         t.status = "queued".to_string();
+                        t.paused_by_global = false;
                         t.execution_session_id = None;
                         t.execution_pid = None;
                         t.updated_at_epoch = now_epoch;
@@ -977,12 +995,52 @@ impl ChiaBotPool {
         for bot in &mut self.bots {
             if bot.status == ChiaBotStatus::Running {
                 bot.status = ChiaBotStatus::Paused;
+                bot.paused_by_global = true;
                 bot.updated_at_epoch = now_epoch;
             }
         }
+        let individually_paused_bots: std::collections::HashSet<String> = self
+            .bots
+            .iter()
+            .filter(|b| b.status == ChiaBotStatus::Paused && !b.paused_by_global)
+            .map(|b| b.id.clone())
+            .collect();
         for t in &mut self.tasks {
-            if matches!(t.status.as_str(), "running" | "awaiting_approval") {
+            if matches!(t.status.as_str(), "running" | "awaiting_approval")
+                && !individually_paused_bots.contains(&t.bot_id)
+            {
                 t.status = "paused".to_string();
+                t.paused_by_global = true;
+                t.execution_session_id = None;
+                t.execution_pid = None;
+                t.updated_at_epoch = now_epoch;
+            }
+        }
+    }
+
+    pub fn resume_globally_paused(&mut self, now_epoch: u64) {
+        for bot in &mut self.bots {
+            if bot.status == ChiaBotStatus::Paused && bot.paused_by_global {
+                bot.status = ChiaBotStatus::Idle;
+                bot.paused_by_global = false;
+                bot.updated_at_epoch = now_epoch;
+            }
+        }
+        let individually_paused_bots: std::collections::HashSet<String> = self
+            .bots
+            .iter()
+            .filter(|b| b.status == ChiaBotStatus::Paused && !b.paused_by_global)
+            .map(|b| b.id.clone())
+            .collect();
+        for t in &mut self.tasks {
+            if t.status == "paused"
+                && t.paused_by_global
+                && !individually_paused_bots.contains(&t.bot_id)
+            {
+                t.status = "queued".to_string();
+                t.paused_by_global = false;
+                t.execution_session_id = None;
+                t.execution_pid = None;
                 t.updated_at_epoch = now_epoch;
             }
         }
@@ -2533,5 +2591,241 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         assert_retry_exhaustion_fails_dependents(&proj);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn setup_global_pause_test_fixture(
+        root: &Path,
+        repo: &Path,
+    ) -> (
+        DesktopAppState,
+        String,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::write(repo.join("README.md"), "init\n").expect("readme");
+        assert!(crate::WorktreeManager::run_git(repo, &["init", "-b", "main"]).expect("git init").status.success());
+        assert!(crate::WorktreeManager::run_git(repo, &["add", "."]).expect("git add").status.success());
+        assert!(crate::WorktreeManager::run_git(
+            repo,
+            &["-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "init"]
+        )
+        .expect("commit")
+        .status
+        .success());
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-run","title":"Run","agent":"codex","status":"idle","worktreeMode":"current_branch"},
+                {"id":"s-ind","title":"Ind","agent":"codex","status":"idle","worktreeMode":"current_branch"},
+                {"id":"s-app-1","title":"App1","agent":"codex","status":"idle","stopReason":"approval_wait"},
+                {"id":"s-app-2","title":"App2","agent":"codex","status":"idle","pulseDigest":{"stopReason":"approval_wait"}}
+            ]}"#,
+        )
+        .expect("ws");
+
+        let launch_log = root.join("launch.log");
+        let synth_log = root.join("synth.log");
+        let slow_flag = root.join("slow.flag");
+        fs::write(&slow_flag, "1").expect("flag");
+
+        let mock_codex = bin_dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\nSTDIN_DATA=\"\"\nif [ ! -t 0 ]; then\n  STDIN_DATA=$(cat)\nfi\nARGS=\"$* $STDIN_DATA\"\nif echo \"$ARGS\" | grep -q \"派生 Bot の実行結果を統合\"; then\n  echo \"synth\" >> \"{}\"\n  echo '{{\"summary\":\"統合完了\",\"reason\":\"ok\"}}'\n  exit 0\nfi\nif echo \"$ARGS\" | grep -q \"dependsOnIndices\"; then\n  if echo \"$ARGS\" | grep -q \"個別停止\"; then\n    echo '{{\"intentSummary\":\"個別停止用\",\"tasks\":[{{\"role\":\"qa\",\"objective\":\"個別停止タスク\",\"dependsOnIndices\":[]}}]}}'\n  else\n    echo '{{\"intentSummary\":\"全体停止用\",\"tasks\":[{{\"role\":\"researcher\",\"objective\":\"全体停止対象タスク\",\"dependsOnIndices\":[]}}]}}'\n  fi\n  exit 0\nfi\necho \"$ARGS\" >> \"{}\"\nif [ -f \"{}\" ]; then\n  sleep 2\nfi\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\necho '{{\"type\":\"turn.completed\"}}'\n",
+            synth_log.display(),
+            launch_log.display(),
+            slow_flag.display()
+        );
+        fs::write(&mock_codex, script).expect("write mock");
+        let mut perms = fs::metadata(&mock_codex).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_codex, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut tcs = crate::lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high"}"#,
+        );
+        let pid = state.active_project_id();
+        {
+            let mut reg = crate::lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("p");
+            p.resident_agent.enabled = true;
+            p.resident_agent.permission = ResidentPermission::AutoFix;
+        }
+        (state, pid, mock_codex, launch_log, synth_log, slow_flag)
+    }
+
+    #[test]
+    fn test_global_pause_resume_distinguishes_individual_pause_blocks_synthesis_and_protects_approval_wait() {
+        let root = make_temp_dir("chia-global-pause-resume");
+        let repo = root.join("repo");
+        let (state, pid, mock_codex, launch_log, synth_log, slow_flag) =
+            setup_global_pause_test_fixture(&root, &repo);
+        let chiasma_home = state.chiasma_home_dir();
+
+        // 1. Approval wait protection: both stopReason and pulseDigest.stopReason == approval_wait are rejected
+        for sid in ["s-app-1", "s-app-2"] {
+            let body = JsonObjectBuilder::new()
+                .str("projectId", &pid)
+                .str("sessionId", sid)
+                .str("objective", "承認待ちテスト")
+                .build_string();
+            let resp = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/delegate", &body);
+            assert_eq!(
+                JsonValue::parse(&resp).expect("j").get("status").and_then(JsonValue::as_str),
+                Some("error"),
+                "must reject approval_wait session {sid}: {resp}"
+            );
+        }
+
+        // 2. Delegate Bot B (individual pause) and Bot A (running during global pause)
+        let del_b = JsonObjectBuilder::new()
+            .str("projectId", &pid)
+            .str("sessionId", "s-ind")
+            .str("objective", "個別停止テスト")
+            .bool_val("autoExecute", false)
+            .build_string();
+        let jb = JsonValue::parse(&LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/delegate", &del_b)).expect("jb");
+        let bot_b_id = jb.pointer("/tasks/0/botId").and_then(JsonValue::as_str).expect("bot_b").to_string();
+        let ctrl_b = JsonObjectBuilder::new().str("botId", &bot_b_id).str("action", "pause").build_string();
+        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/control", &ctrl_b);
+        {
+            let mut mgr = crate::lock_or_recover(&state.resident_agent);
+            for t in &mut mgr.chia.bots.tasks {
+                if t.bot_id == bot_b_id {
+                    t.status = "paused".to_string();
+                    t.paused_by_global = false;
+                }
+            }
+        }
+
+        let del_a = JsonObjectBuilder::new()
+            .str("projectId", &pid)
+            .str("sessionId", "s-run")
+            .str("objective", "実行中タスク")
+            .bool_val("autoExecute", true)
+            .build_string();
+        let ja = JsonValue::parse(&LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/delegate", &del_a)).expect("ja");
+        assert_eq!(ja.get("status").and_then(JsonValue::as_str), Some("ok"));
+        state.reconcile_and_dispatch_chia_bots();
+
+        // Wait until Bot A starts running
+        for _ in 0..40 {
+            if launch_log.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(launch_log.exists(), "Bot A should have started");
+
+        // 3. Global pause interrupts Bot A (paused_by_global=true) without touching Bot B (paused_by_global=false)
+        let _ = fs::remove_file(&slow_flag);
+        let _ = fs::remove_file(&launch_log);
+        let pause_resp = LocalBridgeServer::route_request(&state, "POST", "/api/chia/pause", r#"{"paused":true}"#);
+        assert_eq!(JsonValue::parse(&pause_resp).expect("p").get("paused").and_then(JsonValue::as_bool), Some(true));
+        {
+            let mut mgr = crate::lock_or_recover(&state.resident_agent);
+            // Also seed a completed un-synthesized plan to verify synthesis LLM retry is blocked while paused
+            mgr.chia.bots.tasks.push(ChiaBotTask {
+                id: "chiabot-task-synth-pending".to_string(),
+                plan_id: "plan-pending-synth".to_string(),
+                bot_id: "chiabot-dummy".to_string(),
+                project_id: pid.clone(),
+                session_id: "s-run".to_string(),
+                role: ChiaBotRole::Researcher,
+                objective: "完了済み未統合".to_string(),
+                depends_on: Vec::new(),
+                status: "completed".to_string(),
+                retry_count: 0,
+                required_permission: ResidentPermission::Observe,
+                agent_override: None,
+                execution_session_id: None,
+                execution_pid: None,
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                turn_seq: None,
+                started_at_epoch: Some(100),
+                result_summary: Some("done".to_string()),
+                error_message: None,
+                paused_by_global: false,
+                updated_at_epoch: 100,
+            });
+            let _ = mgr.chia.save(&chiasma_home);
+        }
+
+        // 4. Restart while global_paused=true & 5. Global resume re-queues ONLY Bot A
+        drop(state);
+        assert_paused_restart_and_selective_resume(
+            &repo,
+            &pid,
+            &bot_b_id,
+            &mock_codex,
+            &launch_log,
+            &synth_log,
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn assert_paused_restart_and_selective_resume(
+        repo: &Path,
+        pid: &str,
+        bot_b_id: &str,
+        mock_codex: &Path,
+        launch_log: &Path,
+        synth_log: &Path,
+    ) {
+        let state2 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut tcs = crate::lock_or_recover(&state2.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        {
+            let mut reg = crate::lock_or_recover(&state2.project_registry);
+            let p = reg.find_by_id_mut(pid).expect("p2");
+            p.resident_agent.enabled = true;
+            p.resident_agent.permission = ResidentPermission::AutoFix;
+        }
+        state2.reconcile_and_dispatch_chia_bots();
+        state2.try_synthesize_completed_chia_plan(pid, "s-run", "plan-pending-synth");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!launch_log.exists(), "paused restart must launch 0 bot processes");
+        assert!(!synth_log.exists(), "paused state must block synthesis LLM calls");
+
+        let resume_resp = LocalBridgeServer::route_request(&state2, "POST", "/api/chia/pause", r#"{"paused":false}"#);
+        assert_eq!(JsonValue::parse(&resume_resp).expect("r").get("paused").and_then(JsonValue::as_bool), Some(false));
+
+        for _ in 0..60 {
+            if launch_log.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let relaunched = fs::read_to_string(launch_log).unwrap_or_default();
+        assert!(relaunched.contains("全体停止対象タスク"), "Bot A must relaunch on global resume: {relaunched}");
+        assert!(!relaunched.contains("個別停止タスク"), "Individually paused Bot B must NOT relaunch: {relaunched}");
+
+        let mgr = crate::lock_or_recover(&state2.resident_agent);
+        assert!(
+            mgr.chia.bots.bots.iter().any(|b| b.id == bot_b_id && b.status == ChiaBotStatus::Paused && !b.paused_by_global),
+            "Bot B must remain individually paused"
+        );
     }
 }
