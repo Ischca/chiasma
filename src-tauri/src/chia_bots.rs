@@ -193,6 +193,7 @@ pub struct ChiaBotTask {
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
     pub turn_seq: Option<u64>,
+    pub started_at_epoch: Option<u64>,
     pub result_summary: Option<String>,
     pub error_message: Option<String>,
     pub updated_at_epoch: u64,
@@ -231,6 +232,9 @@ impl ChiaBotTask {
         }
         if let Some(seq) = self.turn_seq {
             b = b.num_u64("turnSeq", seq);
+        }
+        if let Some(started) = self.started_at_epoch {
+            b = b.num_u64("startedAtEpoch", started);
         }
         if let Some(ref res) = self.result_summary {
             b = b.str("resultSummary", res);
@@ -301,6 +305,7 @@ impl ChiaBotTask {
                 .and_then(JsonValue::as_str)
                 .map(ToString::to_string),
             turn_seq: v.get("turnSeq").and_then(JsonValue::as_u64),
+            started_at_epoch: v.get("startedAtEpoch").and_then(JsonValue::as_u64),
             result_summary: v
                 .get("resultSummary")
                 .and_then(JsonValue::as_str)
@@ -473,6 +478,7 @@ impl ChiaBotPool {
                 worktree_path: worktree_path.map(ToString::to_string),
                 branch: None,
                 turn_seq: None,
+                started_at_epoch: None,
                 result_summary: None,
                 error_message: None,
                 updated_at_epoch: now_epoch,
@@ -528,6 +534,9 @@ impl ChiaBotPool {
         t.worktree_path = Some(worktree_path.to_string());
         t.branch = Some(branch.to_string());
         t.turn_seq = Some(turn_seq);
+        if t.started_at_epoch.is_none() {
+            t.started_at_epoch = Some(now_epoch);
+        }
         t.error_message = None;
         t.updated_at_epoch = now_epoch;
         if let Some(b) = self.bots.iter_mut().find(|b| b.id == bot_id) {

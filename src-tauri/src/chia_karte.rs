@@ -1172,6 +1172,7 @@ mod tests {
             worktree_path: None,
             branch: None,
             turn_seq: None,
+            started_at_epoch: None,
             result_summary: Some("ok".to_string()),
             error_message: None,
             updated_at_epoch: 1200,

@@ -19,6 +19,8 @@ const MAX_NEAR_COMPLETION_BOOST: u64 = 40;
 pub struct ChiaOutcomeMetrics {
     pub avg_completion_secs: u64,
     pub completion_samples: u64,
+    pub avg_wait_ms: u64,
+    pub max_wait_ms: u64,
     pub human_prompt_count: u64,
     pub stalled_count: u64,
     pub rework_rate_pct: u64,
@@ -31,6 +33,8 @@ impl ChiaOutcomeMetrics {
         JsonObjectBuilder::new()
             .num_u64("avgCompletionSecs", self.avg_completion_secs)
             .num_u64("completionSamples", self.completion_samples)
+            .num_u64("avgWaitMs", self.avg_wait_ms)
+            .num_u64("maxWaitMs", self.max_wait_ms)
             .num_u64("humanPromptCount", self.human_prompt_count)
             .num_u64("stalledCount", self.stalled_count)
             .num_u64("reworkRatePct", self.rework_rate_pct)
@@ -49,6 +53,8 @@ impl ChiaOutcomeMetrics {
                 .get("completionSamples")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
+            avg_wait_ms: v.get("avgWaitMs").and_then(JsonValue::as_u64).unwrap_or(0),
+            max_wait_ms: v.get("maxWaitMs").and_then(JsonValue::as_u64).unwrap_or(0),
             human_prompt_count: v
                 .get("humanPromptCount")
                 .and_then(JsonValue::as_u64)
@@ -175,6 +181,7 @@ impl ChiaPolicyAdjustment {
 pub struct ChiaGrowthStore {
     pub metrics: ChiaOutcomeMetrics,
     pub policies: Vec<ChiaPolicyAdjustment>,
+    pub sampled_completion_ids: Vec<String>,
     pub next_seq: u64,
 }
 
@@ -186,6 +193,7 @@ impl Default for ChiaGrowthStore {
                 ..Default::default()
             },
             policies: Vec::new(),
+            sampled_completion_ids: Vec::new(),
             next_seq: 0,
         }
     }
@@ -217,10 +225,21 @@ impl ChiaGrowthStore {
                     .collect()
             })
             .unwrap_or_default();
+        let sampled_completion_ids = v
+            .get("sampledCompletionIds")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         let next_seq = v.get("nextSeq").and_then(JsonValue::as_u64).unwrap_or(0);
         Self {
             metrics,
             policies,
+            sampled_completion_ids,
             next_seq,
         }
     }
@@ -231,14 +250,31 @@ impl ChiaGrowthStore {
             .iter()
             .map(ChiaPolicyAdjustment::to_json_value)
             .collect();
+        let sampled_arr = self
+            .sampled_completion_ids
+            .iter()
+            .map(|id| JsonValue::Str(id.clone()))
+            .collect();
         let payload = JsonObjectBuilder::new()
-            .num_u64("schemaVersion", 1)
+            .num_u64("schemaVersion", 2)
             .num_u64("nextSeq", self.next_seq)
             .val("metrics", self.metrics.to_json_value())
             .val("policies", JsonValue::Array(policies_arr))
+            .val("sampledCompletionIds", JsonValue::Array(sampled_arr))
             .build_string();
         atomic_write_string(&Self::file_path(chiasma_home), &payload)
             .map_err(|e| format!("chia-growth.json 保存エラー: {e}"))
+    }
+
+    pub fn update_wait_metrics(&mut self, wait_ms_samples: &[u64]) {
+        if wait_ms_samples.is_empty() {
+            self.metrics.avg_wait_ms = 0;
+            self.metrics.max_wait_ms = 0;
+            return;
+        }
+        let sum: u64 = wait_ms_samples.iter().copied().sum();
+        self.metrics.avg_wait_ms = sum / (wait_ms_samples.len() as u64);
+        self.metrics.max_wait_ms = wait_ms_samples.iter().copied().max().unwrap_or(0);
     }
 
     pub fn update_metrics_from_observations(
@@ -250,6 +286,27 @@ impl ChiaGrowthStore {
     ) {
         self.metrics.human_prompt_count = human_prompt_count;
         self.metrics.stalled_count = stalled_count;
+
+        for t in bot_tasks {
+            if t.status == "completed"
+                && !self.sampled_completion_ids.iter().any(|id| id == &t.id)
+            {
+                if let Some(started) = t.started_at_epoch {
+                    let elapsed = t.updated_at_epoch.saturating_sub(started);
+                    let total = self
+                        .metrics
+                        .avg_completion_secs
+                        .saturating_mul(self.metrics.completion_samples)
+                        .saturating_add(elapsed);
+                    self.metrics.completion_samples += 1;
+                    self.metrics.avg_completion_secs = total / self.metrics.completion_samples;
+                    self.sampled_completion_ids.insert(0, t.id.clone());
+                    if self.sampled_completion_ids.len() > 100 {
+                        self.sampled_completion_ids.truncate(100);
+                    }
+                }
+            }
+        }
 
         if let Some(secs) = completion_secs_sample {
             let total = self
@@ -459,6 +516,7 @@ mod tests {
                 worktree_path: None,
                 branch: None,
                 turn_seq: None,
+                started_at_epoch: None,
                 result_summary: None,
                 error_message: Some("err".to_string()),
                 updated_at_epoch: 2000,
@@ -479,6 +537,7 @@ mod tests {
                 worktree_path: None,
                 branch: None,
                 turn_seq: None,
+                started_at_epoch: None,
                 result_summary: Some("ok".to_string()),
                 error_message: None,
                 updated_at_epoch: 2000,
@@ -527,6 +586,17 @@ mod tests {
                     permission: ResidentPermission::Observe,
                     auto_worktree_reclaim: false,
                 },
+            });
+        }
+        {
+            let mut hp = lock_or_recover(&state.harness_profile);
+            hp.lessons.push(agent_kanban_core::harness2::HarnessLesson {
+                id: "lesson-real-1".to_string(),
+                target_component: agent_kanban_core::harness2::HarnessComponentKind::Guardrails,
+                trigger_source: "test".to_string(),
+                summary: "Verify before merge".to_string(),
+                applied_patch: String::new(),
+                created_at: "2026-12-16T00:00:00Z".to_string(),
             });
         }
         {

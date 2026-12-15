@@ -16,6 +16,7 @@ fn handle_pause_toggle(state: &DesktopAppState, body: &str) -> String {
     let chiasma_home = state.chiasma_home_dir();
     let now_epoch = crate::now_epoch_secs();
     let all_projects = lock_or_recover(&state.project_registry).projects.clone();
+    let real_harness_lessons = state.count_real_harness_lessons(&all_projects);
     let mut mgr = lock_or_recover(&state.resident_agent);
     let changed = mgr.runtime.global_paused != paused;
     mgr.runtime.global_paused = paused;
@@ -25,11 +26,12 @@ fn handle_pause_toggle(state: &DesktopAppState, body: &str) -> String {
     let runtime_projects = mgr.runtime.projects.clone();
     let attention_snapshot = mgr.attention_by_project.clone();
     let in_flight_snapshot = mgr.in_flight_projects.clone();
-    mgr.chia.evaluate_cross_project(
+    mgr.chia.evaluate_cross_project_with_lessons(
         &all_projects,
         &runtime_projects,
         &attention_snapshot,
         &in_flight_snapshot,
+        real_harness_lessons,
         paused,
         now_epoch,
     );

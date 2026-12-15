@@ -2639,6 +2639,7 @@ fn run_resident_project_tick(
         prev_pr_att,
     );
     let all_projects = lock_or_recover(&state.project_registry).projects.clone();
+    let real_harness_lessons = state.count_real_harness_lessons(&all_projects);
     let mut mgr = lock_or_recover(&state.resident_agent);
     mgr.in_flight_projects.remove(&proj.id);
     if next_rt.last_outcome == "acted" {
@@ -2668,11 +2669,12 @@ fn run_resident_project_tick(
     let attention_snapshot = mgr.attention_by_project.clone();
     let in_flight_snapshot = mgr.in_flight_projects.clone();
     let paused = mgr.runtime.global_paused;
-    mgr.chia.evaluate_cross_project(
+    mgr.chia.evaluate_cross_project_with_lessons(
         &all_projects,
         &runtime_projects,
         &attention_snapshot,
         &in_flight_snapshot,
+        real_harness_lessons,
         paused,
         now_epoch,
     );
@@ -2689,21 +2691,43 @@ impl DesktopAppState {
         state.tick_resident_agents_inner(Some(std::sync::Arc::clone(state)));
     }
 
+    pub(crate) fn count_real_harness_lessons(&self, projects: &[ProjectRecord]) -> usize {
+        let mut total = lock_or_recover(&self.harness_profile).lessons.len();
+        let chiasma_home = self.chiasma_home_dir();
+        let io_guard = lock_or_recover(&self.state_io_lock);
+        for proj in projects {
+            if proj.archived || !proj.resident_agent.enabled {
+                continue;
+            }
+            let storage_root = ProjectRegistryStore::storage_root_for_project(&chiasma_home, proj);
+            if let Ok(Some((_, parsed))) =
+                self.read_workspace_state_for_repo_cached(&io_guard, &storage_root)
+            {
+                if let Some(arr) = parsed.get("harnessLessons").and_then(JsonValue::as_array) {
+                    total += arr.len();
+                }
+            }
+        }
+        total
+    }
+
     pub fn evaluate_chia_now(&self) -> String {
         self.reconcile_and_dispatch_chia_bots();
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
         let all_projects = lock_or_recover(&self.project_registry).projects.clone();
+        let real_harness_lessons = self.count_real_harness_lessons(&all_projects);
         let mut mgr = lock_or_recover(&self.resident_agent);
         let runtime_projects = mgr.runtime.projects.clone();
         let attention_snapshot = mgr.attention_by_project.clone();
         let in_flight_snapshot = mgr.in_flight_projects.clone();
         let paused = mgr.runtime.global_paused;
-        mgr.chia.evaluate_cross_project(
+        mgr.chia.evaluate_cross_project_with_lessons(
             &all_projects,
             &runtime_projects,
             &attention_snapshot,
             &in_flight_snapshot,
+            real_harness_lessons,
             paused,
             now_epoch,
         );
@@ -2972,6 +2996,7 @@ impl DesktopAppState {
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
         let all_projects = lock_or_recover(&self.project_registry).projects.clone();
+        let real_harness_lessons = self.count_real_harness_lessons(&all_projects);
         let mut enabled_projects: Vec<(ProjectRecord, String)> = all_projects
             .iter()
             .filter(|p| !p.archived && p.resident_agent.enabled)
@@ -2998,11 +3023,12 @@ impl DesktopAppState {
                 let attention_snapshot = mgr.attention_by_project.clone();
                 let in_flight_snapshot = mgr.in_flight_projects.clone();
                 let paused = mgr.runtime.global_paused;
-                mgr.chia.evaluate_cross_project(
+                mgr.chia.evaluate_cross_project_with_lessons(
                     &all_projects,
                     &runtime_projects,
                     &attention_snapshot,
                     &in_flight_snapshot,
+                    real_harness_lessons,
                     paused,
                     now_epoch,
                 );

@@ -574,6 +574,28 @@ impl ChiaCoordinator {
         global_paused: bool,
         now_epoch: u64,
     ) {
+        self.evaluate_cross_project_with_lessons(
+            projects,
+            runtime_projects,
+            attention_by_project,
+            in_flight_projects,
+            0,
+            global_paused,
+            now_epoch,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "プロジェクト横断評価と実Harness²教訓件数を明示的に受け取るため")]
+    pub fn evaluate_cross_project_with_lessons(
+        &mut self,
+        projects: &[ProjectRecord],
+        runtime_projects: &BTreeMap<String, ResidentProjectPersisted>,
+        attention_by_project: &BTreeMap<String, Vec<ResidentAttentionItem>>,
+        in_flight_projects: &HashSet<String>,
+        real_harness_lesson_count: usize,
+        global_paused: bool,
+        now_epoch: u64,
+    ) {
         let permitted: Vec<&ProjectRecord> = projects
             .iter()
             .filter(|p| !p.archived && p.resident_agent.enabled)
@@ -619,7 +641,7 @@ impl ChiaCoordinator {
 
         if !global_paused {
             observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
-            self.apply_growth_and_boost(&permitted, &mut candidates, now_epoch);
+            self.apply_growth_and_boost(&mut candidates, real_harness_lesson_count, now_epoch);
         }
         let top = candidates.first().cloned();
         let state = determine_lifecycle_state(
@@ -665,8 +687,9 @@ impl ChiaCoordinator {
         if !global_paused && self.last_recorded_signature.as_deref() != Some(sig.as_str()) {
             self.last_recorded_signature = Some(sig);
             if let Some(ref c) = top {
+                // Pre-execution decisions are recorded as "planned" or "waiting_human", never "acted".
                 let outcome = if c.executable_autonomously {
-                    "acted"
+                    "planned"
                 } else {
                     "waiting_human"
                 };
@@ -687,8 +710,8 @@ impl ChiaCoordinator {
 
     fn apply_growth_and_boost(
         &mut self,
-        permitted: &[&ProjectRecord],
         candidates: &mut [ChiaCandidate],
+        real_harness_lesson_count: usize,
         now_epoch: u64,
     ) {
         let human_prompt_count = candidates
@@ -704,6 +727,12 @@ impl ChiaCoordinator {
                 )
             })
             .count() as u64;
+        let wait_samples: Vec<u64> = candidates
+            .iter()
+            .filter(|c| c.waiting_ms > 0)
+            .map(|c| c.waiting_ms)
+            .collect();
+        self.growth.update_wait_metrics(&wait_samples);
         self.growth.update_metrics_from_observations(
             &self.bots.tasks,
             human_prompt_count,
@@ -728,12 +757,8 @@ impl ChiaCoordinator {
                 "rolled_back",
             );
         }
-        let harness_lesson_count: usize = permitted
-            .iter()
-            .map(|p| p.knowledge.len() + usize::from(!p.instructions.trim().is_empty()))
-            .sum();
         self.growth
-            .synthesize_policy_from_signals(&self.karte, harness_lesson_count, now_epoch);
+            .synthesize_policy_from_signals(&self.karte, real_harness_lesson_count, now_epoch);
         let boost = self.growth.active_near_completion_boost();
         if boost == 0 {
             return;
@@ -860,13 +885,15 @@ fn score_attention_candidate(
 ) -> ChiaCandidate {
     let perm = proj.resident_agent.permission;
     let is_merged_pr = item.stop_reason == "pr_merged";
+    let is_near_completion_confirm =
+        matches!(item.stop_reason.as_str(), "pr_merged" | "no_diff_confirm");
     let is_fixable_pr = matches!(
         item.stop_reason.as_str(),
-        "ci_failed" | "review_requested" | "pr_ci_failed" | "pr_review_comments"
+        "ci_or_conflict" | "ci_failed" | "review_requested" | "pr_ci_failed" | "pr_review_comments"
     );
     let is_resumable = matches!(item.stop_reason.as_str(), "disconnected" | "rate_limit");
 
-    let (action_kind, executable_autonomously) = if is_merged_pr {
+    let (action_kind, executable_autonomously) = if is_near_completion_confirm {
         (ChiaActionKind::ConfirmNearCompletion, false)
     } else if is_fixable_pr && perm.allows_auto_fix() {
         (ChiaActionKind::AutoFixPr, true)
@@ -882,7 +909,12 @@ fn score_attention_candidate(
     let stall_score = wait_mins.min(120)
         + if matches!(
             item.stop_reason.as_str(),
-            "needs_input" | "auth_required" | "disconnected" | "ci_failed" | "pr_ci_failed"
+            "needs_input"
+                | "auth_required"
+                | "disconnected"
+                | "ci_or_conflict"
+                | "ci_failed"
+                | "pr_ci_failed"
         ) {
             40
         } else {
@@ -893,6 +925,8 @@ fn score_attention_candidate(
     let dependency_score = (item.blocked_work_count as u64).min(20) * 15;
     let near_completion_score = if is_merged_pr {
         120
+    } else if item.stop_reason == "no_diff_confirm" {
+        105
     } else if item.pr_number.is_some() {
         60
     } else {
@@ -1664,6 +1698,136 @@ mod tests {
 
         let _ = fs::remove_dir_all(&repo_a);
         let _ = fs::remove_dir_all(&repo_b);
+    }
+
+    #[test]
+    fn test_chia_real_resident_signals_unify_stop_reasons_and_drive_growth() {
+        let repo = make_temp_dir("chia-real-signals");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let mut proj = make_project(
+                "proj-real",
+                "Real Signals",
+                &repo,
+                true,
+                ResidentPermission::AutoFix,
+            );
+            // Even with project knowledge present, growth must NOT treat knowledge.len() as Harness² lessons.
+            proj.knowledge.push(crate::projects::ProjectKnowledgeItem {
+                id: "pk-1".to_string(),
+                key: "k1".to_string(),
+                title: "t1".to_string(),
+                kind: "memo".to_string(),
+                content: "c1".to_string(),
+                source_epic_id: None,
+                updated_at_epoch: 10,
+            });
+            reg.projects.push(proj);
+        }
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            for ts in [100, 110] {
+                mgr.chia.karte.learn_inferred_with_key(
+                    crate::chia_karte::KarteCategory::ImprovableHabit,
+                    "parallel_task_load",
+                    "",
+                    "",
+                    "",
+                    &format!("k-{ts}"),
+                    ts,
+                );
+            }
+            mgr.attention_by_project.insert(
+                "proj-real".to_string(),
+                vec![
+                    ResidentAttentionItem {
+                        project_id: "proj-real".to_string(),
+                        project_name: "Real Signals".to_string(),
+                        session_id: "sess-ci-conflict".to_string(),
+                        kind: "quick_session".to_string(),
+                        epic_id: None,
+                        epic_name: None,
+                        title: "PR Conflict".to_string(),
+                        agent: "codex".to_string(),
+                        stop_reason: "ci_or_conflict".to_string(),
+                        reason_label: "CI失敗/競合".to_string(),
+                        question_summary: "自動修正可".to_string(),
+                        last_action_text: None,
+                        pr_number: Some(55),
+                        pr_url: None,
+                        waiting_ms: 180_000,
+                        blocked_work_count: 1,
+                        priority_score: 70,
+                    },
+                    ResidentAttentionItem {
+                        project_id: "proj-real".to_string(),
+                        project_name: "Real Signals".to_string(),
+                        session_id: "sess-nodiff".to_string(),
+                        kind: "quick_session".to_string(),
+                        epic_id: None,
+                        epic_name: None,
+                        title: "No Diff Confirm".to_string(),
+                        agent: "codex".to_string(),
+                        stop_reason: "no_diff_confirm".to_string(),
+                        reason_label: "差分なし確認".to_string(),
+                        question_summary: "完了確認待ち".to_string(),
+                        last_action_text: None,
+                        pr_number: None,
+                        pr_url: None,
+                        waiting_ms: 120_000,
+                        blocked_work_count: 1,
+                        priority_score: 60,
+                    },
+                ],
+            );
+        }
+
+        // First evaluation: 0 real Harness² lessons -> policy must NOT activate yet
+        let e1_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/evaluate", "{}");
+        let e1 = JsonValue::parse(&e1_raw).expect("e1");
+        let cands1 = e1.get("candidates").and_then(JsonValue::as_array).expect("cands1");
+        assert!(cands1.iter().any(|c| {
+            c.get("stopReason").and_then(JsonValue::as_str) == Some("ci_or_conflict")
+                && c.get("actionKind").and_then(JsonValue::as_str) == Some("auto_fix_pr")
+        }));
+        assert!(cands1.iter().any(|c| {
+            c.get("stopReason").and_then(JsonValue::as_str) == Some("no_diff_confirm")
+                && c.get("actionKind").and_then(JsonValue::as_str) == Some("confirm_near_completion")
+        }));
+        // Pre-execution decision must NOT be recorded as "acted"
+        let hist_raw = LocalBridgeServer::route_request(&state, "GET", "/api/chia/history", "");
+        let hist = JsonValue::parse(&hist_raw).expect("hist");
+        let first_outcome = hist
+            .pointer("/history/0/outcome")
+            .and_then(JsonValue::as_str);
+        assert_ne!(first_outcome, Some("acted"));
+
+        let g1 = JsonValue::parse(&LocalBridgeServer::route_request(&state, "GET", "/api/chia/growth", ""))
+            .expect("g1");
+        assert_eq!(g1.pointer("/metrics/maxWaitMs").and_then(JsonValue::as_u64), Some(180_000));
+        assert_eq!(g1.get("policies").and_then(JsonValue::as_array).expect("p").len(), 0);
+
+        // Now add a real Harness² lesson and re-evaluate -> growth policy activates!
+        {
+            let mut hp = lock_or_recover(&state.harness_profile);
+            hp.lessons.push(agent_kanban_core::harness2::HarnessLesson {
+                id: "lesson-real-e2e".to_string(),
+                target_component: agent_kanban_core::harness2::HarnessComponentKind::Guardrails,
+                trigger_source: "test".to_string(),
+                summary: "Verify before merge".to_string(),
+                applied_patch: String::new(),
+                created_at: "2026-12-16T00:00:00Z".to_string(),
+            });
+        }
+        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/chia/evaluate", "{}");
+        let g2 = JsonValue::parse(&LocalBridgeServer::route_request(&state, "GET", "/api/chia/growth", ""))
+            .expect("g2");
+        assert_eq!(g2.get("policies").and_then(JsonValue::as_array).expect("p").len(), 1);
+        assert_eq!(g2.get("activeNearCompletionBoost").and_then(JsonValue::as_u64), Some(30));
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }
 
