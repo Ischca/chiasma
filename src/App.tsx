@@ -27,6 +27,7 @@ import {
   type ChiaGrowthResponse,
   type ChiaKarteResponse,
   type ChiaStatusResponse,
+  type KarteCategory,
 } from "./lib/chia";
 import {
   buildAttentionQueueItems,
@@ -6891,12 +6892,20 @@ export function App() {
   }, [chiaKarte?.learningEnabled, refreshResidentState]);
 
   const handleCorrectChiaKarteEntry = useCallback(
-    async (id: string, observation: string) => {
-      const updated = await correctChiaKarteEntry({ id, observation });
-      if (updated) {
+    async (payload: {
+      id: string;
+      category?: KarteCategory;
+      observation?: string;
+      guidanceStrategy?: string;
+    }): Promise<{ ok: true } | { ok: false; error: string }> => {
+      const res = await correctChiaKarteEntry(payload);
+      if (res.ok) {
         await refreshResidentState();
         setToastMessage("カルテ項目を訂正しました");
+        return { ok: true };
       }
+      setToastMessage(`カルテ項目の訂正に失敗しました: ${res.error}`);
+      return { ok: false, error: res.error };
     },
     [refreshResidentState]
   );
@@ -10548,7 +10557,7 @@ export function App() {
               chiaAppearance={chiaStatus?.appearance}
               onUpdateChiaAppearance={(patch) => void handleUpdateChiaAppearance(patch)}
               onToggleChiaKarteLearning={() => void handleToggleChiaKarteLearning()}
-              onCorrectChiaKarteEntry={(id, obs) => void handleCorrectChiaKarteEntry(id, obs)}
+              onCorrectChiaKarteEntry={handleCorrectChiaKarteEntry}
               onDeleteChiaKarteEntry={(id) => void handleDeleteChiaKarteEntry(id)}
             />
           ) : centerMode === "all_epics" || !activeEpic ? (

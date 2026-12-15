@@ -11,6 +11,7 @@ import {
 import { isImeComposingEvent } from "../lib/ime";
 import type { ResidentPermission, ResidentProjectStatus } from "../lib/residentAgent";
 import { ChiaAvatar } from "./ChiaAvatar";
+import { ChiaKarteSection, type CorrectChiaKarteHandler } from "./ChiaKarteSection";
 import type {
   ProjectKnowledgeKind,
   ProjectRecord,
@@ -59,7 +60,7 @@ export interface ProjectHubViewProps {
     | ((patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => void)
     | undefined;
   onToggleChiaKarteLearning?: (() => void) | undefined;
-  onCorrectChiaKarteEntry?: ((id: string, observation: string) => void) | undefined;
+  onCorrectChiaKarteEntry?: CorrectChiaKarteHandler | undefined;
   onDeleteChiaKarteEntry?: ((id: string) => void) | undefined;
   onUpsertKnowledge: (payload: {
     projectId: string;
@@ -116,8 +117,6 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
   const [agentPopoverOpen, setAgentPopoverOpen] = useState(false);
   const [approvalPopoverOpen, setApprovalPopoverOpen] = useState(false);
   const [residentPermPopoverOpen, setResidentPermPopoverOpen] = useState(false);
-  const [editingKarteId, setEditingKarteId] = useState<string | null>(null);
-  const [editingKarteText, setEditingKarteText] = useState("");
 
   const residentCfg = project.residentAgent ?? {
     enabled: false,
@@ -810,107 +809,12 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
             )}
 
             {residentCfg.enabled && chiaKarte && (
-              <div className="project-hub-karte-section" data-testid="chia-karte-section">
-                <div className="project-hub-setting-row">
-                  <span>
-                    Chia カルテ学習{" "}
-                    <span data-testid="chia-karte-count">({chiaKarte.entries.length}件)</span>
-                  </span>
-                  {onToggleChiaKarteLearning && (
-                    <button
-                      type="button"
-                      data-testid="chia-karte-learning-toggle"
-                      className={`project-hub-ghost-btn ${chiaKarte.learningEnabled ? "active" : ""}`}
-                      style={{ outline: "none" }}
-                      onClick={onToggleChiaKarteLearning}
-                    >
-                      <span>{chiaKarte.learningEnabled ? "有効" : "停止"}</span>
-                    </button>
-                  )}
-                </div>
-                {chiaKarte.entries.length > 0 && (
-                  <div className="project-hub-karte-list" data-testid="chia-karte-list">
-                    {chiaKarte.entries.map((entry) => (
-                      <div
-                        key={entry.id}
-                        className="project-hub-karte-item"
-                        data-testid={`chia-karte-item-${entry.id}`}
-                      >
-                        <div className="project-hub-karte-meta">
-                          <span>{entry.source === "explicit_user" ? "本人登録" : "自動推測"}</span>
-                          <span>{entry.confidencePercent}%</span>
-                        </div>
-                        {editingKarteId === entry.id ? (
-                          <div className="project-hub-karte-edit-row">
-                            <input
-                              type="text"
-                              data-testid={`chia-karte-edit-input-${entry.id}`}
-                              className="project-hub-karte-input"
-                              style={{ outline: "none" }}
-                              value={editingKarteText}
-                              placeholder="内容を訂正"
-                              onChange={(e) => setEditingKarteText(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (isImeComposingEvent(e)) return;
-                                if (e.key === "Enter" && editingKarteText.trim() && onCorrectChiaKarteEntry) {
-                                  e.preventDefault();
-                                  onCorrectChiaKarteEntry(entry.id, editingKarteText.trim());
-                                  setEditingKarteId(null);
-                                } else if (e.key === "Escape") {
-                                  setEditingKarteId(null);
-                                }
-                              }}
-                            />
-                            <button
-                              type="button"
-                              data-testid={`chia-karte-save-${entry.id}`}
-                              className="project-hub-ghost-btn active"
-                              style={{ outline: "none" }}
-                              onClick={() => {
-                                if (editingKarteText.trim() && onCorrectChiaKarteEntry) {
-                                  onCorrectChiaKarteEntry(entry.id, editingKarteText.trim());
-                                  setEditingKarteId(null);
-                                }
-                              }}
-                            >
-                              保存
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="project-hub-karte-obs">{entry.observation}</div>
-                        )}
-                        <div className="project-hub-karte-actions">
-                          {onCorrectChiaKarteEntry && editingKarteId !== entry.id && (
-                            <button
-                              type="button"
-                              data-testid={`chia-karte-edit-${entry.id}`}
-                              className="project-hub-ghost-btn"
-                              style={{ outline: "none" }}
-                              onClick={() => {
-                                setEditingKarteId(entry.id);
-                                setEditingKarteText(entry.observation);
-                              }}
-                            >
-                              訂正
-                            </button>
-                          )}
-                          {onDeleteChiaKarteEntry && (
-                            <button
-                              type="button"
-                              data-testid={`chia-karte-delete-${entry.id}`}
-                              className="project-hub-ghost-btn"
-                              style={{ outline: "none" }}
-                              onClick={() => onDeleteChiaKarteEntry(entry.id)}
-                            >
-                              削除
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <ChiaKarteSection
+                chiaKarte={chiaKarte}
+                onToggleChiaKarteLearning={onToggleChiaKarteLearning}
+                onCorrectChiaKarteEntry={onCorrectChiaKarteEntry}
+                onDeleteChiaKarteEntry={onDeleteChiaKarteEntry}
+              />
             )}
 
             {residentCfg.enabled && onUpdateChiaAppearance && (

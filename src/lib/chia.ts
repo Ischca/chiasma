@@ -133,12 +133,30 @@ export interface ChiaKarteEntry {
   updatedAtEpoch: number;
 }
 
+export interface ChiaKarteCategoryOption {
+  value: KarteCategory;
+  label: string;
+}
+
+export interface ChiaKarteTraitContract {
+  topic: string;
+  defaultCategory: KarteCategory;
+  allowedObservations: string[];
+  allowedGuidanceStrategies: string[];
+}
+
 export interface ChiaKarteResponse {
   status: string;
   learningEnabled: boolean;
   updatedAtEpoch: number;
   entries: ChiaKarteEntry[];
+  allowedCategories: ChiaKarteCategoryOption[];
+  allowedTraits: ChiaKarteTraitContract[];
 }
+
+export type ChiaKarteCorrectionResult =
+  | { ok: true; entry: ChiaKarteEntry }
+  | { ok: false; error: string };
 
 export type ChiaBotRole = "developer" | "qa" | "researcher" | "coordinator";
 export type ChiaBotStatus = "idle" | "running" | "paused" | "retired";
@@ -459,11 +477,38 @@ function parseKarteEntry(raw: unknown): ChiaKarteEntry | null {
   };
 }
 
+function parseStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((v): v is string => typeof v === "string" && v.length > 0);
+}
+
+function parseKarteCategoryOption(raw: unknown): ChiaKarteCategoryOption | null {
+  if (!isJsonRecord(raw)) return null;
+  const rawVal = strOr(raw, "value");
+  const label = strOr(raw, "label");
+  if (!rawVal || !label) return null;
+  return { value: toKarteCategory(rawVal), label };
+}
+
+function parseKarteTraitContract(raw: unknown): ChiaKarteTraitContract | null {
+  if (!isJsonRecord(raw)) return null;
+  const topic = strOr(raw, "topic");
+  if (!topic) return null;
+  return {
+    topic,
+    defaultCategory: toKarteCategory(raw["defaultCategory"]),
+    allowedObservations: parseStringList(raw["allowedObservations"]),
+    allowedGuidanceStrategies: parseStringList(raw["allowedGuidanceStrategies"]),
+  };
+}
+
 export async function fetchChiaKarte(): Promise<ChiaKarteResponse | null> {
   const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/karte`);
   const data = await readJsonRecord(res);
   if (!data || data["status"] !== "ok") return null;
   const rawEntries = Array.isArray(data["entries"]) ? data["entries"] : [];
+  const rawCategories = Array.isArray(data["allowedCategories"]) ? data["allowedCategories"] : [];
+  const rawTraits = Array.isArray(data["allowedTraits"]) ? data["allowedTraits"] : [];
   return {
     status: "ok",
     learningEnabled: data["learningEnabled"] !== false,
@@ -471,6 +516,12 @@ export async function fetchChiaKarte(): Promise<ChiaKarteResponse | null> {
     entries: rawEntries
       .map(parseKarteEntry)
       .filter((e): e is ChiaKarteEntry => e !== null),
+    allowedCategories: rawCategories
+      .map(parseKarteCategoryOption)
+      .filter((c): c is ChiaKarteCategoryOption => c !== null),
+    allowedTraits: rawTraits
+      .map(parseKarteTraitContract)
+      .filter((t): t is ChiaKarteTraitContract => t !== null),
   };
 }
 
@@ -497,15 +548,31 @@ export async function correctChiaKarteEntry(payload: {
   observation?: string;
   guidanceStrategy?: string;
   confidencePercent?: number;
-}): Promise<ChiaKarteEntry | null> {
-  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/karte/correct`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await readJsonRecord(res);
-  if (!data || data["status"] !== "ok") return null;
-  return parseKarteEntry(data["entry"]);
+}): Promise<ChiaKarteCorrectionResult> {
+  try {
+    const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/karte/correct`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonRecord(res);
+    if (!res.ok || !data || data["status"] !== "ok") {
+      const error =
+        (data && typeof data["error"] === "string" && data["error"]) ||
+        "カルテ項目の訂正に失敗しました";
+      return { ok: false, error };
+    }
+    const entry = parseKarteEntry(data["entry"]);
+    if (!entry) {
+      return { ok: false, error: "訂正後のカルテ形式が不正です" };
+    }
+    return { ok: true, entry };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "カルテ項目の訂正に失敗しました",
+    };
+  }
 }
 
 export async function deleteChiaKarteEntry(payload: {

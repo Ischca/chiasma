@@ -1610,6 +1610,57 @@
   font-size: 12px;
 }
 
+.project-hub-karte-guide {
+  font-size: 11px;
+  color: #a1a1aa;
+  line-height: 1.35;
+}
+
+.project-hub-karte-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.project-hub-karte-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.project-hub-karte-field-label {
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.project-hub-karte-select-btn {
+  width: 100%;
+  justify-content: space-between;
+  text-align: left;
+}
+
+.project-hub-karte-select-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-hub-karte-popover {
+  max-width: 280px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.project-hub-karte-error {
+  font-size: 11px;
+  line-height: 1.35;
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
 .project-hub-karte-actions {
   display: flex;
   gap: 6px;

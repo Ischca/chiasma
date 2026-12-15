@@ -79,11 +79,13 @@ const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
         allowed_observations: &[
             "同時進行中の未完了作業が増えると停滞が生じやすい傾向",
             "同時進行タスクが多いと停滞しやすい傾向",
+            "複数タスクの並行進行でも停滞しにくい傾向",
         ],
         allowed_guidance_strategies: &[
             "終わりかけの作業を優先して完了させながら進める",
             "広げすぎず完了間近の作業を先に片付ける",
             "終わりかけの作業を先に完了させる",
+            "並行作業の優先順位を保ちつつ進める",
         ],
     },
     CanonicalTraitTemplate {
@@ -92,8 +94,14 @@ const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
         observation: "完了間近の作業を滞りなく収束させる傾向",
         evidence_summary: "停滞なしで完了確認段階へ到達した作業状態から抽象化",
         guidance_strategy: "現在の完了ペースを維持しつつ次の優先作業へ進む",
-        allowed_observations: &["完了間近の作業を滞りなく収束させる傾向"],
-        allowed_guidance_strategies: &["現在の完了ペースを維持しつつ次の優先作業へ進む"],
+        allowed_observations: &[
+            "完了間近の作業を滞りなく収束させる傾向",
+            "完了間近の作業は状況により収束に時間を要する傾向",
+        ],
+        allowed_guidance_strategies: &[
+            "現在の完了ペースを維持しつつ次の優先作業へ進む",
+            "完了間近の作業を優先して区切りをつける",
+        ],
     },
     CanonicalTraitTemplate {
         topic: "verification_first",
@@ -101,8 +109,14 @@ const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
         observation: "検証・品質確認を伴って着実に完了へ導く強み",
         evidence_summary: "手戻りなく検証工程を通過した成果実績から抽象化",
         guidance_strategy: "検証済み工程を活かして独立調査を並行させる",
-        allowed_observations: &["検証・品質確認を伴って着実に完了へ導く強み"],
-        allowed_guidance_strategies: &["検証済み工程を活かして独立調査を並行させる"],
+        allowed_observations: &[
+            "検証・品質確認を伴って着実に完了へ導く強み",
+            "迅速な実装を優先し検証は後段に回す傾向",
+        ],
+        allowed_guidance_strategies: &[
+            "検証済み工程を活かして独立調査を並行させる",
+            "実装後に集中して検証工程を確保する",
+        ],
     },
     CanonicalTraitTemplate {
         topic: "careful_triage",
@@ -110,8 +124,14 @@ const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
         observation: "着手前の切り分けを丁寧に行うことで手戻りを減らせる余地",
         evidence_summary: "再試行や手戻りが発生した成果実績から抽象化",
         guidance_strategy: "修正着手前に調査役で論点を整理してから進める",
-        allowed_observations: &["着手前の切り分けを丁寧に行うことで手戻りを減らせる余地"],
-        allowed_guidance_strategies: &["修正着手前に調査役で論点を整理してから進める"],
+        allowed_observations: &[
+            "着手前の切り分けを丁寧に行うことで手戻りを減らせる余地",
+            "着手前の論点整理を十分に行ってから進める傾向",
+        ],
+        allowed_guidance_strategies: &[
+            "修正着手前に調査役で論点を整理してから進める",
+            "小単位の試行と確認を繰り返しながら進める",
+        ],
     },
     CanonicalTraitTemplate {
         topic: "small_pr",
@@ -122,8 +142,13 @@ const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
         allowed_observations: &[
             "小さなPRに分割して進める習慣",
             "検証完了後に小単位でPR化する習慣",
+            "関連変更をまとめて大きめの単位で進める傾向",
         ],
-        allowed_guidance_strategies: &["小単位での分割維持を支援する", "分割維持を支援"],
+        allowed_guidance_strategies: &[
+            "小単位での分割維持を支援する",
+            "分割維持を支援",
+            "変更範囲のまとまりを意識して区切りを提案する",
+        ],
     },
     CanonicalTraitTemplate {
         topic: "review_granularity",
@@ -134,8 +159,12 @@ const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
         allowed_observations: &[
             "小さな単位での確認を好む傾向",
             "小さな単位での確認を好む",
+            "全体が揃った段階での一括確認を好む傾向",
         ],
-        allowed_guidance_strategies: &["完了間近の小単位から提示する"],
+        allowed_guidance_strategies: &[
+            "完了間近の小単位から提示する",
+            "全体像と主要変更点をまとめて提示する",
+        ],
     },
     CanonicalTraitTemplate {
         topic: "e2e_habit",
@@ -143,8 +172,14 @@ const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
         observation: "小単位で検証する習慣",
         evidence_summary: "検証粒度の傾向から抽象化",
         guidance_strategy: "小単位の検証を優先して進める",
-        allowed_observations: &["小単位で検証する習慣"],
-        allowed_guidance_strategies: &["小単位の検証を優先して進める"],
+        allowed_observations: &[
+            "小単位で検証する習慣",
+            "統合段階でまとめて検証する傾向",
+        ],
+        allowed_guidance_strategies: &[
+            "小単位の検証を優先して進める",
+            "主要フローの統合検証を重点的に支援する",
+        ],
     },
     CanonicalTraitTemplate {
         topic: "focus_single_task",
@@ -152,8 +187,14 @@ const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
         observation: "単一タスクに集中して完了させる進め方を好む傾向",
         evidence_summary: "作業切替の傾向から抽象化",
         guidance_strategy: "現在進行中の作業を完了させてから次の課題へ進む",
-        allowed_observations: &["単一タスクに集中して完了させる進め方を好む傾向"],
-        allowed_guidance_strategies: &["現在進行中の作業を完了させてから次の課題へ進む"],
+        allowed_observations: &[
+            "単一タスクに集中して完了させる進め方を好む傾向",
+            "複数タスクを切り替えながら並行して進める傾向",
+        ],
+        allowed_guidance_strategies: &[
+            "現在進行中の作業を完了させてから次の課題へ進む",
+            "並行タスク間の切り替え負荷を抑える整理を提案する",
+        ],
     },
     CanonicalTraitTemplate {
         topic: "concise_updates",
@@ -161,8 +202,14 @@ const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
         observation: "要点を絞った簡潔な進捗共有を好む傾向",
         evidence_summary: "確認やり取りの傾向から抽象化",
         guidance_strategy: "結論と次の一手を簡潔に提示する",
-        allowed_observations: &["要点を絞った簡潔な進捗共有を好む傾向"],
-        allowed_guidance_strategies: &["結論と次の一手を簡潔に提示する"],
+        allowed_observations: &[
+            "要点を絞った簡潔な進捗共有を好む傾向",
+            "背景や判断根拠を含めた丁寧な進捗共有を好む傾向",
+        ],
+        allowed_guidance_strategies: &[
+            "結論と次の一手を簡潔に提示する",
+            "判断根拠と選択肢を整理して提示する",
+        ],
     },
 ];
 
@@ -189,6 +236,15 @@ pub enum KarteCategory {
 }
 
 impl KarteCategory {
+    pub const ALL: [Self; 6] = [
+        Self::WorkPreference,
+        Self::Strength,
+        Self::GrowthArea,
+        Self::DecisionTendency,
+        Self::GoodHabit,
+        Self::ImprovableHabit,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::WorkPreference => "work_preference",
@@ -197,6 +253,17 @@ impl KarteCategory {
             Self::DecisionTendency => "decision_tendency",
             Self::GoodHabit => "good_habit",
             Self::ImprovableHabit => "improvable_habit",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorkPreference => "作業傾向",
+            Self::Strength => "強み",
+            Self::GrowthArea => "伸ばせる余地",
+            Self::DecisionTendency => "判断傾向",
+            Self::GoodHabit => "良い習慣",
+            Self::ImprovableHabit => "改善できる習慣",
         }
     }
 
@@ -969,11 +1036,43 @@ impl ChiaKarteStore {
 
     pub fn build_json(&self) -> String {
         let arr = self.entries.iter().map(KarteEntry::to_json_value).collect();
+        let categories = KarteCategory::ALL
+            .iter()
+            .map(|cat| {
+                JsonObjectBuilder::new()
+                    .str("value", cat.as_str())
+                    .str("label", cat.label())
+                    .build()
+            })
+            .collect();
+        let traits = CANONICAL_TRAITS
+            .iter()
+            .map(|tpl| {
+                let obs = tpl
+                    .allowed_observations
+                    .iter()
+                    .map(|s| JsonValue::Str((*s).to_string()))
+                    .collect();
+                let guides = tpl
+                    .allowed_guidance_strategies
+                    .iter()
+                    .map(|s| JsonValue::Str((*s).to_string()))
+                    .collect();
+                JsonObjectBuilder::new()
+                    .str("topic", tpl.topic)
+                    .str("defaultCategory", tpl.category.as_str())
+                    .val("allowedObservations", JsonValue::Array(obs))
+                    .val("allowedGuidanceStrategies", JsonValue::Array(guides))
+                    .build()
+            })
+            .collect();
         JsonObjectBuilder::new()
             .str("status", "ok")
             .bool_val("learningEnabled", self.learning_enabled)
             .num_u64("updatedAtEpoch", self.updated_at_epoch)
             .val("entries", JsonValue::Array(arr))
+            .val("allowedCategories", JsonValue::Array(categories))
+            .val("allowedTraits", JsonValue::Array(traits))
             .build_string()
     }
 }
@@ -1503,5 +1602,59 @@ mod tests {
             .all(|s| !s.topic.contains("AcmeLab")));
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_karte_contract_allows_substantive_correction_for_all_traits() {
+        let mut store = ChiaKarteStore::default();
+        let json_str = store.build_json();
+        let parsed = JsonValue::parse(&json_str).expect("karte contract json");
+        let categories = parsed
+            .get("allowedCategories")
+            .and_then(JsonValue::as_array)
+            .expect("allowedCategories");
+        assert_eq!(categories.len(), 6);
+        let traits = parsed
+            .get("allowedTraits")
+            .and_then(JsonValue::as_array)
+            .expect("allowedTraits");
+        assert_eq!(traits.len(), CANONICAL_TRAITS.len());
+        for t in traits {
+            let obs = t
+                .get("allowedObservations")
+                .and_then(JsonValue::as_array)
+                .expect("obs");
+            let guides = t
+                .get("allowedGuidanceStrategies")
+                .and_then(JsonValue::as_array)
+                .expect("guides");
+            assert!(obs.len() >= 2, "each trait must offer >= 2 allowedObservations");
+            assert!(guides.len() >= 2, "each trait must offer >= 2 allowedGuidanceStrategies");
+        }
+
+        let entry = store
+            .upsert_explicit_entry(
+                KarteCategory::GoodHabit,
+                "steady_completion",
+                "完了間近の作業を滞りなく収束させる傾向",
+                "",
+                "",
+                100,
+            )
+            .expect("upsert");
+        let corrected = store
+            .correct_entry(
+                &entry.id,
+                Some(KarteCategory::ImprovableHabit),
+                Some("完了間近の作業は状況により収束に時間を要する傾向"),
+                Some("完了間近の作業を優先して区切りをつける"),
+                None,
+                200,
+            )
+            .expect("correct");
+        assert_eq!(corrected.category, KarteCategory::ImprovableHabit);
+        assert_eq!(corrected.observation, "完了間近の作業は状況により収束に時間を要する傾向");
+        assert_eq!(corrected.guidance_strategy, "完了間近の作業を優先して区切りをつける");
+        assert!(corrected.user_corrected);
     }
 }
