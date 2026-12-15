@@ -6927,7 +6927,12 @@ mod tests {
         fs::write(&sleep_flag, "1").expect("sleep flag");
         let st_bg = std::sync::Arc::clone(&state);
         let handle = std::thread::spawn(move || st_bg.evaluate_chia_now());
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while fs::read_to_string(&llm_log).unwrap_or_default().lines().count() == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         lock_or_recover(&state.resident_agent).runtime.global_paused = true;
         let in_flight_res = handle.join().expect("join");
         assert!(in_flight_res.contains(r#""state":"paused""#), "in_flight_res={in_flight_res}");
