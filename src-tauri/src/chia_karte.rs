@@ -44,9 +44,9 @@ impl SuppressedTopic {
     }
 
     fn from_json_value(v: &JsonValue) -> Option<Self> {
-        let topic = v.get("topic").and_then(JsonValue::as_str)?.to_string();
+        let topic = v.get("topic").and_then(JsonValue::as_str)?;
         Some(Self {
-            topic,
+            topic: canonical_suppression_key(topic),
             last_evidence_key: v
                 .get("lastEvidenceKey")
                 .and_then(JsonValue::as_str)
@@ -60,39 +60,121 @@ impl SuppressedTopic {
 }
 
 struct CanonicalTraitTemplate {
+    topic: &'static str,
     category: KarteCategory,
     observation: &'static str,
     evidence_summary: &'static str,
     guidance_strategy: &'static str,
+    allowed_observations: &'static [&'static str],
+    allowed_guidance_strategies: &'static [&'static str],
 }
 
-fn canonical_inferred_trait(topic: &str) -> Option<CanonicalTraitTemplate> {
-    match topic {
-        "parallel_task_load" => Some(CanonicalTraitTemplate {
-            category: KarteCategory::ImprovableHabit,
-            observation: "同時進行中の未完了作業が増えると停滞が生じやすい傾向",
-            evidence_summary: "複数の停滞タスクが重なった作業状態から抽象化",
-            guidance_strategy: "終わりかけの作業を優先して完了させながら進める",
-        }),
-        "steady_completion" => Some(CanonicalTraitTemplate {
-            category: KarteCategory::GoodHabit,
-            observation: "完了間近の作業を滞りなく収束させる傾向",
-            evidence_summary: "停滞なしで完了確認段階へ到達した作業状態から抽象化",
-            guidance_strategy: "現在の完了ペースを維持しつつ次の優先作業へ進む",
-        }),
-        "verification_first" => Some(CanonicalTraitTemplate {
-            category: KarteCategory::Strength,
-            observation: "検証・品質確認を伴って着実に完了へ導く強み",
-            evidence_summary: "手戻りなく検証工程を通過した成果実績から抽象化",
-            guidance_strategy: "検証済み工程を活かして独立調査を並行させる",
-        }),
-        "careful_triage" => Some(CanonicalTraitTemplate {
-            category: KarteCategory::GrowthArea,
-            observation: "着手前の切り分けを丁寧に行うことで手戻りを減らせる余地",
-            evidence_summary: "再試行や手戻りが発生した成果実績から抽象化",
-            guidance_strategy: "修正着手前に調査役で論点を整理してから進める",
-        }),
-        _ => None,
+const CANONICAL_TRAITS: &[CanonicalTraitTemplate] = &[
+    CanonicalTraitTemplate {
+        topic: "parallel_task_load",
+        category: KarteCategory::ImprovableHabit,
+        observation: "同時進行中の未完了作業が増えると停滞が生じやすい傾向",
+        evidence_summary: "複数の停滞タスクが重なった作業状態から抽象化",
+        guidance_strategy: "終わりかけの作業を優先して完了させながら進める",
+        allowed_observations: &[
+            "同時進行中の未完了作業が増えると停滞が生じやすい傾向",
+            "同時進行タスクが多いと停滞しやすい傾向",
+        ],
+        allowed_guidance_strategies: &[
+            "終わりかけの作業を優先して完了させながら進める",
+            "広げすぎず完了間近の作業を先に片付ける",
+            "終わりかけの作業を先に完了させる",
+        ],
+    },
+    CanonicalTraitTemplate {
+        topic: "steady_completion",
+        category: KarteCategory::GoodHabit,
+        observation: "完了間近の作業を滞りなく収束させる傾向",
+        evidence_summary: "停滞なしで完了確認段階へ到達した作業状態から抽象化",
+        guidance_strategy: "現在の完了ペースを維持しつつ次の優先作業へ進む",
+        allowed_observations: &["完了間近の作業を滞りなく収束させる傾向"],
+        allowed_guidance_strategies: &["現在の完了ペースを維持しつつ次の優先作業へ進む"],
+    },
+    CanonicalTraitTemplate {
+        topic: "verification_first",
+        category: KarteCategory::Strength,
+        observation: "検証・品質確認を伴って着実に完了へ導く強み",
+        evidence_summary: "手戻りなく検証工程を通過した成果実績から抽象化",
+        guidance_strategy: "検証済み工程を活かして独立調査を並行させる",
+        allowed_observations: &["検証・品質確認を伴って着実に完了へ導く強み"],
+        allowed_guidance_strategies: &["検証済み工程を活かして独立調査を並行させる"],
+    },
+    CanonicalTraitTemplate {
+        topic: "careful_triage",
+        category: KarteCategory::GrowthArea,
+        observation: "着手前の切り分けを丁寧に行うことで手戻りを減らせる余地",
+        evidence_summary: "再試行や手戻りが発生した成果実績から抽象化",
+        guidance_strategy: "修正着手前に調査役で論点を整理してから進める",
+        allowed_observations: &["着手前の切り分けを丁寧に行うことで手戻りを減らせる余地"],
+        allowed_guidance_strategies: &["修正着手前に調査役で論点を整理してから進める"],
+    },
+    CanonicalTraitTemplate {
+        topic: "small_pr",
+        category: KarteCategory::GoodHabit,
+        observation: "小さなPRに分割して進める習慣",
+        evidence_summary: "作業粒度の傾向から抽象化",
+        guidance_strategy: "小単位での分割維持を支援する",
+        allowed_observations: &[
+            "小さなPRに分割して進める習慣",
+            "検証完了後に小単位でPR化する習慣",
+        ],
+        allowed_guidance_strategies: &["小単位での分割維持を支援する", "分割維持を支援"],
+    },
+    CanonicalTraitTemplate {
+        topic: "review_granularity",
+        category: KarteCategory::DecisionTendency,
+        observation: "小さな単位での確認を好む傾向",
+        evidence_summary: "確認粒度の傾向から抽象化",
+        guidance_strategy: "完了間近の小単位から提示する",
+        allowed_observations: &[
+            "小さな単位での確認を好む傾向",
+            "小さな単位での確認を好む",
+        ],
+        allowed_guidance_strategies: &["完了間近の小単位から提示する"],
+    },
+    CanonicalTraitTemplate {
+        topic: "e2e_habit",
+        category: KarteCategory::GoodHabit,
+        observation: "小単位で検証する習慣",
+        evidence_summary: "検証粒度の傾向から抽象化",
+        guidance_strategy: "小単位の検証を優先して進める",
+        allowed_observations: &["小単位で検証する習慣"],
+        allowed_guidance_strategies: &["小単位の検証を優先して進める"],
+    },
+    CanonicalTraitTemplate {
+        topic: "focus_single_task",
+        category: KarteCategory::WorkPreference,
+        observation: "単一タスクに集中して完了させる進め方を好む傾向",
+        evidence_summary: "作業切替の傾向から抽象化",
+        guidance_strategy: "現在進行中の作業を完了させてから次の課題へ進む",
+        allowed_observations: &["単一タスクに集中して完了させる進め方を好む傾向"],
+        allowed_guidance_strategies: &["現在進行中の作業を完了させてから次の課題へ進む"],
+    },
+    CanonicalTraitTemplate {
+        topic: "concise_updates",
+        category: KarteCategory::WorkPreference,
+        observation: "要点を絞った簡潔な進捗共有を好む傾向",
+        evidence_summary: "確認やり取りの傾向から抽象化",
+        guidance_strategy: "結論と次の一手を簡潔に提示する",
+        allowed_observations: &["要点を絞った簡潔な進捗共有を好む傾向"],
+        allowed_guidance_strategies: &["結論と次の一手を簡潔に提示する"],
+    },
+];
+
+fn canonical_inferred_trait(topic: &str) -> Option<&'static CanonicalTraitTemplate> {
+    CANONICAL_TRAITS.iter().find(|t| t.topic == topic)
+}
+
+fn canonical_suppression_key(topic: &str) -> String {
+    if let Some(tpl) = canonical_inferred_trait(topic) {
+        tpl.topic.to_string()
+    } else {
+        hash_evidence_key(topic)
     }
 }
 
@@ -219,13 +301,28 @@ impl KarteEntry {
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_string();
-        if sanitize_karte_text(&topic).is_err()
-            || sanitize_karte_text(&observation).is_err()
-            || sanitize_karte_text(&evidence_summary).is_err()
-            || sanitize_karte_text(&guidance_strategy).is_err()
-        {
-            return None;
-        }
+        let tpl = canonical_inferred_trait(&topic)?;
+        let allowed_obs = tpl
+            .allowed_observations
+            .iter()
+            .copied()
+            .find(|o| *o == observation)?;
+        let allowed_ev = if evidence_summary.is_empty() {
+            ""
+        } else if evidence_summary == tpl.evidence_summary {
+            tpl.evidence_summary
+        } else {
+            "本人による明示的な登録"
+        };
+        let allowed_guide = if guidance_strategy.is_empty() {
+            ""
+        } else {
+            tpl.allowed_guidance_strategies
+                .iter()
+                .copied()
+                .find(|g| *g == guidance_strategy)
+                .unwrap_or(tpl.guidance_strategy)
+        };
         let conf_pct = v
             .get("confidencePercent")
             .and_then(JsonValue::as_u64)
@@ -233,10 +330,10 @@ impl KarteEntry {
         Some(Self {
             id,
             category,
-            topic,
-            observation,
-            evidence_summary,
-            guidance_strategy,
+            topic: tpl.topic.to_string(),
+            observation: allowed_obs.to_string(),
+            evidence_summary: allowed_ev.to_string(),
+            guidance_strategy: allowed_guide.to_string(),
             source: KarteSource::parse(
                 v.get("source")
                     .and_then(JsonValue::as_str)
@@ -396,20 +493,52 @@ impl ChiaKarteStore {
         if clean_topic.is_empty() || clean_obs.is_empty() {
             return Err("topic と observation は必須です".to_string());
         }
-        self.suppressed_topics.retain(|s| s.topic != clean_topic);
+        let Some(tpl) = canonical_inferred_trait(&clean_topic) else {
+            return Err("許可された抽象特性トピックのみ登録できます".to_string());
+        };
+        let Some(canonical_obs) = tpl
+            .allowed_observations
+            .iter()
+            .copied()
+            .find(|o| *o == clean_obs)
+        else {
+            return Err(
+                "カルテには個人・固有名詞を含まない定型の抽象特性のみ登録できます".to_string(),
+            );
+        };
+        let canonical_ev = if clean_ev == tpl.evidence_summary {
+            tpl.evidence_summary
+        } else {
+            "本人による明示的な登録"
+        };
+        let canonical_guide = if clean_guide.is_empty() {
+            tpl.guidance_strategy
+        } else {
+            let Some(matched) = tpl
+                .allowed_guidance_strategies
+                .iter()
+                .copied()
+                .find(|g| *g == clean_guide)
+            else {
+                return Err(
+                    "指導方針は個人・固有名詞を含まない定型方針のみ指定できます".to_string(),
+                );
+            };
+            matched
+        };
+
+        let suppression_key = canonical_suppression_key(tpl.topic);
+        self.suppressed_topics
+            .retain(|s| s.topic != suppression_key);
 
         if let Some(existing) = self
             .entries
             .iter_mut()
-            .find(|e| e.category == category && e.topic == clean_topic)
+            .find(|e| e.category == category && e.topic == tpl.topic)
         {
-            existing.observation = clean_obs;
-            if !clean_ev.is_empty() {
-                existing.evidence_summary = clean_ev;
-            }
-            if !clean_guide.is_empty() {
-                existing.guidance_strategy = clean_guide;
-            }
+            existing.observation = canonical_obs.to_string();
+            existing.evidence_summary = canonical_ev.to_string();
+            existing.guidance_strategy = canonical_guide.to_string();
             existing.source = KarteSource::ExplicitUser;
             existing.confidence = 0.9;
             existing.user_corrected = true;
@@ -422,10 +551,10 @@ impl ChiaKarteStore {
         let entry = KarteEntry {
             id: format!("karte-{}", self.next_seq),
             category,
-            topic: clean_topic,
-            observation: clean_obs,
-            evidence_summary: clean_ev,
-            guidance_strategy: clean_guide,
+            topic: tpl.topic.to_string(),
+            observation: canonical_obs.to_string(),
+            evidence_summary: canonical_ev.to_string(),
+            guidance_strategy: canonical_guide.to_string(),
             source: KarteSource::ExplicitUser,
             confidence: 0.9,
             evidence_count: 1,
@@ -464,16 +593,46 @@ impl ChiaKarteStore {
         let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
             return Err(format!("カルテ項目が見つかりません: {id}"));
         };
+        let Some(tpl) = canonical_inferred_trait(&entry.topic) else {
+            return Err("許可された抽象特性トピックのみ修正できます".to_string());
+        };
+        let canonical_obs = match clean_obs.as_deref() {
+            Some(obs) if !obs.is_empty() => {
+                let Some(matched) = tpl.allowed_observations.iter().copied().find(|o| *o == obs)
+                else {
+                    return Err(
+                        "カルテには個人・固有名詞を含まない定型の抽象特性のみ登録できます"
+                            .to_string(),
+                    );
+                };
+                Some(matched)
+            }
+            _ => None,
+        };
+        let canonical_guide = match clean_guide.as_deref() {
+            Some(guide) if !guide.is_empty() => {
+                let Some(matched) = tpl
+                    .allowed_guidance_strategies
+                    .iter()
+                    .copied()
+                    .find(|g| *g == guide)
+                else {
+                    return Err(
+                        "指導方針は個人・固有名詞を含まない定型方針のみ指定できます".to_string(),
+                    );
+                };
+                Some(matched)
+            }
+            _ => None,
+        };
         if let Some(cat) = category {
             entry.category = cat;
         }
-        if let Some(obs) = clean_obs {
-            if !obs.is_empty() {
-                entry.observation = obs;
-            }
+        if let Some(obs) = canonical_obs {
+            entry.observation = obs.to_string();
         }
-        if let Some(guide) = clean_guide {
-            entry.guidance_strategy = guide;
+        if let Some(guide) = canonical_guide {
+            entry.guidance_strategy = guide.to_string();
         }
         if let Some(pct) = confidence_percent {
             entry.confidence = (pct as f64 / 100.0).clamp(0.05, 1.0);
@@ -488,11 +647,13 @@ impl ChiaKarteStore {
     pub fn delete_entry(&mut self, id: &str, now_epoch: u64) -> bool {
         if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
             let removed = self.entries.remove(pos);
-            self.suppressed_topics.retain(|s| s.topic != removed.topic);
+            let suppression_key = canonical_suppression_key(&removed.topic);
+            self.suppressed_topics
+                .retain(|s| s.topic != suppression_key);
             self.suppressed_topics.insert(
                 0,
                 SuppressedTopic {
-                    topic: removed.topic,
+                    topic: suppression_key,
                     last_evidence_key: removed.last_evidence_key,
                     deleted_at_epoch: now_epoch,
                 },
@@ -509,11 +670,13 @@ impl ChiaKarteStore {
 
     pub fn clear_all(&mut self, now_epoch: u64) {
         for e in &self.entries {
-            self.suppressed_topics.retain(|s| s.topic != e.topic);
+            let suppression_key = canonical_suppression_key(&e.topic);
+            self.suppressed_topics
+                .retain(|s| s.topic != suppression_key);
             self.suppressed_topics.insert(
                 0,
                 SuppressedTopic {
-                    topic: e.topic.clone(),
+                    topic: suppression_key,
                     last_evidence_key: e.last_evidence_key.clone(),
                     deleted_at_epoch: now_epoch,
                 },
@@ -538,8 +701,9 @@ impl ChiaKarteStore {
     }
 
     fn is_suppressed_for(&self, topic: &str, hashed_key: &str, now_epoch: u64) -> bool {
+        let suppression_key = canonical_suppression_key(topic);
         self.suppressed_topics.iter().any(|s| {
-            s.topic == topic
+            s.topic == suppression_key
                 && (s.last_evidence_key.as_deref() == Some(hashed_key)
                     || now_epoch.saturating_sub(s.deleted_at_epoch) < SUPPRESSION_COOLDOWN_SECS)
         })
@@ -746,6 +910,17 @@ impl ChiaKarteStore {
         }
     }
 
+    fn allowlisted_guidance_for_entry(entry: &KarteEntry) -> Option<(&'static str, &'static str)> {
+        let tpl = canonical_inferred_trait(&entry.topic)?;
+        let strategy = tpl
+            .allowed_guidance_strategies
+            .iter()
+            .copied()
+            .find(|g| *g == entry.guidance_strategy)
+            .unwrap_or(tpl.guidance_strategy);
+        Some((tpl.topic, strategy))
+    }
+
     pub fn active_efficiency_hint(&self) -> Option<String> {
         self.entries
             .iter()
@@ -755,11 +930,12 @@ impl ChiaKarteStore {
                     .partial_cmp(&b.confidence)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
-            .map(|e| e.guidance_strategy.clone())
+            .and_then(|e| Self::allowlisted_guidance_for_entry(e).map(|(_, g)| g.to_string()))
     }
 
-    /// Returns abstracted, sanitized guidance strategies only (never raw observations,
-    /// evidence summaries, PII, or full Karte entries) for LLM decision prompts.
+    /// Returns abstracted, allowlisted guidance strategies only (never raw observations,
+    /// evidence summaries, PII, or arbitrary user-entered topic/guidance strings)
+    /// for LLM decision prompts.
     pub fn abstracted_guidance_for_llm(&self, max_items: usize) -> Vec<String> {
         let mut eligible: Vec<&KarteEntry> = self
             .entries
@@ -777,17 +953,15 @@ impl ChiaKarteStore {
             if out.len() >= max_items {
                 break;
             }
-            let Ok(clean_topic) = sanitize_karte_text(&e.topic) else {
-                continue;
-            };
-            let Ok(clean_guide) = sanitize_karte_text(&e.guidance_strategy) else {
+            let Some((canonical_topic, canonical_guide)) = Self::allowlisted_guidance_for_entry(e)
+            else {
                 continue;
             };
             out.push(format!(
                 "[{} / {}] {}",
                 e.category.as_str(),
-                clean_topic,
-                clean_guide
+                canonical_topic,
+                canonical_guide
             ));
         }
         out
@@ -1213,5 +1387,120 @@ mod tests {
             .any(|e| e.category == KarteCategory::Strength && e.topic == "verification_first"));
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_karte_blocks_fictional_names_affiliations_and_identifiers_from_disk_and_llm() {
+        let repo = make_temp_dir("karte-fictional-pii");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let chiasma_home = state.chiasma_home_dir();
+
+        // 1. Fictional names, affiliations, and identifiers WITHOUT forbidden keywords must be rejected
+        let fictional_inputs = [
+            ("small_pr", "佐藤健太 AcmeLab team-alpha", "分割維持を支援"),
+            ("small_pr", "小さなPRに分割して進める習慣", "田中太郎はFoo社向けに進行"),
+            ("custom_fictional_topic", "小さなPRに分割して進める習慣", "分割維持を支援"),
+            ("parallel_task_load", "Alice Smith works at Contoso", "終わりかけの作業を優先して完了させながら進める"),
+        ];
+        for (topic, obs, guide) in fictional_inputs {
+            let body = JsonObjectBuilder::new()
+                .str("category", "good_habit")
+                .str("topic", topic)
+                .str("observation", obs)
+                .str("evidenceSummary", "佐藤健太 AcmeLab team-alpha の記録")
+                .str("guidanceStrategy", guide)
+                .build_string();
+            let resp = LocalBridgeServer::route_request(&state, "POST", "/api/chia/karte/entry", &body);
+            let parsed = JsonValue::parse(&resp).expect("json");
+            assert_eq!(
+                parsed.get("status").and_then(JsonValue::as_str),
+                Some("error"),
+                "must reject unallowlisted fictional input: {topic} / {obs} / {guide}"
+            );
+        }
+
+        // 2. Valid canonical entry succeeds, and correction with fictional names is rejected
+        let ok_body = JsonObjectBuilder::new()
+            .str("category", "good_habit")
+            .str("topic", "small_pr")
+            .str("observation", "小さなPRに分割して進める習慣")
+            .str("evidenceSummary", "鈴木一郎 BarCorp の観察")
+            .str("guidanceStrategy", "小単位での分割維持を支援する")
+            .build_string();
+        let ok_resp =
+            LocalBridgeServer::route_request(&state, "POST", "/api/chia/karte/entry", &ok_body);
+        let ok_json = JsonValue::parse(&ok_resp).expect("ok json");
+        assert_eq!(ok_json.get("status").and_then(JsonValue::as_str), Some("ok"));
+        let entry_id = ok_json
+            .pointer("/entry/id")
+            .and_then(JsonValue::as_str)
+            .expect("id")
+            .to_string();
+
+        let bad_corr = JsonObjectBuilder::new()
+            .str("id", &entry_id)
+            .str("observation", "高橋美咲 BazInc 担当")
+            .build_string();
+        let bad_corr_resp =
+            LocalBridgeServer::route_request(&state, "POST", "/api/chia/karte/correct", &bad_corr);
+        assert_eq!(
+            JsonValue::parse(&bad_corr_resp)
+                .expect("corr err")
+                .get("status")
+                .and_then(JsonValue::as_str),
+            Some("error")
+        );
+
+        let raw_disk = fs::read_to_string(ChiaKarteStore::file_path(&chiasma_home)).expect("disk");
+        for forbidden in [
+            "佐藤健太",
+            "AcmeLab",
+            "team-alpha",
+            "田中太郎",
+            "Foo社",
+            "Alice Smith",
+            "Contoso",
+            "鈴木一郎",
+            "BarCorp",
+            "高橋美咲",
+            "BazInc",
+            "custom_fictional_topic",
+        ] {
+            assert!(
+                !raw_disk.contains(forbidden),
+                "chia-karte.json must not contain {forbidden}"
+            );
+        }
+
+        // 3. Even if an in-memory/legacy entry has raw fictional text, abstracted_guidance_for_llm
+        //    never emits raw topic or raw guidanceStrategy, and delete_entry hashes unknown topics.
+        let mut tampered = ChiaKarteStore::default();
+        tampered.entries.push(KarteEntry {
+            id: "legacy-1".to_string(),
+            category: KarteCategory::WorkPreference,
+            topic: "fictional_topic_AcmeLab".to_string(),
+            observation: "佐藤健太の癖".to_string(),
+            evidence_summary: "Foo社".to_string(),
+            guidance_strategy: "佐藤健太 AcmeLab 向けに調整".to_string(),
+            source: KarteSource::ExplicitUser,
+            confidence: 0.95,
+            evidence_count: 1,
+            counter_evidence_count: 0,
+            last_counter_evidence_summary: None,
+            last_evidence_key: None,
+            user_corrected: false,
+            created_at_epoch: 100,
+            updated_at_epoch: 100,
+        });
+        assert!(tampered.abstracted_guidance_for_llm(5).is_empty());
+        assert!(tampered.active_efficiency_hint().is_none());
+        assert!(tampered.delete_entry("legacy-1", 200));
+        assert!(tampered
+            .suppressed_topics
+            .iter()
+            .all(|s| !s.topic.contains("AcmeLab")));
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }

@@ -5692,8 +5692,8 @@ mod tests {
             .upsert_explicit_entry(
                 crate::chia_karte::KarteCategory::ImprovableHabit,
                 "parallel_task_load",
-                "SECRET_INTERNAL_RAW_KARTE_OBS",
-                "SECRET_INTERNAL_EVIDENCE",
+                "同時進行中の未完了作業が増えると停滞が生じやすい傾向",
+                "複数の停滞タスクが重なった作業状態から抽象化",
                 "広げすぎず完了間近の作業を先に片付ける",
                 900,
             )
@@ -5726,8 +5726,8 @@ mod tests {
         assert!(logged_prompts.contains("waitingMs=240000"));
         assert!(logged_prompts.contains("最大待機=240秒"));
         assert!(logged_prompts.contains("広げすぎず完了間近の作業を先に片付ける"));
-        assert!(!logged_prompts.contains("SECRET_INTERNAL_RAW_KARTE_OBS"));
-        assert!(!logged_prompts.contains("SECRET_INTERNAL_EVIDENCE"));
+        assert!(!logged_prompts.contains("同時進行中の未完了作業が増えると停滞が生じやすい傾向"));
+        assert!(!logged_prompts.contains("複数の停滞タスクが重なった作業状態から抽象化"));
     }
 
     #[test]
