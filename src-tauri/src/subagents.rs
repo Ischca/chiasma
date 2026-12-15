@@ -66,12 +66,43 @@ pub(crate) enum ModelRole {
 }
 
 impl ModelRole {
+    fn agent_key(self) -> &'static str {
+        match self {
+            Self::Worker => "defaultWorkerAgent",
+            Self::Reviewer => "defaultReviewerAgent",
+            Self::Conductor => "defaultConductorAgent",
+            Self::Lightweight => "lightweightAgent",
+        }
+    }
+
     fn global_keys(self) -> (&'static str, &'static str) {
         match self {
             Self::Worker => ("defaultWorkerModelId", "defaultWorkerEffort"),
             Self::Reviewer => ("defaultReviewerModelId", "defaultReviewerEffort"),
             Self::Conductor => ("defaultConductorModelId", "defaultConductorEffort"),
             Self::Lightweight => ("lightweightModelId", "lightweightEffort"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedRoleSpec {
+    pub agent: String,
+    pub model: String,
+    pub effort: String,
+}
+
+impl ResolvedRoleSpec {
+    pub(crate) fn model_variant(&self) -> Option<String> {
+        let model = self.model.trim();
+        let effort = self.effort.trim();
+        if model.is_empty() && effort.is_empty() {
+            None
+        } else if effort.is_empty() {
+            Some(model.to_string())
+        } else {
+            let model = if model.is_empty() { "default" } else { model };
+            Some(format!("{model}@{effort}"))
         }
     }
 }
@@ -249,37 +280,95 @@ impl DesktopAppState {
         }
     }
 
-    pub(crate) fn resolve_role_model(&self, role: ModelRole) -> (String, String) {
+    fn infer_agent_for_model(
+        &self,
+        model_id: &str,
+        catalog: &[agent_kanban_core::runner::MasterModelCatalogEntry],
+    ) -> Option<String> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let raw_model = trimmed
+            .split_once('@')
+            .map_or(trimmed, |(m, _)| m)
+            .trim();
+        catalog
+            .iter()
+            .find(|e| {
+                e.id.eq_ignore_ascii_case(raw_model)
+                    || e.resolved_cli_model.eq_ignore_ascii_case(raw_model)
+                    || e.label.eq_ignore_ascii_case(raw_model)
+                    || e.short_label.eq_ignore_ascii_case(raw_model)
+                    || e.aliases.iter().any(|a| a.eq_ignore_ascii_case(raw_model))
+            })
+            .map(|e| e.agent.clone())
+    }
+
+    pub(crate) fn resolve_role_spec(
+        &self,
+        role: ModelRole,
+        fallback_agent: Option<&str>,
+    ) -> ResolvedRoleSpec {
+        let catalog = lock_or_recover(&self.cached_model_catalog).0.clone();
         let (model_key, effort_key) = role.global_keys();
-        if let Ok(parsed) = JsonValue::parse(&self.load_global_settings_json()) {
-            let saved_model = parsed
-                .get(model_key)
-                .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let saved_effort = parsed
-                .get(effort_key)
+        let parsed = JsonValue::parse(&self.load_global_settings_json()).ok();
+        let read_str = |key: &str| -> Option<String> {
+            parsed
+                .as_ref()
+                .and_then(|p| p.get(key))
                 .and_then(JsonValue::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(if role == ModelRole::Lightweight { "low" } else { "high" });
-            if let Some(m) = saved_model {
-                let effort = if role == ModelRole::Worker {
-                    saved_effort
+                .map(str::to_string)
+        };
+        let saved_agent = read_str(role.agent_key()).filter(|a| supported_agent(a));
+        let worker_agent = read_str("defaultWorkerAgent").filter(|a| supported_agent(a));
+        let fallback = fallback_agent
+            .map(str::trim)
+            .filter(|a| supported_agent(a))
+            .map(str::to_string);
+
+        if let Some(saved_model) = read_str(model_key) {
+            let saved_effort = read_str(effort_key).unwrap_or_else(|| {
+                if role == ModelRole::Lightweight {
+                    "low".to_string()
                 } else {
-                    agent_kanban_core::runner::bound_effort_for_short_turn(
-                        saved_effort,
-                        role == ModelRole::Lightweight,
-                    )
-                };
-                return (m.to_string(), effort.to_string());
-            }
+                    "high".to_string()
+                }
+            });
+            let effort = if matches!(role, ModelRole::Worker | ModelRole::Conductor) {
+                saved_effort
+            } else {
+                agent_kanban_core::runner::bound_effort_for_short_turn(
+                    &saved_effort,
+                    role == ModelRole::Lightweight,
+                )
+                .to_string()
+            };
+            let agent = saved_agent
+                .or_else(|| self.infer_agent_for_model(&saved_model, &catalog))
+                .or(worker_agent)
+                .or(fallback)
+                .unwrap_or_else(|| "codex".to_string());
+            return ResolvedRoleSpec {
+                agent,
+                model: saved_model,
+                effort,
+            };
         }
-        let catalog = lock_or_recover(&self.cached_model_catalog).0.clone();
+
         let is_available = |e: &agent_kanban_core::runner::MasterModelCatalogEntry| {
             e.supported_in_env && self.is_model_in_cooldown(&e.agent, &e.id).is_none()
         };
-        let picked = match role {
+        let picked = if let Some(ref explicit_agent) = saved_agent {
+            catalog
+                .iter()
+                .find(|e| is_available(e) && e.agent == *explicit_agent)
+        } else {
+            None
+        }
+        .or_else(|| match role {
             ModelRole::Lightweight => catalog
                 .iter()
                 .find(|e| {
@@ -294,7 +383,8 @@ impl DesktopAppState {
                 .find(|e| is_available(e) && e.agent == "codex")
                 .or_else(|| catalog.iter().find(|e| is_available(e))),
             ModelRole::Worker | ModelRole::Conductor => catalog.iter().find(|e| is_available(e)),
-        };
+        });
+
         if let Some(entry) = picked {
             let eff = if role == ModelRole::Lightweight {
                 "low".to_string()
@@ -303,16 +393,73 @@ impl DesktopAppState {
             } else {
                 "high".to_string()
             };
-            return (entry.id.clone(), eff);
+            return ResolvedRoleSpec {
+                agent: saved_agent.unwrap_or_else(|| entry.agent.clone()),
+                model: entry.id.clone(),
+                effort: eff,
+            };
         }
-        (
-            "default".to_string(),
-            if role == ModelRole::Lightweight {
+
+        ResolvedRoleSpec {
+            agent: saved_agent
+                .or(worker_agent)
+                .or(fallback)
+                .unwrap_or_else(|| "codex".to_string()),
+            model: "default".to_string(),
+            effort: if role == ModelRole::Lightweight {
                 "low".to_string()
             } else {
                 "medium".to_string()
             },
-        )
+        }
+    }
+
+    pub(crate) fn resolve_chia_model_spec(
+        &self,
+        fallback_agent: Option<&str>,
+    ) -> ResolvedRoleSpec {
+        let conductor = self.resolve_role_spec(ModelRole::Conductor, fallback_agent);
+        let Ok(parsed) = JsonValue::parse(&self.load_global_settings_json()) else {
+            return conductor;
+        };
+        let mode = parsed
+            .get("chiaModelMode")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .unwrap_or("follow_conductor");
+        if mode != "custom" {
+            return conductor;
+        }
+        let read_str = |key: &str| -> Option<String> {
+            parsed
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let custom_model = read_str("chiaModelId");
+        let custom_agent = read_str("chiaAgent").filter(|a| supported_agent(a));
+        let custom_effort = read_str("chiaEffort");
+        if custom_model.is_none() && custom_agent.is_none() && custom_effort.is_none() {
+            return conductor;
+        }
+        let catalog = lock_or_recover(&self.cached_model_catalog).0.clone();
+        let model = custom_model.unwrap_or_else(|| conductor.model.clone());
+        let agent = custom_agent
+            .or_else(|| self.infer_agent_for_model(&model, &catalog))
+            .unwrap_or_else(|| conductor.agent.clone());
+        let effort = custom_effort.unwrap_or_else(|| conductor.effort.clone());
+        ResolvedRoleSpec {
+            agent,
+            model,
+            effort,
+        }
+    }
+
+    pub(crate) fn resolve_role_model(&self, role: ModelRole) -> (String, String) {
+        let spec = self.resolve_role_spec(role, None);
+        (spec.model, spec.effort)
     }
 
     fn workspace_subagent(&self) -> SubagentOverrides {

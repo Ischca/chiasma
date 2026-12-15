@@ -1167,6 +1167,7 @@ mod tests {
             status: "completed".to_string(),
             retry_count: 0,
             required_permission: crate::projects::ResidentPermission::Observe,
+            agent_override: None,
             execution_session_id: None,
             execution_pid: None,
             worktree_path: None,

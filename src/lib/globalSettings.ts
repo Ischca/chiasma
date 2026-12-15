@@ -53,8 +53,13 @@ export interface GlobalSettingsPayload {
   defaultReviewerAgent?: AgentKind | undefined;
   defaultReviewerModelId?: string | undefined;
   defaultReviewerEffort?: ReasoningEffort | undefined;
+  lightweightAgent?: AgentKind | undefined;
   lightweightModelId?: string | undefined;
   lightweightEffort?: ReasoningEffort | undefined;
+  chiaModelMode?: "follow_conductor" | "custom" | undefined;
+  chiaAgent?: AgentKind | undefined;
+  chiaModelId?: string | undefined;
+  chiaEffort?: ReasoningEffort | undefined;
   autoLightweightSummarize?: boolean | undefined;
   autoResumeEnabled?: boolean | undefined;
   autoResumePaused?: boolean | undefined;
@@ -93,8 +98,13 @@ const TOP_LEVEL_SCALAR_GLOBAL_KEYS = [
   "defaultReviewerAgent",
   "defaultReviewerModelId",
   "defaultReviewerEffort",
+  "lightweightAgent",
   "lightweightModelId",
   "lightweightEffort",
+  "chiaModelMode",
+  "chiaAgent",
+  "chiaModelId",
+  "chiaEffort",
   "autoLightweightSummarize",
   "autoResumeEnabled",
   "autoResumePaused",
@@ -163,6 +173,10 @@ function asApprovalMode(
     value === "plan_only"
     ? value
     : undefined;
+}
+
+function asChiaModelMode(value: unknown): "follow_conductor" | "custom" | undefined {
+  return value === "follow_conductor" || value === "custom" ? value : undefined;
 }
 
 function asDraftWorktreeMode(
@@ -279,8 +293,13 @@ function pickTopLevelGlobalSettings(source: Record<string, unknown>): GlobalSett
   assignIfDefined(out, "defaultReviewerAgent", asAgentKind(source["defaultReviewerAgent"]));
   assignIfDefined(out, "defaultReviewerModelId", asString(source["defaultReviewerModelId"]));
   assignIfDefined(out, "defaultReviewerEffort", asReasoningEffort(source["defaultReviewerEffort"]));
+  assignIfDefined(out, "lightweightAgent", asAgentKind(source["lightweightAgent"]));
   assignIfDefined(out, "lightweightModelId", asString(source["lightweightModelId"]));
   assignIfDefined(out, "lightweightEffort", asReasoningEffort(source["lightweightEffort"]));
+  assignIfDefined(out, "chiaModelMode", asChiaModelMode(source["chiaModelMode"]));
+  assignIfDefined(out, "chiaAgent", asAgentKind(source["chiaAgent"]));
+  assignIfDefined(out, "chiaModelId", asString(source["chiaModelId"]));
+  assignIfDefined(out, "chiaEffort", asReasoningEffort(source["chiaEffort"]));
   assignIfDefined(out, "autoLightweightSummarize", asBoolean(source["autoLightweightSummarize"]));
   assignIfDefined(out, "autoResumeEnabled", asBoolean(source["autoResumeEnabled"]));
   assignIfDefined(out, "autoResumePaused", asBoolean(source["autoResumePaused"]));

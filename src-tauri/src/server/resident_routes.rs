@@ -491,8 +491,19 @@ impl LocalBridgeServer {
                 mgr.build_attention_json()
             }
             ("GET", "/api/chia/status") => {
+                let model_spec = state.resolve_chia_model_spec(None);
                 let mgr = lock_or_recover(&state.resident_agent);
-                mgr.chia.build_status_json(mgr.runtime.global_paused)
+                let base_json = mgr.chia.build_status_json(mgr.runtime.global_paused);
+                if let Ok(JsonValue::Object(mut obj)) = JsonValue::parse(&base_json) {
+                    let mut spec_obj = std::collections::BTreeMap::new();
+                    spec_obj.insert("agent".to_string(), JsonValue::Str(model_spec.agent));
+                    spec_obj.insert("model".to_string(), JsonValue::Str(model_spec.model));
+                    spec_obj.insert("effort".to_string(), JsonValue::Str(model_spec.effort));
+                    obj.insert("modelSpec".to_string(), JsonValue::Object(spec_obj));
+                    JsonValue::Object(obj).to_json_string()
+                } else {
+                    base_json
+                }
             }
             ("GET", "/api/chia/history") => {
                 let mgr = lock_or_recover(&state.resident_agent);

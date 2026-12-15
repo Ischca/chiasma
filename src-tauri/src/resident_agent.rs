@@ -2901,12 +2901,11 @@ impl DesktopAppState {
         chiasma_home: &Path,
         now_epoch: u64,
     ) {
-        let (paused, runnable, bots_snapshot) = {
+        let (paused, runnable) = {
             let mgr = lock_or_recover(&self.resident_agent);
             (
                 mgr.runtime.global_paused,
                 mgr.chia.bots.runnable_queued_tasks(),
-                mgr.chia.bots.bots.clone(),
             )
         };
         if paused || runnable.is_empty() {
@@ -2932,12 +2931,31 @@ impl DesktopAppState {
                 );
                 continue;
             }
-            let agent_slug = bots_snapshot
-                .iter()
-                .find(|b| b.id == task.bot_id)
-                .map(|b| b.agent.as_str())
-                .unwrap_or("codex");
-            let agent = parse_agent_kind(agent_slug);
+            let resolved_role = self.resolve_role_spec(
+                task.role.model_role(),
+                proj.default_agent.as_deref(),
+            );
+            let (agent_slug, effective_model_variant) = match task.agent_override.as_deref() {
+                Some(ov) if crate::subagents::supported_agent(ov) => {
+                    let mv = if ov == resolved_role.agent {
+                        resolved_role.model_variant()
+                    } else {
+                        proj.default_model.clone()
+                    };
+                    (ov.to_string(), mv)
+                }
+                _ => (
+                    resolved_role.agent.clone(),
+                    resolved_role.model_variant(),
+                ),
+            };
+            {
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                if let Some(bot) = mgr.chia.bots.bots.iter_mut().find(|b| b.id == task.bot_id) {
+                    bot.agent = agent_slug.clone();
+                }
+            }
+            let agent = parse_agent_kind(&agent_slug);
             let storage_root = ProjectRegistryStore::storage_root_for_project(chiasma_home, proj);
             let exec_sid = format!("{}--{}", task.session_id, task.id);
             let is_observe = task.required_permission == ResidentPermission::Observe;
@@ -2963,7 +2981,7 @@ impl DesktopAppState {
                 "HEAD",
                 agent,
                 &prompt,
-                proj.default_model.as_deref(),
+                effective_model_variant.as_deref(),
                 approval_mode,
                 None,
                 harness_mode,

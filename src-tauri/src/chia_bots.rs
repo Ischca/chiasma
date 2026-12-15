@@ -188,6 +188,7 @@ pub struct ChiaBotTask {
     pub status: String,
     pub retry_count: u32,
     pub required_permission: ResidentPermission,
+    pub agent_override: Option<String>,
     pub execution_session_id: Option<String>,
     pub execution_pid: Option<u32>,
     pub worktree_path: Option<String>,
@@ -218,6 +219,9 @@ impl ChiaBotTask {
             .num_u64("retryCount", self.retry_count as u64)
             .str("requiredPermission", self.required_permission.as_str())
             .num_u64("updatedAtEpoch", self.updated_at_epoch);
+        if let Some(ref ov) = self.agent_override {
+            b = b.str("agentOverride", ov);
+        }
         if let Some(ref esid) = self.execution_session_id {
             b = b.str("executionSessionId", esid);
         }
@@ -288,6 +292,10 @@ impl ChiaBotTask {
                 .to_string(),
             retry_count: v.get("retryCount").and_then(JsonValue::as_u64).unwrap_or(0) as u32,
             required_permission,
+            agent_override: v
+                .get("agentOverride")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
             execution_session_id: v
                 .get("executionSessionId")
                 .and_then(JsonValue::as_str)
@@ -424,8 +432,11 @@ impl ChiaBotPool {
                 return Err("指定された Worktree は対象プロジェクトに所属していません".to_string());
             }
         }
-        let agent = agent_override
+        let explicit_agent_override = agent_override
             .filter(|a| supported_agent(a))
+            .map(ToString::to_string);
+        let agent = explicit_agent_override
+            .as_deref()
             .or_else(|| proj.default_agent.as_deref().filter(|a| supported_agent(a)))
             .unwrap_or("codex");
         let plan_roles = select_roles_for_objective(objective, proj.resident_agent.permission);
@@ -473,6 +484,7 @@ impl ChiaBotPool {
                 status: "queued".to_string(),
                 retry_count: 0,
                 required_permission: effective_perm,
+                agent_override: explicit_agent_override.clone(),
                 execution_session_id: None,
                 execution_pid: None,
                 worktree_path: worktree_path.map(ToString::to_string),
@@ -572,14 +584,13 @@ impl ChiaBotPool {
         engine_kind: &str,
         now_epoch: u64,
     ) -> String {
-        let _model_role = role.model_role();
         if let Some(existing) = self.bots.iter_mut().find(|b| {
             b.project_id == project_id
                 && b.role == role
                 && b.status == ChiaBotStatus::Idle
-                && b.agent == agent
         }) {
             existing.reuse_count += 1;
+            existing.agent = agent.to_string();
             existing.effective_permission = effective_permission;
             existing.worktree_path = worktree_path.map(ToString::to_string);
             existing.engine_kind = engine_kind.to_string();
@@ -650,7 +661,7 @@ impl ChiaBotPool {
                 && t.depends_on.iter().any(|d| d == completed_task_id)
                 && t.depends_on.iter().all(|d| completed_ids.contains(d))
             {
-                t.status = "running".to_string();
+                // Keep status as "queued" until reconcile_and_dispatch_chia_bots launches a real process.
                 t.updated_at_epoch = now_epoch;
             }
         }
@@ -1164,5 +1175,320 @@ mod tests {
 
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    fn assert_role_spec(
+        state: &DesktopAppState,
+        role: ChiaBotRole,
+        agent: &str,
+        model: &str,
+        effort: &str,
+    ) {
+        let spec = state.resolve_role_spec(role.model_role(), None);
+        assert_eq!((spec.agent.as_str(), spec.model.as_str(), spec.effort.as_str()), (agent, model, effort));
+    }
+
+    #[test]
+    fn test_role_model_resolution_and_chia_conductor_inheritance() {
+        let (_root, repo) = init_git_repo_with_mock_codex("chiabots-role-resolve");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+
+        state
+            .save_global_settings_json(
+                r#"{
+                    "defaultConductorAgent": "claude_code",
+                    "defaultConductorModelId": "claude-opus-5.5",
+                    "defaultConductorEffort": "xhigh",
+                    "defaultWorkerAgent": "codex",
+                    "defaultWorkerModelId": "gpt-6.3-astra",
+                    "defaultWorkerEffort": "high",
+                    "defaultReviewerAgent": "antigravity",
+                    "defaultReviewerModelId": "gemini-4-hydrogen",
+                    "defaultReviewerEffort": "high",
+                    "lightweightAgent": "claude_code",
+                    "lightweightModelId": "claude-haiku-5.5",
+                    "lightweightEffort": "low"
+                }"#,
+            )
+            .expect("write settings");
+
+        assert_role_spec(&state, ChiaBotRole::Coordinator, "claude_code", "claude-opus-5.5", "xhigh");
+        assert_role_spec(&state, ChiaBotRole::Developer, "codex", "gpt-6.3-astra", "high");
+        assert_role_spec(&state, ChiaBotRole::Qa, "antigravity", "gemini-4-hydrogen", "high");
+        assert_role_spec(&state, ChiaBotRole::Researcher, "claude_code", "claude-haiku-5.5", "low");
+
+        // Chia follows Conductor dynamically by default
+        assert_eq!(
+            state.resolve_chia_model_spec(None),
+            state.resolve_role_spec(ChiaBotRole::Coordinator.model_role(), None)
+        );
+
+        // Changing Conductor updates Chia dynamically
+        state
+            .save_global_settings_json(
+                r#"{
+                    "defaultConductorAgent": "codex",
+                    "defaultConductorModelId": "gpt-6.3-astra",
+                    "defaultConductorEffort": "xhigh"
+                }"#,
+            )
+            .expect("update conductor");
+        let chia_updated = state.resolve_chia_model_spec(None);
+        assert_eq!(
+            (chia_updated.agent.as_str(), chia_updated.model.as_str(), chia_updated.effort.as_str()),
+            ("codex", "gpt-6.3-astra", "xhigh")
+        );
+
+        // Custom Chia override
+        state
+            .save_global_settings_json(
+                r#"{
+                    "defaultConductorAgent": "codex",
+                    "defaultConductorModelId": "gpt-6.3-astra",
+                    "defaultConductorEffort": "xhigh",
+                    "chiaModelMode": "custom",
+                    "chiaAgent": "antigravity",
+                    "chiaModelId": "gemini-4-hydrogen",
+                    "chiaEffort": "high"
+                }"#,
+            )
+            .expect("write custom chia");
+        let chia_custom = state.resolve_chia_model_spec(None);
+        assert_eq!(
+            (chia_custom.agent.as_str(), chia_custom.model.as_str(), chia_custom.effort.as_str()),
+            ("antigravity", "gemini-4-hydrogen", "high")
+        );
+    }
+
+    #[test]
+    fn test_chia_bots_dispatch_passes_3_provider_args_and_updates_on_reuse() {
+        let (root, repo) = init_git_repo_with_mock_codex("chiabots-3providers");
+        let bin_dir = root.join("bin");
+        let args_log = root.join("cli-args.log");
+
+        let write_mock = |name: &str, out_line: &str| {
+            let p = bin_dir.join(name);
+            let script = format!(
+                "#!/bin/sh\necho \"{}|$*\" >> \"{}\"\n{}\n",
+                name,
+                args_log.display(),
+                out_line
+            );
+            fs::write(&p, script).expect("write mock");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&p).expect("meta").permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&p, perms).expect("chmod");
+            }
+        };
+
+        write_mock(
+            "claude",
+            "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"c1\"}'\necho '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'",
+        );
+        write_mock(
+            "codex",
+            "echo '{\"type\":\"thread.started\",\"thread_id\":\"t1\"}'\necho '{\"type\":\"turn.completed\"}'",
+        );
+        write_mock("agy", "echo 'agy done'");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            for (id, bin_name) in [
+                ("claude_code", "claude"),
+                ("codex", "codex"),
+                ("antigravity", "agy"),
+            ] {
+                if let Some(tc) = tcs.iter_mut().find(|t| t.id == id) {
+                    tc.available = true;
+                    tc.binary_path = Some(bin_dir.join(bin_name).to_string_lossy().to_string());
+                }
+            }
+        }
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects.push(make_project(
+                "proj-3p",
+                "Three Providers",
+                &repo,
+                true,
+                ResidentPermission::AutoFix,
+                "codex",
+            ));
+        }
+
+        state.save_global_settings_json(
+            r#"{
+                "defaultWorkerAgent": "codex",
+                "defaultWorkerModelId": "gpt-6.3-astra",
+                "defaultWorkerEffort": "xhigh",
+                "defaultReviewerAgent": "antigravity",
+                "defaultReviewerModelId": "gemini-4-hydrogen",
+                "defaultReviewerEffort": "high",
+                "lightweightAgent": "claude_code",
+                "lightweightModelId": "claude-haiku-5.5",
+                "lightweightEffort": "low"
+            }"#,
+        )
+        .expect("write settings");
+
+        let proj = lock_or_recover(&state.project_registry)
+            .projects
+            .iter()
+            .find(|p| p.id == "proj-3p")
+            .cloned()
+            .expect("proj-3p");
+        // Delegate 3 independent tasks covering Researcher (Lightweight -> claude_code),
+        // Developer (Worker -> codex), and QA (Reviewer -> antigravity)
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia
+                .bots
+                .auto_delegate(&proj, "s-res", "原因調査する", "orchestrator", None, None, 0, 100)
+                .expect("delegate res");
+            mgr.chia
+                .bots
+                .auto_delegate(&proj, "s-dev", "実装を修正する", "orchestrator", None, None, 0, 101)
+                .expect("delegate dev");
+            mgr.chia
+                .bots
+                .auto_delegate(&proj, "s-qa", "品質検証テスト", "orchestrator", None, None, 0, 102)
+                .expect("delegate qa");
+        }
+
+        // Dispatch and wait for Researcher (claude) + Developer (codex) completion and QA (agy acp) launch
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            state.reconcile_and_dispatch_chia_bots();
+            let (dev_done, res_done, qa_launched) = {
+                let mgr = lock_or_recover(&state.resident_agent);
+                let dev = mgr
+                    .chia
+                    .bots
+                    .tasks
+                    .iter()
+                    .find(|t| t.role == ChiaBotRole::Developer)
+                    .map(|t| t.status == "completed")
+                    .unwrap_or(false);
+                let res = mgr
+                    .chia
+                    .bots
+                    .tasks
+                    .iter()
+                    .find(|t| t.role == ChiaBotRole::Researcher)
+                    .map(|t| t.status == "completed")
+                    .unwrap_or(false);
+                let qa = mgr
+                    .chia
+                    .bots
+                    .tasks
+                    .iter()
+                    .find(|t| t.role == ChiaBotRole::Qa)
+                    .map(|t| t.execution_session_id.is_some())
+                    .unwrap_or(false);
+                (dev, res, qa)
+            };
+            if (dev_done && res_done && qa_launched) || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+
+        let log_v1 = fs::read_to_string(&args_log).unwrap_or_default();
+        assert!(
+            log_v1.contains("claude|") && log_v1.contains("--model") && log_v1.contains("low"),
+            "expected claude lightweight args, got: {log_v1}"
+        );
+        assert!(
+            log_v1.contains("codex|")
+                && log_v1.contains("gpt-6.3-astra")
+                && log_v1.contains("model_reasoning_effort=\"xhigh\""),
+            "expected codex worker args with xhigh effort, got: {log_v1}"
+        );
+        assert!(
+            log_v1.contains("agy|acp"),
+            "expected antigravity reviewer acp launch, got: {log_v1}"
+        );
+        let qa_spec = state.resolve_role_spec(ChiaBotRole::Qa.model_role(), None);
+        assert_eq!(
+            agent_kanban_core::adapters::antigravity::AntigravityAdapter::resolve_cli_model_and_effort(
+                qa_spec.model_variant().as_deref().unwrap_or("")
+            ),
+            (Some("gemini-4-hydrogen-high".to_string()), Some("high"))
+        );
+
+        // Now change Worker settings to claude_code and reuse the same Developer bot
+        fs::write(&args_log, "").expect("clear log");
+        state.save_global_settings_json(
+            r#"{
+                "defaultWorkerAgent": "claude_code",
+                "defaultWorkerModelId": "claude-opus-5.5",
+                "defaultWorkerEffort": "high"
+            }"#,
+        )
+        .expect("update worker settings");
+
+        let dev_task_id = {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            let tasks = mgr
+                .chia
+                .bots
+                .auto_delegate(
+                    &proj,
+                    "s-3p-2",
+                    "実装を修正する",
+                    "orchestrator",
+                    None,
+                    None,
+                    0,
+                    200,
+                )
+                .expect("delegate 2");
+            tasks
+                .iter()
+                .find(|t| t.role == ChiaBotRole::Developer)
+                .map(|t| t.id.clone())
+                .expect("developer task")
+        };
+
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            state.reconcile_and_dispatch_chia_bots();
+            let done = {
+                let mgr = lock_or_recover(&state.resident_agent);
+                mgr.chia
+                    .bots
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == dev_task_id)
+                    .map(|t| t.status == "completed")
+                    .unwrap_or(false)
+            };
+            if done || std::time::Instant::now() > deadline2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+
+        let log_v2 = fs::read_to_string(&args_log).unwrap_or_default();
+        let tasks_dump = {
+            let mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia
+                .bots
+                .tasks
+                .iter()
+                .map(|t| format!("{}:{:?}:{}:err={:?}", t.id, t.role, t.status, t.error_message))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert!(
+            log_v2.contains("claude|")
+                && log_v2.contains("claude-opus-5.5")
+                && log_v2.contains("--effort high"),
+            "expected reused developer bot to pick up updated claude_code worker settings, tasks=[{tasks_dump}], got: {log_v2}"
+        );
     }
 }
