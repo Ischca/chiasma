@@ -2580,7 +2580,13 @@ fn execute_resident_pr_plan(
                     &target.session_id,
                     &after,
                 )?;
-                let pr_is_rework = prev_pa.attempts_by_key.values().copied().sum::<u64>() > 1;
+                let trigger = next_state
+                    .last_action
+                    .as_ref()
+                    .or(prev_pa.last_action.as_ref())
+                    .map(|la| la.trigger.as_str())
+                    .unwrap_or("");
+                let (_, _, pr_is_rework) = pr_event_attempt_info(prev_pa, trigger, &head_sha);
                 if after.status.contains("push 済み") {
                     tick_ctx.action_summary = Some(format!("PR #{pr_num} 修正を push"));
                     tick_ctx.outcome_samples.push(ResidentOutcomeSample {
@@ -2632,9 +2638,9 @@ fn execute_resident_pr_plan(
             )?;
         }
         ResidentPrPlan::Escalate {
+            trigger,
             reason,
             next_state,
-            ..
         } => {
             if can_act {
                 let _ = patch_pr_autopilot_state(
@@ -2643,14 +2649,25 @@ fn execute_resident_pr_plan(
                     &target.session_id,
                     &next_state,
                 )?;
-                if prev_pa.last_action.is_some() {
-                    let total_attempts: u64 = prev_pa.attempts_by_key.values().copied().sum();
+                if let Some(ref la) = prev_pa.last_action {
+                    let event_trigger = if la.trigger.is_empty() {
+                        trigger.as_str()
+                    } else {
+                        la.trigger.as_str()
+                    };
+                    let event_head = if la.head_sha.is_empty() {
+                        next_state.last_head_sha.as_str()
+                    } else {
+                        la.head_sha.as_str()
+                    };
+                    let (event_key, event_attempts, is_rework) =
+                        pr_event_attempt_info(prev_pa, event_trigger, event_head);
                     tick_ctx.outcome_samples.push(ResidentOutcomeSample {
                         key: format!(
-                            "pr-fix-escalated:{}:pr{pr_num}:{total_attempts}",
+                            "pr-fix-escalated:{}:pr{pr_num}:{event_key}:{event_attempts}",
                             proj.id
                         ),
-                        is_rework: true,
+                        is_rework,
                         is_failure: true,
                     });
                 }
@@ -2672,6 +2689,16 @@ fn execute_resident_pr_plan(
         }
     }
     Ok(())
+}
+
+fn pr_event_attempt_info(
+    prev_pa: &PrAutopilotStateDoc,
+    trigger: &str,
+    head_sha: &str,
+) -> (String, u64, bool) {
+    let event_key = format!("{trigger}@{head_sha}");
+    let attempts = prev_pa.attempts_by_key.get(&event_key).copied().unwrap_or(0);
+    (event_key, attempts, attempts > 1)
 }
 
 #[expect(clippy::too_many_arguments, reason = "PR修正プランの開始前検証と起動に必要なコンテキストを渡すため")]
@@ -6918,5 +6945,56 @@ mod tests {
         assert!(lock_or_recover(&state.resident_agent).chia.candidates.iter().all(|c| !c.executable_autonomously));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pr_rework_detection_is_scoped_to_target_event_and_deduped_across_restart() {
+        let mut prev_pa = PrAutopilotStateDoc::default();
+        prev_pa.attempts_by_key.insert("ci_failure@sha1".to_string(), 1);
+        prev_pa.attempts_by_key.insert("review@sha1".to_string(), 2);
+        prev_pa.attempts_by_key.insert("ci_failure@sha2".to_string(), 1);
+        prev_pa.attempts_by_key.insert("review@sha2".to_string(), 1);
+
+        // 1. Different trigger or different HEAD first attempt -> NOT rework (even though total attempts = 5)
+        let (_, _, ci_sha2_rework) = pr_event_attempt_info(&prev_pa, "ci_failure", "sha2");
+        let (_, _, review_sha2_rework) = pr_event_attempt_info(&prev_pa, "review", "sha2");
+        assert!(!ci_sha2_rework, "別HEADの初回修正は手戻り扱いにならない");
+        assert!(!review_sha2_rework, "別契機・別HEADの初回修正は手戻り扱いにならない");
+
+        // 2. Retry on the SAME trigger + HEAD -> IS rework
+        prev_pa.attempts_by_key.insert("ci_failure@sha2".to_string(), 2);
+        let (event_key, event_attempts, ci_sha2_retry_rework) =
+            pr_event_attempt_info(&prev_pa, "ci_failure", "sha2");
+        assert_eq!(event_key, "ci_failure@sha2");
+        assert_eq!(event_attempts, 2);
+        assert!(ci_sha2_retry_rework, "同一修正の再試行は手戻りとして計上される");
+
+        // 3. Growth outcome recording + restart deduplication
+        let mut growth = crate::chia_growth::ChiaGrowthStore::default();
+        let samples = vec![
+            ResidentOutcomeSample {
+                key: "pr-push-ok:p1:pr10:sha2".to_string(),
+                is_rework: false,
+                is_failure: false,
+            },
+            ResidentOutcomeSample {
+                key: format!("pr-fix-escalated:p1:pr10:{event_key}:{event_attempts}"),
+                is_rework: ci_sha2_retry_rework,
+                is_failure: true,
+            },
+        ];
+        apply_outcome_samples_to_growth(&mut growth, &samples);
+        assert_eq!(growth.observed_outcome_total, 2);
+        assert_eq!(growth.observed_rework_count, 1);
+        assert_eq!(growth.observed_failure_count, 1);
+
+        let restart_dir = make_temp_dir("chia-pr-rework-restart");
+        growth.save(&restart_dir).expect("save growth");
+        let mut restored = crate::chia_growth::ChiaGrowthStore::load(&restart_dir);
+        let _ = fs::remove_dir_all(&restart_dir);
+        apply_outcome_samples_to_growth(&mut restored, &samples);
+        assert_eq!(restored.observed_outcome_total, 2);
+        assert_eq!(restored.observed_rework_count, 1);
+        assert_eq!(restored.observed_failure_count, 1);
     }
 }

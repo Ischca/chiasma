@@ -1200,7 +1200,10 @@ impl ChiaCoordinator {
         let mut prompt_keys = Vec::new();
         for c in candidates.iter().filter(|c| {
             !c.executable_autonomously
-                && !matches!(c.action_kind, ChiaActionKind::Monitor | ChiaActionKind::None)
+                && matches!(
+                    c.action_kind,
+                    ChiaActionKind::ConfirmNearCompletion | ChiaActionKind::EscalateAttention
+                )
         }) {
             let base_key = format!(
                 "{}:{}:{}:pr{}",
@@ -2813,6 +2816,131 @@ mod tests {
             )
             .expect_err("non-array actions must be rejected");
         assert!(err2.contains("配列"), "err2={err2}");
+    }
+
+    #[test]
+    fn test_human_prompt_episodes_exclude_unselected_autonomous_candidates_and_dedup_across_restart() {
+        let proj = make_project("p1", "P1", Path::new("/tmp/p1"), true, ResidentPermission::AutoFix);
+        let mk_item = |sid: &str, stop_reason: &str, pr_number: Option<u64>| ResidentAttentionItem {
+            project_id: "p1".to_string(),
+            project_name: "P1".to_string(),
+            session_id: sid.to_string(),
+            kind: "quick".to_string(),
+            title: format!("T-{sid}"),
+            agent: "codex".to_string(),
+            epic_id: None,
+            epic_name: None,
+            stop_reason: stop_reason.to_string(),
+            reason_label: "状態".to_string(),
+            question_summary: "対応".to_string(),
+            last_action_text: None,
+            pr_number,
+            pr_url: None,
+            waiting_ms: 1000,
+            blocked_work_count: 0,
+            priority_score: 100,
+        };
+
+        // 1. 9 autonomous-eligible candidates, LLM selects only 2 -> 0 human prompts
+        let nine_cands: Vec<ChiaCandidate> = (1..=9)
+            .map(|i| {
+                let item = mk_item(&format!("s{i}"), "ci_or_conflict", Some(100 + i));
+                score_attention_candidate(&proj, &item, None)
+            })
+            .collect();
+        let c1 = &nine_cands[0];
+        let c2 = &nine_cands[1];
+        let eval_two_of_nine = format!(
+            r#"{{"summary":"2件を実行","selectedCandidateKey":"{}","selectedSessionId":"{}","actionKind":"auto_fix_pr","reason":"r1","actions":[{{"candidateKey":"{}","sessionId":"{}","actionKind":"auto_fix_pr","reason":"r1"}},{{"candidateKey":"{}","sessionId":"{}","actionKind":"auto_fix_pr","reason":"r2"}}]}}"#,
+            c1.candidate_key(),
+            c1.session_id,
+            c1.candidate_key(),
+            c1.session_id,
+            c2.candidate_key(),
+            c2.session_id,
+        );
+        let rt = BTreeMap::new();
+        let inf = HashSet::new();
+        let mut coord = ChiaCoordinator::default();
+        coord
+            .apply_llm_evaluation(
+                &eval_two_of_nine,
+                std::slice::from_ref(&proj),
+                &rt,
+                &inf,
+                nine_cands,
+                "fp-9of2".to_string(),
+                0,
+                false,
+                100,
+            )
+            .expect("9中2件の選択は成功するはず");
+        assert_eq!(coord.growth.metrics.human_prompt_count, 0);
+        assert_eq!(
+            coord.candidates.iter().filter(|c| c.executable_autonomously).count(),
+            2
+        );
+
+        // 2. Actual human-waiting (ConfirmNearCompletion + EscalateAttention) ARE counted once
+        let c_confirm = score_attention_candidate(&proj, &mk_item("s-confirm", "pr_merged", Some(201)), None);
+        let c_wait = score_attention_candidate(&proj, &mk_item("s-wait", "needs_input", None), None);
+        let c_auto_held = score_attention_candidate(&proj, &mk_item("s-auto", "disconnected", None), None);
+        let mixed = vec![c_confirm.clone(), c_wait.clone(), c_auto_held.clone()];
+        let eval_mixed = format!(
+            r#"{{"summary":"確認待ち","selectedCandidateKey":"{}","selectedSessionId":"s-confirm","actionKind":"confirm_near_completion","reason":"merged"}}"#,
+            c_confirm.candidate_key()
+        );
+        coord
+            .apply_llm_evaluation(
+                &eval_mixed,
+                std::slice::from_ref(&proj),
+                &rt,
+                &inf,
+                mixed.clone(),
+                "fp-mixed".to_string(),
+                0,
+                false,
+                105,
+            )
+            .expect("mixed ok");
+        assert_eq!(coord.growth.metrics.human_prompt_count, 2);
+
+        // 3. Simulated restart: same episodes are NOT double-counted
+        let restart_dir = std::env::temp_dir().join(format!(
+            "chia-prompt-restart-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&restart_dir).expect("mkdir");
+        coord.save(&restart_dir).expect("save");
+        let mut restored = ChiaCoordinator::load(&restart_dir);
+        let _ = std::fs::remove_dir_all(&restart_dir);
+        restored
+            .apply_llm_evaluation(
+                &eval_mixed,
+                std::slice::from_ref(&proj),
+                &rt,
+                &inf,
+                mixed,
+                "fp-mixed-2".to_string(),
+                0,
+                false,
+                110,
+            )
+            .expect("restored ok");
+        assert_eq!(restored.growth.metrics.human_prompt_count, 2);
+
+        // 4. LLM inference failure escalates autonomous candidates -> counted once per episode
+        restored.apply_llm_evaluation_failure(
+            std::slice::from_ref(&proj),
+            vec![c_auto_held],
+            "timeout",
+            false,
+            120,
+        );
+        assert_eq!(restored.growth.metrics.human_prompt_count, 3);
     }
 }
 
