@@ -12,7 +12,89 @@ use std::path::{Path, PathBuf};
 
 const CHIA_KARTE_FILE: &str = "chia-karte.json";
 const MAX_KARTE_ENTRIES: usize = 64;
+const MAX_SEEN_EVIDENCE_KEYS: usize = 200;
+const SUPPRESSION_COOLDOWN_SECS: u64 = 86_400;
 const MAX_TEXT_LEN: usize = 240;
+
+fn hash_evidence_key(raw: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("ev-{hash:016x}")
+}
+
+#[derive(Debug, Clone)]
+pub struct SuppressedTopic {
+    pub topic: String,
+    pub last_evidence_key: Option<String>,
+    pub deleted_at_epoch: u64,
+}
+
+impl SuppressedTopic {
+    fn to_json_value(&self) -> JsonValue {
+        let mut b = JsonObjectBuilder::new()
+            .str("topic", &self.topic)
+            .num_u64("deletedAtEpoch", self.deleted_at_epoch);
+        if let Some(ref k) = self.last_evidence_key {
+            b = b.str("lastEvidenceKey", k);
+        }
+        b.build()
+    }
+
+    fn from_json_value(v: &JsonValue) -> Option<Self> {
+        let topic = v.get("topic").and_then(JsonValue::as_str)?.to_string();
+        Some(Self {
+            topic,
+            last_evidence_key: v
+                .get("lastEvidenceKey")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            deleted_at_epoch: v
+                .get("deletedAtEpoch")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+        })
+    }
+}
+
+struct CanonicalTraitTemplate {
+    category: KarteCategory,
+    observation: &'static str,
+    evidence_summary: &'static str,
+    guidance_strategy: &'static str,
+}
+
+fn canonical_inferred_trait(topic: &str) -> Option<CanonicalTraitTemplate> {
+    match topic {
+        "parallel_task_load" => Some(CanonicalTraitTemplate {
+            category: KarteCategory::ImprovableHabit,
+            observation: "同時進行中の未完了作業が増えると停滞が生じやすい傾向",
+            evidence_summary: "複数の停滞タスクが重なった作業状態から抽象化",
+            guidance_strategy: "終わりかけの作業を優先して完了させながら進める",
+        }),
+        "steady_completion" => Some(CanonicalTraitTemplate {
+            category: KarteCategory::GoodHabit,
+            observation: "完了間近の作業を滞りなく収束させる傾向",
+            evidence_summary: "停滞なしで完了確認段階へ到達した作業状態から抽象化",
+            guidance_strategy: "現在の完了ペースを維持しつつ次の優先作業へ進む",
+        }),
+        "verification_first" => Some(CanonicalTraitTemplate {
+            category: KarteCategory::Strength,
+            observation: "検証・品質確認を伴って着実に完了へ導く強み",
+            evidence_summary: "手戻りなく検証工程を通過した成果実績から抽象化",
+            guidance_strategy: "検証済み工程を活かして独立調査を並行させる",
+        }),
+        "careful_triage" => Some(CanonicalTraitTemplate {
+            category: KarteCategory::GrowthArea,
+            observation: "着手前の切り分けを丁寧に行うことで手戻りを減らせる余地",
+            evidence_summary: "再試行や手戻りが発生した成果実績から抽象化",
+            guidance_strategy: "修正着手前に調査役で論点を整理してから進める",
+        }),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KarteCategory {
@@ -84,6 +166,7 @@ pub struct KarteEntry {
     pub evidence_count: u32,
     pub counter_evidence_count: u32,
     pub last_counter_evidence_summary: Option<String>,
+    pub last_evidence_key: Option<String>,
     pub user_corrected: bool,
     pub created_at_epoch: u64,
     pub updated_at_epoch: u64,
@@ -108,6 +191,9 @@ impl KarteEntry {
             .num_u64("updatedAtEpoch", self.updated_at_epoch);
         if let Some(ref counter) = self.last_counter_evidence_summary {
             b = b.str("lastCounterEvidenceSummary", counter);
+        }
+        if let Some(ref ek) = self.last_evidence_key {
+            b = b.str("lastEvidenceKey", ek);
         }
         b.build()
     }
@@ -170,6 +256,10 @@ impl KarteEntry {
                 .and_then(JsonValue::as_str)
                 .filter(|s| sanitize_karte_text(s).is_ok())
                 .map(ToString::to_string),
+            last_evidence_key: v
+                .get("lastEvidenceKey")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
             user_corrected: v
                 .get("userCorrected")
                 .and_then(JsonValue::as_bool)
@@ -190,6 +280,8 @@ impl KarteEntry {
 pub struct ChiaKarteStore {
     pub learning_enabled: bool,
     pub entries: Vec<KarteEntry>,
+    pub seen_evidence_keys: Vec<String>,
+    pub suppressed_topics: Vec<SuppressedTopic>,
     pub next_seq: u64,
     pub updated_at_epoch: u64,
 }
@@ -199,6 +291,8 @@ impl Default for ChiaKarteStore {
         Self {
             learning_enabled: true,
             entries: Vec::new(),
+            seen_evidence_keys: Vec::new(),
+            suppressed_topics: Vec::new(),
             next_seq: 0,
             updated_at_epoch: 0,
         }
@@ -227,6 +321,25 @@ impl ChiaKarteStore {
             .and_then(JsonValue::as_array)
             .map(|arr| arr.iter().filter_map(KarteEntry::from_json_value).collect())
             .unwrap_or_default();
+        let seen_evidence_keys = v
+            .get("seenEvidenceKeys")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let suppressed_topics = v
+            .get("suppressedTopics")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(SuppressedTopic::from_json_value)
+                    .collect()
+            })
+            .unwrap_or_default();
         let next_seq = v.get("nextSeq").and_then(JsonValue::as_u64).unwrap_or(0);
         let updated_at_epoch = v
             .get("updatedAtEpoch")
@@ -235,6 +348,8 @@ impl ChiaKarteStore {
         Self {
             learning_enabled,
             entries,
+            seen_evidence_keys,
+            suppressed_topics,
             next_seq,
             updated_at_epoch,
         }
@@ -242,12 +357,24 @@ impl ChiaKarteStore {
 
     pub fn save(&self, chiasma_home: &Path) -> Result<(), String> {
         let arr = self.entries.iter().map(KarteEntry::to_json_value).collect();
+        let seen_arr = self
+            .seen_evidence_keys
+            .iter()
+            .map(|s| JsonValue::Str(s.clone()))
+            .collect();
+        let supp_arr = self
+            .suppressed_topics
+            .iter()
+            .map(SuppressedTopic::to_json_value)
+            .collect();
         let payload = JsonObjectBuilder::new()
-            .num_u64("schemaVersion", 1)
+            .num_u64("schemaVersion", 2)
             .bool_val("learningEnabled", self.learning_enabled)
             .num_u64("nextSeq", self.next_seq)
             .num_u64("updatedAtEpoch", self.updated_at_epoch)
             .val("entries", JsonValue::Array(arr))
+            .val("seenEvidenceKeys", JsonValue::Array(seen_arr))
+            .val("suppressedTopics", JsonValue::Array(supp_arr))
             .build_string();
         atomic_write_string(&Self::file_path(chiasma_home), &payload)
             .map_err(|e| format!("chia-karte.json 保存エラー: {e}"))
@@ -269,6 +396,7 @@ impl ChiaKarteStore {
         if clean_topic.is_empty() || clean_obs.is_empty() {
             return Err("topic と observation は必須です".to_string());
         }
+        self.suppressed_topics.retain(|s| s.topic != clean_topic);
 
         if let Some(existing) = self
             .entries
@@ -303,6 +431,7 @@ impl ChiaKarteStore {
             evidence_count: 1,
             counter_evidence_count: 0,
             last_counter_evidence_summary: None,
+            last_evidence_key: None,
             user_corrected: false,
             created_at_epoch: now_epoch,
             updated_at_epoch: now_epoch,
@@ -357,9 +486,20 @@ impl ChiaKarteStore {
     }
 
     pub fn delete_entry(&mut self, id: &str, now_epoch: u64) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|e| e.id != id);
-        if self.entries.len() != before {
+        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
+            let removed = self.entries.remove(pos);
+            self.suppressed_topics.retain(|s| s.topic != removed.topic);
+            self.suppressed_topics.insert(
+                0,
+                SuppressedTopic {
+                    topic: removed.topic,
+                    last_evidence_key: removed.last_evidence_key,
+                    deleted_at_epoch: now_epoch,
+                },
+            );
+            if self.suppressed_topics.len() > MAX_KARTE_ENTRIES {
+                self.suppressed_topics.truncate(MAX_KARTE_ENTRIES);
+            }
             self.updated_at_epoch = now_epoch;
             true
         } else {
@@ -368,8 +508,41 @@ impl ChiaKarteStore {
     }
 
     pub fn clear_all(&mut self, now_epoch: u64) {
+        for e in &self.entries {
+            self.suppressed_topics.retain(|s| s.topic != e.topic);
+            self.suppressed_topics.insert(
+                0,
+                SuppressedTopic {
+                    topic: e.topic.clone(),
+                    last_evidence_key: e.last_evidence_key.clone(),
+                    deleted_at_epoch: now_epoch,
+                },
+            );
+        }
+        if self.suppressed_topics.len() > MAX_KARTE_ENTRIES {
+            self.suppressed_topics.truncate(MAX_KARTE_ENTRIES);
+        }
         self.entries.clear();
         self.updated_at_epoch = now_epoch;
+    }
+
+    fn mark_evidence_seen(&mut self, hashed_key: &str) -> bool {
+        if self.seen_evidence_keys.iter().any(|k| k == hashed_key) {
+            return false;
+        }
+        self.seen_evidence_keys.insert(0, hashed_key.to_string());
+        if self.seen_evidence_keys.len() > MAX_SEEN_EVIDENCE_KEYS {
+            self.seen_evidence_keys.truncate(MAX_SEEN_EVIDENCE_KEYS);
+        }
+        true
+    }
+
+    fn is_suppressed_for(&self, topic: &str, hashed_key: &str, now_epoch: u64) -> bool {
+        self.suppressed_topics.iter().any(|s| {
+            s.topic == topic
+                && (s.last_evidence_key.as_deref() == Some(hashed_key)
+                    || now_epoch.saturating_sub(s.deleted_at_epoch) < SUPPRESSION_COOLDOWN_SECS)
+        })
     }
 
     pub fn learn_inferred_observation(
@@ -381,29 +554,73 @@ impl ChiaKarteStore {
         guidance_strategy: &str,
         now_epoch: u64,
     ) {
+        let fallback_key = format!("compat:{}:{}:{}", category.as_str(), topic, now_epoch);
+        self.learn_inferred_with_key(
+            category,
+            topic,
+            observation,
+            evidence_summary,
+            guidance_strategy,
+            &fallback_key,
+            now_epoch,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "重複根拠排除キー付きの構造化カルテ学習のため")]
+    pub fn learn_inferred_with_key(
+        &mut self,
+        category: KarteCategory,
+        topic: &str,
+        observation: &str,
+        evidence_summary: &str,
+        guidance_strategy: &str,
+        raw_evidence_key: &str,
+        now_epoch: u64,
+    ) {
         if !self.learning_enabled {
             return;
         }
-        let Ok(clean_topic) = sanitize_karte_text(topic) else {
-            return;
-        };
-        let Ok(clean_obs) = sanitize_karte_text(observation) else {
-            return;
-        };
-        let Ok(clean_ev) = sanitize_karte_text(evidence_summary) else {
-            return;
-        };
-        let Ok(clean_guide) = sanitize_karte_text(guidance_strategy) else {
-            return;
-        };
+        // Only allowlisted canonical traits or sanitized abstracted traits are persisted.
+        let (eff_cat, clean_topic, clean_obs, clean_ev, clean_guide) =
+            if let Some(tpl) = canonical_inferred_trait(topic) {
+                (
+                    tpl.category,
+                    topic.to_string(),
+                    tpl.observation.to_string(),
+                    tpl.evidence_summary.to_string(),
+                    tpl.guidance_strategy.to_string(),
+                )
+            } else {
+                let Ok(ct) = sanitize_karte_text(topic) else {
+                    return;
+                };
+                let Ok(co) = sanitize_karte_text(observation) else {
+                    return;
+                };
+                let Ok(ce) = sanitize_karte_text(evidence_summary) else {
+                    return;
+                };
+                let Ok(cg) = sanitize_karte_text(guidance_strategy) else {
+                    return;
+                };
+                (category, ct, co, ce, cg)
+            };
         if clean_topic.is_empty() || clean_obs.is_empty() {
+            return;
+        }
+
+        let hashed_key = hash_evidence_key(&format!("{clean_topic}:{raw_evidence_key}"));
+        if self.is_suppressed_for(&clean_topic, &hashed_key, now_epoch) {
+            return;
+        }
+        if !self.mark_evidence_seen(&hashed_key) {
             return;
         }
 
         if let Some(existing) = self
             .entries
             .iter_mut()
-            .find(|e| e.category == category && e.topic == clean_topic)
+            .find(|e| e.category == eff_cat && e.topic == clean_topic)
         {
             if existing.user_corrected {
                 return;
@@ -411,6 +628,7 @@ impl ChiaKarteStore {
             existing.evidence_count += 1;
             existing.confidence = (existing.confidence + 0.08).min(0.85);
             existing.evidence_summary = clean_ev;
+            existing.last_evidence_key = Some(hashed_key);
             existing.updated_at_epoch = now_epoch;
             self.updated_at_epoch = now_epoch;
             return;
@@ -419,7 +637,7 @@ impl ChiaKarteStore {
         self.next_seq += 1;
         let entry = KarteEntry {
             id: format!("karte-{}", self.next_seq),
-            category,
+            category: eff_cat,
             topic: clean_topic,
             observation: clean_obs,
             evidence_summary: clean_ev,
@@ -429,6 +647,7 @@ impl ChiaKarteStore {
             evidence_count: 1,
             counter_evidence_count: 0,
             last_counter_evidence_summary: None,
+            last_evidence_key: Some(hashed_key),
             user_corrected: false,
             created_at_epoch: now_epoch,
             updated_at_epoch: now_epoch,
@@ -447,12 +666,34 @@ impl ChiaKarteStore {
         counter_summary: &str,
         now_epoch: u64,
     ) {
+        let fallback_key = format!("counter-compat:{}:{}:{}", category.as_str(), topic, now_epoch);
+        self.record_counter_evidence_with_key(
+            category,
+            topic,
+            counter_summary,
+            &fallback_key,
+            now_epoch,
+        );
+    }
+
+    pub fn record_counter_evidence_with_key(
+        &mut self,
+        category: KarteCategory,
+        topic: &str,
+        counter_summary: &str,
+        raw_evidence_key: &str,
+        now_epoch: u64,
+    ) {
         if !self.learning_enabled {
             return;
         }
         let Ok(clean_counter) = sanitize_karte_text(counter_summary) else {
             return;
         };
+        let hashed_key = hash_evidence_key(&format!("counter:{topic}:{raw_evidence_key}"));
+        if !self.mark_evidence_seen(&hashed_key) {
+            return;
+        }
         if let Some(existing) = self
             .entries
             .iter_mut()
@@ -466,6 +707,51 @@ impl ChiaKarteStore {
             existing.last_counter_evidence_summary = Some(clean_counter);
             existing.updated_at_epoch = now_epoch;
             self.updated_at_epoch = now_epoch;
+        }
+    }
+
+    pub fn learn_from_real_outcomes(
+        &mut self,
+        bot_tasks: &[crate::chia_bots::ChiaBotTask],
+        rework_rate_pct: u64,
+        now_epoch: u64,
+    ) {
+        if !self.learning_enabled || bot_tasks.is_empty() {
+            return;
+        }
+        let completed_clean: Vec<&str> = bot_tasks
+            .iter()
+            .filter(|t| t.status == "completed" && t.retry_count == 0)
+            .map(|t| t.id.as_str())
+            .collect();
+        if !completed_clean.is_empty() {
+            let key = format!("outcome:clean:{}", completed_clean.join(","));
+            self.learn_inferred_with_key(
+                KarteCategory::Strength,
+                "verification_first",
+                "",
+                "",
+                "",
+                &key,
+                now_epoch,
+            );
+        }
+        if rework_rate_pct >= 30 {
+            let failed_or_retried: Vec<&str> = bot_tasks
+                .iter()
+                .filter(|t| t.status == "failed" || t.retry_count > 0)
+                .map(|t| t.id.as_str())
+                .collect();
+            let key = format!("outcome:rework:{}", failed_or_retried.join(","));
+            self.learn_inferred_with_key(
+                KarteCategory::GrowthArea,
+                "careful_triage",
+                "",
+                "",
+                "",
+                &key,
+                now_epoch,
+            );
         }
     }
 
@@ -492,7 +778,8 @@ impl ChiaKarteStore {
     }
 }
 
-/// Validates and rejects PII, secrets, raw conversations, and code snippets.
+/// Validates and rejects PII (names, addresses, affiliations, emails, phones),
+/// identifiers, secrets, raw conversations, and code snippets.
 pub fn sanitize_karte_text(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.chars().count() > MAX_TEXT_LEN {
@@ -517,22 +804,71 @@ pub fn sanitize_karte_text(raw: &str) -> Result<String, String> {
         "api_key=",
         "/users/",
         "c:\\users\\",
+        "http://",
+        "https://",
         "user:",
         "assistant:",
         "fn ",
         "function ",
         "const ",
         "import ",
+        "sess-",
+        "proj-",
+        "epic-",
+        "chiabot-",
+        "pr #",
+        "issue #",
+        "id:",
+        "id=",
+        "name:",
+        "name=",
+        "author:",
+        "address:",
+        "company:",
+        "org:",
+        "氏名",
+        "本名",
+        "住所",
+        "〒",
+        "所属",
+        "株式会社",
+        "有限会社",
+        "合同会社",
+        "東京都",
+        "大阪府",
+        "丁目",
+        "番地",
+        "様",
+        "さん",
     ];
     for pat in forbidden_tokens {
         if lower.contains(pat) {
-            return Err("個人情報・秘密情報・会話原文・コード本文はカルテに保存できません".to_string());
+            return Err("個人情報・識別情報・秘密情報・会話原文・コード本文はカルテに保存できません".to_string());
         }
     }
-    if looks_like_email(trimmed) || looks_like_phone(trimmed) {
-        return Err("メールアドレスや電話番号などの個人情報はカルテに保存できません".to_string());
+    if trimmed.contains('{') || trimmed.contains('}') || trimmed.contains('`') {
+        return Err("コードや識別子を含む記述はカルテに保存できません".to_string());
+    }
+    if looks_like_email(trimmed) || looks_like_phone(trimmed) || looks_like_identifier_token(trimmed) {
+        return Err("メールアドレス・電話番号・識別子などの個人情報はカルテに保存できません".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+fn looks_like_identifier_token(s: &str) -> bool {
+    for word in s.split_whitespace() {
+        let w = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '-');
+        if w.starts_with('@') && w.len() > 1 {
+            return true;
+        }
+        if w.starts_with('#') && w[1..].chars().all(|c| c.is_ascii_digit()) && w.len() > 1 {
+            return true;
+        }
+        if w.len() >= 8 && w.chars().all(|c| c.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_like_email(s: &str) -> bool {
@@ -596,6 +932,11 @@ mod tests {
             "User: これを直して",
             "```rust\nfn main() {}\n```",
             "/Users/alice/workspace/secret",
+            "氏名 山田太郎の作業傾向",
+            "住所 東京都渋谷区1-2-3",
+            "所属 株式会社テスト",
+            "sess-12345 の作業内容",
+            "担当 @alice_dev のPR #42",
         ];
 
         for sample in forbidden_samples {
@@ -757,5 +1098,90 @@ mod tests {
             .is_empty());
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_karte_deduplicates_polling_prevents_resurrection_after_delete_and_learns_from_outcomes() {
+        let home = make_temp_dir("karte-dedup-suppress");
+        let mut store = ChiaKarteStore::default();
+
+        // 1. Repeated polling with the SAME evidence key must NOT inflate evidenceCount or confidence
+        store.learn_inferred_with_key(
+            KarteCategory::ImprovableHabit,
+            "parallel_task_load",
+            "",
+            "",
+            "",
+            "proj-a:s1:auto_resume|proj-a:s2:escalate_attention|proj-a:s3:auto_resume",
+            1000,
+        );
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].evidence_count, 1);
+        let conf_1 = store.entries[0].confidence;
+
+        // Poll again with the exact same case
+        store.learn_inferred_with_key(
+            KarteCategory::ImprovableHabit,
+            "parallel_task_load",
+            "",
+            "",
+            "",
+            "proj-a:s1:auto_resume|proj-a:s2:escalate_attention|proj-a:s3:auto_resume",
+            1030,
+        );
+        assert_eq!(store.entries[0].evidence_count, 1);
+        assert!((store.entries[0].confidence - conf_1).abs() < f64::EPSILON);
+
+        // Verify persisted JSON does NOT contain raw project/session identifiers
+        store.save(&home).expect("save");
+        let raw_json = fs::read_to_string(ChiaKarteStore::file_path(&home)).expect("read");
+        assert!(!raw_json.contains("proj-a"));
+        assert!(!raw_json.contains("s1"));
+
+        // 2. Deleting the entry suppresses resurrection by the same evidence even across restart
+        let id = store.entries[0].id.clone();
+        assert!(store.delete_entry(&id, 1100));
+        store.save(&home).expect("save after delete");
+
+        let mut reloaded = ChiaKarteStore::load(&home);
+        reloaded.learn_inferred_with_key(
+            KarteCategory::ImprovableHabit,
+            "parallel_task_load",
+            "",
+            "",
+            "",
+            "proj-a:s1:auto_resume|proj-a:s2:escalate_attention|proj-a:s3:auto_resume",
+            1130,
+        );
+        assert!(reloaded.entries.is_empty(), "deleted entry must not resurrect on same evidence");
+
+        // 3. Real bot outcomes update Strength and GrowthArea
+        let clean_task = crate::chia_bots::ChiaBotTask {
+            id: "chiabot-task-1".to_string(),
+            bot_id: "chiabot-1".to_string(),
+            project_id: "p1".to_string(),
+            session_id: "s1".to_string(),
+            role: crate::chia_bots::ChiaBotRole::Qa,
+            objective: "検証".to_string(),
+            depends_on: Vec::new(),
+            status: "completed".to_string(),
+            retry_count: 0,
+            required_permission: crate::projects::ResidentPermission::Observe,
+            execution_session_id: None,
+            execution_pid: None,
+            worktree_path: None,
+            branch: None,
+            turn_seq: None,
+            result_summary: Some("ok".to_string()),
+            error_message: None,
+            updated_at_epoch: 1200,
+        };
+        reloaded.learn_from_real_outcomes(&[clean_task], 0, 1200);
+        assert!(reloaded
+            .entries
+            .iter()
+            .any(|e| e.category == KarteCategory::Strength && e.topic == "verification_first"));
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

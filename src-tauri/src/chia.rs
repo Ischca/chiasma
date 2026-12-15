@@ -710,6 +710,11 @@ impl ChiaCoordinator {
             stalled_count,
             None,
         );
+        self.karte.learn_from_real_outcomes(
+            &self.bots.tasks,
+            self.growth.metrics.rework_rate_pct,
+            now_epoch,
+        );
         for rolled_key in self.growth.rollback_if_degraded(now_epoch) {
             self.push_history(
                 now_epoch,
@@ -800,6 +805,11 @@ fn observe_karte_from_evaluation(
     now_epoch: u64,
 ) {
     use crate::chia_karte::KarteCategory;
+    let evidence_key: String = candidates
+        .iter()
+        .map(|c| format!("{}:{}:{}", c.project_id, c.session_id, c.action_kind.as_str()))
+        .collect::<Vec<_>>()
+        .join("|");
     let stalled_count = candidates
         .iter()
         .filter(|c| {
@@ -810,12 +820,13 @@ fn observe_karte_from_evaluation(
         })
         .count();
     if stalled_count >= 3 {
-        karte.learn_inferred_observation(
+        karte.learn_inferred_with_key(
             KarteCategory::ImprovableHabit,
             "parallel_task_load",
-            "同時進行中の未完了作業が増えると停滞が生じやすい傾向",
-            "複数の停滞・再開待ちタスクが同時に発生した状態から抽象化",
-            "終わりかけの作業を優先して完了させながら進める",
+            "",
+            "",
+            "",
+            &evidence_key,
             now_epoch,
         );
     } else if stalled_count == 0
@@ -823,18 +834,20 @@ fn observe_karte_from_evaluation(
             .iter()
             .any(|c| c.action_kind == ChiaActionKind::ConfirmNearCompletion)
     {
-        karte.record_counter_evidence(
+        karte.record_counter_evidence_with_key(
             KarteCategory::ImprovableHabit,
             "parallel_task_load",
             "停滞を増やさず完了間近の作業へ収束できた",
+            &evidence_key,
             now_epoch,
         );
-        karte.learn_inferred_observation(
+        karte.learn_inferred_with_key(
             KarteCategory::GoodHabit,
             "steady_completion",
-            "完了間近の作業を滞りなく収束させる傾向",
-            "停滞なしで完了確認段階へ到達した状態から抽象化",
-            "現在の完了ペースを維持しつつ次の優先作業へ進む",
+            "",
+            "",
+            "",
+            &evidence_key,
             now_epoch,
         );
     }
