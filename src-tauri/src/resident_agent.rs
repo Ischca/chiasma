@@ -3146,7 +3146,6 @@ impl DesktopAppState {
         }
         let cand_lines: Vec<String> = candidates
             .iter()
-            .take(8)
             .map(|c| {
                 format!(
                     "- candidateKey={} sessionId={} project={}({}) pr={} perm={} kind={} stopReason={} waitingMs={} blocked={} nearScore={} title={}",
@@ -3175,6 +3174,7 @@ impl DesktopAppState {
              - カルテの支援方針と実績を踏まえ、悪い習慣（同時並行の広げすぎ・未完了放置）を助長せず、待機時間が長い案件や完了間近の案件を優先して完了促進・業務効率化を導くこと\n\
              - selectedCandidateKey / selectedSessionId は候補一覧に存在するものを一意に指定すること\n\
              - actionKind は auto_fix_pr / auto_resume / confirm_near_completion / escalate_attention / monitor のいずれか（observe 権限では auto_fix_pr と auto_resume 禁止）\n\
+             - 複数候補を同時に自律実行する場合は \"actions\": [{{\"candidateKey\":\"...\",\"sessionId\":\"...\",\"actionKind\":\"...\",\"reason\":\"...\"}}] で候補ごとの行動を明示すること\n\
              出力JSON例:\n\
              {{\"summary\":\"要約\",\"selectedCandidateKey\":\"proj:s1:0\",\"selectedSessionId\":\"s1\",\"actionKind\":\"escalate_attention\",\"reason\":\"判断理由\",\"orderedCandidateKeys\":[\"proj:s1:0\"],\"orderedSessionIds\":[\"s1\"]}}",
             cand_lines.join("\n")
@@ -3934,20 +3934,24 @@ fn execute_chia_planned_actions(
     chiasma_home: &Path,
     now_epoch: u64,
 ) {
-    let (paused, decision_state, planned_candidates) = {
+    let (paused, decision_state, has_llm_fp, planned_candidates) = {
         let mgr = lock_or_recover(&state.resident_agent);
         (
             mgr.runtime.global_paused,
             mgr.chia.decision.state,
+            mgr.chia.last_llm_fingerprint.is_some(),
             mgr.chia.candidates.clone(),
         )
     };
     if paused
+        || !has_llm_fp
         || matches!(
             decision_state,
             crate::chia::ChiaLifecycleState::Paused
                 | crate::chia::ChiaLifecycleState::Disabled
                 | crate::chia::ChiaLifecycleState::WaitingHuman
+                | crate::chia::ChiaLifecycleState::Monitoring
+                | crate::chia::ChiaLifecycleState::Idle
         )
     {
         return;
@@ -5936,7 +5940,7 @@ mod tests {
         let bad_flag = root.join("llm-bad.flag");
         let mock_codex = bin_dir.join("codex");
         let script = format!(
-            "#!/bin/sh\nSTDIN_DATA=\"\"\nif [ ! -t 0 ]; then\n  STDIN_DATA=$(cat)\nfi\nARGS=\"$* $STDIN_DATA\"\nif echo \"$ARGS\" | grep -q \"候補一覧\"; then\n  echo \"llm_call\" >> \"{}\"\n  if [ -f \"{}\" ]; then exit 1; fi\n  if [ -f \"{}\" ]; then echo 'NOT_JSON'; exit 0; fi\n  K1=$(printf '%s\\n' \"$ARGS\" | grep \"sessionId=q-first\" | sed -n 's/.*candidateKey=\\([^ ]*\\).*/\\1/p' | head -n 1)\n  K2=$(printf '%s\\n' \"$ARGS\" | grep \"sessionId=q-second\" | sed -n 's/.*candidateKey=\\([^ ]*\\).*/\\1/p' | head -n 1)\n  if echo \"$ARGS\" | grep -q \"perm=observe\"; then\n    echo \"{{\\\"summary\\\":\\\"observe監視\\\",\\\"selectedCandidateKey\\\":\\\"$K2\\\",\\\"selectedSessionId\\\":\\\"q-second\\\",\\\"actionKind\\\":\\\"escalate_attention\\\",\\\"reason\\\":\\\"Observe待機\\\",\\\"orderedCandidateKeys\\\":[\\\"$K2\\\",\\\"$K1\\\"]}}\"\n  else\n    echo \"{{\\\"summary\\\":\\\"q-secondを最優先再開\\\",\\\"selectedCandidateKey\\\":\\\"$K2\\\",\\\"selectedSessionId\\\":\\\"q-second\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"LLM判断順で再開\\\",\\\"orderedCandidateKeys\\\":[\\\"$K2\\\",\\\"$K1\\\"]}}\"\n  fi\n  exit 0\nfi\necho \"$CHIASMA_SESSION_ID\" >> \"{}\"\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\necho '{{\"type\":\"turn.completed\"}}'\n",
+            "#!/bin/sh\nSTDIN_DATA=\"\"\nif [ ! -t 0 ]; then\n  STDIN_DATA=$(cat)\nfi\nARGS=\"$* $STDIN_DATA\"\nif echo \"$ARGS\" | grep -q \"候補一覧\"; then\n  echo \"llm_call\" >> \"{}\"\n  if [ -f \"{}\" ]; then exit 1; fi\n  if [ -f \"{}\" ]; then echo 'NOT_JSON'; exit 0; fi\n  K1=$(printf '%s\\n' \"$ARGS\" | grep \"sessionId=q-first\" | sed -n 's/.*candidateKey=\\([^ ]*\\).*/\\1/p' | head -n 1)\n  K2=$(printf '%s\\n' \"$ARGS\" | grep \"sessionId=q-second\" | sed -n 's/.*candidateKey=\\([^ ]*\\).*/\\1/p' | head -n 1)\n  if echo \"$ARGS\" | grep -q \"perm=observe\"; then\n    echo \"{{\\\"summary\\\":\\\"observe監視\\\",\\\"selectedCandidateKey\\\":\\\"$K2\\\",\\\"selectedSessionId\\\":\\\"q-second\\\",\\\"actionKind\\\":\\\"escalate_attention\\\",\\\"reason\\\":\\\"Observe待機\\\",\\\"orderedCandidateKeys\\\":[\\\"$K2\\\",\\\"$K1\\\"]}}\"\n  else\n    echo \"{{\\\"summary\\\":\\\"q-secondを最優先再開\\\",\\\"selectedCandidateKey\\\":\\\"$K2\\\",\\\"selectedSessionId\\\":\\\"q-second\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"LLM判断順で再開\\\",\\\"orderedCandidateKeys\\\":[\\\"$K2\\\",\\\"$K1\\\"],\\\"actions\\\":[{{\\\"candidateKey\\\":\\\"$K2\\\",\\\"sessionId\\\":\\\"q-second\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"q-second優先\\\"}},{{\\\"candidateKey\\\":\\\"$K1\\\",\\\"sessionId\\\":\\\"q-first\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"q-first続行\\\"}}]}}\"\n  fi\n  exit 0\nfi\necho \"$CHIASMA_SESSION_ID\" >> \"{}\"\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\necho '{{\"type\":\"turn.completed\"}}'\n",
             llm_log.display(),
             fail_flag.display(),
             bad_flag.display(),
@@ -6287,6 +6291,139 @@ mod tests {
             assert!(mgr.chia.growth.policies[0].rolled_back);
             assert!(!mgr.chia.growth.policies[0].active);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_nine_plus_candidates_multi_permission_runs_only_llm_explicit_actions_in_order() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = make_temp_dir("chiasma-resident-9plus-strict");
+        let repo_obs = root.join("repo-obs");
+        let repo_res = root.join("repo-res");
+        let repo_fix = root.join("repo-fix");
+        for r in [&repo_obs, &repo_res, &repo_fix] {
+            fs::create_dir_all(r.join(".chiasma")).expect("mkdir");
+            assert!(WorktreeManager::run_git(r, &["init"]).expect("git init").status.success());
+            assert!(WorktreeManager::run_git(r, &["-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "--allow-empty", "-m", "init"]).expect("commit").status.success());
+        }
+        let launch_log = root.join("launches.log");
+        let prompt_log = root.join("prompts.log");
+        let mock_bin = root.join("mock-bin");
+        fs::create_dir_all(&mock_bin).expect("mock-bin");
+        let mock_codex = mock_bin.join("codex");
+        let script = format!(
+            "#!/bin/sh\nSTDIN_DATA=\"\"\nif [ ! -t 0 ]; then\n  STDIN_DATA=$(cat)\nfi\nARGS=\"$* $STDIN_DATA\"\nif echo \"$ARGS\" | grep -q \"候補一覧\"; then\n  printf '%s\\n' \"$ARGS\" > \"{}\"\n  K9=$(printf '%s\\n' \"$ARGS\" | grep \"sessionId=s-9\" | sed -n 's/.*candidateKey=\\([^ ]*\\).*/\\1/p' | head -n 1)\n  K3=$(printf '%s\\n' \"$ARGS\" | grep \"sessionId=s-3\" | sed -n 's/.*candidateKey=\\([^ ]*\\).*/\\1/p' | head -n 1)\n  echo \"{{\\\"summary\\\":\\\"9番目と3番目のみ実行\\\",\\\"selectedCandidateKey\\\":\\\"$K9\\\",\\\"selectedSessionId\\\":\\\"s-9\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"s-9優先\\\",\\\"actions\\\":[{{\\\"candidateKey\\\":\\\"$K9\\\",\\\"sessionId\\\":\\\"s-9\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"9番目\\\"}},{{\\\"candidateKey\\\":\\\"$K3\\\",\\\"sessionId\\\":\\\"s-3\\\",\\\"actionKind\\\":\\\"auto_resume\\\",\\\"reason\\\":\\\"3番目\\\"}}]}}\"\n  exit 0\nfi\necho \"$CHIASMA_SESSION_ID\" >> \"{}\"\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\necho '{{\"type\":\"turn.completed\"}}'\n",
+            prompt_log.display(),
+            launch_log.display()
+        );
+        fs::write(&mock_codex, script).expect("write mock");
+        let mut perms = fs::metadata(&mock_codex).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_codex, perms).expect("chmod");
+
+        // 1 observe candidate + 4 auto_resume candidates + 4 auto_fix (disconnected) candidates = 9 candidates
+        fs::write(
+            repo_obs.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"quickSessions":[{"id":"s-1","title":"Obs1","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続確認中","worktreeMode":"current_branch"}]}"#,
+        ).expect("w1");
+        fs::write(
+            repo_res.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"quickSessions":[
+                {"id":"s-2","title":"Res2","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続確認中","worktreeMode":"current_branch"},
+                {"id":"s-3","title":"Res3","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続確認中","worktreeMode":"current_branch"},
+                {"id":"s-4","title":"Res4","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続確認中","worktreeMode":"current_branch"},
+                {"id":"s-5","title":"Res5","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続確認中","worktreeMode":"current_branch"}
+            ]}"#,
+        ).expect("w2");
+        fs::write(
+            repo_fix.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"quickSessions":[
+                {"id":"s-6","title":"Fix6","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続確認中","worktreeMode":"current_branch"},
+                {"id":"s-7","title":"Fix7","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続確認中","worktreeMode":"current_branch"},
+                {"id":"s-8","title":"Fix8","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続確認中","worktreeMode":"current_branch"},
+                {"id":"s-9","title":"Fix9","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","summary":"接続確認中","worktreeMode":"current_branch"}
+            ]}"#,
+        ).expect("w3");
+
+        let state = DesktopAppState::with_workspace_override(&repo_res.to_string_lossy(), true);
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(mock_codex.to_string_lossy().to_string());
+            }
+        }
+        let _ = state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high"}"#,
+        );
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects.clear();
+            for (pid, name, repo, perm) in [
+                ("p-obs", "Obs", &repo_obs, ResidentPermission::Observe),
+                ("p-res", "Res", &repo_res, ResidentPermission::AutoResume),
+                ("p-fix", "Fix", &repo_fix, ResidentPermission::AutoFix),
+            ] {
+                reg.projects.push(ProjectRecord {
+                    id: pid.to_string(),
+                    space_id: "work".to_string(),
+                    name: name.to_string(),
+                    accent_color: "#60a5fa".to_string(),
+                    primary_repo_path: Some(repo.to_string_lossy().to_string()),
+                    linked_repo_paths: Vec::new(),
+                    instructions: String::new(),
+                    knowledge: Vec::new(),
+                    default_agent: Some("codex".to_string()),
+                    default_model: None,
+                    default_approval_mode: Some("ask".to_string()),
+                    pinned: false,
+                    archived: false,
+                    archived_at_epoch: None,
+                    last_opened_at_epoch: 100,
+                    active_epic_count: 0,
+                    active_session_count: 0,
+                    archived_item_count: 0,
+                    resident_agent: ResidentAgentConfig {
+                        enabled: true,
+                        permission: perm,
+                        auto_worktree_reclaim: false,
+                    },
+                });
+            }
+        }
+
+        state.tick_resident_agents();
+
+        let prompt_seen = fs::read_to_string(&prompt_log).expect("prompt log");
+        for sid in ["s-1", "s-2", "s-3", "s-4", "s-5", "s-6", "s-7", "s-8", "s-9"] {
+            assert!(prompt_seen.contains(&format!("sessionId={sid}")), "LLM must see {sid}");
+        }
+
+        let mut launches: Vec<String>;
+        for _ in 0..60 {
+            launches = fs::read_to_string(&launch_log)
+                .unwrap_or_default()
+                .lines()
+                .map(ToString::to_string)
+                .collect();
+            if launches.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        launches = fs::read_to_string(&launch_log)
+            .unwrap_or_default()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            launches,
+            vec!["s-9".to_string(), "s-3".to_string()],
+            "decision={:?}",
+            lock_or_recover(&state.resident_agent).chia.decision
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
