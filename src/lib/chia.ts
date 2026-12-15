@@ -67,11 +67,40 @@ export interface ChiaHistoryEntry {
   outcome: string;
 }
 
+export type ChiaBaseShape = "prism" | "sprout" | "cloud" | "star";
+export type ChiaBgColor = "indigo" | "mint" | "peach" | "sky" | "lavender" | "amber";
+export type ChiaOutfit = "collar" | "hoodie" | "cape" | "vest" | "scarf";
+export type ChiaAccessory =
+  | "none"
+  | "antenna"
+  | "glasses"
+  | "headphones"
+  | "beret"
+  | "magnifier"
+  | "wrench"
+  | "clipboard"
+  | "crown";
+
+export interface ChiaAppearanceConfig {
+  baseShape: ChiaBaseShape;
+  bgColor: ChiaBgColor;
+  outfit: ChiaOutfit;
+  accessory: ChiaAccessory;
+}
+
+export const DEFAULT_CHIA_APPEARANCE: ChiaAppearanceConfig = {
+  baseShape: "prism",
+  bgColor: "indigo",
+  outfit: "collar",
+  accessory: "antenna",
+};
+
 export interface ChiaStatusResponse {
   status: string;
   name: string;
   builtIn: boolean;
   paused: boolean;
+  appearance: ChiaAppearanceConfig;
   decision: ChiaDecision;
   candidates: ChiaCandidate[];
   history: ChiaHistoryEntry[];
@@ -305,6 +334,36 @@ function parseHistoryEntry(raw: unknown): ChiaHistoryEntry | null {
   };
 }
 
+const BASE_SHAPES: readonly ChiaBaseShape[] = ["prism", "sprout", "cloud", "star"];
+const BG_COLORS: readonly ChiaBgColor[] = ["indigo", "mint", "peach", "sky", "lavender", "amber"];
+const OUTFITS: readonly ChiaOutfit[] = ["collar", "hoodie", "cape", "vest", "scarf"];
+const ACCESSORIES: readonly ChiaAccessory[] = [
+  "antenna",
+  "none",
+  "glasses",
+  "headphones",
+  "beret",
+  "magnifier",
+  "wrench",
+  "clipboard",
+  "crown",
+];
+
+function pickEnum<T extends string>(raw: unknown, allowed: readonly T[], fallback: T): T {
+  if (typeof raw !== "string") return fallback;
+  return allowed.find((v) => v === raw) ?? fallback;
+}
+
+function parseAppearance(raw: unknown): ChiaAppearanceConfig {
+  if (!isJsonRecord(raw)) return DEFAULT_CHIA_APPEARANCE;
+  return {
+    baseShape: pickEnum(raw["baseShape"], BASE_SHAPES, "prism"),
+    bgColor: pickEnum(raw["bgColor"], BG_COLORS, "indigo"),
+    outfit: pickEnum(raw["outfit"], OUTFITS, "collar"),
+    accessory: pickEnum(raw["accessory"], ACCESSORIES, "antenna"),
+  };
+}
+
 function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusResponse | null {
   if (!data || data["status"] !== "ok") return null;
   const candidatesRaw = Array.isArray(data["candidates"]) ? data["candidates"] : [];
@@ -314,6 +373,7 @@ function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusRe
     name: strOr(data, "name", "Chia"),
     builtIn: data["builtIn"] !== false,
     paused: data["paused"] === true,
+    appearance: parseAppearance(data["appearance"]),
     decision: parseDecision(data["decision"]),
     candidates: candidatesRaw
       .map(parseCandidate)
@@ -666,4 +726,17 @@ export async function rollbackChiaPolicy(
     body: JSON.stringify({ policyId, reason }),
   });
   return parseGrowthResponse(await readJsonRecord(res));
+}
+
+export async function updateChiaAppearance(
+  patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }
+): Promise<ChiaAppearanceConfig | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/appearance`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") return null;
+  return parseAppearance(data["appearance"]);
 }

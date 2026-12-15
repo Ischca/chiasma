@@ -398,6 +398,75 @@ impl ChiaHistoryEntry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChiaAppearanceConfig {
+    pub base_shape: String,
+    pub bg_color: String,
+    pub outfit: String,
+    pub accessory: String,
+}
+
+impl Default for ChiaAppearanceConfig {
+    fn default() -> Self {
+        Self {
+            base_shape: "prism".to_string(),
+            bg_color: "indigo".to_string(),
+            outfit: "collar".to_string(),
+            accessory: "antenna".to_string(),
+        }
+    }
+}
+
+impl ChiaAppearanceConfig {
+    pub fn to_json_value(&self) -> JsonValue {
+        JsonObjectBuilder::new()
+            .str("baseShape", &self.base_shape)
+            .str("bgColor", &self.bg_color)
+            .str("outfit", &self.outfit)
+            .str("accessory", &self.accessory)
+            .build()
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Self {
+        let def = Self::default();
+        let base_shape = v
+            .get("baseShape")
+            .and_then(JsonValue::as_str)
+            .filter(|s| matches!(*s, "prism" | "sprout" | "cloud" | "star"))
+            .unwrap_or(&def.base_shape)
+            .to_string();
+        let bg_color = v
+            .get("bgColor")
+            .and_then(JsonValue::as_str)
+            .filter(|s| matches!(*s, "indigo" | "mint" | "peach" | "sky" | "lavender" | "amber"))
+            .unwrap_or(&def.bg_color)
+            .to_string();
+        let outfit = v
+            .get("outfit")
+            .and_then(JsonValue::as_str)
+            .filter(|s| matches!(*s, "collar" | "hoodie" | "cape" | "vest" | "scarf"))
+            .unwrap_or(&def.outfit)
+            .to_string();
+        let accessory = v
+            .get("accessory")
+            .and_then(JsonValue::as_str)
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "none" | "antenna" | "glasses" | "headphones" | "beret" | "magnifier" | "wrench" | "clipboard" | "crown"
+                )
+            })
+            .unwrap_or(&def.accessory)
+            .to_string();
+        Self {
+            base_shape,
+            bg_color,
+            outfit,
+            accessory,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ChiaCoordinator {
     pub decision: ChiaDecision,
@@ -406,6 +475,7 @@ pub struct ChiaCoordinator {
     pub karte: crate::chia_karte::ChiaKarteStore,
     pub bots: crate::chia_bots::ChiaBotPool,
     pub growth: crate::chia_growth::ChiaGrowthStore,
+    pub appearance: ChiaAppearanceConfig,
     pub next_seq: u64,
     pub last_recorded_signature: Option<String>,
 }
@@ -458,6 +528,10 @@ impl ChiaCoordinator {
                     .collect()
             })
             .unwrap_or_default();
+        let appearance = v
+            .get("appearance")
+            .map(ChiaAppearanceConfig::from_json_value)
+            .unwrap_or_default();
         let next_seq = v.get("nextSeq").and_then(JsonValue::as_u64).unwrap_or(0);
         let last_recorded_signature = v
             .get("lastRecordedSignature")
@@ -470,6 +544,7 @@ impl ChiaCoordinator {
             karte,
             bots,
             growth,
+            appearance,
             next_seq,
             last_recorded_signature,
         }
@@ -493,6 +568,7 @@ impl ChiaCoordinator {
         let mut b = JsonObjectBuilder::new()
             .num_u64("schemaVersion", 1)
             .num_u64("nextSeq", self.next_seq)
+            .val("appearance", self.appearance.to_json_value())
             .val("decision", self.decision.to_json_value())
             .val("candidates", JsonValue::Array(candidates_arr))
             .val("history", JsonValue::Array(history_arr));
@@ -805,6 +881,7 @@ impl ChiaCoordinator {
             .str("name", "Chia")
             .bool_val("builtIn", true)
             .bool_val("paused", paused)
+            .val("appearance", self.appearance.to_json_value())
             .val("decision", self.decision.to_json_value())
             .val("candidates", JsonValue::Array(candidates_arr))
             .val("history", JsonValue::Array(history_arr))

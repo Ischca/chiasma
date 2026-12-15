@@ -1261,3 +1261,75 @@ body {
   color: #f4f4f6;
   font-size: 13px;
 }
+
+.chia-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 999px;
+  transition: transform 0.2s ease, opacity 0.2s ease;
+}
+
+.chia-avatar--idle {
+  animation: chia-float 3.6s ease-in-out infinite;
+}
+
+.chia-avatar--thinking {
+  animation: chia-tilt 2.2s ease-in-out infinite;
+}
+
+.chia-avatar--working {
+  animation: chia-bounce 1.2s ease-in-out infinite;
+}
+
+.chia-avatar--success {
+  animation: chia-pop 0.8s ease-out 1;
+}
+
+.chia-avatar--waiting_human {
+  animation: chia-sway 1.8s ease-in-out infinite;
+}
+
+.chia-avatar--paused {
+  opacity: 0.72;
+}
+
+@keyframes chia-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2px); }
+}
+
+@keyframes chia-tilt {
+  0%, 100% { transform: rotate(0deg); }
+  50% { transform: rotate(-4deg); }
+}
+
+@keyframes chia-bounce {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-3px) scale(1.03); }
+}
+
+@keyframes chia-pop {
+  0% { transform: scale(0.92); }
+  60% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+
+@keyframes chia-sway {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-2px); }
+  75% { transform: translateX(2px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chia-avatar,
+  .chia-avatar--idle,
+  .chia-avatar--thinking,
+  .chia-avatar--working,
+  .chia-avatar--success,
+  .chia-avatar--waiting_human {
+    animation: none !important;
+    transition: none !important;
+  }
+}

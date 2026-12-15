@@ -4,6 +4,12 @@ import type { ChiaBotsResponse, ChiaStatusResponse } from "../lib/chia";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import type { AttentionQueueItem } from "../lib/sessionSupervisor";
 import type { DecisionOption } from "../types/kanban";
+import {
+  ChiaAvatar,
+  botTaskStatusToMood,
+  chiaLifecycleToMood,
+  deriveBotAvatarConfig,
+} from "./ChiaAvatar";
 import { IconCheck, IconChevronRight, IconEpic, IconExternalIde } from "./Icons";
 
 export interface AttentionQueuePanelProps {
@@ -75,6 +81,41 @@ function ChiaRequestRow(props: {
   );
 }
 
+function ChiaBotsStrip({ chiaBots }: { chiaBots: ChiaBotsResponse | null | undefined }) {
+  const activeBotTasks = chiaBots
+    ? chiaBots.tasks.filter((t) => t.status === "running" || t.status === "queued")
+    : [];
+  if (activeBotTasks.length === 0) return null;
+  return (
+    <div className="chia-bots-strip" data-testid="chia-bots-strip">
+      <span>委任中 ({activeBotTasks.length}件):</span>
+      {activeBotTasks.slice(0, 3).map((t) => (
+        <span key={t.id} className="chia-bot-pill">
+          <ChiaAvatar
+            config={deriveBotAvatarConfig(t.role)}
+            mood={botTaskStatusToMood(t.status)}
+            size={18}
+            testId={`chia-bot-avatar-${t.id}`}
+          />
+          <span>
+            {t.role}: {t.status}
+          </span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function readBannerViewModel(chiaStatus: ChiaStatusResponse | null | undefined) {
+  const decision = chiaStatus?.decision;
+  return {
+    appearance: chiaStatus?.appearance,
+    mood: chiaLifecycleToMood(decision?.state),
+    summaryText: decision?.summary ?? "待機中",
+    topReason: decision?.topCandidate?.reason ?? "",
+  };
+}
+
 function ChiaSummaryBanner(props: {
   chiaStatus: ChiaStatusResponse | null | undefined;
   chiaBots: ChiaBotsResponse | null | undefined;
@@ -84,36 +125,28 @@ function ChiaSummaryBanner(props: {
   const { chiaStatus, chiaBots, canDelegateToChia, onDelegateToChia } = props;
   if (!chiaStatus && !canDelegateToChia) return null;
 
-  const activeBotTasks = chiaBots
-    ? chiaBots.tasks.filter((t) => t.status === "running" || t.status === "queued")
-    : [];
-  const decision = chiaStatus ? chiaStatus.decision : undefined;
-  const summaryText = decision ? decision.summary : "待機中";
-  const topReason = decision && decision.topCandidate ? decision.topCandidate.reason : undefined;
+  const vm = readBannerViewModel(chiaStatus);
 
   return (
     <section className="chia-summary-card" data-testid="chia-summary-card">
       <div className="chia-summary-top">
+        <ChiaAvatar
+          config={vm.appearance}
+          mood={vm.mood}
+          size={36}
+          testId="chia-banner-avatar"
+        />
         <span className="chia-badge">Chia</span>
         <span className="chia-summary-text" data-testid="chia-decision-summary">
-          {summaryText}
+          {vm.summaryText}
         </span>
       </div>
-      {topReason && (
+      {vm.topReason && (
         <div className="chia-rationale-text" data-testid="chia-top-rationale">
-          判断理由: {topReason}
+          判断理由: {vm.topReason}
         </div>
       )}
-      {activeBotTasks.length > 0 && (
-        <div className="chia-bots-strip" data-testid="chia-bots-strip">
-          <span>委任中 ({activeBotTasks.length}件):</span>
-          {activeBotTasks.slice(0, 3).map((t) => (
-            <span key={t.id} className="chia-bot-pill">
-              {t.role}: {t.status}
-            </span>
-          ))}
-        </div>
-      )}
+      <ChiaBotsStrip chiaBots={chiaBots} />
       {canDelegateToChia && onDelegateToChia && (
         <ChiaRequestRow onDelegateToChia={onDelegateToChia} />
       )}

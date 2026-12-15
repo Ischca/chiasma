@@ -416,6 +416,59 @@ fn handle_growth_rollback(state: &DesktopAppState, body: &str) -> String {
     mgr.chia.growth.build_json()
 }
 
+fn handle_chia_appearance(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let reset = parsed
+        .get("reset")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let chiasma_home = state.chiasma_home_dir();
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    if reset {
+        mgr.chia.appearance = crate::chia::ChiaAppearanceConfig::default();
+    } else {
+        let mut merged = JsonObjectBuilder::new()
+            .str(
+                "baseShape",
+                parsed
+                    .get("baseShape")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(&mgr.chia.appearance.base_shape),
+            )
+            .str(
+                "bgColor",
+                parsed
+                    .get("bgColor")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(&mgr.chia.appearance.bg_color),
+            )
+            .str(
+                "outfit",
+                parsed
+                    .get("outfit")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(&mgr.chia.appearance.outfit),
+            )
+            .str(
+                "accessory",
+                parsed
+                    .get("accessory")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(&mgr.chia.appearance.accessory),
+            )
+            .build();
+        mgr.chia.appearance = crate::chia::ChiaAppearanceConfig::from_json_value(&merged);
+        let _ = &mut merged;
+    }
+    if let Err(e) = mgr.chia.save(&chiasma_home) {
+        return json_err(&e);
+    }
+    JsonObjectBuilder::new()
+        .str("status", "ok")
+        .val("appearance", mgr.chia.appearance.to_json_value())
+        .build_string()
+}
+
 impl LocalBridgeServer {
     pub(super) fn route_resident(
         state: &DesktopAppState,
@@ -467,6 +520,7 @@ impl LocalBridgeServer {
                 mgr.chia.growth.build_json()
             }
             ("POST", "/api/chia/growth/rollback") => handle_growth_rollback(state, body),
+            ("POST", "/api/chia/appearance") => handle_chia_appearance(state, body),
             _ => return None,
         })
     }

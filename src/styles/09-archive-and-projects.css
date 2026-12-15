@@ -1612,3 +1612,15 @@
   gap: 6px;
   justify-content: flex-end;
 }
+
+.project-hub-appearance-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.project-hub-appearance-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

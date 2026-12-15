@@ -20,6 +20,8 @@ import {
   fetchChiaKarte,
   fetchChiaStatus,
   setChiaKarteLearning,
+  updateChiaAppearance,
+  type ChiaAppearanceConfig,
   type ChiaBotsResponse,
   type ChiaKarteResponse,
   type ChiaStatusResponse,
@@ -6863,6 +6865,17 @@ export function App() {
     [refreshResidentState]
   );
 
+  const handleUpdateChiaAppearance = useCallback(
+    async (patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => {
+      const updated = await updateChiaAppearance(patch);
+      if (updated) {
+        await refreshResidentState();
+        setToastMessage(patch.reset ? "Chia の外見を初期化しました" : "Chia の外見を更新しました");
+      }
+    },
+    [refreshResidentState]
+  );
+
   const attentionQueueItems = useMemo(() => {
     const localItems = buildAttentionQueueItems({
       epics,
@@ -10484,6 +10497,8 @@ export function App() {
               residentPaused={residentStatus?.paused ?? false}
               onToggleResidentPause={() => void handleToggleResidentPause()}
               chiaKarte={chiaKarte}
+              chiaAppearance={chiaStatus?.appearance}
+              onUpdateChiaAppearance={(patch) => void handleUpdateChiaAppearance(patch)}
               onToggleChiaKarteLearning={() => void handleToggleChiaKarteLearning()}
               onCorrectChiaKarteEntry={(id, obs) => void handleCorrectChiaKarteEntry(id, obs)}
               onDeleteChiaKarteEntry={(id) => void handleDeleteChiaKarteEntry(id)}
