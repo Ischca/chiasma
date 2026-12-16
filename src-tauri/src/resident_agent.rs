@@ -1175,12 +1175,15 @@ fn evaluate_fix_turn_outcome(
             reason: "対象リポジトリが修正開始時と一致しないため push を中止しました".to_string(),
         };
     }
-    if let Some(ref expected_rid) = last_action.runner_instance_id {
-        if expected_rid != state.runner.instance_id() {
-            return FixTurnOutcome::Interrupted {
-                reason: "再起動により修正ターンのランナーが切り替わったため push を中止しました".to_string(),
-            };
-        }
+    let Some(ref expected_rid) = last_action.runner_instance_id else {
+        return FixTurnOutcome::Interrupted {
+            reason: "修正ターンの実行元識別子が未記録のため push を中止しました".to_string(),
+        };
+    };
+    if expected_rid != state.runner.instance_id() {
+        return FixTurnOutcome::Interrupted {
+            reason: "再起動により修正ターンのランナーが切り替わったため push を中止しました".to_string(),
+        };
     }
     let Some(snap) = state.runner.snapshot(&target.session_id) else {
         return FixTurnOutcome::Interrupted {
@@ -1716,10 +1719,10 @@ fn reconcile_pending_auto_resumes_for_project_with_outcomes(
             None => format!("auto-resume-outcome:{project_id}:{sid}:seq{expected_seq}"),
         };
         let is_rework = session_auto_resume_is_retry(parsed, &sid);
-        let runner_mismatch = expected_runner_id
+        let runner_unverified = expected_runner_id
             .as_deref()
-            .is_some_and(|rid| rid != current_runner_id);
-        let snap_seq_opt = if runner_mismatch {
+            .is_none_or(|rid| rid != current_runner_id);
+        let snap_seq_opt = if runner_unverified {
             None
         } else {
             state.runner.snapshot_with_seq(&sid)
@@ -4354,9 +4357,13 @@ impl DesktopAppState {
         let mut any_finalized = false;
         let current_runner_id = self.runner.instance_id().to_string();
         for run in runs_snapshot {
-            if !run.runner_instance_id.is_empty() && run.runner_instance_id != current_runner_id {
+            if run.runner_instance_id.is_empty() || run.runner_instance_id != current_runner_id {
                 let mut mgr = lock_or_recover(&self.resident_agent);
-                let msg = format!("{} は再起動により中断されました", run.summary);
+                let msg = if run.runner_instance_id.is_empty() {
+                    format!("{} の実行元識別子が未記録のため安全に中断確定しました", run.summary)
+                } else {
+                    format!("{} は再起動により中断されました", run.summary)
+                };
                 Self::finalize_tracked_run(&mut mgr, &run, "interrupted", &msg, true, now_epoch);
                 any_finalized = true;
                 continue;
@@ -8534,6 +8541,205 @@ mod tests {
         }
 
         let _ = state.runner.kill_session("sess-b2");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn spawn_completed_codex_mock(state: &DesktopAppState, repo: &Path, session_id: &str) {
+        let ok_cmd = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"NEW_BOOT_COMPLETED"}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":5}}'"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state
+            .runner
+            .spawn_session_process(session_id, crate::AgentKind::Codex, &ok_cmd, &[])
+            .expect("spawn mock");
+        let snap = wait_runner_snapshot(&state.runner, session_id, |s| {
+            s.status == SessionStatus::Completed
+        });
+        assert_eq!(snap.turn_seq, 1);
+    }
+
+    #[test]
+    fn test_legacy_unidentified_tracked_run_and_auto_resume_interrupted() {
+        let (root, repo, state, pid) = setup_resident_test_state("chia-legacy-unid-run");
+        let chiasma_home = state.chiasma_home_dir();
+        let rid = state.runner.instance_id().to_string();
+        spawn_completed_codex_mock(&state, &repo, "sess-legacy");
+
+        // 1. Legacy TrackedAutonomousRun JSON without runnerInstanceId -> must be interrupted, NOT completed
+        let legacy_runtime = format!(
+            r#"{{"schemaVersion":1,"globalPaused":false,"projects":{{}},"attentionWaitStartedAt":{{}},"trackedAutonomousRuns":[{{"runKey":"auto_resume:{pid}:sess-legacy:1","growthKey":"auto-resume-outcome:{pid}:sess-legacy:seq1","isRework":false,"projectId":"{pid}","projectName":"repo","sessionId":"sess-legacy","actionKind":"auto_resume","summary":"旧版再開","expectedTurnSeq":1,"startedAtEpoch":1000}}]}}"#
+        );
+        fs::write(ResidentRuntimeStore::file_path(&chiasma_home), legacy_runtime).expect("write runtime");
+        let loaded_rt = ResidentRuntimeStore::load(&chiasma_home);
+        assert_eq!(loaded_rt.tracked_autonomous_runs.len(), 1);
+        assert!(loaded_rt.tracked_autonomous_runs[0].runner_instance_id.is_empty());
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.tracked_autonomous_runs = loaded_rt.tracked_autonomous_runs;
+        }
+        state.reconcile_tracked_autonomous_runs();
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.tracked_autonomous_runs.is_empty());
+            assert_eq!(mgr.chia.history.len(), 1);
+            assert_eq!(mgr.chia.history[0].outcome, "interrupted");
+            assert!(!mgr.chia.history[0].summary.contains("NEW_BOOT_COMPLETED"));
+        }
+
+        // 2. Legacy autoResumeState without pendingRunnerInstanceId -> safely clears and marks failure
+        let ws_legacy = r#"{"workspaceSaveVersion":1,"quickSessions":[{"id":"sess-legacy","title":"Legacy","agent":"codex","status":"needs_decision","finalStatus":"disconnected","stopReason":"disconnected","autoResumeState":{"dateKey":"2026-12-16","countToday":1,"lastStopReason":"disconnected","escalatedToHuman":false,"pendingTurnSeq":1}}],"epics":[]}"#;
+        fs::write(repo.join(".chiasma/workspace-state.json"), ws_legacy).expect("write ws");
+        let parsed_ws = JsonValue::parse(ws_legacy).expect("parse ws");
+        let mut samples = Vec::new();
+        assert!(reconcile_pending_auto_resumes_for_project_with_outcomes(
+            &state,
+            &pid,
+            &repo.to_string_lossy(),
+            &parsed_ws,
+            &mut samples,
+        ));
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].is_failure);
+        let after_ws = JsonValue::parse(
+            &fs::read_to_string(repo.join(".chiasma/workspace-state.json")).expect("read ws"),
+        )
+        .expect("parse after");
+        assert!(after_ws.pointer("/quickSessions/0/autoResumeState/pendingTurnSeq").is_none());
+        assert_eq!(
+            after_ws.pointer("/quickSessions/0/autoResumeState/escalatedToHuman").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // 3. Identified regular run records once and deduplicates repeat observations
+        let reg_run = TrackedAutonomousRun {
+            run_key: format!("auto_resume:{pid}:sess-legacy:{rid}:1"),
+            growth_key: format!("auto-resume-outcome:{pid}:sess-legacy:{rid}:seq1"),
+            is_rework: false,
+            project_id: pid,
+            project_name: "repo".to_string(),
+            session_id: "sess-legacy".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "正規再開".to_string(),
+            expected_turn_seq: 1,
+            runner_instance_id: rid,
+            started_at_epoch: 1050,
+        };
+        lock_or_recover(&state.resident_agent)
+            .tracked_autonomous_runs
+            .push(reg_run.clone());
+        state.reconcile_tracked_autonomous_runs();
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            DesktopAppState::finalize_tracked_run(&mut mgr, &reg_run, "completed", "NEW_BOOT_COMPLETED", false, 1055);
+            assert_eq!(mgr.chia.history.len(), 2);
+            assert_eq!(mgr.chia.history[0].outcome, "completed");
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 2);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_legacy_unidentified_pr_last_action_blocks_push_and_allows_verified() {
+        let (root, repo, state, _pid) = setup_resident_test_state("chia-legacy-unid-pr");
+        let rid = state.runner.instance_id().to_string();
+
+        assert!(WorktreeManager::run_git(&repo, &["config", "user.name", "Test"]).expect("cfg").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["config", "user.email", "t@example.com"]).expect("cfg").status.success());
+        fs::write(repo.join("a.txt"), "v1\n").expect("write");
+        assert!(WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["commit", "-m", "v1"]).expect("commit").status.success());
+        let sha1 = String::from_utf8_lossy(
+            &WorktreeManager::run_git(&repo, &["rev-parse", "HEAD"]).expect("sha1").stdout,
+        )
+        .trim()
+        .to_string();
+        fs::write(repo.join("a.txt"), "v2\n").expect("write");
+        assert!(WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
+        assert!(WorktreeManager::run_git(&repo, &["commit", "-m", "v2"]).expect("commit").status.success());
+
+        let ok_cmd = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"NEW_BOOT_COMPLETED"}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":5}}'"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state
+            .runner
+            .spawn_session_process("sess-legacy", crate::AgentKind::Codex, &ok_cmd, &[])
+            .expect("spawn sess-legacy");
+        let snap = wait_runner_snapshot(&state.runner, "sess-legacy", |s| {
+            s.status == SessionStatus::Completed
+        });
+        assert_eq!(snap.turn_seq, 1);
+
+        let legacy_pa_json = JsonValue::parse(&format!(
+            r#"{{"handledCommentIds":[],"attemptsByKey":{{}},"streakByTrigger":{{}},"dailyDateKey":"2026-12-16","dailyCountByTrigger":{{}},"lastHeadSha":"{sha1}","status":"修正中","lastAction":{{"kind":"enqueue_fix","trigger":"ci_failure","headSha":"{sha1}","at":1000,"localHeadSha":"{sha1}","prNumber":77,"repoPath":"{}","turnSeq":1}}}}"#,
+            repo.to_string_lossy()
+        ))
+        .expect("parse legacy pa");
+        let legacy_pa = crate::resident_pr::PrAutopilotStateDoc::from_json(Some(&legacy_pa_json), "2026-12-16");
+        let legacy_la = legacy_pa.last_action.expect("last_action");
+        assert!(legacy_la.runner_instance_id.is_none());
+        let scan_target = SessionScanTarget {
+            session_id: "sess-legacy".to_string(),
+            kind: "quick".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "Legacy".to_string(),
+            agent_slug: "codex".to_string(),
+            model_variant: None,
+            approval_mode: None,
+            external_session_id: None,
+            worktree_path: Some(repo.to_string_lossy().to_string()),
+            worktree_branch: Some("main".to_string()),
+            worktree_mode: Some("worktree".to_string()),
+            base_branch: "main".to_string(),
+            pr_number: Some(77),
+            pr_url: None,
+            open_prs: Vec::new(),
+            open_issue_numbers: Vec::new(),
+            pr_autopilot_mode: "auto_fix".to_string(),
+            pr_autopilot_state_json: None,
+            stop_reason: String::new(),
+            manually_stopped: false,
+            has_pending_approval: false,
+            question_summary: String::new(),
+            has_queued_turn: false,
+            auto_resume_count_today: 0,
+            auto_resume_date_key: String::new(),
+            auto_resume_last_reason: String::new(),
+            auto_resume_last_attempt_ms: 0,
+            auto_resume_escalated: false,
+            blocked_work_count: 0,
+        };
+        assert!(matches!(
+            evaluate_fix_turn_outcome(&state, &repo.to_string_lossy(), &scan_target, 77, &sha1, &legacy_la),
+            FixTurnOutcome::Interrupted { .. }
+        ));
+
+        let verified_la = crate::resident_pr::PrLastAction {
+            runner_instance_id: Some(rid),
+            ..legacy_la
+        };
+        assert!(matches!(
+            evaluate_fix_turn_outcome(&state, &repo.to_string_lossy(), &scan_target, 77, &sha1, &verified_la),
+            FixTurnOutcome::Succeeded { .. }
+        ));
+
         let _ = fs::remove_dir_all(&root);
     }
 }
