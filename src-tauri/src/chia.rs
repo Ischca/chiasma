@@ -1227,6 +1227,27 @@ impl ChiaCoordinator {
         );
     }
 
+    fn preserve_llm_error_candidates(
+        &mut self,
+        mut candidates: Vec<ChiaCandidate>,
+        permitted_count: usize,
+        global_paused: bool,
+    ) {
+        for c in &mut candidates {
+            c.executable_autonomously = false;
+            c.action_kind = ChiaActionKind::EscalateAttention;
+        }
+        self.decision.state = if global_paused {
+            ChiaLifecycleState::Paused
+        } else {
+            ChiaLifecycleState::WaitingHuman
+        };
+        self.decision.candidate_count = candidates.len();
+        self.decision.permitted_project_count = permitted_count;
+        self.decision.top_candidate = candidates.first().cloned();
+        self.candidates = candidates;
+    }
+
     #[expect(clippy::too_many_arguments, reason = "プロジェクト横断評価と実Harness²教訓件数を明示的に受け取るため")]
     pub fn evaluate_cross_project_with_lessons(
         &mut self,
@@ -1274,19 +1295,7 @@ impl ChiaCoordinator {
         }
 
         if self.last_llm_error.is_some() {
-            for c in &mut candidates {
-                c.executable_autonomously = false;
-                c.action_kind = ChiaActionKind::EscalateAttention;
-            }
-            self.decision.state = if global_paused {
-                ChiaLifecycleState::Paused
-            } else {
-                ChiaLifecycleState::WaitingHuman
-            };
-            self.decision.candidate_count = candidates.len();
-            self.decision.permitted_project_count = permitted.len();
-            self.decision.top_candidate = candidates.first().cloned();
-            self.candidates = candidates;
+            self.preserve_llm_error_candidates(candidates, permitted.len(), global_paused);
             return;
         }
 
