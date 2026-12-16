@@ -325,6 +325,13 @@ impl TrackedAutonomousRun {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+pub struct TestReconcileSync {
+    pub arrived: std::sync::Arc<std::sync::Barrier>,
+    pub proceed: std::sync::Arc<std::sync::Barrier>,
+}
+
 #[derive(Debug, Default)]
 pub struct ResidentAgentManager {
     pub runtime: ResidentRuntimeStore,
@@ -342,6 +349,8 @@ pub struct ResidentAgentManager {
     pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub pr_attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub notified_keys: HashSet<String>,
+    #[cfg(test)]
+    pub test_reconcile_sync: Option<std::sync::Arc<TestReconcileSync>>,
 }
 
 impl ResidentAgentManager {
@@ -4424,6 +4433,71 @@ impl DesktopAppState {
         out
     }
 
+    fn reconcile_single_tracked_run(
+        &self,
+        run: &TrackedAutonomousRun,
+        current_runner_id: &str,
+        now_epoch: u64,
+        active_projects: &mut HashSet<String>,
+    ) -> bool {
+        if run.runner_instance_id.is_empty() || run.runner_instance_id != current_runner_id {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            let msg = if run.runner_instance_id.is_empty() {
+                format!("{} の実行元識別子が未記録のため安全に中断確定しました", run.summary)
+            } else {
+                format!("{} は再起動により中断されました", run.summary)
+            };
+            Self::finalize_tracked_run(&mut mgr, run, "interrupted", &msg, true, now_epoch);
+            return true;
+        }
+        match self.runner.snapshot_with_seq(&run.session_id) {
+            Some(snap_seq) if snap_seq.snapshot.turn_seq != run.expected_turn_seq => {
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                let msg = format!(
+                    "{} が別ターンにより中断されました (expected seq={}, actual seq={})",
+                    run.summary, run.expected_turn_seq, snap_seq.snapshot.turn_seq
+                );
+                Self::finalize_tracked_run(&mut mgr, run, "interrupted", &msg, true, now_epoch);
+                true
+            }
+            Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::Running => {
+                active_projects.insert(run.project_id.clone());
+                false
+            }
+            Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::AwaitingApproval => false,
+            Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::Completed => {
+                let snap = &snap_seq.snapshot;
+                self.reconcile_direct_turn_spine(&run.session_id, snap, snap_seq.base_event_seq);
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                let (outcome, msg, is_fail) = if let Some(err) = last_turn_failed_reason(&snap.events) {
+                    ("failed", format!("{} 失敗: {err}", run.summary), true)
+                } else {
+                    let reply = extract_last_reply_summary(&snap.events);
+                    let m = if reply.trim().is_empty() { run.summary.clone() } else { reply };
+                    ("completed", m, false)
+                };
+                Self::finalize_tracked_run(&mut mgr, run, outcome, &msg, is_fail, now_epoch);
+                true
+            }
+            Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::Failed => {
+                let snap = &snap_seq.snapshot;
+                self.reconcile_direct_turn_spine(&run.session_id, snap, snap_seq.base_event_seq);
+                let err = last_turn_failed_reason(&snap.events)
+                    .unwrap_or_else(|| "ターン実行に失敗しました".to_string());
+                let msg = format!("{} 失敗: {err}", run.summary);
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                Self::finalize_tracked_run(&mut mgr, run, "failed", &msg, true, now_epoch);
+                true
+            }
+            Some(_) | None => {
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                let msg = format!("{} が中断されました", run.summary);
+                Self::finalize_tracked_run(&mut mgr, run, "interrupted", &msg, true, now_epoch);
+                true
+            }
+        }
+    }
+
     pub(crate) fn reconcile_tracked_autonomous_runs(&self) {
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
@@ -4434,82 +4508,37 @@ impl DesktopAppState {
         if runs_snapshot.is_empty() {
             return;
         }
-        let initial_len = runs_snapshot.len();
-        let mut remaining = Vec::new();
+        let snapshot_keys: HashSet<String> = runs_snapshot.iter().map(|r| r.run_key.clone()).collect();
+        let mut finalized_keys: HashSet<String> = HashSet::new();
         let mut active_projects = HashSet::new();
-        let mut any_finalized = false;
         let current_runner_id = self.runner.instance_id().to_string();
-        for run in runs_snapshot {
-            if run.runner_instance_id.is_empty() || run.runner_instance_id != current_runner_id {
-                let mut mgr = lock_or_recover(&self.resident_agent);
-                let msg = if run.runner_instance_id.is_empty() {
-                    format!("{} の実行元識別子が未記録のため安全に中断確定しました", run.summary)
-                } else {
-                    format!("{} は再起動により中断されました", run.summary)
-                };
-                Self::finalize_tracked_run(&mut mgr, &run, "interrupted", &msg, true, now_epoch);
-                any_finalized = true;
-                continue;
-            }
-            match self.runner.snapshot_with_seq(&run.session_id) {
-                Some(snap_seq) if snap_seq.snapshot.turn_seq != run.expected_turn_seq => {
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    let msg = format!(
-                        "{} が別ターンにより中断されました (expected seq={}, actual seq={})",
-                        run.summary, run.expected_turn_seq, snap_seq.snapshot.turn_seq
-                    );
-                    Self::finalize_tracked_run(&mut mgr, &run, "interrupted", &msg, true, now_epoch);
-                    any_finalized = true;
-                }
-                Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::Running => {
-                    active_projects.insert(run.project_id.clone());
-                    remaining.push(run);
-                }
-                Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::AwaitingApproval => {
-                    remaining.push(run);
-                }
-                Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::Completed => {
-                    let snap = &snap_seq.snapshot;
-                    self.reconcile_direct_turn_spine(&run.session_id, snap, snap_seq.base_event_seq);
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    if let Some(err) = last_turn_failed_reason(&snap.events) {
-                        let msg = format!("{} 失敗: {err}", run.summary);
-                        Self::finalize_tracked_run(&mut mgr, &run, "failed", &msg, true, now_epoch);
-                    } else {
-                        let reply = extract_last_reply_summary(&snap.events);
-                        let msg = if reply.trim().is_empty() {
-                            run.summary.clone()
-                        } else {
-                            reply
-                        };
-                        Self::finalize_tracked_run(&mut mgr, &run, "completed", &msg, false, now_epoch);
-                    }
-                    any_finalized = true;
-                }
-                Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::Failed => {
-                    let snap = &snap_seq.snapshot;
-                    self.reconcile_direct_turn_spine(&run.session_id, snap, snap_seq.base_event_seq);
-                    let err = last_turn_failed_reason(&snap.events)
-                        .unwrap_or_else(|| "ターン実行に失敗しました".to_string());
-                    let msg = format!("{} 失敗: {err}", run.summary);
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    Self::finalize_tracked_run(&mut mgr, &run, "failed", &msg, true, now_epoch);
-                    any_finalized = true;
-                }
-                Some(_) | None => {
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    let msg = format!("{} が中断されました", run.summary);
-                    Self::finalize_tracked_run(&mut mgr, &run, "interrupted", &msg, true, now_epoch);
-                    any_finalized = true;
-                }
+        for run in &runs_snapshot {
+            if self.reconcile_single_tracked_run(run, &current_runner_id, now_epoch, &mut active_projects) {
+                finalized_keys.insert(run.run_key.clone());
             }
         }
-        let runs_changed = remaining.len() != initial_len;
+        let any_finalized = !finalized_keys.is_empty();
+        #[cfg(test)]
+        {
+            let sync_opt = lock_or_recover(&self.resident_agent).test_reconcile_sync.clone();
+            if let Some(sync) = sync_opt {
+                sync.arrived.wait();
+                sync.proceed.wait();
+            }
+        }
         let prev_in_flight = {
             let mut mgr = lock_or_recover(&self.resident_agent);
             let prev = mgr.in_flight_projects.clone();
-            mgr.tracked_autonomous_runs = remaining.clone();
-            mgr.runtime.tracked_autonomous_runs = remaining;
+            let before_len = mgr.tracked_autonomous_runs.len();
+            mgr.tracked_autonomous_runs
+                .retain(|r| !finalized_keys.contains(&r.run_key));
+            let runs_changed = mgr.tracked_autonomous_runs.len() != before_len;
+            mgr.runtime.tracked_autonomous_runs = mgr.tracked_autonomous_runs.clone();
+            for r in &mgr.tracked_autonomous_runs {
+                if !snapshot_keys.contains(&r.run_key) {
+                    active_projects.insert(r.project_id.clone());
+                }
+            }
             mgr.in_flight_projects = active_projects;
             if any_finalized || runs_changed {
                 let _ = mgr.runtime.save(&chiasma_home);
@@ -9000,6 +9029,148 @@ mod tests {
 
         let _ = state.runner.kill_session("sess-shared");
         let _ = state.runner.kill_session("sess-valid");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn spawn_and_record_running_test_run(
+        state: &DesktopAppState,
+        repo: &Path,
+        proj: &ProjectRecord,
+        chiasma_home: &Path,
+        session_id: &str,
+        run_key: &str,
+        growth_key: &str,
+    ) {
+        let sleep_cmd = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state
+            .runner
+            .spawn_session_process(session_id, crate::AgentKind::Codex, &sleep_cmd, &[])
+            .expect("spawn running");
+        let snap = wait_runner_snapshot(&state.runner, session_id, |s| s.status == SessionStatus::Running);
+        let rid = state.runner.instance_id().to_string();
+        record_planned_execution_outcome(
+            state,
+            proj,
+            chiasma_home,
+            session_id,
+            "auto_resume",
+            Some("並行追加実行2"),
+            &[],
+            Some(TrackedAutonomousRun {
+                run_key: run_key.to_string(),
+                project_id: proj.id.clone(),
+                project_name: proj.name.clone(),
+                session_id: session_id.to_string(),
+                action_kind: "auto_resume".to_string(),
+                summary: "並行追加実行2".to_string(),
+                expected_turn_seq: snap.turn_seq,
+                runner_instance_id: rid,
+                started_at_epoch: 1010,
+                growth_key: growth_key.to_string(),
+                is_rework: false,
+            }),
+            &[],
+            1010,
+            false,
+        );
+    }
+
+    fn complete_test_session_turn(state: &DesktopAppState, repo: &Path, session_id: &str) -> u64 {
+        let _ = state.runner.kill_session(session_id);
+        wait_runner_snapshot(&state.runner, session_id, |snap| snap.status != SessionStatus::Running);
+        let ok_cmd = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"DONE_2"}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":5}}'"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state.runner.spawn_session_process(session_id, crate::AgentKind::Codex, &ok_cmd, &[]).expect("spawn sess ok");
+        wait_runner_snapshot(&state.runner, session_id, |snap| snap.status == SessionStatus::Completed).turn_seq
+    }
+
+    fn assert_concurrent_reconcile_final_state(state: &DesktopAppState) {
+        let mgr = lock_or_recover(&state.resident_agent);
+        assert!(mgr.tracked_autonomous_runs.is_empty());
+        assert!(mgr.in_flight_projects.is_empty());
+        assert_eq!(mgr.chia.growth.recorded_outcome_keys.len(), 2);
+        assert!(mgr.chia.growth.recorded_outcome_keys.iter().any(|k| k == "growth-run-1"));
+        assert!(mgr.chia.growth.recorded_outcome_keys.iter().any(|k| k == "growth-run-2"));
+        assert_eq!(mgr.chia.history.iter().filter(|h| h.session_id.as_deref() == Some("sess-1")).count(), 1);
+        assert_eq!(mgr.chia.history.iter().filter(|h| h.session_id.as_deref() == Some("sess-2")).count(), 1);
+    }
+
+    #[test]
+    fn test_reconcile_preserves_concurrently_recorded_run_and_records_each_outcome_once() {
+        let (root, repo, state, pid1) = setup_resident_test_state("chia-concurrent-reconcile");
+        let chiasma_home = state.chiasma_home_dir();
+        let rid = state.runner.instance_id().to_string();
+
+        spawn_completed_codex_mock(&state, &repo, "sess-1");
+        let seq1 = state.runner.snapshot("sess-1").map(|s| s.turn_seq).unwrap_or(1);
+        let arrived = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let proceed = std::sync::Arc::new(std::sync::Barrier::new(2));
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.in_flight_projects.insert(pid1.clone());
+            mgr.tracked_autonomous_runs.push(TrackedAutonomousRun {
+                run_key: "run-1".to_string(),
+                project_id: pid1.clone(),
+                project_name: "Proj 1".to_string(),
+                session_id: "sess-1".to_string(),
+                action_kind: "auto_resume".to_string(),
+                summary: "既存実行1".to_string(),
+                expected_turn_seq: seq1,
+                runner_instance_id: rid,
+                started_at_epoch: 1000,
+                growth_key: "growth-run-1".to_string(),
+                is_rework: false,
+            });
+            mgr.test_reconcile_sync = Some(std::sync::Arc::new(TestReconcileSync {
+                arrived: std::sync::Arc::clone(&arrived),
+                proceed: std::sync::Arc::clone(&proceed),
+            }));
+        }
+
+        let pid2 = "proj-2".to_string();
+        let mut proj2 = lock_or_recover(&state.project_registry).projects[0].clone();
+        proj2.id = pid2.clone();
+        proj2.name = "Proj 2".to_string();
+        std::thread::scope(|s| {
+            let handle = s.spawn(|| state.reconcile_tracked_autonomous_runs());
+            arrived.wait();
+            spawn_and_record_running_test_run(&state, &repo, &proj2, &chiasma_home, "sess-2", "run-2", "growth-run-2");
+            proceed.wait();
+            handle.join().expect("reconcile thread join");
+        });
+
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.test_reconcile_sync = None;
+            assert_eq!(mgr.tracked_autonomous_runs.len(), 1);
+            assert_eq!(mgr.tracked_autonomous_runs[0].run_key, "run-2");
+            assert_eq!(mgr.runtime.tracked_autonomous_runs.len(), 1);
+            assert!(!mgr.in_flight_projects.contains(&pid1));
+            assert!(mgr.in_flight_projects.contains(&pid2));
+            assert_eq!(mgr.chia.growth.recorded_outcome_keys.len(), 1);
+        }
+        assert_eq!(ResidentRuntimeStore::load(&chiasma_home).tracked_autonomous_runs.len(), 1);
+
+        let seq2_done = complete_test_session_turn(&state, &repo, "sess-2");
+        lock_or_recover(&state.resident_agent).tracked_autonomous_runs[0].expected_turn_seq = seq2_done;
+        state.reconcile_tracked_autonomous_runs();
+        state.reconcile_tracked_autonomous_runs();
+
+        assert_concurrent_reconcile_final_state(&state);
         let _ = fs::remove_dir_all(&root);
     }
 }
