@@ -18,7 +18,11 @@ import type {
 } from "../types/kanban";
 import { SettingsSystemTabs } from "./SettingsSystemTabs";
 import { SettingsAgentsTab } from "./SettingsAgentsTab";
+import { SettingsChiaTab, type ChiaProjectSettingItem } from "./SettingsChiaTab";
 import { SettingsBrowserTab } from "./SettingsBrowserTab";
+import type { ChiaAppearanceConfig, ChiaKarteResponse } from "../lib/chia";
+import type { CorrectChiaKarteHandler } from "./ChiaKarteSection";
+import type { ResidentPermission, ResidentStatusResponse } from "../lib/residentAgent";
 import { SettingsReplyDisplayTab } from "./SettingsReplyDisplayTab";
 import type { ResolvedReplyPolishModel } from "../lib/replyHooks/model";
 import type { ReplyPolishSettings } from "../lib/replyHooks/settings";
@@ -88,6 +92,30 @@ export interface SettingsModalProps {
   setDefaultConductorModelId: React.Dispatch<React.SetStateAction<string>>;
   defaultConductorEffort: ReasoningEffort;
   setDefaultConductorEffort: React.Dispatch<React.SetStateAction<ReasoningEffort>>;
+  chiaModelMode: "follow_conductor" | "custom";
+  setChiaModelMode: React.Dispatch<React.SetStateAction<"follow_conductor" | "custom">>;
+  chiaAgent: AgentKind;
+  setChiaAgent: React.Dispatch<React.SetStateAction<AgentKind>>;
+  chiaModelId: string;
+  setChiaModelId: React.Dispatch<React.SetStateAction<string>>;
+  chiaEffort: ReasoningEffort;
+  setChiaEffort: React.Dispatch<React.SetStateAction<ReasoningEffort>>;
+  chiaKarte?: ChiaKarteResponse | null | undefined;
+  onToggleChiaKarteLearning?: (() => void) | undefined;
+  onCorrectChiaKarteEntry?: CorrectChiaKarteHandler | undefined;
+  onDeleteChiaKarteEntry?: ((id: string) => void) | undefined;
+  chiaAppearance?: ChiaAppearanceConfig | undefined;
+  onUpdateChiaAppearance?: ((patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => void) | undefined;
+  projects?: readonly ChiaProjectSettingItem[] | undefined;
+  residentStatus?: ResidentStatusResponse | null | undefined;
+  residentPaused?: boolean | undefined;
+  onToggleResidentPause?: (() => void) | undefined;
+  onUpdateProjectResident?:
+    | ((
+        projectId: string,
+        residentAgent: { enabled: boolean; permission: ResidentPermission }
+      ) => Promise<void> | void)
+    | undefined;
   defaultWorkerAgent: AgentKind;
   setDefaultWorkerAgent: React.Dispatch<React.SetStateAction<AgentKind>>;
   defaultWorkerModelId: string;
@@ -459,6 +487,32 @@ export const SettingsModal = React.memo<SettingsModalProps>((props) => {
               />
             )}
             {props.settingsTab === "agents" && renderAgentsTab(props)}
+            {props.settingsTab === "chia" && (
+              <SettingsChiaTab
+                chiaModelMode={props.chiaModelMode}
+                setChiaModelMode={props.setChiaModelMode}
+                chiaAgent={props.chiaAgent}
+                setChiaAgent={props.setChiaAgent}
+                chiaModelId={props.chiaModelId}
+                setChiaModelId={props.setChiaModelId}
+                chiaEffort={props.chiaEffort}
+                setChiaEffort={props.setChiaEffort}
+                defaultConductorAgent={props.defaultConductorAgent}
+                defaultConductorModelId={props.defaultConductorModelId}
+                defaultConductorEffort={props.defaultConductorEffort}
+                chiaKarte={props.chiaKarte}
+                onToggleChiaKarteLearning={props.onToggleChiaKarteLearning}
+                onCorrectChiaKarteEntry={props.onCorrectChiaKarteEntry}
+                onDeleteChiaKarteEntry={props.onDeleteChiaKarteEntry}
+                chiaAppearance={props.chiaAppearance}
+                onUpdateChiaAppearance={props.onUpdateChiaAppearance}
+                projects={props.projects}
+                residentStatus={props.residentStatus}
+                residentPaused={props.residentPaused}
+                onToggleResidentPause={props.onToggleResidentPause}
+                onUpdateProjectResident={props.onUpdateProjectResident}
+              />
+            )}
             {props.settingsTab === "browser" && renderBrowserTab(props)}
           </div>
         </section>

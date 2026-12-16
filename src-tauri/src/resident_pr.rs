@@ -142,6 +142,7 @@ pub struct PrLastAction {
     pub pr_number: Option<u64>,
     pub repo_path: Option<String>,
     pub turn_seq: Option<u64>,
+    pub runner_instance_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -224,6 +225,12 @@ impl PrAutopilotStateDoc {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 let turn_seq = la.get("turnSeq").and_then(JsonValue::as_u64).filter(|&n| n > 0);
+                let runner_instance_id = la
+                    .get("runnerInstanceId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 Some(PrLastAction {
                     kind,
                     trigger,
@@ -233,6 +240,7 @@ impl PrAutopilotStateDoc {
                     pr_number,
                     repo_path,
                     turn_seq,
+                    runner_instance_id,
                 })
             }),
             escalation: v.get("escalation").and_then(|es| {
@@ -296,6 +304,9 @@ impl PrAutopilotStateDoc {
             }
             if let Some(seq) = la.turn_seq {
                 la_b = la_b.num_u64("turnSeq", seq);
+            }
+            if let Some(ref rid) = la.runner_instance_id {
+                la_b = la_b.str("runnerInstanceId", rid);
             }
             b = b.val("lastAction", la_b.build());
         }
@@ -399,6 +410,7 @@ fn check_pr_guards(
             pr_number: None,
             repo_path: None,
             turn_seq: None,
+            runner_instance_id: None,
         });
         next.status = format!("要対応: {r}");
         (r, next)
@@ -437,6 +449,7 @@ fn record_pr_attempt(
         pr_number: None,
         repo_path: None,
         turn_seq: None,
+        runner_instance_id: None,
     });
     next.status = status.to_string();
     next
@@ -560,6 +573,7 @@ fn resolve_pr_last_action(
                 pr_number: la.pr_number,
                 repo_path: la.repo_path,
                 turn_seq: la.turn_seq,
+                runner_instance_id: la.runner_instance_id,
             });
             next.status = format!("PR #{pr_num} の修正を push しています");
             Some(ResidentPrPlan::Push {

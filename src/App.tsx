@@ -13,6 +13,24 @@ import {
   type ResidentStatusResponse,
 } from "./lib/residentAgent";
 import {
+  correctChiaKarteEntry,
+  delegateChiaBots,
+  deleteChiaKarteEntry,
+  deriveChiaActivityState,
+  fetchChiaBots,
+  fetchChiaGrowth,
+  fetchChiaKarte,
+  fetchChiaStatus,
+  setChiaKarteLearning,
+  updateChiaAppearance,
+  type ChiaAppearanceConfig,
+  type ChiaBotsResponse,
+  type ChiaGrowthResponse,
+  type ChiaKarteResponse,
+  type ChiaStatusResponse,
+  type KarteCategory,
+} from "./lib/chia";
+import {
   buildAttentionQueueItems,
   buildAutoResumeQueuedEntry,
   classifyDisconnectedProbeResult,
@@ -485,6 +503,13 @@ export function App() {
     useState<string>("claude-opus-5-5");
   const [defaultConductorEffort, setDefaultConductorEffort] =
     useState<ReasoningEffort>("xhigh");
+
+  const [chiaModelMode, setChiaModelMode] = useState<"follow_conductor" | "custom">(
+    "follow_conductor"
+  );
+  const [chiaAgent, setChiaAgent] = useState<AgentKind>("claude_code");
+  const [chiaModelId, setChiaModelId] = useState<string>("claude-opus-5-5");
+  const [chiaEffort, setChiaEffort] = useState<ReasoningEffort>("xhigh");
 
   const [defaultReviewerAgent, setDefaultReviewerAgent] =
     useState<AgentKind>("codex");
@@ -2291,6 +2316,26 @@ export function App() {
     if (roleEfforts.conductor !== undefined) {
       setDefaultConductorEffort(roleEfforts.conductor);
     }
+    if (data.chiaModelMode === "custom" || data.chiaModelMode === "follow_conductor") {
+      setChiaModelMode(data.chiaModelMode);
+    }
+    if (
+      data.chiaAgent === "claude_code" ||
+      data.chiaAgent === "codex" ||
+      data.chiaAgent === "antigravity"
+    ) {
+      setChiaAgent(data.chiaAgent);
+    }
+    if (typeof data.chiaModelId === "string" && data.chiaModelId) {
+      const cAgent: AgentKind =
+        data.chiaAgent === "codex" || data.chiaAgent === "antigravity"
+          ? data.chiaAgent
+          : "claude_code";
+      setChiaModelId(getModelSpecById(data.chiaModelId, cAgent).id);
+    }
+    if (data.chiaEffort) {
+      setChiaEffort(data.chiaEffort);
+    }
     if (
       data.defaultReviewerAgent === "claude_code" ||
       data.defaultReviewerAgent === "codex" ||
@@ -3324,6 +3369,10 @@ export function App() {
       defaultConductorAgent,
       defaultConductorModelId,
       defaultConductorEffort,
+      chiaModelMode,
+      chiaAgent,
+      chiaModelId,
+      chiaEffort,
       defaultReviewerAgent,
       defaultReviewerModelId,
       defaultReviewerEffort,
@@ -3403,6 +3452,10 @@ export function App() {
     defaultConductorAgent,
     defaultConductorModelId,
     defaultConductorEffort,
+    chiaModelMode,
+    chiaAgent,
+    chiaModelId,
+    chiaEffort,
     defaultReviewerAgent,
     defaultReviewerModelId,
     defaultReviewerEffort,
@@ -6753,12 +6806,63 @@ export function App() {
   const initialAttentionSeededRef = useRef<boolean>(false);
   const [residentStatus, setResidentStatus] = useState<ResidentStatusResponse | null>(null);
   const [residentAttention, setResidentAttention] = useState<ResidentAttentionItem[]>([]);
+  const [chiaStatus, setChiaStatus] = useState<ChiaStatusResponse | null>(null);
+  const [chiaBots, setChiaBots] = useState<ChiaBotsResponse | null>(null);
+  const [chiaKarte, setChiaKarte] = useState<ChiaKarteResponse | null>(null);
+  const [chiaGrowth, setChiaGrowth] = useState<ChiaGrowthResponse | null>(null);
+  const [chiaConnectionLost, setChiaConnectionLost] = useState(false);
 
   const refreshResidentState = useCallback(async () => {
-    const [st, att] = await Promise.all([fetchResidentStatus(), fetchResidentAttention()]);
-    if (st) setResidentStatus(st);
-    setResidentAttention(att);
+    try {
+      const [st, att, cSt, cBots, cKarte, cGrowth] = await Promise.all([
+        fetchResidentStatus(),
+        fetchResidentAttention(),
+        fetchChiaStatus(),
+        fetchChiaBots(),
+        fetchChiaKarte(),
+        fetchChiaGrowth(),
+      ]);
+      if (!st && !cSt) {
+        setChiaConnectionLost(true);
+        setChiaBots(null);
+        setResidentAttention([]);
+        return;
+      }
+      setChiaConnectionLost(false);
+      if (st) setResidentStatus(st);
+      setResidentAttention(att);
+      if (cSt) setChiaStatus(cSt);
+      setChiaBots(cBots ?? null);
+      if (cKarte) setChiaKarte(cKarte);
+      if (cGrowth) setChiaGrowth(cGrowth);
+    } catch {
+      setChiaConnectionLost(true);
+      setChiaBots(null);
+      setResidentAttention([]);
+    }
   }, []);
+
+  const chiaActivity = useMemo(
+    () =>
+      deriveChiaActivityState({
+        chiaStatus,
+        residentStatus,
+        chiaBots,
+        attentionItems: residentAttention,
+        connectionLost: chiaConnectionLost || (stateLoaded && !bridgeConnected),
+      }),
+    [chiaStatus, residentStatus, chiaBots, residentAttention, chiaConnectionLost, stateLoaded, bridgeConnected]
+  );
+
+  useEffect(() => {
+    document.documentElement.dataset["chiaPhase"] = chiaActivity.phase;
+  }, [chiaActivity.phase]);
+
+  useEffect(() => {
+    if (stateLoaded && bridgeConnected) {
+      void refreshResidentState();
+    }
+  }, [stateLoaded, bridgeConnected, refreshResidentState]);
 
   useEffect(() => {
     if (!stateLoaded) return;
@@ -6789,6 +6893,93 @@ export function App() {
     }
   }, [residentStatus?.paused, refreshResidentState]);
 
+  const handleDelegateToChia = useCallback(
+    async (objective: string): Promise<boolean> => {
+      if (!activeProject?.id || !objective.trim()) return false;
+      const res = await delegateChiaBots({
+        projectId: activeProject.id,
+        sessionId: selectedSubItemId ?? selectedQuickId ?? `chia-${activeProject.id}`,
+        objective: objective.trim(),
+        engineKind: "orchestrator",
+      });
+      if (!res.ok) {
+        setToastMessage(`Chia への依頼に失敗しました: ${res.error}`);
+        return false;
+      }
+      await refreshResidentState();
+      if (res.tasks.length > 0) {
+        const planId = res.tasks[0]?.planId;
+        const planSuffix = planId ? ` (${planId})` : "";
+        setToastMessage(`Chia が ${res.tasks.length} 件の派生Botタスクを割り当てました${planSuffix}`);
+      } else {
+        setToastMessage("Chia に委任対象となるタスクが見つかりませんでした");
+      }
+      return true;
+    },
+    [activeProject?.id, selectedSubItemId, selectedQuickId, refreshResidentState]
+  );
+
+  const handleOpenChiaSettings = useCallback(() => {
+    setSettingsTab("chia");
+    setIsSettingsOpen(true);
+  }, []);
+
+  const handleOpenAttentionQueue = useCallback(() => {
+    setSelectedQuickId(null);
+    setSelectedSubItemId(null);
+    setCenterMode("attention_queue");
+  }, []);
+
+  const handleToggleChiaKarteLearning = useCallback(async () => {
+    const nextEnabled = !(chiaKarte?.learningEnabled ?? true);
+    const ok = await setChiaKarteLearning(nextEnabled);
+    if (ok) {
+      await refreshResidentState();
+      setToastMessage(nextEnabled ? "Chia カルテ学習を再開しました" : "Chia カルテ学習を停止しました");
+    }
+  }, [chiaKarte?.learningEnabled, refreshResidentState]);
+
+  const handleCorrectChiaKarteEntry = useCallback(
+    async (payload: {
+      id: string;
+      category?: KarteCategory;
+      observation?: string;
+      guidanceStrategy?: string;
+    }): Promise<{ ok: true } | { ok: false; error: string }> => {
+      const res = await correctChiaKarteEntry(payload);
+      if (res.ok) {
+        await refreshResidentState();
+        setToastMessage("カルテ項目を訂正しました");
+        return { ok: true };
+      }
+      setToastMessage(`カルテ項目の訂正に失敗しました: ${res.error}`);
+      return { ok: false, error: res.error };
+    },
+    [refreshResidentState]
+  );
+
+  const handleDeleteChiaKarteEntry = useCallback(
+    async (id: string) => {
+      const ok = await deleteChiaKarteEntry({ id });
+      if (ok) {
+        await refreshResidentState();
+        setToastMessage("カルテ項目を削除しました");
+      }
+    },
+    [refreshResidentState]
+  );
+
+  const handleUpdateChiaAppearance = useCallback(
+    async (patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => {
+      const updated = await updateChiaAppearance(patch);
+      if (updated) {
+        await refreshResidentState();
+        setToastMessage(patch.reset ? "Chia の外見を初期化しました" : "Chia の外見を更新しました");
+      }
+    },
+    [refreshResidentState]
+  );
+
   const attentionQueueItems = useMemo(() => {
     const localItems = buildAttentionQueueItems({
       epics,
@@ -6816,6 +7007,12 @@ export function App() {
     activeProject?.name,
     residentAttention,
   ]);
+
+  useEffect(() => {
+    if (stateLoaded && bridgeConnected) {
+      void refreshResidentState();
+    }
+  }, [stateLoaded, bridgeConnected, refreshResidentState]);
 
   useEffect(() => {
     if (!stateLoaded) return;
@@ -9087,6 +9284,19 @@ export function App() {
     setToastMessage,
     showToastWithAction,
   });
+  const handleBoardMutations = useCallback(
+    (mutations: readonly unknown[]) => {
+      ingestBoardMutations(mutations);
+      const hasChiaUpdate = mutations.some(
+        (m) => isJsonRecord(m) && m["kind"] === "chia_activity_updated"
+      );
+      if (hasChiaUpdate) {
+        void refreshResidentState();
+      }
+    },
+    [ingestBoardMutations, refreshResidentState]
+  );
+
   const {
     fetchAndMergeEpicBoardFromBackend,
     handleGraduateEpicBoardEntry,
@@ -9100,7 +9310,7 @@ export function App() {
     handleMarkPrReady,
   } = useEpicSharedBoardAndKanban({
     stateLoaded,
-    onBoardMutations: ingestBoardMutations,
+    onBoardMutations: handleBoardMutations,
     epics,
     setEpics,
     activeEpicId,
@@ -10096,6 +10306,13 @@ export function App() {
         centerMode={centerMode}
         setCenterMode={setCenterMode}
         attentionQueueCount={attentionQueueItems.length}
+        chiaStatus={chiaStatus}
+        chiaActivity={chiaActivity}
+        canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
+        onDelegateToChia={handleDelegateToChia}
+        onToggleResidentPause={() => void handleToggleResidentPause()}
+        onOpenAttentionQueue={handleOpenAttentionQueue}
+        onOpenChiaSettings={handleOpenChiaSettings}
         selectedQuickId={selectedQuickId}
         setSelectedQuickId={setSelectedQuickId}
         setSelectedSubItemId={setSelectedSubItemId}
@@ -10184,6 +10401,13 @@ export function App() {
           stateLoaded={stateLoaded}
           centerMode={centerMode}
           setCenterMode={setCenterMode}
+          chiaStatus={chiaStatus}
+          chiaActivity={chiaActivity}
+          canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
+          onDelegateToChia={handleDelegateToChia}
+          onToggleResidentPause={() => void handleToggleResidentPause()}
+          onOpenAttentionQueue={handleOpenAttentionQueue}
+          onOpenChiaSettings={handleOpenChiaSettings}
           selectedQuickId={selectedQuickId}
           selectedSubItemId={selectedSubItemId}
           setSelectedSubItemId={setSelectedSubItemId}
@@ -10303,6 +10527,12 @@ export function App() {
               autoResumePaused={autoResumePaused}
               residentActive={Boolean(residentStatus?.projects.some((p) => p.enabled))}
               residentPaused={residentStatus?.paused ?? false}
+              chiaActivity={chiaActivity}
+              chiaStatus={chiaStatus}
+              chiaBots={chiaBots}
+              chiaGrowth={chiaGrowth}
+              canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
+              onDelegateToChia={handleDelegateToChia}
               onToggleAutoResume={() => setAutoResumeEnabled((v) => !v)}
               onTogglePauseAutoResume={() => setAutoResumePaused((v) => !v)}
               onToggleResidentPause={() => void handleToggleResidentPause()}
@@ -10402,9 +10632,6 @@ export function App() {
               }}
               onOpenProjectArchives={(pid) => void handleOpenProjectArchives(pid)}
               onPickFolderForProject={handlePickFolderForProject}
-              residentStatus={residentStatus?.projects.find((p) => p.projectId === activeProject.id)}
-              residentPaused={residentStatus?.paused ?? false}
-              onToggleResidentPause={() => void handleToggleResidentPause()}
             />
           ) : centerMode === "all_epics" || !activeEpic ? (
             /* -------- MODE 0: Top-Level All-Epics Overview (Tile Grid UI + Filtering + Session Bundling D&D) -------- */
@@ -11027,6 +11254,27 @@ export function App() {
         setDefaultConductorModelId={setDefaultConductorModelId}
         defaultConductorEffort={defaultConductorEffort}
         setDefaultConductorEffort={setDefaultConductorEffort}
+        chiaModelMode={chiaModelMode}
+        setChiaModelMode={setChiaModelMode}
+        chiaAgent={chiaAgent}
+        setChiaAgent={setChiaAgent}
+        chiaModelId={chiaModelId}
+        setChiaModelId={setChiaModelId}
+        chiaEffort={chiaEffort}
+        setChiaEffort={setChiaEffort}
+        chiaKarte={chiaKarte}
+        onToggleChiaKarteLearning={() => void handleToggleChiaKarteLearning()}
+        onCorrectChiaKarteEntry={handleCorrectChiaKarteEntry}
+        onDeleteChiaKarteEntry={(id) => void handleDeleteChiaKarteEntry(id)}
+        chiaAppearance={chiaStatus?.appearance}
+        onUpdateChiaAppearance={(patch) => void handleUpdateChiaAppearance(patch)}
+        projects={projectsPayload.projects}
+        residentStatus={residentStatus}
+        residentPaused={residentStatus?.paused ?? false}
+        onToggleResidentPause={() => void handleToggleResidentPause()}
+        onUpdateProjectResident={(projectId, residentAgent) =>
+          handleUpdateProject({ id: projectId, residentAgent })
+        }
         defaultWorkerAgent={defaultWorkerAgent}
         setDefaultWorkerAgent={setDefaultWorkerAgent}
         defaultWorkerModelId={defaultWorkerModelId}

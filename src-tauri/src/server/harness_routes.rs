@@ -460,6 +460,11 @@ fn build_board_mutations_json(state: &DesktopAppState, since_rev: u64) -> String
                     .build(),
                 crate::McpBoardMutationKind::SessionLink(change) => change.to_mutation_json(m.rev),
                 crate::McpBoardMutationKind::SessionProposal(p) => p.to_mutation_json(m.rev),
+                crate::McpBoardMutationKind::ChiaActivityUpdated { phase } => JsonObjectBuilder::new()
+                    .num_u64("rev", m.rev)
+                    .str("kind", "chia_activity_updated")
+                    .str("phase", phase)
+                    .build(),
             })
             .collect();
         (guard.0, list)
