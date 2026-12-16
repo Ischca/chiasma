@@ -184,19 +184,28 @@ function deriveBannerMood(
   return baseMood;
 }
 
+function formatBannerTargetTitle(
+  chiaActivity: ChiaActivityState,
+  top: ChiaStatusResponse["decision"]["topCandidate"] | undefined,
+  topMatchesTarget: boolean
+): string {
+  const projectName = chiaActivity.targetProjectName ?? "";
+  const fallbackTitle = topMatchesTarget ? top?.title : chiaActivity.targetSessionId;
+  const title = chiaActivity.targetTitle ?? fallbackTitle;
+  return title ? `${projectName} / ${title}` : projectName;
+}
+
 function resolveBannerTopTarget(
   chiaActivity: ChiaActivityState | undefined,
   top: ChiaStatusResponse["decision"]["topCandidate"] | undefined,
   topMatchesTarget: boolean
 ): string {
-  const phase = chiaActivity?.phase;
-  if (phase === "disconnected" || phase === "disabled") return "";
-  if (chiaActivity?.targetProjectName) {
-    const fallbackTitle = topMatchesTarget ? top?.title : undefined;
-    const title = chiaActivity.targetTitle ?? fallbackTitle;
-    return title ? `${chiaActivity.targetProjectName} / ${title}` : chiaActivity.targetProjectName;
+  if (!chiaActivity) return top ? `${top.projectName} / ${top.title}` : "";
+  if (chiaActivity.phase === "disconnected" || chiaActivity.phase === "disabled") return "";
+  if (chiaActivity.targetProjectName) {
+    return formatBannerTargetTitle(chiaActivity, top, topMatchesTarget);
   }
-  return top && !chiaActivity ? `${top.projectName} / ${top.title}` : "";
+  return "";
 }
 
 function isTopMatchingTarget(
@@ -244,6 +253,7 @@ function resolveBannerReason(
 ): string {
   if (!isActivityOnline(chiaActivity?.phase)) return "";
   if (chiaActivity?.rationale) return chiaActivity.rationale;
+  if (chiaActivity?.llmError) return chiaActivity.llmError.reason;
   return topMatches && top ? top.reason : "";
 }
 

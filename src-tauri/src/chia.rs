@@ -535,11 +535,16 @@ pub struct ChiaLlmErrorInfo {
     pub recovery_action: String,
     pub auth_required: bool,
     pub occurred_at_epoch: u64,
+    pub source: String,
+    pub target_project_id: Option<String>,
+    pub target_project_name: Option<String>,
+    pub target_session_id: Option<String>,
+    pub target_title: Option<String>,
 }
 
 impl ChiaLlmErrorInfo {
     pub fn to_json_value(&self) -> JsonValue {
-        JsonObjectBuilder::new()
+        let mut b = JsonObjectBuilder::new()
             .str("code", &self.code)
             .str("kindLabel", &self.kind_label)
             .str("provider", &self.provider)
@@ -549,8 +554,21 @@ impl ChiaLlmErrorInfo {
             .str("reason", &self.reason)
             .str("recoveryAction", &self.recovery_action)
             .bool_val("authRequired", self.auth_required)
-            .num_u64("occurredAtEpoch", self.occurred_at_epoch)
-            .build()
+            .num_u64("occurredAtEpoch", self.occurred_at_epoch);
+        if !self.source.is_empty() {
+            b = b.str("source", &self.source);
+        }
+        for (k, val) in [
+            ("targetProjectId", self.target_project_id.as_deref()),
+            ("targetProjectName", self.target_project_name.as_deref()),
+            ("targetSessionId", self.target_session_id.as_deref()),
+            ("targetTitle", self.target_title.as_deref()),
+        ] {
+            if let Some(s) = val.filter(|v| !v.is_empty()) {
+                b = b.str(k, s);
+            }
+        }
+        b.build()
     }
 
     pub fn from_json_value(v: &JsonValue) -> Option<Self> {
@@ -558,6 +576,13 @@ impl ChiaLlmErrorInfo {
         if code.is_empty() {
             return None;
         }
+        let opt_str = |key: &str| {
+            v.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
         Some(Self {
             code,
             kind_label: v
@@ -603,6 +628,15 @@ impl ChiaLlmErrorInfo {
                 .get("occurredAtEpoch")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
+            source: v
+                .get("source")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("evaluation")
+                .to_string(),
+            target_project_id: opt_str("targetProjectId"),
+            target_project_name: opt_str("targetProjectName"),
+            target_session_id: opt_str("targetSessionId"),
+            target_title: opt_str("targetTitle"),
         })
     }
 }
@@ -1121,6 +1155,11 @@ impl ChiaCoordinator {
                 .to_string(),
             auth_required: false,
             occurred_at_epoch: now_epoch,
+            source: "evaluation".to_string(),
+            target_project_id: None,
+            target_project_name: None,
+            target_session_id: None,
+            target_title: None,
         };
         self.apply_llm_evaluation_failure_with_info(
             projects,
@@ -1173,7 +1212,7 @@ impl ChiaCoordinator {
     #[expect(clippy::too_many_arguments, reason = "共通のLLM失敗記録・重複抑止・状態遷移を行うため")]
     pub fn record_llm_error_transition(
         &mut self,
-        info: ChiaLlmErrorInfo,
+        mut info: ChiaLlmErrorInfo,
         event_type: &str,
         project_id: Option<&str>,
         project_name: Option<&str>,
@@ -1182,6 +1221,50 @@ impl ChiaCoordinator {
         global_paused: bool,
         now_epoch: u64,
     ) {
+        for c in &mut self.candidates {
+            c.executable_autonomously = false;
+            c.action_kind = ChiaActionKind::EscalateAttention;
+        }
+        if let Some(ref mut top) = self.decision.top_candidate {
+            top.executable_autonomously = false;
+            top.action_kind = ChiaActionKind::EscalateAttention;
+        }
+        if info.source.is_empty() {
+            info.source = match event_type {
+                "delegation_failed" => "delegation",
+                "synthesis_failed" => "synthesis",
+                _ => "evaluation",
+            }
+            .to_string();
+        }
+        if info.target_project_id.is_none() {
+            info.target_project_id = project_id.filter(|s| !s.is_empty()).map(ToString::to_string);
+        }
+        if info.target_project_name.is_none() {
+            info.target_project_name = project_name
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    info.target_project_id
+                        .as_deref()
+                        .and_then(|id| self.resolve_project_name_for_id(id))
+                });
+        }
+        if info.target_session_id.is_none() {
+            info.target_session_id = session_id.filter(|s| !s.is_empty()).map(ToString::to_string);
+        }
+        if info.target_title.is_none() {
+            if let (Some(pid), Some(sid)) = (
+                info.target_project_id.as_deref(),
+                info.target_session_id.as_deref(),
+            ) {
+                info.target_title = self
+                    .candidates
+                    .iter()
+                    .find(|c| c.project_id == pid && c.session_id == sid)
+                    .map(|c| c.title.clone());
+            }
+        }
         let summary = Self::format_llm_error_summary(&info);
         let reason = Self::format_llm_error_reason(&info);
         let is_dup = self.is_duplicate_llm_error(&info, event_type);
@@ -1845,11 +1928,28 @@ impl ChiaCoordinator {
                     } else {
                         format!("{} / 復旧: {}", err.reason, err.recovery_action)
                     };
+                    let err_pid = err.target_project_id.clone();
+                    let err_pname = err.target_project_name.clone().or_else(|| {
+                        err_pid
+                            .as_deref()
+                            .and_then(|id| self.resolve_project_name_for_id(id))
+                    });
+                    let err_sid = err.target_session_id.clone();
+                    let err_title = err.target_title.clone().or_else(|| {
+                        match (err_pid.as_deref(), err_sid.as_deref()) {
+                            (Some(pid), Some(sid)) => self
+                                .candidates
+                                .iter()
+                                .find(|c| c.project_id == pid && c.session_id == sid)
+                                .map(|c| c.title.clone()),
+                            _ => None,
+                        }
+                    });
                     return ActivityTargetResolved {
-                        project_id: top_cand.map(|c| c.project_id.clone()),
-                        project_name: top_cand.map(|c| c.project_name.clone()),
-                        session_id: top_cand.map(|c| c.session_id.clone()),
-                        title: top_cand.map(|c| c.title.clone()),
+                        project_id: err_pid,
+                        project_name: err_pname,
+                        session_id: err_sid,
+                        title: err_title,
                         rationale: Some(rationale),
                         work_summary,
                     };

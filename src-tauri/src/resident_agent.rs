@@ -3800,6 +3800,11 @@ impl DesktopAppState {
                         recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください".to_string(),
                         auth_required: false,
                         occurred_at_epoch: now_epoch,
+                        source: "evaluation".to_string(),
+                        target_project_id: None,
+                        target_project_name: None,
+                        target_session_id: None,
+                        target_title: None,
                     };
                     mgr.chia.apply_llm_evaluation_failure_with_info(
                         &all_projects,
@@ -3811,10 +3816,12 @@ impl DesktopAppState {
                 }
             }
             Err(info) => {
+                let mut info = *info;
+                info.source = "evaluation".to_string();
                 mgr.chia.apply_llm_evaluation_failure_with_info(
                     &all_projects,
                     candidates,
-                    *info,
+                    info,
                     live_paused,
                     now_epoch,
                 );
@@ -3901,7 +3908,7 @@ impl DesktopAppState {
                 project_id: project_id.to_string(),
                 project_name: project_name.clone(),
                 session_id: session_id.to_string(),
-                title: first_objective,
+                title: first_objective.clone(),
                 rationale: Some(format!("派生 Bot {} 件の実行結果を統合中", total_count)),
                 work_summary: format!("派生 Bot の実行結果を統合中 ({}件)", total_count),
             }),
@@ -3932,6 +3939,11 @@ impl DesktopAppState {
                     recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください".to_string(),
                     auth_required: false,
                     occurred_at_epoch: now_epoch,
+                    source: "synthesis".to_string(),
+                    target_project_id: Some(project_id.to_string()),
+                    target_project_name: project_name.clone(),
+                    target_session_id: Some(session_id.to_string()),
+                    target_title: first_objective.clone(),
                 })
             })?;
             let summary = json
@@ -3951,6 +3963,11 @@ impl DesktopAppState {
                         recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください".to_string(),
                         auth_required: false,
                         occurred_at_epoch: now_epoch,
+                        source: "synthesis".to_string(),
+                        target_project_id: Some(project_id.to_string()),
+                        target_project_name: project_name.clone(),
+                        target_session_id: Some(session_id.to_string()),
+                        target_title: first_objective.clone(),
                     })
                 })?
                 .to_string();
@@ -4001,9 +4018,12 @@ impl DesktopAppState {
                     "synthesized"
                 }
                 Err(info) => {
+                    let mut info = *info;
+                    info.source = "synthesis".to_string();
+                    info.target_title = first_objective.clone();
                     let live_paused = mgr.runtime.global_paused;
                     mgr.chia.record_llm_error_transition(
-                        *info,
+                        info,
                         "synthesis_failed",
                         Some(project_id),
                         project_name.as_deref(),
@@ -5348,6 +5368,11 @@ fn build_chia_llm_error_info(
         recovery_action,
         auth_required: err.is_auth_required(),
         occurred_at_epoch,
+        source: String::new(),
+        target_project_id: None,
+        target_project_name: None,
+        target_session_id: None,
+        target_title: None,
     }
 }
 
@@ -9877,6 +9902,197 @@ mod tests {
         let mgr = lock_or_recover(&state.resident_agent);
         assert!(!mgr.chia.build_history_json().contains("sk-secret-role-999"));
         assert!(!mgr.chia.build_status_json(false).contains("sk-secret-role-999"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_auth_failure_target_matches_origin_across_projects_sessions_and_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chiasma-chia-origin-target");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo_a.join(".chiasma")).expect("mkdir .chiasma a");
+        fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir .chiasma b");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(
+            repo_a.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-a1","title":"Alpha Primary","agent":"claude_code","status":"needs_decision","stopReason":"disconnected","sessionLogs":[{"id":"u1","role":"user","timestamp":"","content":"fix"}]}
+            ]}"#,
+        )
+        .expect("ws a");
+        fs::write(
+            repo_b.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-b1","title":"Beta Session","agent":"claude_code","status":"needs_decision","stopReason":"disconnected","sessionLogs":[{"id":"u2","role":"user","timestamp":"","content":"fix"}]}
+            ]}"#,
+        )
+        .expect("ws b");
+
+        let mock_claude = bin_dir.join("claude");
+        fs::write(
+            &mock_claude,
+            "#!/bin/sh\necho 'Error: OAuth token has expired. Please run claude auth login' >&2\nexit 1\n",
+        )
+        .expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
+        if let Some(tc) = lock_or_recover(&state.toolchains).iter_mut().find(|t| t.id == "claude_code") {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"claude_code","chiaModelId":"claude-opus-5.5","chiaEffort":"high"}"#,
+            )
+            .expect("save settings");
+
+        let (proj_a, proj_b) = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let mut pa = reg.projects[0].clone();
+            pa.id = "proj-a".to_string();
+            pa.name = "ProjA".to_string();
+            pa.primary_repo_path = Some(repo_a.to_string_lossy().to_string());
+            pa.archived = false;
+            pa.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: Default::default(),
+            };
+            let mut pb = pa.clone();
+            pb.id = "proj-b".to_string();
+            pb.name = "ProjB".to_string();
+            pb.primary_repo_path = Some(repo_b.to_string_lossy().to_string());
+            reg.projects = vec![pa.clone(), pb.clone()];
+            (pa, pb)
+        };
+
+        // Seed an unrelated autonomous topCandidate on proj-a / s-a1
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            let mut top_cand = crate::chia::ChiaCandidate {
+                project_id: "proj-a".to_string(),
+                project_name: "ProjA".to_string(),
+                session_id: "s-a1".to_string(),
+                kind: "quick_session".to_string(),
+                epic_id: None,
+                epic_name: None,
+                title: "Alpha Primary".to_string(),
+                permission: "auto_resume".to_string(),
+                action_kind: crate::chia::ChiaActionKind::AutoResume,
+                executable_autonomously: true,
+                reason: "Alpha ready".to_string(),
+                factors: Default::default(),
+                pr_number: None,
+                pr_url: None,
+                stop_reason: "disconnected".to_string(),
+                waiting_ms: 0,
+                blocked_work_count: 0,
+            };
+            mgr.chia.candidates = vec![top_cand.clone()];
+            top_cand.executable_autonomously = true;
+            mgr.chia.decision.top_candidate = Some(top_cand);
+            mgr.chia.decision.permitted_project_count = 2;
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Monitoring;
+        }
+
+        // 1. Delegation fails on proj-b / s-b1 -> activity target must be proj-b / s-b1, and proj-a autonomy must be revoked
+        let err = state
+            .plan_and_delegate_chia_bots(&proj_b, "s-b1", "調査して", "quick", None, None, 0)
+            .expect_err("expected oauth error");
+        assert!(
+            err.contains("認証") || err.contains("OAuth") || err.contains("login"),
+            "unexpected delegation err: {err}"
+        );
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            let act = mgr
+                .chia
+                .build_activity_json_value(false, false, false, &mgr.in_flight_projects, 200);
+            assert_eq!(act.get("targetProjectId").and_then(JsonValue::as_str), Some("proj-b"));
+            assert_eq!(act.get("targetSessionId").and_then(JsonValue::as_str), Some("s-b1"));
+            assert!(!mgr.chia.candidates[0].executable_autonomously);
+            assert!(!mgr.chia.decision.top_candidate.as_ref().expect("top").executable_autonomously);
+        }
+
+        // 2. Persist & reload (restart) preserves exact failure origin proj-b / s-b1
+        let reloaded = crate::chia::ChiaCoordinator::load(&state.chiasma_home_dir());
+        let act_reloaded =
+            reloaded.build_activity_json_value(false, false, false, &HashSet::new(), 210);
+        assert_eq!(act_reloaded.get("targetProjectId").and_then(JsonValue::as_str), Some("proj-b"));
+        assert_eq!(act_reloaded.get("targetSessionId").and_then(JsonValue::as_str), Some("s-b1"));
+
+        // 3. Same project, different session (proj-a / s-a2) synthesis failure overrides target to proj-a / s-a2
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.last_llm_error = None;
+            mgr.chia.bots.tasks.push(crate::chia_bots::ChiaBotTask {
+                id: "t-a2".to_string(),
+                plan_id: "plan-a2".to_string(),
+                bot_id: "b-a2".to_string(),
+                project_id: "proj-a".to_string(),
+                session_id: "s-a2".to_string(),
+                role: crate::chia_bots::ChiaBotRole::Researcher,
+                objective: "Alpha Secondary".to_string(),
+                depends_on: Vec::new(),
+                status: "completed".to_string(),
+                retry_count: 0,
+                required_permission: ResidentPermission::AutoResume,
+                agent_override: Some("claude_code".to_string()),
+                execution_session_id: None,
+                execution_pid: None,
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                turn_seq: None,
+                started_at_epoch: Some(100),
+                result_summary: Some("done".to_string()),
+                error_message: None,
+                paused_by_global: false,
+                updated_at_epoch: 110,
+            });
+        }
+        state.try_synthesize_completed_chia_plan("proj-a", "s-a2", "plan-a2");
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            let act = mgr
+                .chia
+                .build_activity_json_value(false, false, false, &mgr.in_flight_projects, 220);
+            assert_eq!(act.get("targetProjectId").and_then(JsonValue::as_str), Some("proj-a"));
+            assert_eq!(act.get("targetSessionId").and_then(JsonValue::as_str), Some("s-a2"));
+        }
+
+        // 4. Unknown target (evaluation failure with empty candidates) must NOT misattribute to any session
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.last_llm_error = None;
+            let info = build_chia_llm_error_info(
+                crate::cli_llm::CliLlmError::ExitFailure(crate::cli_llm::ExitFailureKind::OAuthExpired),
+                "claude_code",
+                "default",
+                "claude-opus-5.5",
+                230,
+            );
+            mgr.chia.apply_llm_evaluation_failure_with_info(
+                &[proj_a],
+                Vec::new(),
+                info,
+                false,
+                230,
+            );
+            let act = mgr
+                .chia
+                .build_activity_json_value(false, false, false, &mgr.in_flight_projects, 230);
+            assert!(act.get("targetProjectId").is_none());
+            assert!(act.get("targetSessionId").is_none());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
