@@ -523,6 +523,90 @@ struct ActivityTargetResolved {
     work_summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChiaLlmErrorInfo {
+    pub code: String,
+    pub kind_label: String,
+    pub provider: String,
+    pub provider_label: String,
+    pub account_id: String,
+    pub model_id: String,
+    pub reason: String,
+    pub recovery_action: String,
+    pub auth_required: bool,
+    pub occurred_at_epoch: u64,
+}
+
+impl ChiaLlmErrorInfo {
+    pub fn to_json_value(&self) -> JsonValue {
+        JsonObjectBuilder::new()
+            .str("code", &self.code)
+            .str("kindLabel", &self.kind_label)
+            .str("provider", &self.provider)
+            .str("providerLabel", &self.provider_label)
+            .str("accountId", &self.account_id)
+            .str("modelId", &self.model_id)
+            .str("reason", &self.reason)
+            .str("recoveryAction", &self.recovery_action)
+            .bool_val("authRequired", self.auth_required)
+            .num_u64("occurredAtEpoch", self.occurred_at_epoch)
+            .build()
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Option<Self> {
+        let code = v.get("code").and_then(JsonValue::as_str)?.trim().to_string();
+        if code.is_empty() {
+            return None;
+        }
+        Some(Self {
+            code,
+            kind_label: v
+                .get("kindLabel")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            provider: v
+                .get("provider")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            provider_label: v
+                .get("providerLabel")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            account_id: v
+                .get("accountId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            model_id: v
+                .get("modelId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            reason: v
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            recovery_action: v
+                .get("recoveryAction")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            auth_required: v
+                .get("authRequired")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            occurred_at_epoch: v
+                .get("occurredAtEpoch")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+        })
+    }
+}
+
 struct LatestOutcomeInfo {
     summary: String,
     reason: String,
@@ -545,6 +629,7 @@ pub struct ChiaCoordinator {
     pub next_seq: u64,
     pub last_recorded_signature: Option<String>,
     pub last_llm_fingerprint: Option<String>,
+    pub last_llm_error: Option<ChiaLlmErrorInfo>,
     pub integrated_session_keys: HashSet<String>,
     pub active_prompt_episodes: BTreeMap<String, u64>,
     pub next_prompt_episode_seq: u64,
@@ -608,6 +693,9 @@ impl ChiaCoordinator {
             .get("lastRecordedSignature")
             .and_then(JsonValue::as_str)
             .map(ToString::to_string);
+        let last_llm_error = v
+            .get("lastLlmError")
+            .and_then(ChiaLlmErrorInfo::from_json_value);
         let integrated_session_keys = v
             .get("integratedPlanKeys")
             .and_then(JsonValue::as_array)
@@ -652,6 +740,7 @@ impl ChiaCoordinator {
             next_seq,
             last_recorded_signature,
             last_llm_fingerprint: None,
+            last_llm_error,
             integrated_session_keys,
             active_prompt_episodes,
             next_prompt_episode_seq,
@@ -701,6 +790,9 @@ impl ChiaCoordinator {
             .val("recordedHistoryKeys", JsonValue::Array(recorded_history_arr));
         if let Some(ref sig) = self.last_recorded_signature {
             b = b.str("lastRecordedSignature", sig);
+        }
+        if let Some(ref err) = self.last_llm_error {
+            b = b.val("lastLlmError", err.to_json_value());
         }
         atomic_write_string(&Self::file_path(chiasma_home), &b.build_string())
             .map_err(|e| format!("chia-state.json 保存エラー: {e}"))
@@ -976,6 +1068,7 @@ impl ChiaCoordinator {
         };
         self.candidates = candidates;
         self.last_llm_fingerprint = Some(fp);
+        self.last_llm_error = None;
 
         let sig = format!(
             "{}:{}:{}:{}",
@@ -1011,8 +1104,38 @@ impl ChiaCoordinator {
     pub fn apply_llm_evaluation_failure(
         &mut self,
         projects: &[ProjectRecord],
-        mut candidates: Vec<ChiaCandidate>,
+        candidates: Vec<ChiaCandidate>,
         err: &str,
+        global_paused: bool,
+        now_epoch: u64,
+    ) {
+        let info = ChiaLlmErrorInfo {
+            code: "exit_failure".to_string(),
+            kind_label: "CLI 推論エラー".to_string(),
+            provider: String::new(),
+            provider_label: String::new(),
+            account_id: String::new(),
+            model_id: String::new(),
+            reason: err.to_string(),
+            recovery_action: "プロバイダー状態または Chia 設定を確認して「再試行」してください"
+                .to_string(),
+            auth_required: false,
+            occurred_at_epoch: now_epoch,
+        };
+        self.apply_llm_evaluation_failure_with_info(
+            projects,
+            candidates,
+            info,
+            global_paused,
+            now_epoch,
+        );
+    }
+
+    pub fn apply_llm_evaluation_failure_with_info(
+        &mut self,
+        projects: &[ProjectRecord],
+        mut candidates: Vec<ChiaCandidate>,
+        info: ChiaLlmErrorInfo,
         global_paused: bool,
         now_epoch: u64,
     ) {
@@ -1027,11 +1150,32 @@ impl ChiaCoordinator {
         if !global_paused {
             self.record_human_prompt_episodes(&candidates);
         }
-        let reason = format!("Chia の LLM 推論に失敗したためルール判定での自動実行を保留しました: {err}");
+        let reason = if info.recovery_action.is_empty() {
+            format!("Chia の LLM 推論に失敗したためルール判定での自動実行を保留しました: {}", info.reason)
+        } else {
+            format!("{}（復旧: {}）", info.reason, info.recovery_action)
+        };
         if let Some(top) = candidates.first_mut() {
             top.reason = reason.clone();
         }
         let top = candidates.first().cloned();
+        let summary = if info.auth_required && !info.provider_label.is_empty() {
+            format!("{} の{}のため認証待ち ({})", info.provider_label, info.kind_label, info.code)
+        } else if !info.provider_label.is_empty() {
+            format!("{} の{}のため自動判断を保留中 ({})", info.provider_label, info.kind_label, info.code)
+        } else {
+            format!("LLM 推論失敗のため自動判断を保留中 ({})", info.reason)
+        };
+        let is_duplicate = self.last_llm_error.as_ref().is_some_and(|prev| {
+            prev.code == info.code
+                && prev.provider == info.provider
+                && prev.account_id == info.account_id
+                && prev.model_id == info.model_id
+        }) && self
+            .history
+            .first()
+            .is_some_and(|h| h.event_type == "evaluation_failed");
+
         self.decision = ChiaDecision {
             evaluated_at_epoch: now_epoch,
             state: if global_paused {
@@ -1039,24 +1183,28 @@ impl ChiaCoordinator {
             } else {
                 ChiaLifecycleState::WaitingHuman
             },
-            summary: format!("LLM 推論失敗のため自動判断を保留中 ({err})"),
+            summary: summary.clone(),
             top_candidate: top.clone(),
             candidate_count: candidates.len(),
             permitted_project_count: permitted_count,
         };
         self.candidates = candidates;
         self.last_llm_fingerprint = None;
-        self.push_history(
-            now_epoch,
-            "evaluation_failed",
-            top.as_ref().map(|c| c.project_id.as_str()),
-            top.as_ref().map(|c| c.project_name.as_str()),
-            top.as_ref().map(|c| c.session_id.as_str()),
-            "escalate_attention",
-            &self.decision.summary.clone(),
-            &reason,
-            "failed",
-        );
+        self.last_recorded_signature = None;
+        self.last_llm_error = Some(info);
+        if !is_duplicate {
+            self.push_history(
+                now_epoch,
+                "evaluation_failed",
+                top.as_ref().map(|c| c.project_id.as_str()),
+                top.as_ref().map(|c| c.project_name.as_str()),
+                top.as_ref().map(|c| c.session_id.as_str()),
+                "escalate_attention",
+                &summary,
+                &reason,
+                "failed",
+            );
+        }
     }
 
     pub fn evaluate_cross_project(
@@ -1123,6 +1271,23 @@ impl ChiaCoordinator {
                     candidates.push(proj_candidate);
                 }
             }
+        }
+
+        if self.last_llm_error.is_some() {
+            for c in &mut candidates {
+                c.executable_autonomously = false;
+                c.action_kind = ChiaActionKind::EscalateAttention;
+            }
+            self.decision.state = if global_paused {
+                ChiaLifecycleState::Paused
+            } else {
+                ChiaLifecycleState::WaitingHuman
+            };
+            self.decision.candidate_count = candidates.len();
+            self.decision.permitted_project_count = permitted.len();
+            self.decision.top_candidate = candidates.first().cloned();
+            self.candidates = candidates;
+            return;
         }
 
         if self.last_llm_fingerprint.is_some()
@@ -1393,7 +1558,7 @@ impl ChiaCoordinator {
             .take(20)
             .map(ChiaHistoryEntry::to_json_value)
             .collect();
-        JsonObjectBuilder::new()
+        let mut ob = JsonObjectBuilder::new()
             .str("status", "ok")
             .str("name", "Chia")
             .bool_val("builtIn", true)
@@ -1401,8 +1566,11 @@ impl ChiaCoordinator {
             .val("appearance", self.appearance.to_json_value())
             .val("decision", self.decision.to_json_value())
             .val("candidates", JsonValue::Array(candidates_arr))
-            .val("history", JsonValue::Array(history_arr))
-            .build_string()
+            .val("history", JsonValue::Array(history_arr));
+        if let Some(ref err) = self.last_llm_error {
+            ob = ob.val("llmError", err.to_json_value());
+        }
+        ob.build_string()
     }
 
     fn is_completion_outcome_history(h: &ChiaHistoryEntry) -> bool {
@@ -1612,6 +1780,28 @@ impl ChiaCoordinator {
                         work_summary,
                     };
                 }
+                if let Some(ref err) = self.last_llm_error {
+                    let work_summary = if err.auth_required && !err.provider_label.is_empty() {
+                        format!("{} の認証待ち ({})", err.provider_label, err.kind_label)
+                    } else if !err.provider_label.is_empty() {
+                        format!("{} の{}のため停止中", err.provider_label, err.kind_label)
+                    } else {
+                        self.decision.summary.clone()
+                    };
+                    let rationale = if err.recovery_action.is_empty() {
+                        err.reason.clone()
+                    } else {
+                        format!("{} / 復旧: {}", err.reason, err.recovery_action)
+                    };
+                    return ActivityTargetResolved {
+                        project_id: top_cand.map(|c| c.project_id.clone()),
+                        project_name: top_cand.map(|c| c.project_name.clone()),
+                        session_id: top_cand.map(|c| c.session_id.clone()),
+                        title: top_cand.map(|c| c.title.clone()),
+                        rationale: Some(rationale),
+                        work_summary,
+                    };
+                }
                 let wait_cand = self
                     .candidates
                     .iter()
@@ -1779,6 +1969,18 @@ impl ChiaCoordinator {
         )
     }
 
+    fn waiting_human_activity_label(&self) -> &'static str {
+        if self
+            .last_llm_error
+            .as_ref()
+            .is_some_and(|e| e.auth_required)
+        {
+            "認証待ち"
+        } else {
+            "判断待ち"
+        }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "活動スナップショット構築に必要な状態と委任対象コンテキストを受け取るため")]
     pub fn build_activity_json_value_with_runs_and_delegation(
         &self,
@@ -1846,12 +2048,13 @@ impl ChiaCoordinator {
         } else if !in_flight_projects.is_empty() || running_bot.is_some() || has_running_run {
             ("executing", "実行中", true)
         } else if self.decision.state == ChiaLifecycleState::WaitingHuman
+            || self.last_llm_error.is_some()
             || approval_bot.is_some()
             || has_approval_run
             || waiting_candidate
             || latest_is_failure
         {
-            ("waiting_human", "判断待ち", false)
+            ("waiting_human", self.waiting_human_activity_label(), false)
         } else if latest_is_recent {
             ("completed", "完了", false)
         } else {
@@ -1909,6 +2112,11 @@ impl ChiaCoordinator {
         }
         if let Some(ref lo) = latest_outcome {
             b = b.val("latestOutcome", Self::build_latest_outcome_json(lo, latest_is_recent));
+        }
+        if !paused && !disabled {
+            if let Some(ref err) = self.last_llm_error {
+                b = b.val("llmError", err.to_json_value());
+            }
         }
         b.build()
     }

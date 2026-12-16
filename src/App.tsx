@@ -17,6 +17,7 @@ import {
   delegateChiaBots,
   deleteChiaKarteEntry,
   deriveChiaActivityState,
+  evaluateChiaNow,
   fetchChiaBots,
   fetchChiaGrowth,
   fetchChiaKarte,
@@ -6924,6 +6925,15 @@ export function App() {
     setIsSettingsOpen(true);
   }, []);
 
+  const handleOpenProviderLogin = useCallback(() => {
+    setSettingsTab("agents");
+    setIsSettingsOpen(true);
+  }, []);
+
+  const handleRetryChiaEvaluate = useCallback(() => {
+    void evaluateChiaNow().then(() => refreshResidentState());
+  }, [refreshResidentState]);
+
   const handleOpenAttentionQueue = useCallback(() => {
     setSelectedQuickId(null);
     setSelectedSubItemId(null);
@@ -10313,6 +10323,8 @@ export function App() {
         onToggleResidentPause={() => void handleToggleResidentPause()}
         onOpenAttentionQueue={handleOpenAttentionQueue}
         onOpenChiaSettings={handleOpenChiaSettings}
+        onOpenProviderLogin={handleOpenProviderLogin}
+        onRetryChiaEvaluate={handleRetryChiaEvaluate}
         selectedQuickId={selectedQuickId}
         setSelectedQuickId={setSelectedQuickId}
         setSelectedSubItemId={setSelectedSubItemId}
@@ -10408,6 +10420,8 @@ export function App() {
           onToggleResidentPause={() => void handleToggleResidentPause()}
           onOpenAttentionQueue={handleOpenAttentionQueue}
           onOpenChiaSettings={handleOpenChiaSettings}
+          onOpenProviderLogin={handleOpenProviderLogin}
+          onRetryChiaEvaluate={handleRetryChiaEvaluate}
           selectedQuickId={selectedQuickId}
           selectedSubItemId={selectedSubItemId}
           setSelectedSubItemId={setSelectedSubItemId}
@@ -10536,6 +10550,8 @@ export function App() {
               onToggleAutoResume={() => setAutoResumeEnabled((v) => !v)}
               onTogglePauseAutoResume={() => setAutoResumePaused((v) => !v)}
               onToggleResidentPause={() => void handleToggleResidentPause()}
+              onOpenProviderLogin={handleOpenProviderLogin}
+              onRetryChiaEvaluate={handleRetryChiaEvaluate}
               onOpenSession={(item) => {
                 const openTarget = () => {
                   if (item.epicId) {

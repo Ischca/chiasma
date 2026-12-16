@@ -136,6 +136,19 @@ export interface ChiaActiveRunSummary {
   startedAtEpoch: number;
 }
 
+export interface ChiaLlmErrorInfo {
+  code: string;
+  kindLabel: string;
+  provider: string;
+  providerLabel: string;
+  accountId: string;
+  modelId: string;
+  reason: string;
+  recoveryAction: string;
+  authRequired: boolean;
+  occurredAtEpoch: number;
+}
+
 export interface ChiaActivityState {
   phase: ChiaActivityPhase;
   label: string;
@@ -150,6 +163,7 @@ export interface ChiaActivityState {
   activeBotCount: number;
   activeRuns?: ChiaActiveRunSummary[] | undefined;
   latestOutcome?: ChiaLatestOutcome | undefined;
+  llmError?: ChiaLlmErrorInfo | undefined;
   updatedAtEpoch: number;
 }
 
@@ -170,6 +184,7 @@ export interface ChiaStatusResponse {
   candidates: ChiaCandidate[];
   history: ChiaHistoryEntry[];
   activity?: ChiaActivityState | undefined;
+  llmError?: ChiaLlmErrorInfo | undefined;
   modelSpec?: ChiaModelSpec | undefined;
 }
 
@@ -521,6 +536,24 @@ function parseActiveRunSummary(raw: unknown): ChiaActiveRunSummary | null {
   };
 }
 
+function parseLlmErrorInfo(raw: unknown): ChiaLlmErrorInfo | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const code = strOr(raw, "code");
+  if (!code) return undefined;
+  return {
+    code,
+    kindLabel: strOr(raw, "kindLabel"),
+    provider: strOr(raw, "provider"),
+    providerLabel: strOr(raw, "providerLabel"),
+    accountId: strOr(raw, "accountId"),
+    modelId: strOr(raw, "modelId"),
+    reason: strOr(raw, "reason"),
+    recoveryAction: strOr(raw, "recoveryAction"),
+    authRequired: raw["authRequired"] === true,
+    occurredAtEpoch: numOr(raw, "occurredAtEpoch"),
+  };
+}
+
 function parseActivityState(raw: unknown): ChiaActivityState | undefined {
   if (!isJsonRecord(raw)) return undefined;
   const phase = pickEnum(raw["phase"], ACTIVITY_PHASES, "monitoring");
@@ -546,6 +579,7 @@ function parseActivityState(raw: unknown): ChiaActivityState | undefined {
     activeBotCount: numOr(raw, "activeBotCount", activeBots.length),
     activeRuns,
     latestOutcome: parseLatestOutcome(raw["latestOutcome"]),
+    llmError: parseLlmErrorInfo(raw["llmError"]),
     updatedAtEpoch: numOr(raw, "updatedAtEpoch"),
   };
 }
@@ -580,6 +614,7 @@ function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusRe
       .map(parseHistoryEntry)
       .filter((h): h is ChiaHistoryEntry => h !== null),
     activity: parseActivityState(data["activity"]),
+    llmError: parseLlmErrorInfo(data["llmError"]),
     modelSpec: parseModelSpec(data["modelSpec"]),
   };
 }
@@ -1144,6 +1179,15 @@ function resolveActiveChiaPhase(params: {
   return "monitoring";
 }
 
+function resolveActivityLabel(
+  phase: ChiaActivityPhase,
+  llmError: ChiaLlmErrorInfo | undefined
+): string {
+  return phase === "waiting_human" && llmError?.authRequired
+    ? "認証待ち"
+    : ACTIVITY_LABELS[phase];
+}
+
 function buildRunningOrIdleActivity(params: {
   chiaStatus: ChiaStatusResponse | null;
   residentStatus: ResidentStatusResponse | null;
@@ -1176,9 +1220,10 @@ function buildRunningOrIdleActivity(params: {
     isActive || phase === "waiting_human" || activeBots.some((b) => b.status === "queued")
       ? activeBots
       : [];
+  const llmError = backendAct?.llmError ?? chiaStatus?.llmError;
   return {
     phase,
-    label: ACTIVITY_LABELS[phase],
+    label: resolveActivityLabel(phase, llmError),
     isActive,
     ...target,
     workSummary: buildChiaWorkSummary({
@@ -1191,6 +1236,7 @@ function buildRunningOrIdleActivity(params: {
     activeBots: visibleBots,
     activeBotCount: visibleBots.length,
     latestOutcome,
+    ...(llmError ? { llmError } : {}),
     updatedAtEpoch: backendAct ? backendAct.updatedAtEpoch : nowEpoch,
   };
 }

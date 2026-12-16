@@ -3387,12 +3387,20 @@ impl DesktopAppState {
         (model, effort)
     }
 
-    pub(crate) fn invoke_chia_llm(
+    fn chia_effective_provider_context(&self) -> (String, String, String, String) {
+        let (model_id, effort) = self.chia_effective_model_and_effort();
+        let raw_model = model_id.split('@').next().unwrap_or(&model_id).trim();
+        let provider = Self::oneshot_toolchain_id(raw_model).to_string();
+        let account_id = self.active_provider_account_id(&provider);
+        (provider, account_id, model_id, effort)
+    }
+
+    pub(crate) fn invoke_chia_llm_detailed(
         &self,
         prompt: &str,
         system_prompt: &str,
-    ) -> Result<String, String> {
-        let (model_id, effort) = self.chia_effective_model_and_effort();
+    ) -> Result<String, Box<crate::chia::ChiaLlmErrorInfo>> {
+        let (provider, account_id, model_id, effort) = self.chia_effective_provider_context();
         self.invoke_cli_llm(&crate::cli_llm::CliLlmRequest {
             model_id: &model_id,
             effort: &effort,
@@ -3406,7 +3414,59 @@ impl DesktopAppState {
             timeout: std::time::Duration::from_secs(30),
             isolated: true,
         })
-        .map_err(|e| format!("Chia LLM 推論エラー ({}): model={model_id}", e.code()))
+        .map_err(|e| {
+            if e.is_auth_required() {
+                self.invalidate_provider_status_cache();
+            }
+            Box::new(build_chia_llm_error_info(
+                e,
+                &provider,
+                &account_id,
+                &model_id,
+                crate::now_epoch_secs(),
+            ))
+        })
+    }
+
+    pub(crate) fn invoke_chia_llm(
+        &self,
+        prompt: &str,
+        system_prompt: &str,
+    ) -> Result<String, String> {
+        self.invoke_chia_llm_detailed(prompt, system_prompt)
+            .map_err(|info| info.reason)
+    }
+
+    /// 認証復旧やアカウント切替が観測されたとき、認証待ちブロックを解除して LLM 判断を再開可能にする。
+    pub(crate) fn notify_chia_provider_statuses_updated(
+        &self,
+        providers: &[crate::providers::ProviderAuthQuotaStatus],
+    ) -> bool {
+        let chiasma_home = self.chiasma_home_dir();
+        let cleared = {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            let Some(ref err) = mgr.chia.last_llm_error else {
+                return false;
+            };
+            if !err.auth_required {
+                return false;
+            }
+            let matched = providers.iter().find(|p| p.id == err.provider);
+            let recovered = matched.is_some_and(|p| {
+                p.logged_in || (!err.account_id.is_empty() && p.accounts_info.active_account_id != err.account_id)
+            });
+            if !recovered {
+                return false;
+            }
+            mgr.chia.last_llm_error = None;
+            mgr.chia.last_llm_fingerprint = None;
+            let _ = mgr.chia.save(&chiasma_home);
+            true
+        };
+        if cleared {
+            self.emit_chia_activity_update("auth_recovered");
+        }
+        cleared
     }
 
     #[expect(clippy::too_many_arguments, reason = "API委任パラメータと安全検証コンテキストを受け取るため")]
@@ -3537,6 +3597,8 @@ impl DesktopAppState {
         let chiasma_home = self.chiasma_home_dir();
         let all_projects = lock_or_recover(&self.project_registry).projects.clone();
         let real_harness_lessons = self.count_real_harness_lessons(&all_projects);
+        let (effective_provider, effective_account, effective_model, _) =
+            self.chia_effective_provider_context();
         let (
             runtime_projects,
             in_flight_snapshot,
@@ -3560,6 +3622,27 @@ impl DesktopAppState {
                 mgr.chia.decision.evaluated_at_epoch = now_epoch;
                 let _ = mgr.chia.save(&chiasma_home);
                 return mgr.chia.build_status_json(true);
+            }
+            if let Some(ref prev_err) = mgr.chia.last_llm_error {
+                if prev_err.provider != effective_provider
+                    || prev_err.account_id != effective_account
+                {
+                    mgr.chia.last_llm_error = None;
+                } else if !force && prev_err.auth_required {
+                    for c in &mut mgr.chia.candidates {
+                        c.executable_autonomously = false;
+                        c.action_kind = crate::chia::ChiaActionKind::EscalateAttention;
+                    }
+                    mgr.chia.decision.state = crate::chia::ChiaLifecycleState::WaitingHuman;
+                    mgr.chia.last_llm_fingerprint = None;
+                    let _ = mgr.chia.save(&chiasma_home);
+                    return mgr.chia.build_status_json(false);
+                } else if !force
+                    && prev_err.code == "rate_limited"
+                    && now_epoch.saturating_sub(prev_err.occurred_at_epoch) < 60
+                {
+                    return mgr.chia.build_status_json(false);
+                }
             }
             let prev_fp = mgr.chia.last_llm_fingerprint.clone();
             let snap = mgr.chia.collect_llm_evaluation_snapshot(
@@ -3634,7 +3717,7 @@ impl DesktopAppState {
         }
         let llm_res = {
             let _evaluating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Evaluating);
-            self.invoke_chia_llm(&prompt, system_prompt)
+            self.invoke_chia_llm_detailed(&prompt, system_prompt)
         };
         let mut mgr = lock_or_recover(&self.resident_agent);
         let live_paused = mgr.runtime.global_paused;
@@ -3660,20 +3743,32 @@ impl DesktopAppState {
                     live_paused,
                     now_epoch,
                 ) {
-                    mgr.chia.apply_llm_evaluation_failure(
+                    let info = crate::chia::ChiaLlmErrorInfo {
+                        code: "exit_failure".to_string(),
+                        kind_label: "LLM 出力解析エラー".to_string(),
+                        provider: effective_provider.clone(),
+                        provider_label: provider_display_label(&effective_provider).to_string(),
+                        account_id: effective_account.clone(),
+                        model_id: effective_model.clone(),
+                        reason: err,
+                        recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください".to_string(),
+                        auth_required: false,
+                        occurred_at_epoch: now_epoch,
+                    };
+                    mgr.chia.apply_llm_evaluation_failure_with_info(
                         &all_projects,
                         candidates,
-                        &err,
+                        info,
                         live_paused,
                         now_epoch,
                     );
                 }
             }
-            Err(err) => {
-                mgr.chia.apply_llm_evaluation_failure(
+            Err(info) => {
+                mgr.chia.apply_llm_evaluation_failure_with_info(
                     &all_projects,
                     candidates,
-                    &err,
+                    *info,
                     live_paused,
                     now_epoch,
                 );
@@ -5095,6 +5190,78 @@ fn execute_planned_pr_fix(
                 true,
             );
         }
+    }
+}
+
+fn provider_display_label(provider: &str) -> &str {
+    match provider {
+        "claude_code" => "Claude Code",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        other => other,
+    }
+}
+
+fn build_chia_llm_error_info(
+    err: crate::cli_llm::CliLlmError,
+    provider: &str,
+    account_id: &str,
+    model_id: &str,
+    occurred_at_epoch: u64,
+) -> crate::chia::ChiaLlmErrorInfo {
+    use crate::cli_llm::{CliLlmError, ExitFailureKind};
+    let provider_label = provider_display_label(provider).to_string();
+    let (kind_label, reason, recovery_action) = match err {
+        CliLlmError::ExitFailure(ExitFailureKind::OAuthExpired) => (
+            "OAuth 期限切れ",
+            format!("{provider_label} の OAuth トークンが期限切れのため Chia の LLM 判断を実行できません (model={model_id})"),
+            format!("設定の「アカウント別ログイン」から {provider_label} に再ログインしてください"),
+        ),
+        CliLlmError::ExitFailure(ExitFailureKind::NotLoggedIn) => (
+            "未ログイン",
+            format!("{provider_label} にログインしていないため Chia の LLM 判断を実行できません (model={model_id})"),
+            format!("設定の「アカウント別ログイン」から {provider_label} にログインしてください"),
+        ),
+        CliLlmError::ExitFailure(ExitFailureKind::RateLimited) => (
+            "利用制限・クォータ超過",
+            format!("{provider_label} の利用制限に達したため Chia の LLM 判断を一時保留しています (model={model_id})"),
+            "時間をおいて「再試行」するか、Chia 設定で使用モデル・プロバイダーを切り替えてください".to_string(),
+        ),
+        CliLlmError::ExitFailure(ExitFailureKind::InvalidModel) => (
+            "モデル指定エラー",
+            format!("{provider_label} でモデル `{model_id}` を利用できないため Chia の LLM 判断を実行できません"),
+            "Chia 設定または統括モデル設定で有効なモデルを選択してください".to_string(),
+        ),
+        CliLlmError::UnavailableToolchain => (
+            "CLI 未検出",
+            format!("{provider_label} CLI が見つからないか利用できないため Chia の LLM 判断を実行できません"),
+            format!("{provider_label} CLI をインストールするか、Chia 設定で別のプロバイダーを選択してください"),
+        ),
+        CliLlmError::Timeout => (
+            "推論タイムアウト",
+            format!("{provider_label} の応答がタイムアウトしたため Chia の LLM 判断を保留しました (model={model_id})"),
+            "ネットワークやプロバイダー状態を確認して「再試行」してください".to_string(),
+        ),
+        CliLlmError::SpawnFailed
+        | CliLlmError::EmptyOutput
+        | CliLlmError::MissingCwd
+        | CliLlmError::ExitFailure(ExitFailureKind::Other) => (
+            "CLI 推論エラー",
+            format!("{provider_label} の CLI 推論に失敗しました ({}) (model={model_id})", err.code()),
+            "プロバイダー状態または Chia 設定を確認して「再試行」してください".to_string(),
+        ),
+    };
+    crate::chia::ChiaLlmErrorInfo {
+        code: err.code().to_string(),
+        kind_label: kind_label.to_string(),
+        provider: provider.to_string(),
+        provider_label,
+        account_id: account_id.to_string(),
+        model_id: model_id.to_string(),
+        reason,
+        recovery_action,
+        auth_required: err.is_auth_required(),
+        occurred_at_epoch,
     }
 }
 
@@ -9171,6 +9338,136 @@ mod tests {
         state.reconcile_tracked_autonomous_runs();
 
         assert_concurrent_reconcile_final_state(&state);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_auth_failure_classification_suppression_and_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chiasma-chia-auth-recovery");
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir .chiasma");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-auth","title":"Fix CI","agent":"claude_code","status":"needs_decision","stopReason":"disconnected","sessionLogs":[{"id":"u1","role":"user","timestamp":"","content":"fix"}]}
+            ]}"#,
+        )
+        .expect("write ws");
+
+        let count_file = root.join("call-count.txt");
+        let mode_file = root.join("cli-mode.txt");
+        fs::write(&mode_file, "expired").expect("write mode");
+        let mock_claude = bin_dir.join("claude");
+        fs::write(
+            &mock_claude,
+            format!(
+                "#!/bin/sh\n\
+                 echo x >> '{}'\n\
+                 MODE=$(cat '{}')\n\
+                 if [ \"$MODE\" = \"expired\" ]; then\n\
+                   echo 'Error: sk-secret-token-999 OAuth token has expired. Please run claude auth login' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 echo '{{\"summary\":\"再開可能\",\"selectedCandidateKey\":\"proj-auth:s-auth:0:disconnected\",\"selectedSessionId\":\"s-auth\",\"actionKind\":\"escalate_attention\",\"reason\":\"認証復旧後の判断\"}}'\n",
+                count_file.display(),
+                mode_file.display(),
+            ),
+        )
+        .expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        if let Some(tc) = lock_or_recover(&state.toolchains).iter_mut().find(|t| t.id == "claude_code") {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{
+                    "chiaModelMode": "custom",
+                    "chiaAgent": "claude_code",
+                    "chiaModelId": "claude-opus-5.5",
+                    "chiaEffort": "high"
+                }"#,
+            )
+            .expect("save settings");
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let mut proj = reg.projects[0].clone();
+            proj.id = "proj-auth".to_string();
+            proj.name = "AuthProj".to_string();
+            proj.primary_repo_path = Some(repo.to_string_lossy().to_string());
+            proj.archived = false;
+            proj.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::Observe,
+                auto_worktree_reclaim: Default::default(),
+            };
+            reg.projects = vec![proj];
+        }
+
+        // 1. First tick collects candidates and fails with OAuthExpired; raw secret is never stored; no rule-based fallback
+        reset_tick_throttle(&state);
+        state.tick_resident_agents();
+        let res1 = JsonValue::parse(&lock_or_recover(&state.resident_agent).chia.build_status_json(false)).expect("eval1 json");
+        assert_eq!(res1.pointer("/llmError/code").and_then(JsonValue::as_str), Some("oauth_expired"));
+        assert_eq!(res1.pointer("/llmError/provider").and_then(JsonValue::as_str), Some("claude_code"));
+        assert_eq!(res1.pointer("/llmError/authRequired").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(res1.pointer("/decision/state").and_then(JsonValue::as_str), Some("waiting_human"));
+        assert!(!res1.to_json_string().contains("sk-secret-token-999"));
+        assert_eq!(fs::read_to_string(&count_file).expect("cnt1").lines().count(), 1);
+        assert!(lock_or_recover(&state.resident_agent).chia.last_llm_fingerprint.is_none());
+
+        // 2. Subsequent automatic evaluations while auth is pending must NOT invoke CLI or duplicate history
+        reset_tick_throttle(&state);
+        state.tick_resident_agents();
+        let _ = state.evaluate_chia_with_llm(false);
+        assert_eq!(fs::read_to_string(&count_file).expect("cnt2").lines().count(), 1);
+        let failed_hist_count = lock_or_recover(&state.resident_agent)
+            .chia
+            .history
+            .iter()
+            .filter(|h| h.event_type == "evaluation_failed")
+            .count();
+        assert_eq!(failed_hist_count, 1, "duplicate evaluation_failed history must be suppressed");
+
+        // 3. After re-login, provider status update clears auth block and resumes LLM evaluation
+        fs::write(&mode_file, "ok").expect("write ok mode");
+        let recovered_provider = crate::providers::ProviderAuthQuotaStatus {
+            id: "claude_code".to_string(),
+            display_name: "Claude Code".to_string(),
+            available: true,
+            logged_in: true,
+            auth_method: "claude.ai".to_string(),
+            account_email: Some("user@example.com".to_string()),
+            plan_label: Some("Pro".to_string()),
+            remaining_percent: None,
+            used_percent: None,
+            quota_window_label: None,
+            resets_at_epoch: None,
+            secondary_remaining_percent: None,
+            secondary_window_label: None,
+            usage_summary: String::new(),
+            login_command_hint: "claude auth login".to_string(),
+            cooldown_until_epoch: None,
+            cooldown_reason: None,
+            exhausted_models: Vec::new(),
+            status_level: "ok".to_string(),
+            accounts_info: Default::default(),
+        };
+        assert!(state.notify_chia_provider_statuses_updated(&[recovered_provider]));
+        let res2 = JsonValue::parse(&state.evaluate_chia_with_llm(false)).expect("eval2 json");
+        assert!(res2.get("llmError").is_none(), "llmError must clear after recovery");
+        assert_eq!(res2.pointer("/decision/summary").and_then(JsonValue::as_str), Some("再開可能"));
+        assert_eq!(fs::read_to_string(&count_file).expect("cnt3").lines().count(), 2);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

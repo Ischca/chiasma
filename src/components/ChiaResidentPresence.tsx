@@ -23,6 +23,8 @@ export interface ChiaResidentPresenceProps {
   onToggleResidentPause: () => void;
   onOpenAttentionQueue: () => void;
   onOpenChiaSettings?: (() => void) | undefined;
+  onOpenProviderLogin?: (() => void) | undefined;
+  onRetryChiaEvaluate?: (() => void) | undefined;
   compactHeader?: boolean | undefined;
 }
 
@@ -106,6 +108,72 @@ function resolvePopoverRationale(
   return matchesProject && matchesSession && topCand.reason ? topCand.reason : chiaActivity.workSummary;
 }
 
+function resolvePopoverLlmError(
+  chiaActivity: ChiaActivityState,
+  chiaStatus: ChiaStatusResponse | null
+) {
+  const pausedOrDisabled = chiaActivity.phase === "paused" || chiaActivity.phase === "disabled";
+  return pausedOrDisabled ? undefined : (chiaActivity.llmError ?? chiaStatus?.llmError);
+}
+
+function ChiaPopoverLlmError(props: {
+  chiaActivity: ChiaActivityState;
+  chiaStatus: ChiaStatusResponse | null;
+  onClose: () => void;
+  onOpenProviderLogin?: (() => void) | undefined;
+  onRetryChiaEvaluate?: (() => void) | undefined;
+}) {
+  const err = resolvePopoverLlmError(props.chiaActivity, props.chiaStatus);
+  if (!err) return null;
+  const modelSuffix = err.modelId ? ` / ${err.modelId}` : "";
+  return (
+    <div className="chia-llm-error-box" data-testid="chia-popover-llm-error">
+      <div className="chia-llm-error-head">
+        <span className="chia-llm-error-kind">{err.kindLabel || err.code}</span>
+        {err.providerLabel && (
+          <span className="chia-llm-error-provider">
+            {err.providerLabel}
+            {modelSuffix}
+          </span>
+        )}
+      </div>
+      <div className="chia-llm-error-reason">{err.reason}</div>
+      {err.recoveryAction && (
+        <div className="chia-llm-error-recovery">復旧手段: {err.recoveryAction}</div>
+      )}
+      <div className="chia-llm-error-actions">
+        {err.authRequired && props.onOpenProviderLogin && (
+          <button
+            type="button"
+            className="chia-popover-action-btn is-primary"
+            style={{ outline: "none" }}
+            data-testid="chia-popover-open-login"
+            onClick={() => {
+              props.onClose();
+              props.onOpenProviderLogin?.();
+            }}
+          >
+            アカウント別ログインを開く
+          </button>
+        )}
+        {props.onRetryChiaEvaluate && (
+          <button
+            type="button"
+            className="chia-popover-action-btn"
+            style={{ outline: "none" }}
+            data-testid="chia-popover-retry-eval"
+            onClick={() => {
+              props.onRetryChiaEvaluate?.();
+            }}
+          >
+            再試行
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ChiaPopoverContent(props: {
   chiaActivity: ChiaActivityState;
   chiaStatus: ChiaStatusResponse | null;
@@ -118,6 +186,8 @@ function ChiaPopoverContent(props: {
   onToggleResidentPause: () => void;
   onOpenAttentionQueue: () => void;
   onOpenChiaSettings?: (() => void) | undefined;
+  onOpenProviderLogin?: (() => void) | undefined;
+  onRetryChiaEvaluate?: (() => void) | undefined;
 }) {
   const {
     chiaActivity,
@@ -164,6 +234,13 @@ function ChiaPopoverContent(props: {
         </div>
       </div>
       <div className="chia-popover-rationale">{rationale}</div>
+      <ChiaPopoverLlmError
+        chiaActivity={chiaActivity}
+        chiaStatus={chiaStatus}
+        onClose={onClose}
+        onOpenProviderLogin={props.onOpenProviderLogin}
+        onRetryChiaEvaluate={props.onRetryChiaEvaluate}
+      />
       <ChiaPopoverBotList bots={chiaActivity.activeBots} />
       {chiaActivity.latestOutcome && (
         <div className="chia-popover-outcome">
@@ -319,6 +396,8 @@ export const ChiaResidentPresence = React.memo<ChiaResidentPresenceProps>((props
         onToggleResidentPause={props.onToggleResidentPause}
         onOpenAttentionQueue={props.onOpenAttentionQueue}
         onOpenChiaSettings={props.onOpenChiaSettings}
+        onOpenProviderLogin={props.onOpenProviderLogin}
+        onRetryChiaEvaluate={props.onRetryChiaEvaluate}
       />
     </>
   );
