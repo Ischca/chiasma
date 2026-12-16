@@ -1131,6 +1131,85 @@ impl ChiaCoordinator {
         );
     }
 
+    pub fn format_llm_error_summary(info: &ChiaLlmErrorInfo) -> String {
+        if info.auth_required && !info.provider_label.is_empty() {
+            format!(
+                "{} の{}のため認証待ち ({})",
+                info.provider_label, info.kind_label, info.code
+            )
+        } else if !info.provider_label.is_empty() {
+            format!(
+                "{} の{}のため自動判断を保留中 ({})",
+                info.provider_label, info.kind_label, info.code
+            )
+        } else {
+            format!("LLM 推論失敗のため自動判断を保留中 ({})", info.reason)
+        }
+    }
+
+    pub fn format_llm_error_reason(info: &ChiaLlmErrorInfo) -> String {
+        if info.recovery_action.is_empty() {
+            format!(
+                "Chia の LLM 推論に失敗したためルール判定での自動実行を保留しました: {}",
+                info.reason
+            )
+        } else {
+            format!("{}（復旧: {}）", info.reason, info.recovery_action)
+        }
+    }
+
+    fn is_duplicate_llm_error(&self, info: &ChiaLlmErrorInfo, event_type: &str) -> bool {
+        self.last_llm_error.as_ref().is_some_and(|prev| {
+            prev.code == info.code
+                && prev.provider == info.provider
+                && prev.account_id == info.account_id
+                && prev.model_id == info.model_id
+        }) && self
+            .history
+            .first()
+            .is_some_and(|h| h.event_type == event_type)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "共通のLLM失敗記録・重複抑止・状態遷移を行うため")]
+    pub fn record_llm_error_transition(
+        &mut self,
+        info: ChiaLlmErrorInfo,
+        event_type: &str,
+        project_id: Option<&str>,
+        project_name: Option<&str>,
+        session_id: Option<&str>,
+        action_kind: &str,
+        global_paused: bool,
+        now_epoch: u64,
+    ) {
+        let summary = Self::format_llm_error_summary(&info);
+        let reason = Self::format_llm_error_reason(&info);
+        let is_dup = self.is_duplicate_llm_error(&info, event_type);
+        self.decision.evaluated_at_epoch = now_epoch;
+        self.decision.state = if global_paused {
+            ChiaLifecycleState::Paused
+        } else {
+            ChiaLifecycleState::WaitingHuman
+        };
+        self.decision.summary = summary.clone();
+        self.last_llm_fingerprint = None;
+        self.last_recorded_signature = None;
+        self.last_llm_error = Some(info);
+        if !is_dup {
+            self.push_history(
+                now_epoch,
+                event_type,
+                project_id,
+                project_name,
+                session_id,
+                action_kind,
+                &summary,
+                &reason,
+                "failed",
+            );
+        }
+    }
+
     pub fn apply_llm_evaluation_failure_with_info(
         &mut self,
         projects: &[ProjectRecord],
@@ -1150,61 +1229,25 @@ impl ChiaCoordinator {
         if !global_paused {
             self.record_human_prompt_episodes(&candidates);
         }
-        let reason = if info.recovery_action.is_empty() {
-            format!("Chia の LLM 推論に失敗したためルール判定での自動実行を保留しました: {}", info.reason)
-        } else {
-            format!("{}（復旧: {}）", info.reason, info.recovery_action)
-        };
+        let reason = Self::format_llm_error_reason(&info);
         if let Some(top) = candidates.first_mut() {
-            top.reason = reason.clone();
+            top.reason = reason;
         }
         let top = candidates.first().cloned();
-        let summary = if info.auth_required && !info.provider_label.is_empty() {
-            format!("{} の{}のため認証待ち ({})", info.provider_label, info.kind_label, info.code)
-        } else if !info.provider_label.is_empty() {
-            format!("{} の{}のため自動判断を保留中 ({})", info.provider_label, info.kind_label, info.code)
-        } else {
-            format!("LLM 推論失敗のため自動判断を保留中 ({})", info.reason)
-        };
-        let is_duplicate = self.last_llm_error.as_ref().is_some_and(|prev| {
-            prev.code == info.code
-                && prev.provider == info.provider
-                && prev.account_id == info.account_id
-                && prev.model_id == info.model_id
-        }) && self
-            .history
-            .first()
-            .is_some_and(|h| h.event_type == "evaluation_failed");
-
-        self.decision = ChiaDecision {
-            evaluated_at_epoch: now_epoch,
-            state: if global_paused {
-                ChiaLifecycleState::Paused
-            } else {
-                ChiaLifecycleState::WaitingHuman
-            },
-            summary: summary.clone(),
-            top_candidate: top.clone(),
-            candidate_count: candidates.len(),
-            permitted_project_count: permitted_count,
-        };
+        self.decision.top_candidate = top.clone();
+        self.decision.candidate_count = candidates.len();
+        self.decision.permitted_project_count = permitted_count;
         self.candidates = candidates;
-        self.last_llm_fingerprint = None;
-        self.last_recorded_signature = None;
-        self.last_llm_error = Some(info);
-        if !is_duplicate {
-            self.push_history(
-                now_epoch,
-                "evaluation_failed",
-                top.as_ref().map(|c| c.project_id.as_str()),
-                top.as_ref().map(|c| c.project_name.as_str()),
-                top.as_ref().map(|c| c.session_id.as_str()),
-                "escalate_attention",
-                &summary,
-                &reason,
-                "failed",
-            );
-        }
+        self.record_llm_error_transition(
+            info,
+            "evaluation_failed",
+            top.as_ref().map(|c| c.project_id.as_str()),
+            top.as_ref().map(|c| c.project_name.as_str()),
+            top.as_ref().map(|c| c.session_id.as_str()),
+            "escalate_attention",
+            global_paused,
+            now_epoch,
+        );
     }
 
     pub fn evaluate_cross_project(

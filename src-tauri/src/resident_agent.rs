@@ -3437,6 +3437,30 @@ impl DesktopAppState {
             .map_err(|info| info.reason)
     }
 
+    /// 現在の有効プロバイダー・アカウントに対する認証待ち／レート制限ブロックを判定し、
+    /// プロバイダー・アカウントが切り替わった場合は古いブロックを解除する。
+    fn check_or_clear_chia_llm_block(
+        &self,
+        force: bool,
+        now_epoch: u64,
+    ) -> Option<crate::chia::ChiaLlmErrorInfo> {
+        let (effective_provider, effective_account, _, _) = self.chia_effective_provider_context();
+        let mut mgr = lock_or_recover(&self.resident_agent);
+        let prev_err = mgr.chia.last_llm_error.clone()?;
+        if prev_err.provider != effective_provider || prev_err.account_id != effective_account {
+            mgr.chia.last_llm_error = None;
+            return None;
+        }
+        if !force
+            && (prev_err.auth_required
+                || (prev_err.code == "rate_limited"
+                    && now_epoch.saturating_sub(prev_err.occurred_at_epoch) < 60))
+        {
+            return Some(prev_err);
+        }
+        None
+    }
+
     /// 認証復旧やアカウント切替が観測されたとき、認証待ちブロックを解除して LLM 判断を再開可能にする。
     pub(crate) fn notify_chia_provider_statuses_updated(
         &self,
@@ -3525,6 +3549,10 @@ impl DesktopAppState {
         if lock_or_recover(&self.resident_agent).runtime.global_paused {
             return Err("Chia が一時停止中のため委任できません".to_string());
         }
+        let now_epoch = crate::now_epoch_secs();
+        if let Some(blocked) = self.check_or_clear_chia_llm_block(false, now_epoch) {
+            return Err(crate::chia::ChiaCoordinator::format_llm_error_reason(&blocked));
+        }
         let _delegating_guard = ChiaActivityFlagGuard::enter(
             self,
             ChiaActivityFlag::Delegating(ChiaDelegationContext {
@@ -3536,18 +3564,40 @@ impl DesktopAppState {
                 work_summary: format!("{} の委任計画を作成中", objective),
             }),
         );
-        let raw = self.invoke_chia_llm(&prompt, system_prompt)?;
+        let chiasma_home = self.chiasma_home_dir();
+        let raw = match self.invoke_chia_llm_detailed(&prompt, system_prompt) {
+            Ok(raw) => raw,
+            Err(info) => {
+                let err_msg = crate::chia::ChiaCoordinator::format_llm_error_reason(&info);
+                {
+                    let mut mgr = lock_or_recover(&self.resident_agent);
+                    let live_paused = mgr.runtime.global_paused;
+                    mgr.chia.record_llm_error_transition(
+                        *info,
+                        "delegation_failed",
+                        Some(&proj.id),
+                        Some(&proj.name),
+                        Some(session_id),
+                        "delegate_bots",
+                        live_paused,
+                        now_epoch,
+                    );
+                    let _ = mgr.chia.save(&chiasma_home);
+                }
+                self.emit_chia_activity_update("delegation_failed");
+                return Err(err_msg);
+            }
+        };
         let plan = crate::chia_bots::parse_and_validate_delegation_plan(
             &raw,
             proj.resident_agent.permission,
         )?;
-        let chiasma_home = self.chiasma_home_dir();
-        let now_epoch = crate::now_epoch_secs();
         let created_ids: Vec<String> = {
             let mut mgr = lock_or_recover(&self.resident_agent);
             if mgr.runtime.global_paused {
                 return Err("Chia が一時停止中のため委任できません".to_string());
             }
+            mgr.chia.last_llm_error = None;
             let tasks = mgr.chia.bots.auto_delegate_with_plan(
                 proj,
                 session_id,
@@ -3599,6 +3649,23 @@ impl DesktopAppState {
         let real_harness_lessons = self.count_real_harness_lessons(&all_projects);
         let (effective_provider, effective_account, effective_model, _) =
             self.chia_effective_provider_context();
+        if let Some(blocked) = self.check_or_clear_chia_llm_block(force, now_epoch) {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            let paused = mgr.runtime.global_paused;
+            if paused {
+                return mgr.chia.build_status_json(true);
+            }
+            if blocked.auth_required {
+                for c in &mut mgr.chia.candidates {
+                    c.executable_autonomously = false;
+                    c.action_kind = crate::chia::ChiaActionKind::EscalateAttention;
+                }
+                mgr.chia.decision.state = crate::chia::ChiaLifecycleState::WaitingHuman;
+                mgr.chia.last_llm_fingerprint = None;
+                let _ = mgr.chia.save(&chiasma_home);
+            }
+            return mgr.chia.build_status_json(false);
+        }
         let (
             runtime_projects,
             in_flight_snapshot,
@@ -3622,27 +3689,6 @@ impl DesktopAppState {
                 mgr.chia.decision.evaluated_at_epoch = now_epoch;
                 let _ = mgr.chia.save(&chiasma_home);
                 return mgr.chia.build_status_json(true);
-            }
-            if let Some(ref prev_err) = mgr.chia.last_llm_error {
-                if prev_err.provider != effective_provider
-                    || prev_err.account_id != effective_account
-                {
-                    mgr.chia.last_llm_error = None;
-                } else if !force && prev_err.auth_required {
-                    for c in &mut mgr.chia.candidates {
-                        c.executable_autonomously = false;
-                        c.action_kind = crate::chia::ChiaActionKind::EscalateAttention;
-                    }
-                    mgr.chia.decision.state = crate::chia::ChiaLifecycleState::WaitingHuman;
-                    mgr.chia.last_llm_fingerprint = None;
-                    let _ = mgr.chia.save(&chiasma_home);
-                    return mgr.chia.build_status_json(false);
-                } else if !force
-                    && prev_err.code == "rate_limited"
-                    && now_epoch.saturating_sub(prev_err.occurred_at_epoch) < 60
-                {
-                    return mgr.chia.build_status_json(false);
-                }
             }
             let prev_fp = mgr.chia.last_llm_fingerprint.clone();
             let snap = mgr.chia.collect_llm_evaluation_snapshot(
@@ -3838,6 +3884,12 @@ impl DesktopAppState {
         if !should_run {
             return;
         }
+        let now_epoch = crate::now_epoch_secs();
+        if self.check_or_clear_chia_llm_block(false, now_epoch).is_some() {
+            return;
+        }
+        let (effective_provider, effective_account, effective_model, _) =
+            self.chia_effective_provider_context();
         let project_name = lock_or_recover(&self.project_registry)
             .projects
             .iter()
@@ -3861,22 +3913,46 @@ impl DesktopAppState {
              出力JSON例: {{\"summary\":\"統合要約\",\"reason\":\"次の判断・推奨事項\"}}",
             task_lines.join("\n")
         );
-        let llm_res = self.invoke_chia_llm(
+        let llm_res = self.invoke_chia_llm_detailed(
             &prompt,
             "あなたは Chiasma の統括 Bot Chia です。必ず JSON のみを出力してください。",
         );
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
-        let mut mgr = lock_or_recover(&self.resident_agent);
-        match llm_res.and_then(|raw| {
-            let json = crate::chia::extract_json_object_from_text(&raw)
-                .ok_or_else(|| "統合判断 JSON を抽出できませんでした".to_string())?;
+        let parsed_res = llm_res.and_then(|raw| {
+            let json = crate::chia::extract_json_object_from_text(&raw).ok_or_else(|| {
+                Box::new(crate::chia::ChiaLlmErrorInfo {
+                    code: "exit_failure".to_string(),
+                    kind_label: "LLM 出力解析エラー".to_string(),
+                    provider: effective_provider.clone(),
+                    provider_label: provider_display_label(&effective_provider).to_string(),
+                    account_id: effective_account.clone(),
+                    model_id: effective_model.clone(),
+                    reason: "統合判断 JSON を抽出できませんでした".to_string(),
+                    recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください".to_string(),
+                    auth_required: false,
+                    occurred_at_epoch: now_epoch,
+                })
+            })?;
             let summary = json
                 .get("summary")
                 .and_then(JsonValue::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "統合判断に summary がありません".to_string())?
+                .ok_or_else(|| {
+                    Box::new(crate::chia::ChiaLlmErrorInfo {
+                        code: "exit_failure".to_string(),
+                        kind_label: "LLM 出力解析エラー".to_string(),
+                        provider: effective_provider.clone(),
+                        provider_label: provider_display_label(&effective_provider).to_string(),
+                        account_id: effective_account.clone(),
+                        model_id: effective_model.clone(),
+                        reason: "統合判断に summary がありません".to_string(),
+                        recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください".to_string(),
+                        auth_required: false,
+                        occurred_at_epoch: now_epoch,
+                    })
+                })?
                 .to_string();
             let reason = json
                 .get("reason")
@@ -3886,55 +3962,65 @@ impl DesktopAppState {
                 .unwrap_or("全派生Botの結果を統合しました")
                 .to_string();
             Ok((summary, reason))
-        }) {
-            Ok((summary, reason)) => {
-                // Mark integrated ONLY on successful synthesis so failures remain retryable and restarts dedup.
-                mgr.chia
-                    .integrated_session_keys
-                    .insert(plan_key.to_string());
-                let plan_outcome = if failed_count == 0 {
-                    "ok"
-                } else if failed_count >= total_count {
-                    "failed"
-                } else {
-                    "partial_failure"
-                };
-                let effective_summary = if failed_count == 0 {
-                    summary.clone()
-                } else if failed_count >= total_count {
-                    format!("派生Bot全{total_count}件が失敗: {summary}")
-                } else {
-                    format!("派生Bot {failed_count}/{total_count}件が失敗: {summary}")
-                };
-                mgr.chia.decision.summary = effective_summary.clone();
-                mgr.chia.push_history(
-                    now_epoch,
-                    "synthesis",
-                    Some(project_id),
-                    project_name.as_deref(),
-                    Some(session_id),
-                    "synthesize_bots",
-                    &effective_summary,
-                    &reason,
-                    plan_outcome,
-                );
+        });
+        let emit_phase = {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            match parsed_res {
+                Ok((summary, reason)) => {
+                    // Mark integrated ONLY on successful synthesis so failures remain retryable and restarts dedup.
+                    mgr.chia
+                        .integrated_session_keys
+                        .insert(plan_key.to_string());
+                    mgr.chia.last_llm_error = None;
+                    let plan_outcome = if failed_count == 0 {
+                        "ok"
+                    } else if failed_count >= total_count {
+                        "failed"
+                    } else {
+                        "partial_failure"
+                    };
+                    let effective_summary = if failed_count == 0 {
+                        summary.clone()
+                    } else if failed_count >= total_count {
+                        format!("派生Bot全{total_count}件が失敗: {summary}")
+                    } else {
+                        format!("派生Bot {failed_count}/{total_count}件が失敗: {summary}")
+                    };
+                    mgr.chia.decision.summary = effective_summary.clone();
+                    mgr.chia.push_history(
+                        now_epoch,
+                        "synthesis",
+                        Some(project_id),
+                        project_name.as_deref(),
+                        Some(session_id),
+                        "synthesize_bots",
+                        &effective_summary,
+                        &reason,
+                        plan_outcome,
+                    );
+                    "synthesized"
+                }
+                Err(info) => {
+                    let live_paused = mgr.runtime.global_paused;
+                    mgr.chia.record_llm_error_transition(
+                        *info,
+                        "synthesis_failed",
+                        Some(project_id),
+                        project_name.as_deref(),
+                        Some(session_id),
+                        "synthesize_bots",
+                        live_paused,
+                        now_epoch,
+                    );
+                    "synthesis_failed"
+                }
             }
-            Err(err) => {
-                let msg = format!("統合判断の LLM 推論に失敗したため再試行待ち: {err}");
-                mgr.chia.push_history(
-                    now_epoch,
-                    "synthesis_failed",
-                    Some(project_id),
-                    project_name.as_deref(),
-                    Some(session_id),
-                    "synthesize_bots",
-                    &msg,
-                    &err,
-                    "failed",
-                );
-            }
+        };
+        {
+            let mgr = lock_or_recover(&self.resident_agent);
+            let _ = mgr.chia.save(&chiasma_home);
         }
-        let _ = mgr.chia.save(&chiasma_home);
+        self.emit_chia_activity_update(emit_phase);
     }
 
     fn check_workspace_session_delegatable(sess: &JsonValue) -> Result<(), String> {
@@ -9467,6 +9553,167 @@ mod tests {
         assert!(res2.get("llmError").is_none(), "llmError must clear after recovery");
         assert_eq!(res2.pointer("/decision/summary").and_then(JsonValue::as_str), Some("再開可能"));
         assert_eq!(fs::read_to_string(&count_file).expect("cnt3").lines().count(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_delegate_and_synthesize_auth_wait_and_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chiasma-chia-delegate-synth-auth");
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir .chiasma");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-ds","title":"Delegate & Synth","agent":"claude_code","status":"needs_decision","stopReason":"disconnected","sessionLogs":[{"id":"u1","role":"user","timestamp":"","content":"check"}]}
+            ]}"#,
+        )
+        .expect("write ws");
+
+        let count_file = root.join("call-count.txt");
+        let mode_file = root.join("cli-mode.txt");
+        fs::write(&mode_file, "expired").expect("write mode");
+        let mock_claude = bin_dir.join("claude");
+        fs::write(
+            &mock_claude,
+            format!(
+                "#!/bin/sh\n\
+                 echo x >> '{}'\n\
+                 MODE=$(cat '{}')\n\
+                 if [ \"$MODE\" = \"expired\" ]; then\n\
+                   echo 'Error: OAuth token has expired. Please run claude auth login' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 echo '{{\"summary\":\"統合完了\",\"reason\":\"全Bot完了\"}}'\n",
+                count_file.display(),
+                mode_file.display(),
+            ),
+        )
+        .expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        if let Some(tc) = lock_or_recover(&state.toolchains).iter_mut().find(|t| t.id == "claude_code") {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{
+                    "chiaModelMode": "custom",
+                    "chiaAgent": "claude_code",
+                    "chiaModelId": "claude-opus-5.5",
+                    "chiaEffort": "high"
+                }"#,
+            )
+            .expect("save settings");
+        let proj = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let mut proj = reg.projects[0].clone();
+            proj.id = "proj-ds".to_string();
+            proj.name = "DSProj".to_string();
+            proj.primary_repo_path = Some(repo.to_string_lossy().to_string());
+            proj.archived = false;
+            proj.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::Observe,
+                auto_worktree_reclaim: Default::default(),
+            };
+            reg.projects = vec![proj.clone()];
+            proj
+        };
+
+        // 1. Delegation fails with OAuthExpired -> records last_llm_error & delegation_failed once; repeats suppressed
+        let err1 = state
+            .plan_and_delegate_chia_bots(&proj, "s-ds", "調査して", "quick", None, None, 0)
+            .expect_err("first delegation should fail");
+        assert!(err1.contains("OAuth"));
+        assert_eq!(fs::read_to_string(&count_file).expect("cnt1").lines().count(), 1);
+        let err2 = state
+            .plan_and_delegate_chia_bots(&proj, "s-ds", "調査して", "quick", None, None, 0)
+            .expect_err("second delegation while auth pending should fail fast");
+        assert!(err2.contains("OAuth"));
+        assert_eq!(fs::read_to_string(&count_file).expect("cnt2").lines().count(), 1);
+
+        // 2. Completed bot plan synthesis is also suppressed while auth is pending
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.bots.tasks.push(crate::chia_bots::ChiaBotTask {
+                id: "task-ds-1".to_string(),
+                plan_id: "plan-ds-1".to_string(),
+                bot_id: "bot-ds-1".to_string(),
+                project_id: "proj-ds".to_string(),
+                session_id: "s-ds".to_string(),
+                role: crate::chia_bots::ChiaBotRole::Researcher,
+                objective: "調査".to_string(),
+                depends_on: Vec::new(),
+                status: "completed".to_string(),
+                retry_count: 0,
+                required_permission: ResidentPermission::Observe,
+                agent_override: Some("claude_code".to_string()),
+                execution_session_id: None,
+                execution_pid: None,
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                turn_seq: None,
+                started_at_epoch: Some(100),
+                result_summary: Some("調査完了".to_string()),
+                error_message: None,
+                paused_by_global: false,
+                updated_at_epoch: 110,
+            });
+        }
+        state.try_synthesize_completed_chia_plan("proj-ds", "s-ds", "plan-ds-1");
+        assert_eq!(fs::read_to_string(&count_file).expect("cnt3").lines().count(), 1);
+
+        // 3. Recovery clears auth block: manual delegation is NOT auto-resent, and pending plan synthesizes once
+        fs::write(&mode_file, "ok").expect("write ok mode");
+        let recovered_provider = crate::providers::ProviderAuthQuotaStatus {
+            id: "claude_code".to_string(),
+            display_name: "Claude Code".to_string(),
+            available: true,
+            logged_in: true,
+            auth_method: "claude.ai".to_string(),
+            account_email: Some("user@example.com".to_string()),
+            plan_label: Some("Pro".to_string()),
+            remaining_percent: None,
+            used_percent: None,
+            quota_window_label: None,
+            resets_at_epoch: None,
+            secondary_remaining_percent: None,
+            secondary_window_label: None,
+            usage_summary: String::new(),
+            login_command_hint: "claude auth login".to_string(),
+            cooldown_until_epoch: None,
+            cooldown_reason: None,
+            exhausted_models: Vec::new(),
+            status_level: "ok".to_string(),
+            accounts_info: Default::default(),
+        };
+        assert!(state.notify_chia_provider_statuses_updated(&[recovered_provider]));
+        state.reconcile_and_dispatch_chia_bots();
+        state.reconcile_and_dispatch_chia_bots();
+
+        let mgr = lock_or_recover(&state.resident_agent);
+        assert!(mgr.chia.last_llm_error.is_none());
+        assert!(mgr.chia.integrated_session_keys.contains("plan-ds-1"));
+        assert_eq!(mgr.chia.bots.tasks.len(), 1, "manual delegation must not be auto-resent");
+        let synth_count = mgr
+            .chia
+            .history
+            .iter()
+            .filter(|h| h.event_type == "synthesis")
+            .count();
+        assert_eq!(synth_count, 1, "pending plan must be synthesized exactly once");
+        assert_eq!(fs::read_to_string(&count_file).expect("cnt4").lines().count(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }
