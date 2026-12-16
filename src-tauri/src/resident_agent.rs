@@ -346,6 +346,7 @@ pub struct ResidentAgentManager {
     pub chia_delegating: bool,
     pub active_delegations: Vec<crate::chia::ChiaActiveDelegation>,
     pub next_delegation_token: u64,
+    pub chia_pause_generation: u64,
     pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub pr_attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub notified_keys: HashSet<String>,
@@ -363,6 +364,15 @@ impl ResidentAgentManager {
             tracked_autonomous_runs,
             ..Default::default()
         }
+    }
+
+    pub fn set_global_paused(&mut self, paused: bool) -> bool {
+        let changed = self.runtime.global_paused != paused;
+        self.runtime.global_paused = paused;
+        if paused && changed {
+            self.chia_pause_generation = self.chia_pause_generation.wrapping_add(1);
+        }
+        changed
     }
 
     pub fn is_chia_delegating(&self) -> bool {
@@ -3546,9 +3556,13 @@ impl DesktopAppState {
             growth_desc,
             objective
         );
-        if lock_or_recover(&self.resident_agent).runtime.global_paused {
-            return Err("Chia が一時停止中のため委任できません".to_string());
-        }
+        let start_pause_gen = {
+            let mgr = lock_or_recover(&self.resident_agent);
+            if mgr.runtime.global_paused {
+                return Err("Chia が一時停止中のため委任できません".to_string());
+            }
+            mgr.chia_pause_generation
+        };
         let now_epoch = crate::now_epoch_secs();
         if let Some(blocked) = self.check_or_clear_chia_llm_block(false, now_epoch) {
             return Err(crate::chia::ChiaCoordinator::format_llm_error_reason(&blocked));
@@ -3567,8 +3581,9 @@ impl DesktopAppState {
         let chiasma_home = self.chiasma_home_dir();
         let raw = match self.invoke_chia_llm_detailed(&prompt, system_prompt) {
             Ok(raw) => {
-                if lock_or_recover(&self.resident_agent).runtime.global_paused {
-                    return Err("Chia が一時停止中のため委任できません".to_string());
+                let mgr = lock_or_recover(&self.resident_agent);
+                if mgr.runtime.global_paused || mgr.chia_pause_generation != start_pause_gen {
+                    return Err("Chia が一時停止されたため委任を破棄しました".to_string());
                 }
                 raw
             }
@@ -3576,8 +3591,8 @@ impl DesktopAppState {
                 let err_msg = crate::chia::ChiaCoordinator::format_llm_error_reason(&info);
                 {
                     let mut mgr = lock_or_recover(&self.resident_agent);
-                    if mgr.runtime.global_paused {
-                        return Err("Chia が一時停止中のため委任できません".to_string());
+                    if mgr.runtime.global_paused || mgr.chia_pause_generation != start_pause_gen {
+                        return Err("Chia が一時停止されたため委任を破棄しました".to_string());
                     }
                     mgr.chia.record_llm_error_transition(
                         *info,
@@ -3601,8 +3616,8 @@ impl DesktopAppState {
         )?;
         let created_ids: Vec<String> = {
             let mut mgr = lock_or_recover(&self.resident_agent);
-            if mgr.runtime.global_paused {
-                return Err("Chia が一時停止中のため委任できません".to_string());
+            if mgr.runtime.global_paused || mgr.chia_pause_generation != start_pause_gen {
+                return Err("Chia が一時停止されたため委任を破棄しました".to_string());
             }
             mgr.chia.last_llm_error = None;
             let tasks = mgr.chia.bots.auto_delegate_with_plan(
@@ -3759,29 +3774,34 @@ impl DesktopAppState {
              {{\"summary\":\"要約\",\"selectedCandidateKey\":\"proj:s1:0:disconnected\",\"selectedSessionId\":\"s1\",\"actionKind\":\"escalate_attention\",\"reason\":\"判断理由\",\"orderedCandidateKeys\":[\"proj:s1:0:disconnected\"],\"orderedSessionIds\":[\"s1\"]}}",
             cand_lines.join("\n")
         );
-        if lock_or_recover(&self.resident_agent).runtime.global_paused {
+        let start_pause_gen = {
             let mut mgr = lock_or_recover(&self.resident_agent);
-            for c in &mut mgr.chia.candidates {
-                c.executable_autonomously = false;
+            if mgr.runtime.global_paused {
+                for c in &mut mgr.chia.candidates {
+                    c.executable_autonomously = false;
+                }
+                mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
+                let _ = mgr.chia.save(&chiasma_home);
+                return mgr.chia.build_status_json(true);
             }
-            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
-            let _ = mgr.chia.save(&chiasma_home);
-            return mgr.chia.build_status_json(true);
-        }
+            mgr.chia_pause_generation
+        };
         let llm_res = {
             let _evaluating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Evaluating);
             self.invoke_chia_llm_detailed(&prompt, system_prompt)
         };
         let mut mgr = lock_or_recover(&self.resident_agent);
         let live_paused = mgr.runtime.global_paused;
-        if live_paused {
-            for c in &mut mgr.chia.candidates {
-                c.executable_autonomously = false;
+        if live_paused || mgr.chia_pause_generation != start_pause_gen {
+            if live_paused {
+                for c in &mut mgr.chia.candidates {
+                    c.executable_autonomously = false;
+                }
+                mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
+                mgr.chia.decision.evaluated_at_epoch = now_epoch;
+                let _ = mgr.chia.save(&chiasma_home);
             }
-            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
-            mgr.chia.decision.evaluated_at_epoch = now_epoch;
-            let _ = mgr.chia.save(&chiasma_home);
-            return mgr.chia.build_status_json(true);
+            return mgr.chia.build_status_json(live_paused);
         }
         match llm_res {
             Ok(raw) => {
@@ -3847,7 +3867,7 @@ impl DesktopAppState {
         session_id: &str,
         plan_key: &str,
     ) {
-        let (should_run, task_lines, failed_count, total_count, first_objective) = {
+        let (should_run, start_pause_gen, task_lines, failed_count, total_count, first_objective) = {
             let mgr = lock_or_recover(&self.resident_agent);
             if mgr.runtime.global_paused {
                 return;
@@ -3893,7 +3913,7 @@ impl DesktopAppState {
                     )
                 })
                 .collect();
-            (true, lines, failed, total, first_obj)
+            (true, mgr.chia_pause_generation, lines, failed, total, first_obj)
         };
         if !should_run {
             return;
@@ -3989,7 +4009,7 @@ impl DesktopAppState {
         });
         let emit_phase = {
             let mut mgr = lock_or_recover(&self.resident_agent);
-            if mgr.runtime.global_paused {
+            if mgr.runtime.global_paused || mgr.chia_pause_generation != start_pause_gen {
                 return;
             }
             match parsed_res {
@@ -10827,5 +10847,213 @@ mod tests {
         assert_eq!(mgr.chia.decision.summary, "初期サマリー");
         assert!(mgr.chia.last_llm_error.is_none());
         assert!(mgr.chia.history.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_pause_then_resume_discards_stale_eval_delegation_and_synthesis() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let root = make_temp_dir("chiasma-chia-pause-resume-gen");
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        let started_flag = root.join("started");
+        let release_flag = root.join("release");
+        let mode_file = root.join("mode");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir .chiasma");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"s-1","title":"Target","agent":"claude_code","status":"needs_decision","stopReason":"disconnected","sessionLogs":[]}]}"#,
+        )
+        .expect("ws");
+
+        let mock_claude = bin_dir.join("claude");
+        let script = format!(
+            "#!/bin/sh\ntouch \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nMODE=$(cat \"{}\" 2>/dev/null || echo eval_auto)\nif [ \"$MODE\" = \"oauth\" ]; then\n  echo 'Error: OAuth token has expired. Please run claude auth login' >&2\n  exit 1\nfi\nif [ \"$MODE\" = \"synth_ok\" ]; then\n  printf '%s\\n' '{{\"summary\":\"再開後統合\",\"reason\":\"完了\"}}'\n  exit 0\nfi\nif [ \"$MODE\" = \"del_ok\" ]; then\n  printf '%s\\n' '{{\"intentSummary\":\"古い委任\",\"tasks\":[{{\"role\":\"researcher\",\"objective\":\"古い調査\",\"dependsOnIndices\":[]}}]}}'\n  exit 0\nfi\nprintf '%s\\n' '{{\"summary\":\"古い評価\",\"selectedCandidateKey\":\"proj-g:s-1:0:disconnected\",\"selectedSessionId\":\"s-1\",\"actionKind\":\"auto_resume\",\"reason\":\"古い理由\",\"orderedCandidateKeys\":[\"proj-g:s-1:0:disconnected\"],\"orderedSessionIds\":[\"s-1\"]}}'\n",
+            started_flag.display(),
+            release_flag.display(),
+            mode_file.display(),
+        );
+        fs::write(&mock_claude, script).expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = Arc::new(DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true));
+        if let Some(tc) = lock_or_recover(&state.toolchains).iter_mut().find(|t| t.id == "claude_code") {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"claude_code","chiaModelId":"claude-opus-5.5","chiaEffort":"high"}"#,
+            )
+            .expect("save settings");
+
+        let proj = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects[0].id = "proj-g".to_string();
+            reg.projects[0].name = "ProjG".to_string();
+            reg.projects[0].resident_agent.enabled = true;
+            reg.projects[0].resident_agent.permission = ResidentPermission::AutoResume;
+            reg.projects[0].clone()
+        };
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.decision.permitted_project_count = 1;
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Monitoring;
+            mgr.chia.decision.summary = "初期サマリー".to_string();
+            let cand = crate::chia::ChiaCandidate {
+                project_id: "proj-g".to_string(),
+                project_name: "ProjG".to_string(),
+                session_id: "s-1".to_string(),
+                kind: "quick_session".to_string(),
+                epic_id: None,
+                epic_name: None,
+                title: "Target".to_string(),
+                permission: "auto_resume".to_string(),
+                action_kind: crate::chia::ChiaActionKind::EscalateAttention,
+                executable_autonomously: false,
+                reason: "初期".to_string(),
+                factors: Default::default(),
+                pr_number: None,
+                pr_url: None,
+                stop_reason: "disconnected".to_string(),
+                waiting_ms: 0,
+                blocked_work_count: 0,
+            };
+            mgr.chia.candidates = vec![cand];
+        }
+
+        // 1. Evaluation starts -> pause -> resume -> stale OK response must NOT apply auto_resume
+        fs::write(&mode_file, "eval_auto").expect("mode");
+        let s1 = Arc::clone(&state);
+        let h1 = std::thread::spawn(move || s1.tick_resident_agents());
+        wait_flag_exists(&started_flag);
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.set_global_paused(true);
+            mgr.set_global_paused(false);
+        }
+        fs::write(&release_flag, "go").expect("release");
+        h1.join().expect("join h1");
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.candidates.iter().all(|c| !c.executable_autonomously));
+            assert_ne!(mgr.chia.decision.summary, "古い評価");
+            assert!(mgr.chia.history.iter().all(|h| h.summary != "古い評価"));
+        }
+
+        // 2. Delegation starts -> pause -> resume -> stale OK response must NOT create bots
+        let _ = fs::remove_file(&started_flag);
+        let _ = fs::remove_file(&release_flag);
+        fs::write(&mode_file, "del_ok").expect("mode");
+        let s2 = Arc::clone(&state);
+        let p2 = proj;
+        let h2 = std::thread::spawn(move || {
+            s2.plan_and_delegate_chia_bots(&p2, "s-1", "手動委任", "quick", None, None, 0)
+        });
+        wait_flag_exists(&started_flag);
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.set_global_paused(true);
+            mgr.set_global_paused(false);
+        }
+        fs::write(&release_flag, "go").expect("release");
+        assert!(h2.join().expect("join h2").is_err());
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.bots.tasks.is_empty());
+            assert!(mgr
+                .chia
+                .history
+                .iter()
+                .all(|h| h.event_type != "bot_delegated" && h.event_type != "delegation_failed"));
+        }
+
+        // 3. Synthesis starts -> pause -> resume -> stale OAuth & OK responses discarded; fresh synthesis runs once
+        lock_or_recover(&state.resident_agent)
+            .chia
+            .bots
+            .tasks
+            .push(crate::chia_bots::ChiaBotTask {
+                id: "t-gen-1".to_string(),
+                plan_id: "plan-gen-1".to_string(),
+                bot_id: "b-gen-1".to_string(),
+                project_id: "proj-g".to_string(),
+                session_id: "s-1".to_string(),
+                role: crate::chia_bots::ChiaBotRole::Researcher,
+                objective: "調査".to_string(),
+                depends_on: Vec::new(),
+                status: "completed".to_string(),
+                retry_count: 0,
+                required_permission: ResidentPermission::Observe,
+                agent_override: Some("claude_code".to_string()),
+                execution_session_id: None,
+                execution_pid: None,
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                turn_seq: None,
+                started_at_epoch: Some(100),
+                result_summary: Some("ok".to_string()),
+                error_message: None,
+                paused_by_global: false,
+                updated_at_epoch: 110,
+            });
+        let _ = fs::remove_file(&started_flag);
+        let _ = fs::remove_file(&release_flag);
+        fs::write(&mode_file, "oauth").expect("mode");
+        let s3 = Arc::clone(&state);
+        let h3 = std::thread::spawn(move || {
+            s3.try_synthesize_completed_chia_plan("proj-g", "s-1", "plan-gen-1");
+        });
+        wait_flag_exists(&started_flag);
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.set_global_paused(true);
+            mgr.set_global_paused(false);
+        }
+        fs::write(&release_flag, "go").expect("release");
+        h3.join().expect("join h3");
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(!mgr.chia.integrated_session_keys.contains("plan-gen-1"));
+            assert!(mgr.chia.last_llm_error.is_none());
+            assert!(mgr
+                .chia
+                .history
+                .iter()
+                .all(|h| h.event_type != "synthesis" && h.event_type != "synthesis_failed"));
+        }
+
+        // Fresh synthesis after resume runs once
+        let _ = fs::remove_file(&started_flag);
+        fs::write(&mode_file, "synth_ok").expect("mode");
+        state.synthesize_finished_chia_plans(Vec::new());
+        state.synthesize_finished_chia_plans(Vec::new());
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.integrated_session_keys.contains("plan-gen-1"));
+            assert_eq!(mgr.chia.decision.summary, "再開後統合");
+            assert_eq!(
+                mgr.chia.history.iter().filter(|h| h.event_type == "synthesis").count(),
+                1
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn wait_flag_exists(flag: &Path) {
+        for _ in 0..200 {
+            if flag.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        panic!("mock claude did not start in time");
     }
 }

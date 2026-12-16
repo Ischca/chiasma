@@ -18,8 +18,7 @@ fn handle_pause_toggle(state: &DesktopAppState, body: &str) -> String {
     let all_projects = lock_or_recover(&state.project_registry).projects.clone();
     let real_harness_lessons = state.count_real_harness_lessons(&all_projects);
     let mut mgr = lock_or_recover(&state.resident_agent);
-    let changed = mgr.runtime.global_paused != paused;
-    mgr.runtime.global_paused = paused;
+    let changed = mgr.set_global_paused(paused);
     if changed {
         mgr.chia.record_pause_change(paused, now_epoch);
     }
