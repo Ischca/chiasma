@@ -493,6 +493,7 @@ pub struct ChiaCoordinator {
     pub integrated_session_keys: HashSet<String>,
     pub active_prompt_episodes: BTreeMap<String, u64>,
     pub next_prompt_episode_seq: u64,
+    pub recorded_history_keys: Vec<String>,
 }
 
 impl ChiaCoordinator {
@@ -575,6 +576,16 @@ impl ChiaCoordinator {
                     .collect()
             })
             .unwrap_or_default();
+        let recorded_history_keys = v
+            .get("recordedHistoryKeys")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             decision,
             candidates,
@@ -589,6 +600,7 @@ impl ChiaCoordinator {
             integrated_session_keys,
             active_prompt_episodes,
             next_prompt_episode_seq,
+            recorded_history_keys,
         }
     }
 
@@ -612,6 +624,11 @@ impl ChiaCoordinator {
             .iter()
             .map(|k| JsonValue::Str(k.clone()))
             .collect();
+        let recorded_history_arr: Vec<JsonValue> = self
+            .recorded_history_keys
+            .iter()
+            .map(|k| JsonValue::Str(k.clone()))
+            .collect();
         let mut episodes_builder = JsonObjectBuilder::new();
         for (k, seq) in &self.active_prompt_episodes {
             episodes_builder = episodes_builder.num_u64(k, *seq);
@@ -625,7 +642,8 @@ impl ChiaCoordinator {
             .val("decision", self.decision.to_json_value())
             .val("candidates", JsonValue::Array(candidates_arr))
             .val("history", JsonValue::Array(history_arr))
-            .val("integratedPlanKeys", JsonValue::Array(integrated_arr));
+            .val("integratedPlanKeys", JsonValue::Array(integrated_arr))
+            .val("recordedHistoryKeys", JsonValue::Array(recorded_history_arr));
         if let Some(ref sig) = self.last_recorded_signature {
             b = b.str("lastRecordedSignature", sig);
         }

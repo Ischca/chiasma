@@ -22,6 +22,7 @@ export interface ChiaResidentPresenceProps {
   onDelegateToChia: (objective: string) => Promise<boolean>;
   onToggleResidentPause: () => void;
   onOpenAttentionQueue: () => void;
+  onOpenChiaSettings?: (() => void) | undefined;
   compactHeader?: boolean | undefined;
 }
 
@@ -104,8 +105,16 @@ function ChiaPopoverContent(props: {
   onClose: () => void;
   onToggleResidentPause: () => void;
   onOpenAttentionQueue: () => void;
+  onOpenChiaSettings?: (() => void) | undefined;
 }) {
-  const { chiaActivity, chiaStatus, onClose, onToggleResidentPause, onOpenAttentionQueue } = props;
+  const {
+    chiaActivity,
+    chiaStatus,
+    onClose,
+    onToggleResidentPause,
+    onOpenAttentionQueue,
+    onOpenChiaSettings,
+  } = props;
   const topCand = chiaStatus?.decision.topCandidate;
   const topReason =
     topCand && (!chiaActivity.targetProjectId || topCand.projectId === chiaActivity.targetProjectId)
@@ -165,6 +174,19 @@ function ChiaPopoverContent(props: {
         <button type="button" className="chia-popover-action-btn" onClick={onToggleResidentPause}>
           {chiaActivity.phase === "paused" ? "再開" : "一時停止"}
         </button>
+        {onOpenChiaSettings && (
+          <button
+            type="button"
+            className="chia-popover-action-btn"
+            data-testid="chia-popover-settings"
+            onClick={() => {
+              onClose();
+              onOpenChiaSettings();
+            }}
+          >
+            設定
+          </button>
+        )}
         <button
           type="button"
           className="chia-popover-action-btn"
@@ -289,6 +311,7 @@ export const ChiaResidentPresence = React.memo<ChiaResidentPresenceProps>((props
         onClose={() => setOpen(false)}
         onToggleResidentPause={props.onToggleResidentPause}
         onOpenAttentionQueue={props.onOpenAttentionQueue}
+        onOpenChiaSettings={props.onOpenChiaSettings}
       />
     </>
   );

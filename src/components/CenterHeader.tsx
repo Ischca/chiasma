@@ -118,6 +118,7 @@ export interface CenterHeaderProps {
   onDelegateToChia: (objective: string) => Promise<boolean>;
   onToggleResidentPause: () => void;
   onOpenAttentionQueue: () => void;
+  onOpenChiaSettings?: (() => void) | undefined;
 }
 
 function isHotReloadBridge(
@@ -243,6 +244,7 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
                 onDelegateToChia={props.onDelegateToChia}
                 onToggleResidentPause={props.onToggleResidentPause}
                 onOpenAttentionQueue={props.onOpenAttentionQueue}
+                onOpenChiaSettings={props.onOpenChiaSettings}
               />
             </div>
           )}

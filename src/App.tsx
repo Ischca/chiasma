@@ -6919,6 +6919,11 @@ export function App() {
     [activeProject?.id, selectedSubItemId, selectedQuickId, refreshResidentState]
   );
 
+  const handleOpenChiaSettings = useCallback(() => {
+    setSettingsTab("chia");
+    setIsSettingsOpen(true);
+  }, []);
+
   const handleOpenAttentionQueue = useCallback(() => {
     setSelectedQuickId(null);
     setSelectedSubItemId(null);
@@ -10307,6 +10312,7 @@ export function App() {
         onDelegateToChia={handleDelegateToChia}
         onToggleResidentPause={() => void handleToggleResidentPause()}
         onOpenAttentionQueue={handleOpenAttentionQueue}
+        onOpenChiaSettings={handleOpenChiaSettings}
         selectedQuickId={selectedQuickId}
         setSelectedQuickId={setSelectedQuickId}
         setSelectedSubItemId={setSelectedSubItemId}
@@ -10401,6 +10407,7 @@ export function App() {
           onDelegateToChia={handleDelegateToChia}
           onToggleResidentPause={() => void handleToggleResidentPause()}
           onOpenAttentionQueue={handleOpenAttentionQueue}
+          onOpenChiaSettings={handleOpenChiaSettings}
           selectedQuickId={selectedQuickId}
           selectedSubItemId={selectedSubItemId}
           setSelectedSubItemId={setSelectedSubItemId}
@@ -10625,15 +10632,6 @@ export function App() {
               }}
               onOpenProjectArchives={(pid) => void handleOpenProjectArchives(pid)}
               onPickFolderForProject={handlePickFolderForProject}
-              residentStatus={residentStatus?.projects.find((p) => p.projectId === activeProject.id)}
-              residentPaused={residentStatus?.paused ?? false}
-              onToggleResidentPause={() => void handleToggleResidentPause()}
-              chiaKarte={chiaKarte}
-              chiaAppearance={chiaStatus?.appearance}
-              onUpdateChiaAppearance={(patch) => void handleUpdateChiaAppearance(patch)}
-              onToggleChiaKarteLearning={() => void handleToggleChiaKarteLearning()}
-              onCorrectChiaKarteEntry={handleCorrectChiaKarteEntry}
-              onDeleteChiaKarteEntry={(id) => void handleDeleteChiaKarteEntry(id)}
             />
           ) : centerMode === "all_epics" || !activeEpic ? (
             /* -------- MODE 0: Top-Level All-Epics Overview (Tile Grid UI + Filtering + Session Bundling D&D) -------- */
@@ -11266,12 +11264,17 @@ export function App() {
         setChiaEffort={setChiaEffort}
         chiaKarte={chiaKarte}
         onToggleChiaKarteLearning={() => void handleToggleChiaKarteLearning()}
+        onCorrectChiaKarteEntry={handleCorrectChiaKarteEntry}
+        onDeleteChiaKarteEntry={(id) => void handleDeleteChiaKarteEntry(id)}
         chiaAppearance={chiaStatus?.appearance}
         onUpdateChiaAppearance={(patch) => void handleUpdateChiaAppearance(patch)}
-        onOpenProjectHubFromSettings={() => {
-          setIsSettingsOpen(false);
-          setCenterMode("project_hub");
-        }}
+        projects={projectsPayload.projects}
+        residentStatus={residentStatus}
+        residentPaused={residentStatus?.paused ?? false}
+        onToggleResidentPause={() => void handleToggleResidentPause()}
+        onUpdateProjectResident={(projectId, residentAgent) =>
+          handleUpdateProject({ id: projectId, residentAgent })
+        }
         defaultWorkerAgent={defaultWorkerAgent}
         setDefaultWorkerAgent={setDefaultWorkerAgent}
         defaultWorkerModelId={defaultWorkerModelId}

@@ -1,17 +1,5 @@
 import React, { useEffect, useState } from "react";
-import {
-  DEFAULT_CHIA_APPEARANCE,
-  type ChiaAccessory,
-  type ChiaAppearanceConfig,
-  type ChiaBaseShape,
-  type ChiaBgColor,
-  type ChiaKarteResponse,
-  type ChiaOutfit,
-} from "../lib/chia";
 import { isImeComposingEvent } from "../lib/ime";
-import type { ResidentPermission, ResidentProjectStatus } from "../lib/residentAgent";
-import { ChiaAvatar } from "./ChiaAvatar";
-import { ChiaKarteSection, type CorrectChiaKarteHandler } from "./ChiaKarteSection";
 import type {
   ProjectKnowledgeKind,
   ProjectRecord,
@@ -45,23 +33,7 @@ export interface ProjectHubViewProps {
     linkedRepoPaths?: string[] | undefined;
     defaultAgent?: string | undefined;
     defaultApprovalMode?: string | undefined;
-    residentAgent?: {
-      enabled?: boolean | undefined;
-      permission?: ResidentPermission | undefined;
-      autoWorktreeReclaim?: boolean | undefined;
-    } | undefined;
   }) => Promise<void>;
-  residentStatus?: ResidentProjectStatus | undefined;
-  residentPaused?: boolean | undefined;
-  onToggleResidentPause?: (() => void) | undefined;
-  chiaKarte?: ChiaKarteResponse | null | undefined;
-  chiaAppearance?: ChiaAppearanceConfig | undefined;
-  onUpdateChiaAppearance?:
-    | ((patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => void)
-    | undefined;
-  onToggleChiaKarteLearning?: (() => void) | undefined;
-  onCorrectChiaKarteEntry?: CorrectChiaKarteHandler | undefined;
-  onDeleteChiaKarteEntry?: ((id: string) => void) | undefined;
   onUpsertKnowledge: (payload: {
     projectId: string;
     key: string;
@@ -96,15 +68,6 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
   onOpenAllEpicsBoard,
   onOpenProjectArchives,
   onPickFolderForProject,
-  residentStatus,
-  residentPaused,
-  onToggleResidentPause,
-  chiaKarte,
-  chiaAppearance,
-  onUpdateChiaAppearance,
-  onToggleChiaKarteLearning,
-  onCorrectChiaKarteEntry,
-  onDeleteChiaKarteEntry,
 // eslint-disable-next-line complexity -- プロジェクトハブ設定・ナレッジ管理の統合ビューのため許容
 }) => {
   const [editingName, setEditingName] = useState(false);
@@ -116,19 +79,6 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
   const [repoInputDraft, setRepoInputDraft] = useState("");
   const [agentPopoverOpen, setAgentPopoverOpen] = useState(false);
   const [approvalPopoverOpen, setApprovalPopoverOpen] = useState(false);
-  const [residentPermPopoverOpen, setResidentPermPopoverOpen] = useState(false);
-
-  const residentCfg = project.residentAgent ?? {
-    enabled: false,
-    permission: "observe" as const,
-    autoWorktreeReclaim: false,
-  };
-  const residentPermLabel =
-    residentCfg.permission === "auto_fix"
-      ? "CI・レビュー自動修正"
-      : residentCfg.permission === "auto_resume"
-      ? "中断の自動再開"
-      : "監視・提案のみ";
 
   const [kKind, setKKind] = useState<ProjectKnowledgeKind>("note");
   const [kKey, setKKey] = useState("");
@@ -701,130 +651,6 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
               </div>
             </div>
 
-            <div className="project-hub-setting-row">
-              <span>常駐監視</span>
-              <button
-                type="button"
-                data-testid="resident-enabled-toggle"
-                className={`project-hub-ghost-btn ${residentCfg.enabled ? "active" : ""}`}
-                style={{ outline: "none" }}
-                onClick={() =>
-                  void onUpdateProject({
-                    id: project.id,
-                    residentAgent: {
-                      enabled: !residentCfg.enabled,
-                      permission: residentCfg.permission,
-                    },
-                  })
-                }
-              >
-                <span>{residentCfg.enabled ? "有効" : "無効"}</span>
-              </button>
-            </div>
-
-            {residentCfg.enabled && (
-              <>
-                <div className="project-hub-setting-row">
-                  <span>常駐の権限範囲</span>
-                  <div className="project-hub-popover-anchor">
-                    <button
-                      type="button"
-                      data-testid="resident-permission-btn"
-                      className="project-hub-ghost-btn"
-                      style={{ outline: "none" }}
-                      onClick={() => setResidentPermPopoverOpen((v) => !v)}
-                    >
-                      <span>{residentPermLabel}</span>
-                    </button>
-                    {residentPermPopoverOpen && (
-                      <>
-                        <div
-                          className="popover-click-backdrop"
-                          onClick={() => setResidentPermPopoverOpen(false)}
-                        />
-                        <div
-                          className="codex-inline-popover project-hub-dropdown"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {(
-                            [
-                              { id: "observe", label: "監視・提案のみ" },
-                              { id: "auto_resume", label: "中断の自動再開" },
-                              { id: "auto_fix", label: "CI・レビュー自動修正" },
-                            ] as const
-                          ).map((opt) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              data-testid={`resident-perm-${opt.id}`}
-                              className="codex-submenu-item"
-                              style={{ outline: "none" }}
-                              onClick={() => {
-                                setResidentPermPopoverOpen(false);
-                                void onUpdateProject({
-                                  id: project.id,
-                                  residentAgent: {
-                                    enabled: true,
-                                    permission: opt.id,
-                                  },
-                                });
-                              }}
-                            >
-                              <span>{opt.label}</span>
-                              {residentCfg.permission === opt.id && (
-                                <span className="codex-check">
-                                  <IconCheck />
-                                </span>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div className="project-hub-setting-row">
-                  <span>
-                    {residentPaused
-                      ? "一時停止中"
-                      : residentStatus?.lastActionSummary ||
-                        (residentStatus?.watchedPrCount
-                          ? `PR ${residentStatus.watchedPrCount}件監視中`
-                          : "待機中")}
-                  </span>
-                  {onToggleResidentPause && (
-                    <button
-                      type="button"
-                      data-testid="resident-pause-toggle"
-                      className={`project-hub-ghost-btn ${residentPaused ? "active" : ""}`}
-                      style={{ outline: "none" }}
-                      onClick={onToggleResidentPause}
-                    >
-                      <span>{residentPaused ? "再開" : "停止"}</span>
-                    </button>
-                  )}
-                </div>
-              </>
-            )}
-
-            {residentCfg.enabled && chiaKarte && (
-              <ChiaKarteSection
-                chiaKarte={chiaKarte}
-                onToggleChiaKarteLearning={onToggleChiaKarteLearning}
-                onCorrectChiaKarteEntry={onCorrectChiaKarteEntry}
-                onDeleteChiaKarteEntry={onDeleteChiaKarteEntry}
-              />
-            )}
-
-            {residentCfg.enabled && onUpdateChiaAppearance && (
-              <ChiaAppearanceEditor
-                appearance={chiaAppearance ?? DEFAULT_CHIA_APPEARANCE}
-                paused={Boolean(residentPaused)}
-                onUpdate={onUpdateChiaAppearance}
-              />
-            )}
-
             <div className="project-hub-manage-actions">
               <button
                 type="button"
@@ -856,93 +682,3 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
     </div>
   );
 };
-
-const BASE_OPTIONS: ChiaBaseShape[] = ["prism", "sprout", "cloud", "star"];
-const BG_OPTIONS: ChiaBgColor[] = ["indigo", "mint", "peach", "sky", "lavender", "amber"];
-const OUTFIT_OPTIONS: ChiaOutfit[] = ["collar", "hoodie", "cape", "vest", "scarf"];
-const ACCESSORY_OPTIONS: ChiaAccessory[] = [
-  "antenna",
-  "glasses",
-  "headphones",
-  "beret",
-  "magnifier",
-  "wrench",
-  "clipboard",
-  "crown",
-  "none",
-];
-
-function cycleOption<T>(list: readonly T[], current: T): T {
-  const idx = list.indexOf(current);
-  return list[(idx + 1) % list.length] ?? current;
-}
-
-function ChiaAppearanceEditor(props: {
-  appearance: ChiaAppearanceConfig;
-  paused: boolean;
-  onUpdate: (patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => void;
-}) {
-  const { appearance, paused, onUpdate } = props;
-  return (
-    <div className="project-hub-karte-section" data-testid="chia-appearance-section">
-      <div className="project-hub-setting-row">
-        <div className="project-hub-appearance-head">
-          <ChiaAvatar
-            config={appearance}
-            mood={paused ? "paused" : "idle"}
-            size={44}
-            testId="chia-preview-avatar"
-          />
-          <span>Chia 外見</span>
-        </div>
-        <button
-          type="button"
-          data-testid="chia-appearance-reset"
-          className="project-hub-ghost-btn"
-          style={{ outline: "none" }}
-          onClick={() => onUpdate({ reset: true })}
-        >
-          初期化
-        </button>
-      </div>
-      <div className="project-hub-appearance-controls">
-        <button
-          type="button"
-          data-testid="chia-appearance-base"
-          className="project-hub-ghost-btn"
-          style={{ outline: "none" }}
-          onClick={() => onUpdate({ baseShape: cycleOption(BASE_OPTIONS, appearance.baseShape) })}
-        >
-          ベース: {appearance.baseShape}
-        </button>
-        <button
-          type="button"
-          data-testid="chia-appearance-bg"
-          className="project-hub-ghost-btn"
-          style={{ outline: "none" }}
-          onClick={() => onUpdate({ bgColor: cycleOption(BG_OPTIONS, appearance.bgColor) })}
-        >
-          配色: {appearance.bgColor}
-        </button>
-        <button
-          type="button"
-          data-testid="chia-appearance-outfit"
-          className="project-hub-ghost-btn"
-          style={{ outline: "none" }}
-          onClick={() => onUpdate({ outfit: cycleOption(OUTFIT_OPTIONS, appearance.outfit) })}
-        >
-          衣装: {appearance.outfit}
-        </button>
-        <button
-          type="button"
-          data-testid="chia-appearance-accessory"
-          className="project-hub-ghost-btn"
-          style={{ outline: "none" }}
-          onClick={() => onUpdate({ accessory: cycleOption(ACCESSORY_OPTIONS, appearance.accessory) })}
-        >
-          小物: {appearance.accessory}
-        </button>
-      </div>
-    </div>
-  );
-}

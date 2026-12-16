@@ -18,9 +18,11 @@ import type {
 } from "../types/kanban";
 import { SettingsSystemTabs } from "./SettingsSystemTabs";
 import { SettingsAgentsTab } from "./SettingsAgentsTab";
-import { SettingsChiaTab } from "./SettingsChiaTab";
+import { SettingsChiaTab, type ChiaProjectSettingItem } from "./SettingsChiaTab";
 import { SettingsBrowserTab } from "./SettingsBrowserTab";
 import type { ChiaAppearanceConfig, ChiaKarteResponse } from "../lib/chia";
+import type { CorrectChiaKarteHandler } from "./ChiaKarteSection";
+import type { ResidentPermission, ResidentStatusResponse } from "../lib/residentAgent";
 import { SettingsReplyDisplayTab } from "./SettingsReplyDisplayTab";
 import type { ResolvedReplyPolishModel } from "../lib/replyHooks/model";
 import type { ReplyPolishSettings } from "../lib/replyHooks/settings";
@@ -100,9 +102,20 @@ export interface SettingsModalProps {
   setChiaEffort: React.Dispatch<React.SetStateAction<ReasoningEffort>>;
   chiaKarte?: ChiaKarteResponse | null | undefined;
   onToggleChiaKarteLearning?: (() => void) | undefined;
+  onCorrectChiaKarteEntry?: CorrectChiaKarteHandler | undefined;
+  onDeleteChiaKarteEntry?: ((id: string) => void) | undefined;
   chiaAppearance?: ChiaAppearanceConfig | undefined;
   onUpdateChiaAppearance?: ((patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => void) | undefined;
-  onOpenProjectHubFromSettings?: (() => void) | undefined;
+  projects?: readonly ChiaProjectSettingItem[] | undefined;
+  residentStatus?: ResidentStatusResponse | null | undefined;
+  residentPaused?: boolean | undefined;
+  onToggleResidentPause?: (() => void) | undefined;
+  onUpdateProjectResident?:
+    | ((
+        projectId: string,
+        residentAgent: { enabled: boolean; permission: ResidentPermission }
+      ) => Promise<void> | void)
+    | undefined;
   defaultWorkerAgent: AgentKind;
   setDefaultWorkerAgent: React.Dispatch<React.SetStateAction<AgentKind>>;
   defaultWorkerModelId: string;
@@ -489,9 +502,15 @@ export const SettingsModal = React.memo<SettingsModalProps>((props) => {
                 defaultConductorEffort={props.defaultConductorEffort}
                 chiaKarte={props.chiaKarte}
                 onToggleChiaKarteLearning={props.onToggleChiaKarteLearning}
+                onCorrectChiaKarteEntry={props.onCorrectChiaKarteEntry}
+                onDeleteChiaKarteEntry={props.onDeleteChiaKarteEntry}
                 chiaAppearance={props.chiaAppearance}
                 onUpdateChiaAppearance={props.onUpdateChiaAppearance}
-                onOpenProjectHubFromSettings={props.onOpenProjectHubFromSettings}
+                projects={props.projects}
+                residentStatus={props.residentStatus}
+                residentPaused={props.residentPaused}
+                onToggleResidentPause={props.onToggleResidentPause}
+                onUpdateProjectResident={props.onUpdateProjectResident}
               />
             )}
             {props.settingsTab === "browser" && renderBrowserTab(props)}

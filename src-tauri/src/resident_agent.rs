@@ -110,6 +110,7 @@ pub struct ResidentRuntimeStore {
     pub global_paused: bool,
     pub projects: BTreeMap<String, ResidentProjectPersisted>,
     pub attention_wait_started_at: BTreeMap<String, u64>,
+    pub tracked_autonomous_runs: Vec<TrackedAutonomousRun>,
 }
 
 impl ResidentRuntimeStore {
@@ -143,10 +144,20 @@ impl ResidentRuntimeStore {
                 }
             }
         }
+        let tracked_autonomous_runs = v
+            .get("trackedAutonomousRuns")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(TrackedAutonomousRun::from_json_value)
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             global_paused,
             projects,
             attention_wait_started_at,
+            tracked_autonomous_runs,
         }
     }
 
@@ -159,11 +170,17 @@ impl ResidentRuntimeStore {
         for (k, ts) in &self.attention_wait_started_at {
             wait_map.insert(k.clone(), JsonValue::Number((*ts) as f64));
         }
+        let runs_arr: Vec<JsonValue> = self
+            .tracked_autonomous_runs
+            .iter()
+            .map(TrackedAutonomousRun::to_json_value)
+            .collect();
         let payload = JsonObjectBuilder::new()
             .num_u64("schemaVersion", 1)
             .bool_val("globalPaused", self.global_paused)
             .val("projects", JsonValue::Object(proj_map))
             .val("attentionWaitStartedAt", JsonValue::Object(wait_map))
+            .val("trackedAutonomousRuns", JsonValue::Array(runs_arr))
             .build_string();
         atomic_write_string(&Self::file_path(chiasma_home), &payload)
             .map_err(|e| format!("常駐エージェント状態の保存に失敗しました: {e}"))
@@ -228,6 +245,8 @@ impl ResidentAttentionItem {
 #[derive(Debug, Clone)]
 pub struct TrackedAutonomousRun {
     pub run_key: String,
+    pub growth_key: String,
+    pub is_rework: bool,
     pub project_id: String,
     pub project_name: String,
     pub session_id: String,
@@ -235,6 +254,65 @@ pub struct TrackedAutonomousRun {
     pub summary: String,
     pub expected_turn_seq: u64,
     pub started_at_epoch: u64,
+}
+
+impl TrackedAutonomousRun {
+    pub fn to_json_value(&self) -> JsonValue {
+        JsonObjectBuilder::new()
+            .str("runKey", &self.run_key)
+            .str("growthKey", &self.growth_key)
+            .bool_val("isRework", self.is_rework)
+            .str("projectId", &self.project_id)
+            .str("projectName", &self.project_name)
+            .str("sessionId", &self.session_id)
+            .str("actionKind", &self.action_kind)
+            .str("summary", &self.summary)
+            .num_u64("expectedTurnSeq", self.expected_turn_seq)
+            .num_u64("startedAtEpoch", self.started_at_epoch)
+            .build()
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Option<Self> {
+        let run_key = v.get("runKey").and_then(JsonValue::as_str)?.to_string();
+        let project_id = v.get("projectId").and_then(JsonValue::as_str)?.to_string();
+        let session_id = v.get("sessionId").and_then(JsonValue::as_str)?.to_string();
+        let growth_key = v
+            .get("growthKey")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&run_key)
+            .to_string();
+        let is_rework = v.get("isRework").and_then(JsonValue::as_bool).unwrap_or(false);
+        let project_name = v
+            .get("projectName")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let action_kind = v
+            .get("actionKind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("auto_resume")
+            .to_string();
+        let summary = v
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let expected_turn_seq = v.get("expectedTurnSeq").and_then(JsonValue::as_u64).unwrap_or(1);
+        let started_at_epoch = v.get("startedAtEpoch").and_then(JsonValue::as_u64).unwrap_or(0);
+        Some(Self {
+            run_key,
+            growth_key,
+            is_rework,
+            project_id,
+            project_name,
+            session_id,
+            action_kind,
+            summary,
+            expected_turn_seq,
+            started_at_epoch,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -256,9 +334,12 @@ pub struct ResidentAgentManager {
 
 impl ResidentAgentManager {
     pub fn load(chiasma_home: &Path) -> Self {
+        let runtime = ResidentRuntimeStore::load(chiasma_home);
+        let tracked_autonomous_runs = runtime.tracked_autonomous_runs.clone();
         Self {
-            runtime: ResidentRuntimeStore::load(chiasma_home),
+            runtime,
             chia: crate::chia::ChiaCoordinator::load(chiasma_home),
+            tracked_autonomous_runs,
             ..Default::default()
         }
     }
@@ -1869,12 +1950,21 @@ struct ResidentOutcomeSample {
     is_failure: bool,
 }
 
+#[derive(Debug, Clone)]
+struct FinalizedOutcomeRecord {
+    key: String,
+    session_id: String,
+    action_kind: String,
+    summary: String,
+    outcome_str: String,
+}
+
 #[derive(Default)]
 struct ProjectTickContext {
     action_summary: Option<String>,
     outcome_samples: Vec<ResidentOutcomeSample>,
     launched_run: Option<TrackedAutonomousRun>,
-    finalized_outcome: Option<(String, String, String, String, bool)>,
+    finalized_outcomes: Vec<FinalizedOutcomeRecord>,
 }
 
 fn evaluate_single_project(
@@ -1885,7 +1975,7 @@ fn evaluate_single_project(
     prev_runtime: &ResidentProjectPersisted,
     prev_pr_attention: &[ResidentAttentionItem],
 ) -> (ResidentProjectPersisted, Vec<ResidentAttentionItem>, Vec<ResidentAttentionItem>) {
-    let (rt, att, pr_att, _) = evaluate_single_project_with_mode(
+    let (rt, att, pr_att, _, _) = evaluate_single_project_with_mode(
         state,
         proj,
         storage_root,
@@ -1910,6 +2000,7 @@ fn evaluate_single_project_with_mode(
     Vec<ResidentAttentionItem>,
     Vec<ResidentAttentionItem>,
     Vec<ResidentOutcomeSample>,
+    Vec<FinalizedOutcomeRecord>,
 ) {
     let mut next_rt = prev_runtime.clone();
     next_rt.last_tick_epoch = now_epoch;
@@ -1922,7 +2013,7 @@ fn evaluate_single_project_with_mode(
                 next_rt.last_outcome = "idle_no_state".to_string();
                 next_rt.last_error = None;
                 next_rt.consecutive_failures = 0;
-                return (next_rt, Vec::new(), Vec::new(), Vec::new());
+                return (next_rt, Vec::new(), Vec::new(), Vec::new(), Vec::new());
             }
             Err(e) => {
                 next_rt.consecutive_failures += 1;
@@ -1933,6 +2024,7 @@ fn evaluate_single_project_with_mode(
                     next_rt,
                     prev_pr_attention.to_vec(),
                     prev_pr_attention.to_vec(),
+                    Vec::new(),
                     Vec::new(),
                 );
             }
@@ -1965,7 +2057,7 @@ fn evaluate_single_project_with_mode(
         next_rt.last_outcome = "idle_no_targets".to_string();
         next_rt.last_error = None;
         next_rt.consecutive_failures = 0;
-        return (next_rt, scan.attention_items, Vec::new(), reconcile_samples);
+        return (next_rt, scan.attention_items, Vec::new(), reconcile_samples, Vec::new());
     }
 
     let today = utc_date_key(now_epoch);
@@ -2068,6 +2160,7 @@ fn evaluate_single_project_with_mode(
         scan.attention_items,
         next_pr_attention,
         tick_ctx.outcome_samples,
+        tick_ctx.finalized_outcomes,
     )
 }
 
@@ -2329,6 +2422,11 @@ fn process_target_session(
         }
         tick_ctx.launched_run = Some(TrackedAutonomousRun {
             run_key: format!("auto_resume:{}:{}:{}", proj.id, target.session_id, seq_for_track),
+            growth_key: format!(
+                "auto-resume-outcome:{}:{}:seq{}",
+                proj.id, target.session_id, seq_for_track
+            ),
+            is_rework: count_today >= 1,
             project_id: proj.id.clone(),
             project_name: proj.name.clone(),
             session_id: target.session_id.clone(),
@@ -2622,13 +2720,13 @@ fn execute_resident_pr_plan(
                 if after.status.contains("push 済み") {
                     let msg = format!("PR #{pr_num} 修正を push");
                     tick_ctx.action_summary = Some(msg.clone());
-                    tick_ctx.finalized_outcome = Some((
-                        format!("pr-push-ok:{}:pr{pr_num}:{head_sha}", proj.id),
-                        "auto_fix_pr".to_string(),
-                        msg,
-                        "completed".to_string(),
-                        false,
-                    ));
+                    tick_ctx.finalized_outcomes.push(FinalizedOutcomeRecord {
+                        key: format!("pr-push-ok:{}:pr{pr_num}:{head_sha}", proj.id),
+                        session_id: target.session_id.clone(),
+                        action_kind: "auto_fix_pr".to_string(),
+                        summary: msg,
+                        outcome_str: "completed".to_string(),
+                    });
                     tick_ctx.outcome_samples.push(ResidentOutcomeSample {
                         key: format!("pr-push-ok:{}:pr{pr_num}:{head_sha}", proj.id),
                         is_rework: pr_is_rework,
@@ -2636,13 +2734,13 @@ fn execute_resident_pr_plan(
                     });
                 } else {
                     let msg = format!("PR #{pr_num} の push に失敗: {}", after.status);
-                    tick_ctx.finalized_outcome = Some((
-                        format!("pr-push-fail:{}:pr{pr_num}:{head_sha}", proj.id),
-                        "auto_fix_pr".to_string(),
-                        msg,
-                        "failed".to_string(),
-                        true,
-                    ));
+                    tick_ctx.finalized_outcomes.push(FinalizedOutcomeRecord {
+                        key: format!("pr-push-fail:{}:pr{pr_num}:{head_sha}", proj.id),
+                        session_id: target.session_id.clone(),
+                        action_kind: "auto_fix_pr".to_string(),
+                        summary: msg,
+                        outcome_str: "failed".to_string(),
+                    });
                     tick_ctx.outcome_samples.push(ResidentOutcomeSample {
                         key: format!("pr-push-fail:{}:pr{pr_num}:{head_sha}", proj.id),
                         is_rework: pr_is_rework,
@@ -2876,8 +2974,11 @@ fn execute_resident_pr_fix_plan(
         }
         let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
     }
+    let run_key = format!("auto_fix_pr:{}:{}:{}", proj.id, target.session_id, seq_for_track);
     tick_ctx.launched_run = Some(TrackedAutonomousRun {
-        run_key: format!("auto_fix_pr:{}:{}:{}", proj.id, target.session_id, seq_for_track),
+        run_key: run_key.clone(),
+        growth_key: run_key,
+        is_rework: false,
         project_id: proj.id.clone(),
         project_name: proj.name.clone(),
         session_id: target.session_id.clone(),
@@ -2953,6 +3054,32 @@ fn run_resident_project_tick(
     );
 }
 
+fn record_finalized_outcomes(
+    mgr: &mut ResidentAgentManager,
+    proj: &ProjectRecord,
+    outcomes: &[FinalizedOutcomeRecord],
+    now_epoch: u64,
+) {
+    for item in outcomes {
+        if DesktopAppState::insert_recorded_history_key(
+            &mut mgr.chia.recorded_history_keys,
+            item.key.clone(),
+        ) {
+            mgr.chia.push_history(
+                now_epoch,
+                "outcome",
+                Some(&proj.id),
+                Some(&proj.name),
+                Some(&item.session_id),
+                &item.action_kind,
+                &item.summary,
+                "確定した自律実行結果",
+                &item.outcome_str,
+            );
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "プロジェクト単位の監視ティック実行に必要なコンテキストを受け取るため")]
 fn run_resident_project_tick_with_mode(
     state: &DesktopAppState,
@@ -2964,15 +3091,16 @@ fn run_resident_project_tick_with_mode(
     prev_pr_att: &[ResidentAttentionItem],
     collect_only: bool,
 ) {
-    let (next_rt, mut attention, mut next_pr_att, outcome_samples) = evaluate_single_project_with_mode(
-        state,
-        proj,
-        storage_root,
-        now_epoch,
-        prev_rt,
-        prev_pr_att,
-        collect_only,
-    );
+    let (next_rt, mut attention, mut next_pr_att, outcome_samples, finalized_outcomes) =
+        evaluate_single_project_with_mode(
+            state,
+            proj,
+            storage_root,
+            now_epoch,
+            prev_rt,
+            prev_pr_att,
+            collect_only,
+        );
     let all_projects = lock_or_recover(&state.project_registry).projects.clone();
     let real_harness_lessons = state.count_real_harness_lessons(&all_projects);
     let mut mgr = lock_or_recover(&state.resident_agent);
@@ -2990,6 +3118,7 @@ fn run_resident_project_tick_with_mode(
             .record_completion_sample(&format!("wait-resolved:{key}:{started}"), elapsed_secs);
     }
     apply_outcome_samples_to_growth(&mut mgr.chia.growth, &outcome_samples);
+    record_finalized_outcomes(&mut mgr, proj, &finalized_outcomes, now_epoch);
     if next_rt.last_outcome == "acted" {
         if let Some(ref summary) = next_rt.last_action_summary {
             if prev_rt.last_action_summary.as_deref() != Some(summary.as_str()) {
@@ -4128,19 +4257,31 @@ impl DesktopAppState {
         if runs_snapshot.is_empty() {
             return;
         }
+        let initial_len = runs_snapshot.len();
         let mut remaining = Vec::new();
         let mut active_projects = HashSet::new();
         let mut any_finalized = false;
         for run in runs_snapshot {
-            match self.runner.snapshot(&run.session_id) {
-                Some(snap) if snap.status == SessionStatus::Running => {
+            match self.runner.snapshot_with_seq(&run.session_id) {
+                Some(snap_seq) if snap_seq.snapshot.turn_seq != run.expected_turn_seq => {
+                    let mut mgr = lock_or_recover(&self.resident_agent);
+                    let msg = format!(
+                        "{} が別ターンにより中断されました (expected seq={}, actual seq={})",
+                        run.summary, run.expected_turn_seq, snap_seq.snapshot.turn_seq
+                    );
+                    Self::finalize_tracked_run(&mut mgr, &run, "interrupted", &msg, true, now_epoch);
+                    any_finalized = true;
+                }
+                Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::Running => {
                     active_projects.insert(run.project_id.clone());
                     remaining.push(run);
                 }
-                Some(snap) if snap.status == SessionStatus::AwaitingApproval => {
+                Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::AwaitingApproval => {
                     remaining.push(run);
                 }
-                Some(snap) if snap.status == SessionStatus::Completed => {
+                Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::Completed => {
+                    let snap = &snap_seq.snapshot;
+                    self.reconcile_direct_turn_spine(&run.session_id, snap, snap_seq.base_event_seq);
                     let mut mgr = lock_or_recover(&self.resident_agent);
                     if let Some(err) = last_turn_failed_reason(&snap.events) {
                         let msg = format!("{} 失敗: {err}", run.summary);
@@ -4156,6 +4297,16 @@ impl DesktopAppState {
                     }
                     any_finalized = true;
                 }
+                Some(snap_seq) if snap_seq.snapshot.status == SessionStatus::Failed => {
+                    let snap = &snap_seq.snapshot;
+                    self.reconcile_direct_turn_spine(&run.session_id, snap, snap_seq.base_event_seq);
+                    let err = last_turn_failed_reason(&snap.events)
+                        .unwrap_or_else(|| "ターン実行に失敗しました".to_string());
+                    let msg = format!("{} 失敗: {err}", run.summary);
+                    let mut mgr = lock_or_recover(&self.resident_agent);
+                    Self::finalize_tracked_run(&mut mgr, &run, "failed", &msg, true, now_epoch);
+                    any_finalized = true;
+                }
                 Some(_) | None => {
                     let mut mgr = lock_or_recover(&self.resident_agent);
                     let msg = format!("{} が中断されました", run.summary);
@@ -4164,12 +4315,15 @@ impl DesktopAppState {
                 }
             }
         }
+        let runs_changed = remaining.len() != initial_len;
         let prev_in_flight = {
             let mut mgr = lock_or_recover(&self.resident_agent);
             let prev = mgr.in_flight_projects.clone();
-            mgr.tracked_autonomous_runs = remaining;
+            mgr.tracked_autonomous_runs = remaining.clone();
+            mgr.runtime.tracked_autonomous_runs = remaining;
             mgr.in_flight_projects = active_projects;
-            if any_finalized {
+            if any_finalized || runs_changed {
+                let _ = mgr.runtime.save(&chiasma_home);
                 let _ = mgr.chia.save(&chiasma_home);
             }
             prev
@@ -4180,7 +4334,7 @@ impl DesktopAppState {
         }
     }
 
-    fn insert_recorded_outcome_key(keys: &mut Vec<String>, key: String) -> bool {
+    fn insert_recorded_history_key(keys: &mut Vec<String>, key: String) -> bool {
         if keys.iter().any(|k| k == &key) {
             return false;
         }
@@ -4200,8 +4354,8 @@ impl DesktopAppState {
         is_failure: bool,
         now_epoch: u64,
     ) {
-        if Self::insert_recorded_outcome_key(
-            &mut mgr.chia.growth.recorded_outcome_keys,
+        if Self::insert_recorded_history_key(
+            &mut mgr.chia.recorded_history_keys,
             run.run_key.clone(),
         ) {
             mgr.chia.push_history(
@@ -4215,9 +4369,6 @@ impl DesktopAppState {
                 "実ターンの実行結果",
                 outcome_str,
             );
-            mgr.chia
-                .growth
-                .record_outcome_observation(&run.run_key, false, is_failure);
             if let Some(rt) = mgr.runtime.projects.get_mut(&run.project_id) {
                 rt.last_outcome = outcome_str.to_string();
                 rt.last_action_summary = Some(summary.to_string());
@@ -4228,6 +4379,20 @@ impl DesktopAppState {
                 }
             }
         }
+        let growth_key = if run.growth_key.is_empty() {
+            run.run_key.as_str()
+        } else {
+            run.growth_key.as_str()
+        };
+        mgr.chia
+            .growth
+            .record_outcome_observation(growth_key, run.is_rework, is_failure);
+        let human_prompts = mgr.chia.growth.metrics.human_prompt_count;
+        let stalled = mgr.chia.growth.metrics.stalled_count;
+        let tasks_snapshot = mgr.chia.bots.tasks.clone();
+        mgr.chia
+            .growth
+            .update_metrics_from_observations(&tasks_snapshot, human_prompts, stalled, None);
     }
 
     fn tick_resident_agents_inner(&self, async_arc: Option<std::sync::Arc<Self>>) {
@@ -4486,7 +4651,7 @@ fn record_planned_execution_outcome(
     summary: Option<&str>,
     outcome_samples: &[ResidentOutcomeSample],
     launched_run: Option<TrackedAutonomousRun>,
-    finalized_outcome: Option<(String, String, String, String, bool)>,
+    finalized_outcomes: &[FinalizedOutcomeRecord],
     now_epoch: u64,
     is_error: bool,
 ) {
@@ -4514,8 +4679,8 @@ fn record_planned_execution_outcome(
         rt.next_allowed_tick_epoch = now_epoch + backoff_secs(rt.consecutive_failures);
         rt.last_outcome = "error_backoff".to_string();
         rt.last_error = Some(err_text.to_string());
-        if DesktopAppState::insert_recorded_outcome_key(
-            &mut mgr.chia.growth.recorded_outcome_keys,
+        if DesktopAppState::insert_recorded_history_key(
+            &mut mgr.chia.recorded_history_keys,
             format!("launch-err:{}:{}:{}:{now_epoch}", proj.id, session_id, action_kind),
         ) {
             mgr.chia.push_history(
@@ -4539,26 +4704,10 @@ fn record_planned_execution_outcome(
             if !already {
                 mgr.in_flight_projects.insert(run.project_id.clone());
                 mgr.tracked_autonomous_runs.push(run);
+                mgr.runtime.tracked_autonomous_runs = mgr.tracked_autonomous_runs.clone();
             }
         }
-        if let Some((key, kind, sum, outcome_str, _is_err)) = finalized_outcome {
-            if DesktopAppState::insert_recorded_outcome_key(
-                &mut mgr.chia.growth.recorded_outcome_keys,
-                key,
-            ) {
-                mgr.chia.push_history(
-                    now_epoch,
-                    "outcome",
-                    Some(&proj.id),
-                    Some(&proj.name),
-                    Some(session_id),
-                    &kind,
-                    &sum,
-                    "確定した自律実行結果",
-                    &outcome_str,
-                );
-            }
-        }
+        record_finalized_outcomes(&mut mgr, proj, finalized_outcomes, now_epoch);
         if let Some(sum) = summary {
             let rt = mgr.runtime.projects.entry(proj.id.clone()).or_default();
             rt.consecutive_failures = 0;
@@ -4608,7 +4757,7 @@ fn execute_planned_auto_resume(
             if tick_ctx.action_summary.is_some()
                 || !tick_ctx.outcome_samples.is_empty()
                 || tick_ctx.launched_run.is_some()
-                || tick_ctx.finalized_outcome.is_some()
+                || !tick_ctx.finalized_outcomes.is_empty()
             {
                 record_planned_execution_outcome(
                     state,
@@ -4619,7 +4768,7 @@ fn execute_planned_auto_resume(
                     tick_ctx.action_summary.as_deref(),
                     &tick_ctx.outcome_samples,
                     tick_ctx.launched_run.take(),
-                    tick_ctx.finalized_outcome.take(),
+                    &tick_ctx.finalized_outcomes,
                     now_epoch,
                     false,
                 );
@@ -4642,7 +4791,7 @@ fn execute_planned_auto_resume(
                 Some(&err),
                 &tick_ctx.outcome_samples,
                 None,
-                None,
+                &[],
                 now_epoch,
                 true,
             );
@@ -4696,7 +4845,7 @@ fn execute_planned_pr_fix(
             if tick_ctx.action_summary.is_some()
                 || !tick_ctx.outcome_samples.is_empty()
                 || tick_ctx.launched_run.is_some()
-                || tick_ctx.finalized_outcome.is_some()
+                || !tick_ctx.finalized_outcomes.is_empty()
             {
                 record_planned_execution_outcome(
                     state,
@@ -4707,7 +4856,7 @@ fn execute_planned_pr_fix(
                     tick_ctx.action_summary.as_deref(),
                     &tick_ctx.outcome_samples,
                     tick_ctx.launched_run.take(),
-                    tick_ctx.finalized_outcome.take(),
+                    &tick_ctx.finalized_outcomes,
                     now_epoch,
                     false,
                 );
@@ -4723,7 +4872,7 @@ fn execute_planned_pr_fix(
                 Some(&err),
                 &tick_ctx.outcome_samples,
                 None,
-                None,
+                &[],
                 now_epoch,
                 true,
             );
@@ -7461,6 +7610,8 @@ mod tests {
         // 2. Real launched autonomous run -> in_flight_projects marks executing, then finalizes without duplication
         let run_ok = TrackedAutonomousRun {
             run_key: format!("auto_resume:{pid}:s-run-1:1"),
+            growth_key: format!("auto-resume-outcome:{pid}:s-run-1:seq1"),
+            is_rework: false,
             project_id: pid.clone(),
             project_name: "repo".to_string(),
             session_id: "s-run-1".to_string(),
@@ -7513,6 +7664,8 @@ mod tests {
         // 4. Failed autonomous run surfaces waiting_human, NOT completed/success
         let run_fail = TrackedAutonomousRun {
             run_key: format!("auto_fix_pr:{pid}:s-run-2:2"),
+            growth_key: format!("auto_fix_pr:{pid}:s-run-2:2"),
+            is_rework: false,
             project_id: pid.clone(),
             project_name: "repo".to_string(),
             session_id: "s-run-2".to_string(),
@@ -7538,6 +7691,356 @@ mod tests {
         );
         assert_eq!(fail_act.get("phase").and_then(JsonValue::as_str), Some("waiting_human"));
         assert_eq!(fail_act.get("isActive").and_then(JsonValue::as_bool), Some(false));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn wait_runner_snapshot<F>(
+        runner: &crate::LiveProcessRunner,
+        session_id: &str,
+        pred: F,
+    ) -> agent_kanban_core::runner::SessionStreamSnapshot
+    where
+        F: Fn(&agent_kanban_core::runner::SessionStreamSnapshot) -> bool,
+    {
+        for _ in 0..100 {
+            if let Some(snap) = runner.snapshot(session_id) {
+                if pred(&snap) {
+                    return snap;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("timed out waiting for runner snapshot for {session_id}");
+    }
+
+    fn setup_resident_test_state(prefix: &str) -> (PathBuf, PathBuf, DesktopAppState, String) {
+        let root = make_temp_dir(prefix);
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        assert!(crate::WorktreeManager::run_git(&repo, &["init", "-b", "main"]).expect("init").status.success());
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent.enabled = true;
+            p.resident_agent.permission = ResidentPermission::AutoFix;
+        }
+        (root, repo, state, pid)
+    }
+
+    #[test]
+    fn test_reconcile_tracked_runs_approval_resume_and_auto_resume_dedup() {
+        let (root, repo, state, pid) = setup_resident_test_state("chia-reconcile-apr");
+
+        let approval_cmd = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/commandExecution/requestApproval","params":{"requestId":"apr-1","command":"cargo test","reason":"Verify"}}';
+                   read line;
+                   echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"APPROVAL_FLOW_OK"}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":10}}'"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state
+            .runner
+            .spawn_session_process("sess-apr", crate::AgentKind::Codex, &approval_cmd, &[])
+            .expect("spawn approval mock");
+        let apr_snap = wait_runner_snapshot(&state.runner, "sess-apr", |s| {
+            s.status == SessionStatus::AwaitingApproval
+        });
+        let run_apr = TrackedAutonomousRun {
+            run_key: format!("auto_resume:{pid}:sess-apr:{}", apr_snap.turn_seq),
+            growth_key: format!("auto-resume-outcome:{pid}:sess-apr:seq{}", apr_snap.turn_seq),
+            is_rework: false,
+            project_id: pid.clone(),
+            project_name: "repo".to_string(),
+            session_id: "sess-apr".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "自動再開: 承認フロー".to_string(),
+            expected_turn_seq: apr_snap.turn_seq,
+            started_at_epoch: 1000,
+        };
+        lock_or_recover(&state.resident_agent)
+            .tracked_autonomous_runs
+            .push(run_apr.clone());
+        state.reconcile_tracked_autonomous_runs();
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(mgr.tracked_autonomous_runs.len(), 1);
+            assert!(!mgr.in_flight_projects.contains(&pid));
+            assert_eq!(mgr.chia.history.len(), 0);
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 0);
+        }
+
+        state
+            .runner
+            .respond_codex_approval("sess-apr", "apr-1", true)
+            .expect("approve");
+        wait_runner_snapshot(&state.runner, "sess-apr", |s| {
+            s.status == SessionStatus::Completed
+        });
+        state.reconcile_tracked_autonomous_runs();
+        state.reconcile_tracked_autonomous_runs();
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.tracked_autonomous_runs.is_empty());
+            assert_eq!(mgr.chia.history.len(), 1);
+            assert_eq!(mgr.chia.history[0].outcome, "completed");
+            assert_eq!(mgr.chia.history[0].summary, "APPROVAL_FLOW_OK");
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 1);
+            assert_eq!(mgr.chia.growth.observed_failure_count, 0);
+
+            apply_outcome_samples_to_growth(
+                &mut mgr.chia.growth,
+                &[ResidentOutcomeSample {
+                    key: run_apr.growth_key,
+                    is_rework: false,
+                    is_failure: false,
+                }],
+            );
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 1);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_reconcile_tracked_runs_rejects_mismatched_turn_seq_and_identifies_failure() {
+        let (root, repo, state, pid) = setup_resident_test_state("chia-reconcile-seq");
+
+        let ok_cmd_1 = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"TURN1_REPLY"}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":5}}'"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        let ok_cmd_2 = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"TURN2_OTHER_REPLY"}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":5}}'"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state
+            .runner
+            .spawn_session_process("sess-seq", crate::AgentKind::Codex, &ok_cmd_1, &[])
+            .expect("spawn turn 1");
+        let seq1_snap = wait_runner_snapshot(&state.runner, "sess-seq", |s| {
+            s.status == SessionStatus::Completed
+        });
+        state
+            .runner
+            .spawn_session_process("sess-seq", crate::AgentKind::Codex, &ok_cmd_2, &[])
+            .expect("spawn turn 2");
+        let seq2_snap = wait_runner_snapshot(&state.runner, "sess-seq", |s| {
+            s.turn_seq > seq1_snap.turn_seq && s.status == SessionStatus::Completed
+        });
+        assert!(seq2_snap.turn_seq > seq1_snap.turn_seq);
+
+        lock_or_recover(&state.resident_agent)
+            .tracked_autonomous_runs
+            .push(TrackedAutonomousRun {
+                run_key: format!("auto_fix_pr:{pid}:sess-seq:{}", seq1_snap.turn_seq),
+                growth_key: format!("auto_fix_pr:{pid}:sess-seq:{}", seq1_snap.turn_seq),
+                is_rework: false,
+                project_id: pid.clone(),
+                project_name: "repo".to_string(),
+                session_id: "sess-seq".to_string(),
+                action_kind: "auto_fix_pr".to_string(),
+                summary: "PR #55 修正".to_string(),
+                expected_turn_seq: seq1_snap.turn_seq,
+                started_at_epoch: 1010,
+            });
+        state.reconcile_tracked_autonomous_runs();
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(mgr.chia.history.len(), 1);
+            assert_eq!(mgr.chia.history[0].outcome, "interrupted");
+            assert!(!mgr.chia.history[0].summary.contains("TURN2_OTHER_REPLY"));
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 1);
+            assert_eq!(mgr.chia.growth.observed_failure_count, 1);
+        }
+
+        let fail_cmd = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"turn/failed","params":{"message":"lint failed"}}'; exit 1"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state
+            .runner
+            .spawn_session_process("sess-fail", crate::AgentKind::Codex, &fail_cmd, &[])
+            .expect("spawn fail");
+        let fail_snap = wait_runner_snapshot(&state.runner, "sess-fail", |s| {
+            matches!(s.status, SessionStatus::Failed | SessionStatus::Completed)
+        });
+        assert_eq!(fail_snap.status, SessionStatus::Failed);
+        lock_or_recover(&state.resident_agent)
+            .tracked_autonomous_runs
+            .push(TrackedAutonomousRun {
+                run_key: format!("auto_fix_pr:{pid}:sess-fail:{}", fail_snap.turn_seq),
+                growth_key: format!("auto_fix_pr:{pid}:sess-fail:{}", fail_snap.turn_seq),
+                is_rework: false,
+                project_id: pid,
+                project_name: "repo".to_string(),
+                session_id: "sess-fail".to_string(),
+                action_kind: "auto_fix_pr".to_string(),
+                summary: "PR #56 修正".to_string(),
+                expected_turn_seq: fail_snap.turn_seq,
+                started_at_epoch: 1020,
+            });
+        state.reconcile_tracked_autonomous_runs();
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(mgr.chia.history.len(), 2);
+            let latest = mgr.chia.history.first().expect("latest");
+            assert_eq!(latest.outcome, "failed");
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 2);
+            assert_eq!(mgr.chia.growth.observed_failure_count, 2);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_reconcile_tracked_runs_restores_across_restart_and_finalizes_lost_run() {
+        let (root, repo, state, pid) = setup_resident_test_state("chia-reconcile-restart");
+        let chiasma_home = state.chiasma_home_dir();
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+        let restart_run = TrackedAutonomousRun {
+            run_key: format!("auto_resume:{pid}:sess-lost:4"),
+            growth_key: format!("auto-resume-outcome:{pid}:sess-lost:seq4"),
+            is_rework: true,
+            project_id: pid.clone(),
+            project_name: "repo".to_string(),
+            session_id: "sess-lost".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "自動再開: 再起動テスト".to_string(),
+            expected_turn_seq: 4,
+            started_at_epoch: 1030,
+        };
+        record_planned_execution_outcome(
+            &state,
+            &proj,
+            &chiasma_home,
+            "sess-lost",
+            "auto_resume",
+            Some("自動再開: 再起動テスト"),
+            &[],
+            Some(restart_run),
+            &[],
+            1030,
+            false,
+        );
+
+        let state_restarted = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut reg = lock_or_recover(&state_restarted.project_registry);
+            if let Some(p) = reg.find_by_id_mut(&pid) {
+                p.resident_agent.enabled = true;
+                p.resident_agent.permission = ResidentPermission::AutoFix;
+            }
+        }
+        {
+            let mgr = lock_or_recover(&state_restarted.resident_agent);
+            assert_eq!(mgr.tracked_autonomous_runs.len(), 1);
+            assert_eq!(mgr.tracked_autonomous_runs[0].session_id, "sess-lost");
+        }
+        state_restarted.tick_resident_agents_inner(None);
+        {
+            let mgr = lock_or_recover(&state_restarted.resident_agent);
+            assert!(mgr.tracked_autonomous_runs.is_empty());
+            assert_eq!(mgr.chia.history.len(), 1);
+            assert_eq!(mgr.chia.history[0].outcome, "interrupted");
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 1);
+            assert_eq!(mgr.chia.growth.observed_failure_count, 1);
+            assert_eq!(mgr.chia.growth.observed_rework_count, 1);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_multi_pr_push_outcomes_propagate_without_dropping_or_key_collision() {
+        let root = make_temp_dir("chia-multi-pr-push");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        assert!(crate::WorktreeManager::run_git(&repo, &["init", "-b", "main"]).expect("init").status.success());
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        let chiasma_home = state.chiasma_home_dir();
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&pid)
+            .expect("proj")
+            .clone();
+
+        let mut tick_ctx = ProjectTickContext::default();
+        tick_ctx.finalized_outcomes.push(FinalizedOutcomeRecord {
+            key: format!("pr-push-ok:{pid}:pr201:sha201"),
+            session_id: "sess-multi".to_string(),
+            action_kind: "auto_fix_pr".to_string(),
+            summary: "PR #201 修正を push".to_string(),
+            outcome_str: "completed".to_string(),
+        });
+        tick_ctx.outcome_samples.push(ResidentOutcomeSample {
+            key: format!("pr-push-ok:{pid}:pr201:sha201"),
+            is_rework: false,
+            is_failure: false,
+        });
+        tick_ctx.finalized_outcomes.push(FinalizedOutcomeRecord {
+            key: format!("pr-push-fail:{pid}:pr202:sha202"),
+            session_id: "sess-multi".to_string(),
+            action_kind: "auto_fix_pr".to_string(),
+            summary: "PR #202 の push に失敗: rejected".to_string(),
+            outcome_str: "failed".to_string(),
+        });
+        tick_ctx.outcome_samples.push(ResidentOutcomeSample {
+            key: format!("pr-push-fail:{pid}:pr202:sha202"),
+            is_rework: true,
+            is_failure: true,
+        });
+
+        // Simulate candidate-collection path recording both growth samples and all finalized outcomes
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            apply_outcome_samples_to_growth(&mut mgr.chia.growth, &tick_ctx.outcome_samples);
+            record_finalized_outcomes(&mut mgr, &proj, &tick_ctx.finalized_outcomes, 2000);
+            assert_eq!(mgr.chia.history.len(), 2);
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 2);
+            assert_eq!(mgr.chia.growth.observed_failure_count, 1);
+            assert_eq!(mgr.chia.growth.observed_rework_count, 1);
+            let _ = mgr.chia.save(&chiasma_home);
+        }
+
+        // Across restart, re-recording the exact same keys must remain deduplicated
+        let mut reloaded = ResidentAgentManager::load(&chiasma_home);
+        apply_outcome_samples_to_growth(&mut reloaded.chia.growth, &tick_ctx.outcome_samples);
+        record_finalized_outcomes(&mut reloaded, &proj, &tick_ctx.finalized_outcomes, 2010);
+        assert_eq!(reloaded.chia.history.len(), 2);
+        assert_eq!(reloaded.chia.growth.observed_outcome_total, 2);
 
         let _ = fs::remove_dir_all(&root);
     }
