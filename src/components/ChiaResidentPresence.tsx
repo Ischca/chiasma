@@ -94,6 +94,18 @@ function ChiaPopoverRequestForm(props: {
   );
 }
 
+function resolvePopoverRationale(
+  chiaActivity: ChiaActivityState,
+  chiaStatus: ChiaStatusResponse | null
+): string {
+  if (chiaActivity.rationale) return chiaActivity.rationale;
+  const topCand = chiaStatus?.decision.topCandidate;
+  if (!topCand) return chiaActivity.workSummary;
+  const matchesProject = !chiaActivity.targetProjectId || topCand.projectId === chiaActivity.targetProjectId;
+  const matchesSession = !chiaActivity.targetSessionId || topCand.sessionId === chiaActivity.targetSessionId;
+  return matchesProject && matchesSession && topCand.reason ? topCand.reason : chiaActivity.workSummary;
+}
+
 function ChiaPopoverContent(props: {
   chiaActivity: ChiaActivityState;
   chiaStatus: ChiaStatusResponse | null;
@@ -115,12 +127,7 @@ function ChiaPopoverContent(props: {
     onOpenAttentionQueue,
     onOpenChiaSettings,
   } = props;
-  const topCand = chiaStatus?.decision.topCandidate;
-  const topReason =
-    topCand && (!chiaActivity.targetProjectId || topCand.projectId === chiaActivity.targetProjectId)
-      ? topCand.reason
-      : undefined;
-  const rationale = chiaActivity.rationale || topReason || chiaActivity.workSummary;
+  const rationale = resolvePopoverRationale(chiaActivity, chiaStatus);
 
   return (
     <div

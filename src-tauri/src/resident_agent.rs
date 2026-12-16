@@ -4304,6 +4304,40 @@ impl DesktopAppState {
         }
     }
 
+    pub(crate) fn collect_active_run_summaries(
+        &self,
+        runs: &[TrackedAutonomousRun],
+    ) -> Vec<crate::chia::ChiaActiveRunSummary> {
+        let current_runner_id = self.runner.instance_id();
+        let mut out = Vec::new();
+        for run in runs {
+            if !run.runner_instance_id.is_empty() && run.runner_instance_id != current_runner_id {
+                continue;
+            }
+            let Some(snap) = self.runner.snapshot(&run.session_id) else {
+                continue;
+            };
+            if snap.turn_seq != run.expected_turn_seq {
+                continue;
+            }
+            let status = match snap.status {
+                SessionStatus::Running => "running",
+                SessionStatus::AwaitingApproval => "awaiting_approval",
+                _ => continue,
+            };
+            out.push(crate::chia::ChiaActiveRunSummary {
+                project_id: run.project_id.clone(),
+                project_name: run.project_name.clone(),
+                session_id: run.session_id.clone(),
+                action_kind: run.action_kind.clone(),
+                summary: run.summary.clone(),
+                status: status.to_string(),
+                started_at_epoch: run.started_at_epoch,
+            });
+        }
+        out
+    }
+
     pub(crate) fn reconcile_tracked_autonomous_runs(&self) {
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
@@ -8342,6 +8376,164 @@ mod tests {
         );
         assert!(matches!(outcome, FixTurnOutcome::Interrupted { .. }));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_activity_targets_actual_running_and_approval_runs_over_monitoring_top_candidate() {
+        let (root, repo, state, pid) = setup_resident_test_state("chia-activity-target-sync");
+        let rid = state.runner.instance_id().to_string();
+
+        // Spawn sess-b (running) and sess-b2 (awaiting_approval)
+        let running_cmd = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 2".to_string()],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        let apr_cmd = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/commandExecution/requestApproval","params":{"requestId":"apr-b2","command":"cargo test","reason":"Verify"}}'; read line"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state
+            .runner
+            .spawn_session_process("sess-b", crate::AgentKind::Codex, &running_cmd, &[])
+            .expect("spawn sess-b");
+        state
+            .runner
+            .spawn_session_process("sess-b2", crate::AgentKind::Codex, &apr_cmd, &[])
+            .expect("spawn sess-b2");
+        let snap_b = wait_runner_snapshot(&state.runner, "sess-b", |s| s.status == SessionStatus::Running);
+        let snap_b2 = wait_runner_snapshot(&state.runner, "sess-b2", |s| {
+            s.status == SessionStatus::AwaitingApproval
+        });
+
+        let run_b = TrackedAutonomousRun {
+            run_key: format!("auto_resume:{pid}:sess-b:{rid}:{}", snap_b.turn_seq),
+            growth_key: format!("auto-resume-outcome:{pid}:sess-b:{rid}:seq{}", snap_b.turn_seq),
+            is_rework: false,
+            project_id: pid.clone(),
+            project_name: "repo".to_string(),
+            session_id: "sess-b".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "自動再開: セッションB".to_string(),
+            expected_turn_seq: snap_b.turn_seq,
+            runner_instance_id: rid.clone(),
+            started_at_epoch: 3000,
+        };
+        let run_b2 = TrackedAutonomousRun {
+            run_key: format!("auto_resume:{pid}:sess-b2:{rid}:{}", snap_b2.turn_seq),
+            growth_key: format!("auto-resume-outcome:{pid}:sess-b2:{rid}:seq{}", snap_b2.turn_seq),
+            is_rework: false,
+            project_id: pid.clone(),
+            project_name: "repo".to_string(),
+            session_id: "sess-b2".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "自動再開: セッションB2".to_string(),
+            expected_turn_seq: snap_b2.turn_seq,
+            runner_instance_id: rid,
+            started_at_epoch: 3001,
+        };
+
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.decision.permitted_project_count = 1;
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Acting;
+            let cand_a = crate::chia::ChiaCandidate {
+                project_id: pid.clone(),
+                project_name: "repo".to_string(),
+                session_id: "sess-a".to_string(),
+                kind: "quick".to_string(),
+                epic_id: None,
+                epic_name: None,
+                title: "セッションA (監視のみ)".to_string(),
+                permission: "observe".to_string(),
+                action_kind: crate::chia::ChiaActionKind::Monitor,
+                executable_autonomously: false,
+                reason: "セッションAは監視のみ".to_string(),
+                factors: crate::chia::ChiaPriorityFactors::default(),
+                pr_number: None,
+                pr_url: None,
+                stop_reason: "needs_input".to_string(),
+                blocked_work_count: 1,
+                waiting_ms: 0,
+            };
+            let cand_b = crate::chia::ChiaCandidate {
+                project_id: pid.clone(),
+                project_name: "repo".to_string(),
+                session_id: "sess-b".to_string(),
+                kind: "quick".to_string(),
+                epic_id: None,
+                epic_name: None,
+                title: "セッションBタイトル".to_string(),
+                permission: "auto_resume".to_string(),
+                action_kind: crate::chia::ChiaActionKind::AutoResume,
+                executable_autonomously: true,
+                reason: "セッションBを再開中".to_string(),
+                factors: crate::chia::ChiaPriorityFactors::default(),
+                pr_number: None,
+                pr_url: None,
+                stop_reason: "disconnected".to_string(),
+                blocked_work_count: 1,
+                waiting_ms: 0,
+            };
+            mgr.chia.decision.top_candidate = Some(cand_a.clone());
+            mgr.chia.candidates = vec![cand_a, cand_b];
+            mgr.in_flight_projects.insert(pid.clone());
+            mgr.tracked_autonomous_runs = vec![run_b, run_b2.clone()];
+        }
+
+        let runs_snap = lock_or_recover(&state.resident_agent).tracked_autonomous_runs.clone();
+        let active_runs = state.collect_active_run_summaries(&runs_snap);
+        assert_eq!(active_runs.len(), 2);
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            let act = mgr.chia.build_activity_json_value_with_runs(
+                false,
+                false,
+                false,
+                &mgr.in_flight_projects,
+                &active_runs,
+                3005,
+            );
+            assert_eq!(act.get("phase").and_then(JsonValue::as_str), Some("executing"));
+            assert_eq!(act.get("targetSessionId").and_then(JsonValue::as_str), Some("sess-b"));
+            assert_eq!(act.get("targetTitle").and_then(JsonValue::as_str), Some("セッションBタイトル"));
+            assert_eq!(act.get("rationale").and_then(JsonValue::as_str), Some("セッションBを再開中"));
+        }
+
+        // Now sess-b completes while sess-b2 remains awaiting_approval
+        let _ = state.runner.kill_session("sess-b");
+        wait_runner_snapshot(&state.runner, "sess-b", |s| s.status != SessionStatus::Running);
+        state.reconcile_tracked_autonomous_runs();
+
+        let runs_after = lock_or_recover(&state.resident_agent).tracked_autonomous_runs.clone();
+        let active_after = state.collect_active_run_summaries(&runs_after);
+        assert_eq!(active_after.len(), 1);
+        assert_eq!(active_after[0].session_id, "sess-b2");
+        assert_eq!(active_after[0].status, "awaiting_approval");
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Monitoring;
+            let act_wait = mgr.chia.build_activity_json_value_with_runs(
+                false,
+                false,
+                false,
+                &mgr.in_flight_projects,
+                &active_after,
+                3010,
+            );
+            assert_eq!(act_wait.get("phase").and_then(JsonValue::as_str), Some("waiting_human"));
+            assert_eq!(act_wait.get("targetSessionId").and_then(JsonValue::as_str), Some("sess-b2"));
+        }
+
+        let _ = state.runner.kill_session("sess-b2");
         let _ = fs::remove_dir_all(&root);
     }
 }

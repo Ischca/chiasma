@@ -516,4 +516,145 @@ describe("deriveChiaActivityState", () => {
     expect(recovered.phase).toBe("monitoring");
     expect(recovered.activeBotCount).toBe(0);
   });
+
+  test("resolves actual activeRun over monitoring topCandidate in same project and handles partial parallel completion", () => {
+    const statusSameProj = makeChiaStatus({
+      decision: {
+        evaluatedAtEpoch: 1000,
+        state: "monitoring",
+        summary: "監視中",
+        candidateCount: 2,
+        permittedProjectCount: 1,
+        topCandidate: {
+          projectId: "p1",
+          projectName: "Project 1",
+          sessionId: "sess-a",
+          title: "セッションA (監視のみ)",
+          stopReason: "needs_input",
+          score: 50,
+          actionKind: "monitor",
+          reason: "セッションAは監視のみ",
+          executableAutonomously: false,
+        },
+      },
+      candidates: [
+        {
+          projectId: "p1",
+          projectName: "Project 1",
+          sessionId: "sess-a",
+          title: "セッションA (監視のみ)",
+          stopReason: "needs_input",
+          score: 50,
+          actionKind: "monitor",
+          reason: "セッションAは監視のみ",
+          executableAutonomously: false,
+        },
+        {
+          projectId: "p1",
+          projectName: "Project 1",
+          sessionId: "sess-b",
+          title: "セッションB (自動再開)",
+          stopReason: "disconnected",
+          score: 40,
+          actionKind: "auto_resume",
+          reason: "切断されたセッションBを再開",
+          executableAutonomously: true,
+        },
+      ],
+      activity: {
+        phase: "executing",
+        label: "実行中",
+        isActive: true,
+        targetProjectId: "p1",
+        targetProjectName: "Project 1",
+        targetSessionId: "sess-b",
+        targetTitle: "セッションB (自動再開)",
+        rationale: "切断されたセッションBを再開",
+        workSummary: "自動再開: セッションB",
+        activeBots: [],
+        activeBotCount: 0,
+        activeRuns: [
+          {
+            projectId: "p1",
+            projectName: "Project 1",
+            sessionId: "sess-b",
+            actionKind: "auto_resume",
+            summary: "自動再開: セッションB",
+            status: "running",
+            startedAtEpoch: 1001,
+          },
+        ],
+        updatedAtEpoch: 1002,
+      },
+    });
+
+    const runningState = deriveChiaActivityState({
+      chiaStatus: statusSameProj,
+      residentStatus: makeResidentStatus(true, false, true),
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 1005,
+    });
+    expect(runningState.phase).toBe("executing");
+    expect(runningState.targetSessionId).toBe("sess-b");
+    expect(runningState.targetTitle).toBe("セッションB (自動再開)");
+    expect(runningState.rationale).toBe("切断されたセッションBを再開");
+    expect(runningState.workSummary).toBe("自動再開: セッションB");
+
+    // Partial parallel completion: sess-b1 completed (recent history) while sess-b2 is awaiting approval
+    const partialParallel = makeChiaStatus({
+      ...statusSameProj,
+      history: [
+        {
+          id: "h-b1",
+          timestampEpoch: 1008,
+          eventType: "outcome",
+          projectId: "p1",
+          projectName: "Project 1",
+          sessionId: "sess-b1",
+          actionKind: "auto_resume",
+          summary: "B1 完了",
+          reason: "実ターンの実行結果",
+          outcome: "completed",
+        },
+      ],
+      activity: {
+        phase: "waiting_human",
+        label: "判断待ち",
+        isActive: false,
+        targetProjectId: "p1",
+        targetProjectName: "Project 1",
+        targetSessionId: "sess-b2",
+        targetTitle: "セッションB2",
+        rationale: "承認待ち: 自動再開: セッションB2",
+        workSummary: "承認待ち: 自動再開: セッションB2",
+        activeBots: [],
+        activeBotCount: 0,
+        activeRuns: [
+          {
+            projectId: "p1",
+            projectName: "Project 1",
+            sessionId: "sess-b2",
+            actionKind: "auto_resume",
+            summary: "自動再開: セッションB2",
+            status: "awaiting_approval",
+            startedAtEpoch: 1003,
+          },
+        ],
+        updatedAtEpoch: 1010,
+      },
+    });
+    const waitingState = deriveChiaActivityState({
+      chiaStatus: partialParallel,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 1012,
+    });
+    expect(waitingState.phase).toBe("waiting_human");
+    expect(waitingState.targetSessionId).toBe("sess-b2");
+    expect(waitingState.workSummary).toBe("承認待ち: 自動再開: セッションB2");
+  });
 });

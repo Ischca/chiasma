@@ -199,10 +199,13 @@ function resolveBannerTopTarget(
 
 function isTopMatchingTarget(
   top: ChiaStatusResponse["decision"]["topCandidate"] | undefined,
-  targetPid: string | undefined
+  targetPid: string | undefined,
+  targetSid: string | undefined
 ): boolean {
   if (!top) return false;
-  return !targetPid || top.projectId === targetPid;
+  if (targetPid && top.projectId !== targetPid) return false;
+  if (targetSid && top.sessionId !== targetSid) return false;
+  return true;
 }
 
 function formatBannerOutcome(chiaActivity: ChiaActivityState | undefined): string {
@@ -248,7 +251,11 @@ function readBannerViewModel(
   chiaBots: ChiaBotsResponse | null | undefined
 ) {
   const top = chiaStatus?.decision.topCandidate;
-  const topMatches = isTopMatchingTarget(top, chiaActivity?.targetProjectId);
+  const topMatches = isTopMatchingTarget(
+    top,
+    chiaActivity?.targetProjectId,
+    chiaActivity?.targetSessionId
+  );
   const phase = chiaActivity?.phase;
   return {
     appearance: chiaStatus?.appearance,

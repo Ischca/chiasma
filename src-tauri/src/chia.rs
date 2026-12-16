@@ -478,6 +478,50 @@ impl ChiaAppearanceConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ChiaActiveRunSummary {
+    pub project_id: String,
+    pub project_name: String,
+    pub session_id: String,
+    pub action_kind: String,
+    pub summary: String,
+    pub status: String,
+    pub started_at_epoch: u64,
+}
+
+impl ChiaActiveRunSummary {
+    pub fn to_json_value(&self) -> JsonValue {
+        JsonObjectBuilder::new()
+            .str("projectId", &self.project_id)
+            .str("projectName", &self.project_name)
+            .str("sessionId", &self.session_id)
+            .str("actionKind", &self.action_kind)
+            .str("summary", &self.summary)
+            .str("status", &self.status)
+            .num_u64("startedAtEpoch", self.started_at_epoch)
+            .build()
+    }
+}
+
+struct ActivityTargetResolved {
+    project_id: Option<String>,
+    project_name: Option<String>,
+    session_id: Option<String>,
+    title: Option<String>,
+    rationale: Option<String>,
+    work_summary: String,
+}
+
+struct LatestOutcomeInfo {
+    summary: String,
+    reason: String,
+    outcome: String,
+    timestamp_epoch: u64,
+    project_id: Option<String>,
+    project_name: Option<String>,
+    session_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ChiaCoordinator {
     pub decision: ChiaDecision,
@@ -1389,76 +1433,154 @@ impl ChiaCoordinator {
         })
     }
 
+    #[expect(clippy::too_many_arguments, reason = "活動フェーズと実行中・承認待ちランを統合して表示対象を解決するため")]
     fn resolve_activity_target_and_summary(
         &self,
         phase: &str,
         running_bot: Option<&crate::chia_bots::ChiaBotTask>,
         approval_bot: Option<&crate::chia_bots::ChiaBotTask>,
+        active_runs: &[ChiaActiveRunSummary],
         queued_count: usize,
         in_flight_projects: &HashSet<String>,
-        latest_outcome: Option<&(String, String, u64, Option<String>, Option<String>)>,
-    ) -> (Option<String>, Option<String>, String) {
+        latest_outcome: Option<&LatestOutcomeInfo>,
+    ) -> ActivityTargetResolved {
         let top_cand = self
             .decision
             .top_candidate
             .as_ref()
             .or_else(|| self.candidates.first());
         match phase {
-            "paused" => {
-                let pid = top_cand.map(|c| c.project_id.clone());
-                let pname = top_cand.map(|c| c.project_name.clone());
-                (pid, pname, "一時停止中です".to_string())
-            }
-            "disabled" => (
-                None,
-                None,
-                "常駐監視が有効なプロジェクトがありません".to_string(),
-            ),
-            "judging" => (
-                top_cand.map(|c| c.project_id.clone()),
-                top_cand.map(|c| c.project_name.clone()),
-                "候補の優先順位と次の一手を LLM で評価中".to_string(),
-            ),
-            "delegating" => (
-                top_cand.map(|c| c.project_id.clone()),
-                top_cand.map(|c| c.project_name.clone()),
-                "派生 Bot の計画・結果統合を実行中".to_string(),
-            ),
+            "paused" => ActivityTargetResolved {
+                project_id: top_cand.map(|c| c.project_id.clone()),
+                project_name: top_cand.map(|c| c.project_name.clone()),
+                session_id: top_cand.map(|c| c.session_id.clone()),
+                title: top_cand.map(|c| c.title.clone()),
+                rationale: top_cand.map(|c| c.reason.clone()),
+                work_summary: "一時停止中です".to_string(),
+            },
+            "disabled" => ActivityTargetResolved {
+                project_id: None,
+                project_name: None,
+                session_id: None,
+                title: None,
+                rationale: None,
+                work_summary: "常駐監視が有効なプロジェクトがありません".to_string(),
+            },
+            "judging" => ActivityTargetResolved {
+                project_id: top_cand.map(|c| c.project_id.clone()),
+                project_name: top_cand.map(|c| c.project_name.clone()),
+                session_id: top_cand.map(|c| c.session_id.clone()),
+                title: top_cand.map(|c| c.title.clone()),
+                rationale: top_cand.map(|c| c.reason.clone()),
+                work_summary: "候補の優先順位と次の一手を LLM で評価中".to_string(),
+            },
+            "delegating" => ActivityTargetResolved {
+                project_id: top_cand.map(|c| c.project_id.clone()),
+                project_name: top_cand.map(|c| c.project_name.clone()),
+                session_id: top_cand.map(|c| c.session_id.clone()),
+                title: top_cand.map(|c| c.title.clone()),
+                rationale: top_cand.map(|c| c.reason.clone()),
+                work_summary: "派生 Bot の計画・結果統合を実行中".to_string(),
+            },
             "executing" => {
                 if let Some(b) = running_bot {
-                    return (
-                        Some(b.project_id.clone()),
-                        self.resolve_project_name_for_id(&b.project_id),
-                        format!("{} ({})", b.objective, b.role.as_str()),
-                    );
+                    let msg = format!("{} ({})", b.objective, b.role.as_str());
+                    return ActivityTargetResolved {
+                        project_id: Some(b.project_id.clone()),
+                        project_name: self.resolve_project_name_for_id(&b.project_id),
+                        session_id: Some(b.session_id.clone()),
+                        title: Some(b.objective.clone()),
+                        rationale: Some(msg.clone()),
+                        work_summary: msg,
+                    };
+                }
+                if let Some(r) = active_runs.iter().find(|r| r.status == "running") {
+                    let exact_cand = self
+                        .candidates
+                        .iter()
+                        .find(|c| c.project_id == r.project_id && c.session_id == r.session_id);
+                    let pname = (!r.project_name.is_empty())
+                        .then(|| r.project_name.clone())
+                        .or_else(|| self.resolve_project_name_for_id(&r.project_id));
+                    let title = exact_cand
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| r.summary.clone());
+                    let rationale = exact_cand
+                        .map(|c| c.reason.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| r.summary.clone());
+                    return ActivityTargetResolved {
+                        project_id: Some(r.project_id.clone()),
+                        project_name: pname,
+                        session_id: Some(r.session_id.clone()),
+                        title: Some(title),
+                        rationale: Some(rationale),
+                        work_summary: r.summary.clone(),
+                    };
                 }
                 let mut sorted_flight: Vec<&String> = in_flight_projects.iter().collect();
                 sorted_flight.sort();
                 let pid = top_cand
-                    .filter(|c| in_flight_projects.contains(&c.project_id))
+                    .filter(|c| in_flight_projects.contains(&c.project_id) && c.executable_autonomously)
                     .map(|c| c.project_id.clone())
                     .or_else(|| sorted_flight.first().map(|s| (*s).clone()));
                 let pname = pid
                     .as_deref()
                     .and_then(|id| self.resolve_project_name_for_id(id));
-                let summary = pid
-                    .as_deref()
-                    .and_then(|id| {
-                        self.candidates
-                            .iter()
-                            .find(|c| c.project_id == id)
-                            .map(|c| c.title.clone())
-                    })
+                let exec_cand = pid.as_deref().and_then(|id| {
+                    self.candidates
+                        .iter()
+                        .find(|c| c.project_id == id && c.executable_autonomously)
+                });
+                let summary = exec_cand
+                    .map(|c| c.title.clone())
                     .unwrap_or_else(|| "自律実行中".to_string());
-                (pid, pname, summary)
+                ActivityTargetResolved {
+                    project_id: pid,
+                    project_name: pname,
+                    session_id: exec_cand.map(|c| c.session_id.clone()),
+                    title: exec_cand.map(|c| c.title.clone()),
+                    rationale: exec_cand.map(|c| c.reason.clone()),
+                    work_summary: summary,
+                }
             }
             "waiting_human" => {
                 if let Some(b) = approval_bot {
-                    return (
-                        Some(b.project_id.clone()),
-                        self.resolve_project_name_for_id(&b.project_id),
-                        format!("承認待ち: {} ({})", b.objective, b.role.as_str()),
-                    );
+                    let msg = format!("承認待ち: {} ({})", b.objective, b.role.as_str());
+                    return ActivityTargetResolved {
+                        project_id: Some(b.project_id.clone()),
+                        project_name: self.resolve_project_name_for_id(&b.project_id),
+                        session_id: Some(b.session_id.clone()),
+                        title: Some(b.objective.clone()),
+                        rationale: Some(msg.clone()),
+                        work_summary: msg,
+                    };
+                }
+                if let Some(r) = active_runs.iter().find(|r| r.status == "awaiting_approval") {
+                    let exact_cand = self
+                        .candidates
+                        .iter()
+                        .find(|c| c.project_id == r.project_id && c.session_id == r.session_id);
+                    let pname = (!r.project_name.is_empty())
+                        .then(|| r.project_name.clone())
+                        .or_else(|| self.resolve_project_name_for_id(&r.project_id));
+                    let work_summary = format!("承認待ち: {}", r.summary);
+                    let rationale = exact_cand
+                        .map(|c| c.reason.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| work_summary.clone());
+                    return ActivityTargetResolved {
+                        project_id: Some(r.project_id.clone()),
+                        project_name: pname,
+                        session_id: Some(r.session_id.clone()),
+                        title: Some(
+                            exact_cand
+                                .map(|c| c.title.clone())
+                                .unwrap_or_else(|| r.summary.clone()),
+                        ),
+                        rationale: Some(rationale),
+                        work_summary,
+                    };
                 }
                 let wait_cand = self
                     .candidates
@@ -1471,33 +1593,65 @@ impl ChiaCoordinator {
                         )
                     })
                     .or(top_cand);
-                if let Some((summary, outcome, _, pid, pname)) = latest_outcome {
-                    if Self::is_failure_outcome(outcome) && wait_cand.is_none() {
-                        return (pid.clone(), pname.clone(), summary.clone());
+                if let Some(lo) = latest_outcome {
+                    if Self::is_failure_outcome(&lo.outcome) && wait_cand.is_none() {
+                        return ActivityTargetResolved {
+                            project_id: lo.project_id.clone(),
+                            project_name: lo.project_name.clone(),
+                            session_id: lo.session_id.clone(),
+                            title: Some(lo.summary.clone()),
+                            rationale: Some(if lo.reason.is_empty() {
+                                lo.summary.clone()
+                            } else {
+                                lo.reason.clone()
+                            }),
+                            work_summary: lo.summary.clone(),
+                        };
                     }
                 }
-                let pid = wait_cand.map(|c| c.project_id.clone());
-                let pname = wait_cand.map(|c| c.project_name.clone());
                 let summary = wait_cand
                     .map(|c| c.reason.clone())
                     .filter(|s| !s.is_empty())
                     .or_else(|| {
                         latest_outcome
-                            .filter(|(_, out, _, _, _)| Self::is_failure_outcome(out))
-                            .map(|(s, _, _, _, _)| s.clone())
+                            .filter(|lo| Self::is_failure_outcome(&lo.outcome))
+                            .map(|lo| lo.summary.clone())
                     })
                     .unwrap_or_else(|| self.decision.summary.clone());
-                (pid, pname, summary)
+                ActivityTargetResolved {
+                    project_id: wait_cand.map(|c| c.project_id.clone()),
+                    project_name: wait_cand.map(|c| c.project_name.clone()),
+                    session_id: wait_cand.map(|c| c.session_id.clone()),
+                    title: wait_cand.map(|c| c.title.clone()),
+                    rationale: Some(summary.clone()),
+                    work_summary: summary,
+                }
             }
             "completed" => {
-                if let Some((summary, _, _, pid, pname)) = latest_outcome {
-                    return (pid.clone(), pname.clone(), summary.clone());
+                if let Some(lo) = latest_outcome {
+                    return ActivityTargetResolved {
+                        project_id: lo.project_id.clone(),
+                        project_name: lo.project_name.clone(),
+                        session_id: lo.session_id.clone(),
+                        title: Some(lo.summary.clone()),
+                        rationale: Some(if lo.reason.is_empty() {
+                            lo.summary.clone()
+                        } else {
+                            lo.reason.clone()
+                        }),
+                        work_summary: lo.summary.clone(),
+                    };
                 }
-                (None, None, "直近の作業を完了しました".to_string())
+                ActivityTargetResolved {
+                    project_id: None,
+                    project_name: None,
+                    session_id: None,
+                    title: None,
+                    rationale: None,
+                    work_summary: "直近の作業を完了しました".to_string(),
+                }
             }
             _ => {
-                let pid = top_cand.map(|c| c.project_id.clone());
-                let pname = top_cand.map(|c| c.project_name.clone());
                 let summary = if queued_count > 0 {
                     format!("依存待ち・起動待機中の派生 Bot が {queued_count} 件あります")
                 } else if self.decision.summary.is_empty() {
@@ -1505,7 +1659,14 @@ impl ChiaCoordinator {
                 } else {
                     self.decision.summary.clone()
                 };
-                (pid, pname, summary)
+                ActivityTargetResolved {
+                    project_id: top_cand.map(|c| c.project_id.clone()),
+                    project_name: top_cand.map(|c| c.project_name.clone()),
+                    session_id: top_cand.map(|c| c.session_id.clone()),
+                    title: top_cand.map(|c| c.title.clone()),
+                    rationale: top_cand.map(|c| c.reason.clone()),
+                    work_summary: summary,
+                }
             }
         }
     }
@@ -1516,6 +1677,65 @@ impl ChiaCoordinator {
         evaluating: bool,
         delegating: bool,
         in_flight_projects: &HashSet<String>,
+        now_epoch: u64,
+    ) -> JsonValue {
+        self.build_activity_json_value_with_runs(
+            paused,
+            evaluating,
+            delegating,
+            in_flight_projects,
+            &[],
+            now_epoch,
+        )
+    }
+
+    fn latest_outcome_info(&self) -> Option<LatestOutcomeInfo> {
+        self.history
+            .iter()
+            .find(|h| Self::is_completion_outcome_history(h))
+            .map(|h| {
+                let pname = h.project_name.clone().or_else(|| {
+                    h.project_id
+                        .as_deref()
+                        .and_then(|id| self.resolve_project_name_for_id(id))
+                });
+                LatestOutcomeInfo {
+                    summary: h.summary.clone(),
+                    reason: h.reason.clone(),
+                    outcome: h.outcome.clone(),
+                    timestamp_epoch: h.timestamp_epoch,
+                    project_id: h.project_id.clone(),
+                    project_name: pname,
+                    session_id: h.session_id.clone(),
+                }
+            })
+    }
+
+    fn build_latest_outcome_json(lo: &LatestOutcomeInfo, latest_is_recent: bool) -> JsonValue {
+        let mut ob = JsonObjectBuilder::new()
+            .str("summary", &lo.summary)
+            .str("outcome", &lo.outcome)
+            .num_u64("timestampEpoch", lo.timestamp_epoch)
+            .bool_val("isRecent", latest_is_recent);
+        if let Some(ref p) = lo.project_name {
+            ob = ob.str("projectName", p);
+        }
+        if let Some(ref sid) = lo.session_id {
+            ob = ob.str("sessionId", sid);
+        }
+        if !lo.reason.is_empty() {
+            ob = ob.str("reason", &lo.reason);
+        }
+        ob.build()
+    }
+
+    pub fn build_activity_json_value_with_runs(
+        &self,
+        paused: bool,
+        evaluating: bool,
+        delegating: bool,
+        in_flight_projects: &HashSet<String>,
+        active_runs: &[ChiaActiveRunSummary],
         now_epoch: u64,
     ) -> JsonValue {
         const RECENT_COMPLETION_WINDOW_SECS: u64 = 120;
@@ -1536,11 +1756,16 @@ impl ChiaCoordinator {
                 })
                 .collect()
         };
+        let effective_runs: &[ChiaActiveRunSummary] = if paused || disabled { &[] } else { active_runs };
         let running_bot = active_bots.iter().copied().find(|t| t.status == "running");
         let approval_bot = active_bots
             .iter()
             .copied()
             .find(|t| matches!(t.status.as_str(), "awaiting_approval" | "approval_wait"));
+        let has_running_run = effective_runs.iter().any(|r| r.status == "running");
+        let has_approval_run = effective_runs
+            .iter()
+            .any(|r| r.status == "awaiting_approval");
         let queued_count = active_bots.iter().filter(|t| t.status == "queued").count();
         let waiting_candidate = self.candidates.iter().any(|c| {
             matches!(
@@ -1549,32 +1774,14 @@ impl ChiaCoordinator {
             )
         });
 
-        let latest_outcome = self
-            .history
-            .iter()
-            .find(|h| Self::is_completion_outcome_history(h))
-            .map(|h| {
-                let pname = h.project_name.clone().or_else(|| {
-                    h.project_id
-                        .as_deref()
-                        .and_then(|id| self.resolve_project_name_for_id(id))
-                });
-                (
-                    h.summary.clone(),
-                    h.outcome.clone(),
-                    h.timestamp_epoch,
-                    h.project_id.clone(),
-                    pname,
-                )
-            });
-        let latest_is_recent = latest_outcome
-            .as_ref()
-            .is_some_and(|(_, _, ts, _, _)| *ts > 0 && now_epoch.saturating_sub(*ts) <= RECENT_COMPLETION_WINDOW_SECS);
-
+        let latest_outcome = self.latest_outcome_info();
+        let latest_is_recent = latest_outcome.as_ref().is_some_and(|lo| {
+            lo.timestamp_epoch > 0 && now_epoch.saturating_sub(lo.timestamp_epoch) <= RECENT_COMPLETION_WINDOW_SECS
+        });
         let latest_is_failure = latest_is_recent
             && latest_outcome
                 .as_ref()
-                .is_some_and(|(_, out, _, _, _)| Self::is_failure_outcome(out));
+                .is_some_and(|lo| Self::is_failure_outcome(&lo.outcome));
 
         let (phase, label, is_active) = if paused {
             ("paused", "一時停止", false)
@@ -1584,10 +1791,11 @@ impl ChiaCoordinator {
             ("judging", "LLM判断中", true)
         } else if delegating {
             ("delegating", "委任中", true)
-        } else if !in_flight_projects.is_empty() || running_bot.is_some() {
+        } else if !in_flight_projects.is_empty() || running_bot.is_some() || has_running_run {
             ("executing", "実行中", true)
         } else if self.decision.state == ChiaLifecycleState::WaitingHuman
             || approval_bot.is_some()
+            || has_approval_run
             || waiting_candidate
             || latest_is_failure
         {
@@ -1598,15 +1806,15 @@ impl ChiaCoordinator {
             ("monitoring", "監視中", false)
         };
 
-        let (target_project_id, target_project_name, work_summary) = self
-            .resolve_activity_target_and_summary(
-                phase,
-                running_bot,
-                approval_bot,
-                queued_count,
-                in_flight_projects,
-                latest_outcome.as_ref(),
-            );
+        let resolved = self.resolve_activity_target_and_summary(
+            phase,
+            running_bot,
+            approval_bot,
+            effective_runs,
+            queued_count,
+            in_flight_projects,
+            latest_outcome.as_ref(),
+        );
 
         let active_bots_json: Vec<JsonValue> = active_bots
             .iter()
@@ -1621,31 +1829,33 @@ impl ChiaCoordinator {
                     .build()
             })
             .collect();
+        let active_runs_json: Vec<JsonValue> = effective_runs
+            .iter()
+            .map(ChiaActiveRunSummary::to_json_value)
+            .collect();
 
         let mut b = JsonObjectBuilder::new()
             .str("phase", phase)
             .str("label", label)
             .bool_val("isActive", is_active)
-            .str("workSummary", &work_summary)
+            .str("workSummary", &resolved.work_summary)
             .num_u64("activeBotCount", active_bots_json.len() as u64)
             .val("activeBots", JsonValue::Array(active_bots_json))
+            .val("activeRuns", JsonValue::Array(active_runs_json))
             .num_u64("updatedAtEpoch", now_epoch);
-        if let Some(ref pid) = target_project_id {
-            b = b.str("targetProjectId", pid);
-        }
-        if let Some(ref pname) = target_project_name {
-            b = b.str("targetProjectName", pname);
-        }
-        if let Some((summary, outcome, ts, _, pname)) = latest_outcome {
-            let mut ob = JsonObjectBuilder::new()
-                .str("summary", &summary)
-                .str("outcome", &outcome)
-                .num_u64("timestampEpoch", ts)
-                .bool_val("isRecent", latest_is_recent);
-            if let Some(p) = pname {
-                ob = ob.str("projectName", &p);
+        for (key, val_opt) in [
+            ("targetProjectId", resolved.project_id.as_deref()),
+            ("targetProjectName", resolved.project_name.as_deref()),
+            ("targetSessionId", resolved.session_id.as_deref()),
+            ("targetTitle", resolved.title.as_deref()),
+            ("rationale", resolved.rationale.as_deref()),
+        ] {
+            if let Some(val) = val_opt {
+                b = b.str(key, val);
             }
-            b = b.val("latestOutcome", ob.build());
+        }
+        if let Some(ref lo) = latest_outcome {
+            b = b.val("latestOutcome", Self::build_latest_outcome_json(lo, latest_is_recent));
         }
         b.build()
     }
