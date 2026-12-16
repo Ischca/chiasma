@@ -657,4 +657,141 @@ describe("deriveChiaActivityState", () => {
     expect(waitingState.targetSessionId).toBe("sess-b2");
     expect(waitingState.workSummary).toBe("承認待ち: 自動再開: セッションB2");
   });
+
+  test("delegating phase targets actual delegation request and never falls back to unrelated topCandidate", () => {
+    const topCand = {
+      projectId: "p1",
+      projectName: "Project 1",
+      sessionId: "sess-top",
+      kind: "quick",
+      title: "無関係な最優先候補",
+      permission: "auto_fix",
+      actionKind: "monitor",
+      executableAutonomously: false,
+      reason: "最優先候補の理由",
+      stopReason: "needs_input",
+      waitingMs: 0,
+      blockedWorkCount: 0,
+      factors: {},
+    };
+
+    // 1) Same project, different session
+    const sameProjectStatus = makeChiaStatus({
+      decision: {
+        state: "monitoring",
+        permittedProjectCount: 2,
+        summary: "無関係な全体サマリー",
+        topCandidate: topCand,
+        evaluatedAtEpoch: 1000,
+        lastError: "",
+      },
+      candidates: [topCand],
+      activity: {
+        phase: "delegating",
+        label: "委任中",
+        isActive: true,
+        targetProjectId: "p1",
+        targetProjectName: "Project 1",
+        targetSessionId: "sess-other",
+        targetTitle: "別セッションへの委任依頼",
+        rationale: "委任計画を作成中: 別セッションへの委任依頼",
+        workSummary: "別セッションへの委任依頼 の委任計画を作成中",
+        activeBots: [],
+        activeBotCount: 0,
+        updatedAtEpoch: 1005,
+      },
+    });
+    const actSameProj = deriveChiaActivityState({
+      chiaStatus: sameProjectStatus,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 1006,
+    });
+    expect(actSameProj.phase).toBe("delegating");
+    expect(actSameProj.targetProjectId).toBe("p1");
+    expect(actSameProj.targetProjectName).toBe("Project 1");
+    expect(actSameProj.targetSessionId).toBe("sess-other");
+    expect(actSameProj.targetTitle).toBe("別セッションへの委任依頼");
+    expect(actSameProj.rationale).toBe("委任計画を作成中: 別セッションへの委任依頼");
+    expect(actSameProj.workSummary).toBe("別セッションへの委任依頼 の委任計画を作成中");
+
+    // 2) Different project
+    const crossProjectStatus = makeChiaStatus({
+      decision: {
+        state: "monitoring",
+        permittedProjectCount: 2,
+        summary: "無関係な全体サマリー",
+        topCandidate: topCand,
+        evaluatedAtEpoch: 1000,
+        lastError: "",
+      },
+      candidates: [topCand],
+      activity: {
+        phase: "delegating",
+        label: "委任中",
+        isActive: true,
+        targetProjectId: "p2",
+        targetProjectName: "Project 2",
+        targetSessionId: "sess-p2",
+        targetTitle: "別プロジェクトの成果統合",
+        rationale: "派生 Bot 3 件の実行結果を統合中",
+        workSummary: "派生 Bot の実行結果を統合中 (3件)",
+        activeBots: [],
+        activeBotCount: 0,
+        updatedAtEpoch: 1007,
+      },
+    });
+    const actCrossProj = deriveChiaActivityState({
+      chiaStatus: crossProjectStatus,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 1008,
+    });
+    expect(actCrossProj.phase).toBe("delegating");
+    expect(actCrossProj.targetProjectId).toBe("p2");
+    expect(actCrossProj.targetProjectName).toBe("Project 2");
+    expect(actCrossProj.targetSessionId).toBe("sess-p2");
+    expect(actCrossProj.targetTitle).toBe("別プロジェクトの成果統合");
+    expect(actCrossProj.rationale).toBe("派生 Bot 3 件の実行結果を統合中");
+    expect(actCrossProj.workSummary).toBe("派生 Bot の実行結果を統合中 (3件)");
+
+    // 3) Backend delegating without target info must never leak topCandidate
+    const noTargetStatus = makeChiaStatus({
+      decision: {
+        state: "monitoring",
+        permittedProjectCount: 2,
+        summary: "無関係な全体サマリー",
+        topCandidate: topCand,
+        evaluatedAtEpoch: 1000,
+        lastError: "",
+      },
+      candidates: [topCand],
+      activity: {
+        phase: "delegating",
+        label: "委任中",
+        isActive: true,
+        workSummary: "派生 Bot の計画・結果統合を実行中",
+        activeBots: [],
+        activeBotCount: 0,
+        updatedAtEpoch: 1009,
+      },
+    });
+    const actNoTarget = deriveChiaActivityState({
+      chiaStatus: noTargetStatus,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 1010,
+    });
+    expect(actNoTarget.phase).toBe("delegating");
+    expect(actNoTarget.targetProjectId).toBeUndefined();
+    expect(actNoTarget.targetSessionId).toBeUndefined();
+    expect(actNoTarget.targetTitle).toBeUndefined();
+    expect(actNoTarget.workSummary).toBe("派生 Bot の計画・結果統合を実行中");
+  });
 });

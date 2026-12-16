@@ -337,6 +337,8 @@ pub struct ResidentAgentManager {
     pub dispatching_chia_bots: bool,
     pub chia_evaluating: bool,
     pub chia_delegating: bool,
+    pub active_delegations: Vec<crate::chia::ChiaActiveDelegation>,
+    pub next_delegation_token: u64,
     pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub pr_attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub notified_keys: HashSet<String>,
@@ -352,6 +354,14 @@ impl ResidentAgentManager {
             tracked_autonomous_runs,
             ..Default::default()
         }
+    }
+
+    pub fn is_chia_delegating(&self) -> bool {
+        self.chia_delegating || !self.active_delegations.is_empty()
+    }
+
+    pub fn active_delegation(&self) -> Option<&crate::chia::ChiaActiveDelegation> {
+        self.active_delegations.last()
     }
 
     pub fn build_status_json(&self, projects: &[ProjectRecord]) -> String {
@@ -3229,44 +3239,88 @@ fn run_resident_project_tick_with_mode(
     let _ = mgr.chia.save(chiasma_home);
 }
 
+#[derive(Debug, Clone)]
+struct ChiaDelegationContext {
+    project_id: String,
+    project_name: Option<String>,
+    session_id: String,
+    title: Option<String>,
+    rationale: Option<String>,
+    work_summary: String,
+}
+
 enum ChiaActivityFlag {
     Evaluating,
-    Delegating,
+    Delegating(ChiaDelegationContext),
 }
 
 struct ChiaActivityFlagGuard<'a> {
     state: &'a DesktopAppState,
     flag: ChiaActivityFlag,
+    delegation_id: Option<u64>,
 }
 
 impl<'a> ChiaActivityFlagGuard<'a> {
     fn enter(state: &'a DesktopAppState, flag: ChiaActivityFlag) -> Self {
+        let mut delegation_id = None;
         {
             let mut mgr = lock_or_recover(&state.resident_agent);
-            match flag {
+            match &flag {
                 ChiaActivityFlag::Evaluating => mgr.chia_evaluating = true,
-                ChiaActivityFlag::Delegating => mgr.chia_delegating = true,
+                ChiaActivityFlag::Delegating(ctx) => {
+                    mgr.next_delegation_token = mgr.next_delegation_token.wrapping_add(1).max(1);
+                    let id = mgr.next_delegation_token;
+                    mgr.active_delegations.push(crate::chia::ChiaActiveDelegation {
+                        id,
+                        project_id: ctx.project_id.clone(),
+                        project_name: ctx.project_name.clone(),
+                        session_id: ctx.session_id.clone(),
+                        title: ctx.title.clone(),
+                        rationale: ctx.rationale.clone(),
+                        work_summary: ctx.work_summary.clone(),
+                    });
+                    mgr.chia_delegating = true;
+                    delegation_id = Some(id);
+                }
             }
         }
         let phase = match flag {
             ChiaActivityFlag::Evaluating => "judging",
-            ChiaActivityFlag::Delegating => "delegating",
+            ChiaActivityFlag::Delegating(_) => "delegating",
         };
         state.emit_chia_activity_update(phase);
-        Self { state, flag }
+        Self {
+            state,
+            flag,
+            delegation_id,
+        }
     }
 }
 
 impl Drop for ChiaActivityFlagGuard<'_> {
     fn drop(&mut self) {
-        {
+        let emit_phase = {
             let mut mgr = lock_or_recover(&self.state.resident_agent);
             match self.flag {
-                ChiaActivityFlag::Evaluating => mgr.chia_evaluating = false,
-                ChiaActivityFlag::Delegating => mgr.chia_delegating = false,
+                ChiaActivityFlag::Evaluating => {
+                    mgr.chia_evaluating = false;
+                    "settled"
+                }
+                ChiaActivityFlag::Delegating(_) => {
+                    if let Some(id) = self.delegation_id {
+                        mgr.active_delegations.retain(|d| d.id != id);
+                    }
+                    let still_delegating = !mgr.active_delegations.is_empty();
+                    mgr.chia_delegating = still_delegating;
+                    if still_delegating {
+                        "delegating"
+                    } else {
+                        "settled"
+                    }
+                }
             }
-        }
-        self.state.emit_chia_activity_update("settled");
+        };
+        self.state.emit_chia_activity_update(emit_phase);
     }
 }
 
@@ -3378,7 +3432,6 @@ impl DesktopAppState {
             (kh, gd)
         };
         let system_prompt = "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
-        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
         let prompt = format!(
             "次の依頼を解釈し、必要な派生 Bot タスク計画を JSON のみで返してください。\n\
              プロジェクト: {}\n\
@@ -3403,7 +3456,17 @@ impl DesktopAppState {
         if lock_or_recover(&self.resident_agent).runtime.global_paused {
             return Err("Chia が一時停止中のため委任できません".to_string());
         }
-        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
+        let _delegating_guard = ChiaActivityFlagGuard::enter(
+            self,
+            ChiaActivityFlag::Delegating(ChiaDelegationContext {
+                project_id: proj.id.clone(),
+                project_name: Some(proj.name.clone()),
+                session_id: session_id.to_string(),
+                title: Some(objective.to_string()),
+                rationale: Some(format!("委任計画を作成中: {}", objective)),
+                work_summary: format!("{} の委任計画を作成中", objective),
+            }),
+        );
         let raw = self.invoke_chia_llm(&prompt, system_prompt)?;
         let plan = crate::chia_bots::parse_and_validate_delegation_plan(
             &raw,
@@ -3537,7 +3600,6 @@ impl DesktopAppState {
             })
             .collect();
         let system_prompt = "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
-        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
         let prompt = format!(
             "以下の候補一覧を評価し、最優先候補と次の行動を JSON のみで返してください。\n\
              カルテ支援方針（抽象化済み）: {karte_guides}\n\
@@ -3621,7 +3683,7 @@ impl DesktopAppState {
         session_id: &str,
         plan_key: &str,
     ) {
-        let (should_run, task_lines, failed_count, total_count) = {
+        let (should_run, task_lines, failed_count, total_count, first_objective) = {
             let mgr = lock_or_recover(&self.resident_agent);
             if mgr.runtime.global_paused {
                 return;
@@ -3649,6 +3711,7 @@ impl DesktopAppState {
             }
             let failed = related.iter().filter(|t| t.status == "failed").count();
             let total = related.len();
+            let first_obj = related.first().map(|t| t.objective.clone());
             let lines: Vec<String> = related
                 .iter()
                 .map(|t| {
@@ -3666,12 +3729,27 @@ impl DesktopAppState {
                     )
                 })
                 .collect();
-            (true, lines, failed, total)
+            (true, lines, failed, total, first_obj)
         };
         if !should_run {
             return;
         }
-        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
+        let project_name = lock_or_recover(&self.project_registry)
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone());
+        let _delegating_guard = ChiaActivityFlagGuard::enter(
+            self,
+            ChiaActivityFlag::Delegating(ChiaDelegationContext {
+                project_id: project_id.to_string(),
+                project_name: project_name.clone(),
+                session_id: session_id.to_string(),
+                title: first_objective,
+                rationale: Some(format!("派生 Bot {} 件の実行結果を統合中", total_count)),
+                work_summary: format!("派生 Bot の実行結果を統合中 ({}件)", total_count),
+            }),
+        );
         let prompt = format!(
             "派生 Bot の実行結果を統合し、最終要約と判断理由を JSON のみで返してください。\n\
              対象セッション: {session_id} (計画ID: {plan_key})\n\
@@ -3685,11 +3763,6 @@ impl DesktopAppState {
         );
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
-        let project_name = lock_or_recover(&self.project_registry)
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| p.name.clone());
         let mut mgr = lock_or_recover(&self.resident_agent);
         match llm_res.and_then(|raw| {
             let json = crate::chia::extract_json_object_from_text(&raw)
@@ -4263,7 +4336,17 @@ impl DesktopAppState {
         } else {
             format!("\n【先行Botからの引き継ぎ成果】\n{}\n", handoff_notes.join("\n"))
         };
-        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
+        let _delegating_guard = ChiaActivityFlagGuard::enter(
+            self,
+            ChiaActivityFlag::Delegating(ChiaDelegationContext {
+                project_id: proj.id.clone(),
+                project_name: Some(proj.name.clone()),
+                session_id: task.session_id.clone(),
+                title: Some(task.objective.clone()),
+                rationale: Some(format!("{} Bot を起動中: {}", task.role.label_ja(), task.objective)),
+                work_summary: format!("{} Bot を起動中: {}", task.role.label_ja(), task.objective),
+            }),
+        );
         let prompt = format!(
             "あなたは Chia から委任された {} 担当 Bot です。\n対象プロジェクト: {}\n目的: {}{}\n安全境界に従い、完了条件を満たす結果を簡潔に報告してください。",
             task.role.label_ja(),
@@ -8739,6 +8822,82 @@ mod tests {
             evaluate_fix_turn_outcome(&state, &repo.to_string_lossy(), &scan_target, 77, &sha1, &verified_la),
             FixTurnOutcome::Succeeded { .. }
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_chia_delegating_guard_concurrent_drop_preserves_remaining_delegation() {
+        let (root, _repo, state, pid) = setup_resident_test_state("chia-concurrent-delegating-guard");
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Monitoring;
+            mgr.chia.decision.permitted_project_count = 2;
+        }
+
+        let guard1 = ChiaActivityFlagGuard::enter(
+            &state,
+            ChiaActivityFlag::Delegating(ChiaDelegationContext {
+                project_id: pid.clone(),
+                project_name: Some("Project 1".to_string()),
+                session_id: "sess-1".to_string(),
+                title: Some("最初の委任".to_string()),
+                rationale: Some("委任計画を作成中: 最初の委任".to_string()),
+                work_summary: "最初の委任 の委任計画を作成中".to_string(),
+            }),
+        );
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.is_chia_delegating());
+            assert_eq!(mgr.active_delegations.len(), 1);
+            assert_eq!(mgr.active_delegation().map(|d| d.session_id.as_str()), Some("sess-1"));
+        }
+
+        let guard2 = ChiaActivityFlagGuard::enter(
+            &state,
+            ChiaActivityFlag::Delegating(ChiaDelegationContext {
+                project_id: "proj-2".to_string(),
+                project_name: Some("Project 2".to_string()),
+                session_id: "sess-2".to_string(),
+                title: Some("2番目の委任".to_string()),
+                rationale: Some("派生 Bot 2 件の実行結果を統合中".to_string()),
+                work_summary: "派生 Bot の実行結果を統合中 (2件)".to_string(),
+            }),
+        );
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.is_chia_delegating());
+            assert_eq!(mgr.active_delegations.len(), 2);
+            assert_eq!(mgr.active_delegation().map(|d| d.session_id.as_str()), Some("sess-2"));
+        }
+
+        // Dropping the first guard must NOT clear the second active delegation
+        drop(guard1);
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.is_chia_delegating());
+            assert_eq!(mgr.active_delegations.len(), 1);
+            assert_eq!(mgr.active_delegation().map(|d| d.session_id.as_str()), Some("sess-2"));
+            let act = mgr.chia.build_activity_json_value_with_runs_and_delegation(
+                false,
+                mgr.chia_evaluating,
+                mgr.is_chia_delegating(),
+                &mgr.in_flight_projects,
+                &[],
+                mgr.active_delegation(),
+                1000,
+            );
+            assert_eq!(act.get("phase").and_then(JsonValue::as_str), Some("delegating"));
+            assert_eq!(act.get("targetProjectId").and_then(JsonValue::as_str), Some("proj-2"));
+            assert_eq!(act.get("targetSessionId").and_then(JsonValue::as_str), Some("sess-2"));
+        }
+
+        drop(guard2);
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(!mgr.is_chia_delegating());
+            assert!(mgr.active_delegations.is_empty());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -496,12 +496,13 @@ impl LocalBridgeServer {
                 let active_runs = state.collect_active_run_summaries(&runs_snapshot);
                 let mgr = lock_or_recover(&state.resident_agent);
                 let base_json = mgr.chia.build_status_json(mgr.runtime.global_paused);
-                let activity_val = mgr.chia.build_activity_json_value_with_runs(
+                let activity_val = mgr.chia.build_activity_json_value_with_runs_and_delegation(
                     mgr.runtime.global_paused,
                     mgr.chia_evaluating,
-                    mgr.chia_delegating,
+                    mgr.is_chia_delegating(),
                     &mgr.in_flight_projects,
                     &active_runs,
+                    mgr.active_delegation(),
                     crate::now_epoch_secs(),
                 );
                 if let Ok(JsonValue::Object(mut obj)) = JsonValue::parse(&base_json) {

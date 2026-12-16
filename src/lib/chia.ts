@@ -1008,6 +1008,33 @@ function resolveMonitoringTarget(
   };
 }
 
+function resolveDelegatingTarget(
+  chiaStatus: ChiaStatusResponse | null,
+  residentStatus: ResidentStatusResponse | null,
+  latestOutcome: ChiaLatestOutcome | undefined
+): ResolvedChiaTargetInfo {
+  const backendAct = chiaStatus?.activity;
+  const hasBackendTarget =
+    backendAct?.phase === "delegating" &&
+    Boolean(
+      backendAct.targetProjectId ||
+        backendAct.targetSessionId ||
+        backendAct.targetTitle ||
+        backendAct.rationale
+    );
+  if (backendAct && hasBackendTarget) {
+    return resolveBackendExecutingTarget(
+      backendAct,
+      chiaStatus,
+      residentStatus,
+      latestOutcome
+    );
+  }
+  return {
+    rationale: backendAct?.phase === "delegating" ? backendAct.workSummary : undefined,
+  };
+}
+
 function resolveChiaTarget(params: {
   phase: ChiaActivityPhase;
   chiaStatus: ChiaStatusResponse | null;
@@ -1017,6 +1044,9 @@ function resolveChiaTarget(params: {
   latestOutcome: ChiaLatestOutcome | undefined;
 }): ResolvedChiaTargetInfo {
   const { phase, chiaStatus, residentStatus, latestOutcome } = params;
+  if (phase === "delegating") {
+    return resolveDelegatingTarget(chiaStatus, residentStatus, latestOutcome);
+  }
   if (phase === "executing") return resolveExecutingTarget(params);
   if (phase === "waiting_human") return resolveWaitingHumanTarget(params);
   if (phase === "completed") return resolveCompletedTarget(chiaStatus, residentStatus, latestOutcome);
@@ -1049,6 +1079,7 @@ function buildChiaWorkSummary(params: {
   const runningBot = activeBots.find((b) => b.status === "running");
   const queuedCount = activeBots.filter((b) => b.status === "queued").length;
   const byPhase: Partial<Record<ChiaActivityPhase, string | undefined>> = {
+    delegating: firstDefinedString([target.rationale, "派生 Bot の計画・結果統合を実行中"]),
     executing: runningBot ? `${runningBot.objective} (${runningBot.role})` : "自律実行中",
     waiting_human: firstDefinedString([target.rationale, target.targetTitle, "人間の確認待ちがあります"]),
     completed: latestOutcome?.summary ?? "直近の作業を完了しました",

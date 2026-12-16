@@ -503,6 +503,17 @@ impl ChiaActiveRunSummary {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChiaActiveDelegation {
+    pub id: u64,
+    pub project_id: String,
+    pub project_name: Option<String>,
+    pub session_id: String,
+    pub title: Option<String>,
+    pub rationale: Option<String>,
+    pub work_summary: String,
+}
+
 struct ActivityTargetResolved {
     project_id: Option<String>,
     project_name: Option<String>,
@@ -1433,13 +1444,14 @@ impl ChiaCoordinator {
         })
     }
 
-    #[expect(clippy::too_many_arguments, reason = "活動フェーズと実行中・承認待ちランを統合して表示対象を解決するため")]
+    #[expect(clippy::too_many_arguments, reason = "活動フェーズと実行中・承認待ちラン・委任コンテキストを統合して表示対象を解決するため")]
     fn resolve_activity_target_and_summary(
         &self,
         phase: &str,
         running_bot: Option<&crate::chia_bots::ChiaBotTask>,
         approval_bot: Option<&crate::chia_bots::ChiaBotTask>,
         active_runs: &[ChiaActiveRunSummary],
+        active_delegation: Option<&ChiaActiveDelegation>,
         queued_count: usize,
         in_flight_projects: &HashSet<String>,
         latest_outcome: Option<&LatestOutcomeInfo>,
@@ -1474,14 +1486,32 @@ impl ChiaCoordinator {
                 rationale: top_cand.map(|c| c.reason.clone()),
                 work_summary: "候補の優先順位と次の一手を LLM で評価中".to_string(),
             },
-            "delegating" => ActivityTargetResolved {
-                project_id: top_cand.map(|c| c.project_id.clone()),
-                project_name: top_cand.map(|c| c.project_name.clone()),
-                session_id: top_cand.map(|c| c.session_id.clone()),
-                title: top_cand.map(|c| c.title.clone()),
-                rationale: top_cand.map(|c| c.reason.clone()),
-                work_summary: "派生 Bot の計画・結果統合を実行中".to_string(),
-            },
+            "delegating" => {
+                if let Some(d) = active_delegation {
+                    let pname = d
+                        .project_name
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| self.resolve_project_name_for_id(&d.project_id));
+                    ActivityTargetResolved {
+                        project_id: Some(d.project_id.clone()),
+                        project_name: pname,
+                        session_id: Some(d.session_id.clone()),
+                        title: d.title.clone(),
+                        rationale: d.rationale.clone(),
+                        work_summary: d.work_summary.clone(),
+                    }
+                } else {
+                    ActivityTargetResolved {
+                        project_id: None,
+                        project_name: None,
+                        session_id: None,
+                        title: None,
+                        rationale: None,
+                        work_summary: "派生 Bot の計画・結果統合を実行中".to_string(),
+                    }
+                }
+            }
             "executing" => {
                 if let Some(b) = running_bot {
                     let msg = format!("{} ({})", b.objective, b.role.as_str());
@@ -1738,6 +1768,28 @@ impl ChiaCoordinator {
         active_runs: &[ChiaActiveRunSummary],
         now_epoch: u64,
     ) -> JsonValue {
+        self.build_activity_json_value_with_runs_and_delegation(
+            paused,
+            evaluating,
+            delegating,
+            in_flight_projects,
+            active_runs,
+            None,
+            now_epoch,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "活動スナップショット構築に必要な状態と委任対象コンテキストを受け取るため")]
+    pub fn build_activity_json_value_with_runs_and_delegation(
+        &self,
+        paused: bool,
+        evaluating: bool,
+        delegating: bool,
+        in_flight_projects: &HashSet<String>,
+        active_runs: &[ChiaActiveRunSummary],
+        active_delegation: Option<&ChiaActiveDelegation>,
+        now_epoch: u64,
+    ) -> JsonValue {
         const RECENT_COMPLETION_WINDOW_SECS: u64 = 120;
         let disabled = self.decision.state == ChiaLifecycleState::Disabled
             || self.decision.permitted_project_count == 0;
@@ -1811,6 +1863,7 @@ impl ChiaCoordinator {
             running_bot,
             approval_bot,
             effective_runs,
+            active_delegation,
             queued_count,
             in_flight_projects,
             latest_outcome.as_ref(),
@@ -3766,6 +3819,101 @@ mod tests {
             failed.get("latestOutcome").and_then(|v| v.get("outcome")).and_then(JsonValue::as_str),
             Some("failed")
         );
+    }
+
+    #[test]
+    fn test_chia_activity_delegating_targets_active_delegation_and_never_leaks_top_candidate() {
+        let mut coord = ChiaCoordinator::default();
+        let inf = HashSet::new();
+        coord.decision.state = ChiaLifecycleState::Monitoring;
+        coord.decision.permitted_project_count = 2;
+        coord.candidates.push(ChiaCandidate {
+            project_id: "p1".to_string(),
+            project_name: "Project One".to_string(),
+            session_id: "s-top".to_string(),
+            kind: "quick".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "無関係な最優先候補".to_string(),
+            permission: "auto_fix".to_string(),
+            action_kind: ChiaActionKind::Monitor,
+            executable_autonomously: true,
+            reason: "最優先候補の理由".to_string(),
+            factors: ChiaPriorityFactors::default(),
+            pr_number: None,
+            pr_url: None,
+            stop_reason: "needs_input".to_string(),
+            waiting_ms: 0,
+            blocked_work_count: 0,
+        });
+        coord.decision.top_candidate = coord.candidates.first().cloned();
+
+        // 1) Same project, different session
+        let same_proj_other_sess = ChiaActiveDelegation {
+            id: 1,
+            project_id: "p1".to_string(),
+            project_name: None,
+            session_id: "s-delegate".to_string(),
+            title: Some("別セッションの依頼".to_string()),
+            rationale: Some("委任計画を作成中: 別セッションの依頼".to_string()),
+            work_summary: "別セッションの依頼 の委任計画を作成中".to_string(),
+        };
+        let act1 = coord.build_activity_json_value_with_runs_and_delegation(
+            false,
+            false,
+            true,
+            &inf,
+            &[],
+            Some(&same_proj_other_sess),
+            1000,
+        );
+        assert_activity_phase(&act1, "delegating", true, 0);
+        assert_eq!(act1.get("targetProjectId").and_then(JsonValue::as_str), Some("p1"));
+        assert_eq!(act1.get("targetProjectName").and_then(JsonValue::as_str), Some("Project One"));
+        assert_eq!(act1.get("targetSessionId").and_then(JsonValue::as_str), Some("s-delegate"));
+        assert_eq!(act1.get("targetTitle").and_then(JsonValue::as_str), Some("別セッションの依頼"));
+        assert_eq!(act1.get("rationale").and_then(JsonValue::as_str), Some("委任計画を作成中: 別セッションの依頼"));
+        assert_eq!(act1.get("workSummary").and_then(JsonValue::as_str), Some("別セッションの依頼 の委任計画を作成中"));
+
+        // 2) Different project
+        let other_proj = ChiaActiveDelegation {
+            id: 2,
+            project_id: "p2".to_string(),
+            project_name: Some("Project Two".to_string()),
+            session_id: "s-p2".to_string(),
+            title: Some("他プロジェクト成果統合".to_string()),
+            rationale: Some("派生 Bot 2 件の実行結果を統合中".to_string()),
+            work_summary: "派生 Bot の実行結果を統合中 (2件)".to_string(),
+        };
+        let act2 = coord.build_activity_json_value_with_runs_and_delegation(
+            false,
+            false,
+            true,
+            &inf,
+            &[],
+            Some(&other_proj),
+            1005,
+        );
+        assert_activity_phase(&act2, "delegating", true, 0);
+        assert_eq!(act2.get("targetProjectId").and_then(JsonValue::as_str), Some("p2"));
+        assert_eq!(act2.get("targetProjectName").and_then(JsonValue::as_str), Some("Project Two"));
+        assert_eq!(act2.get("targetSessionId").and_then(JsonValue::as_str), Some("s-p2"));
+
+        // 3) No active_delegation: never fall back to unrelated top_candidate
+        let act_none = coord.build_activity_json_value_with_runs_and_delegation(
+            false,
+            false,
+            true,
+            &inf,
+            &[],
+            None,
+            1010,
+        );
+        assert_activity_phase(&act_none, "delegating", true, 0);
+        assert_eq!(act_none.get("targetProjectId"), None);
+        assert_eq!(act_none.get("targetSessionId"), None);
+        assert_eq!(act_none.get("targetTitle"), None);
+        assert_eq!(act_none.get("rationale"), None);
     }
 }
 
