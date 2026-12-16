@@ -2,6 +2,7 @@ import React from "react";
 import {
   DEFAULT_CHIA_APPEARANCE,
   type ChiaAccessory,
+  type ChiaActivityPhase,
   type ChiaAppearanceConfig,
   type ChiaBaseShape,
   type ChiaBgColor,
@@ -16,7 +17,8 @@ export type ChiaMood =
   | "working"
   | "success"
   | "waiting_human"
-  | "paused";
+  | "paused"
+  | "disconnected";
 
 const BG_COLORS: Record<ChiaBgColor, { fill: string; ring: string }> = {
   indigo: { fill: "#6366f1", ring: "#a5b4fc" },
@@ -75,6 +77,28 @@ export function chiaLifecycleToMood(state: ChiaLifecycleState | undefined): Chia
   }
 }
 
+export function chiaActivityPhaseToMood(phase: ChiaActivityPhase | undefined): ChiaMood {
+  switch (phase) {
+    case "paused":
+    case "disabled":
+      return "paused";
+    case "disconnected":
+      return "disconnected";
+    case "judging":
+    case "delegating":
+      return "thinking";
+    case "executing":
+      return "working";
+    case "waiting_human":
+      return "waiting_human";
+    case "completed":
+      return "success";
+    case "monitoring":
+    case undefined:
+      return "idle";
+  }
+}
+
 export function botTaskStatusToMood(status: string): ChiaMood {
   switch (status) {
     case "running":
@@ -84,10 +108,18 @@ export function botTaskStatusToMood(status: string): ChiaMood {
     case "completed":
       return "success";
     case "awaiting_approval":
+    case "approval_wait":
       return "waiting_human";
     default:
       return "paused";
   }
+}
+
+export function toBotRoleSafe(role: string): ChiaBotRole {
+  if (role === "developer" || role === "qa" || role === "coordinator") {
+    return role;
+  }
+  return "researcher";
 }
 
 function BaseLayer({ shape }: { shape: ChiaBaseShape }) {
@@ -179,6 +211,29 @@ function OutfitLayer({ outfit }: { outfit: ChiaOutfit }) {
   }
 }
 
+function ActiveEyesExpression({ thinking }: { thinking: boolean }) {
+  const lx = thinking ? 27 : 26;
+  const rx = thinking ? 39 : 38;
+  const cy = thinking ? 29 : 30;
+  return (
+    <>
+      <g className="chia-avatar-eyes">
+        <circle cx={lx} cy={cy} r="2.3" fill="#1e293b" />
+        <circle cx={rx} cy={cy} r="2.3" fill="#1e293b" />
+        <circle cx={lx + 0.7} cy={cy - 0.8} r="0.8" fill="#ffffff" />
+        <circle cx={rx + 0.7} cy={cy - 0.8} r="0.8" fill="#ffffff" />
+      </g>
+      <path
+        d={thinking ? "M28 35 Q32 34 36 36" : "M28 35 Q32 38 36 35"}
+        fill="none"
+        stroke="#1e293b"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
+    </>
+  );
+}
+
 function ExpressionLayer({ mood }: { mood: ChiaMood }) {
   return (
     <g>
@@ -198,28 +253,27 @@ function ExpressionLayer({ mood }: { mood: ChiaMood }) {
           <path d="M28 35 Q32 39 36 35" fill="none" stroke="#1e293b" strokeWidth="1.8" strokeLinecap="round" />
         </>
       )}
+      {mood === "disconnected" && (
+        <>
+          <line x1="23.5" y1="28.5" x2="28.5" y2="32.5" stroke="#64748b" strokeWidth="1.8" strokeLinecap="round" />
+          <line x1="28.5" y1="28.5" x2="23.5" y2="32.5" stroke="#64748b" strokeWidth="1.8" strokeLinecap="round" />
+          <line x1="35.5" y1="28.5" x2="40.5" y2="32.5" stroke="#64748b" strokeWidth="1.8" strokeLinecap="round" />
+          <line x1="40.5" y1="28.5" x2="35.5" y2="32.5" stroke="#64748b" strokeWidth="1.8" strokeLinecap="round" />
+          <line x1="28" y1="36" x2="36" y2="36" stroke="#64748b" strokeWidth="1.6" strokeLinecap="round" />
+        </>
+      )}
       {mood === "waiting_human" && (
         <>
-          <circle cx="26" cy="30" r="2.4" fill="#1e293b" />
-          <circle cx="38" cy="30" r="2.4" fill="#1e293b" />
+          <g className="chia-avatar-eyes">
+            <circle cx="26" cy="30" r="2.4" fill="#1e293b" />
+            <circle cx="38" cy="30" r="2.4" fill="#1e293b" />
+          </g>
           <circle cx="32" cy="36" r="2" fill="none" stroke="#1e293b" strokeWidth="1.6" />
           <circle cx="51" cy="14" r="5" fill="#fbbf24" stroke="#1e293b" strokeWidth="1.2" />
         </>
       )}
       {(mood === "idle" || mood === "thinking" || mood === "working") && (
-        <>
-          <circle cx="26" cy="30" r="2.3" fill="#1e293b" />
-          <circle cx="38" cy="30" r="2.3" fill="#1e293b" />
-          <circle cx="26.7" cy="29.2" r="0.8" fill="#ffffff" />
-          <circle cx="38.7" cy="29.2" r="0.8" fill="#ffffff" />
-          <path
-            d={mood === "thinking" ? "M28 35 Q32 34 36 36" : "M28 35 Q32 38 36 35"}
-            fill="none"
-            stroke="#1e293b"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-          />
-        </>
+        <ActiveEyesExpression thinking={mood === "thinking"} />
       )}
     </g>
   );

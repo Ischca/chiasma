@@ -1,5 +1,7 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import type { ChiaActivityState, ChiaStatusResponse } from "../lib/chia";
+import { ChiaResidentPresence } from "./ChiaResidentPresence";
 import type {
   CenterMode,
   EpicGroup,
@@ -110,6 +112,11 @@ export interface CenterHeaderProps {
   promptInput: string;
   pastedImages: PastedImageAttachment[];
   attachedContextItems: unknown[];
+  chiaStatus: ChiaStatusResponse | null;
+  chiaActivity: ChiaActivityState;
+  canDelegateToChia: boolean;
+  onDelegateToChia: (objective: string) => Promise<boolean>;
+  onToggleResidentPause: () => void;
 }
 
 function isHotReloadBridge(
@@ -228,6 +235,15 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
                 >
                   <IconSidebarLeft />
                 </button>
+                <ChiaResidentPresence
+                  compactHeader
+                  chiaStatus={props.chiaStatus}
+                  chiaActivity={props.chiaActivity}
+                  canDelegateToChia={props.canDelegateToChia}
+                  onDelegateToChia={props.onDelegateToChia}
+                  onToggleResidentPause={props.onToggleResidentPause}
+                  onOpenAttentionQueue={() => setCenterMode("attention_queue")}
+                />
               </>
             )}
             {stateLoaded && !activeQuickSession &&

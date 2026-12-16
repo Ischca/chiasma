@@ -10279,6 +10279,11 @@ export function App() {
         centerMode={centerMode}
         setCenterMode={setCenterMode}
         attentionQueueCount={attentionQueueItems.length}
+        chiaStatus={chiaStatus}
+        chiaActivity={chiaActivity}
+        canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
+        onDelegateToChia={handleDelegateToChia}
+        onToggleResidentPause={() => void handleToggleResidentPause()}
         selectedQuickId={selectedQuickId}
         setSelectedQuickId={setSelectedQuickId}
         setSelectedSubItemId={setSelectedSubItemId}
@@ -10367,6 +10372,11 @@ export function App() {
           stateLoaded={stateLoaded}
           centerMode={centerMode}
           setCenterMode={setCenterMode}
+          chiaStatus={chiaStatus}
+          chiaActivity={chiaActivity}
+          canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
+          onDelegateToChia={handleDelegateToChia}
+          onToggleResidentPause={() => void handleToggleResidentPause()}
           selectedQuickId={selectedQuickId}
           selectedSubItemId={selectedSubItemId}
           setSelectedSubItemId={setSelectedSubItemId}

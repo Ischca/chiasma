@@ -1,5 +1,7 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import type { ChiaActivityState, ChiaStatusResponse } from "../lib/chia";
+import { ChiaResidentPresence } from "./ChiaResidentPresence";
 import type {
   CenterMode,
   CompressedSessionCapsuleItem,
@@ -144,6 +146,11 @@ export interface LeftSidebarProps {
   providerStatuses: ProviderAuthQuotaStatus[];
   setIsSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setSettingsTab: React.Dispatch<React.SetStateAction<SettingsTabId>>;
+  chiaStatus: ChiaStatusResponse | null;
+  chiaActivity: ChiaActivityState;
+  canDelegateToChia: boolean;
+  onDelegateToChia: (objective: string) => Promise<boolean>;
+  onToggleResidentPause: () => void;
 }
 
 // eslint-disable-next-line complexity -- 大規模既存左サイドバーコンポーネントのため段階的に分割予定
@@ -328,6 +335,15 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
             </button>
           </div>
         </div>
+
+        <ChiaResidentPresence
+          chiaStatus={props.chiaStatus}
+          chiaActivity={props.chiaActivity}
+          canDelegateToChia={props.canDelegateToChia}
+          onDelegateToChia={props.onDelegateToChia}
+          onToggleResidentPause={props.onToggleResidentPause}
+          onOpenAttentionQueue={() => setCenterMode("attention_queue")}
+        />
 
         <div className="sidebar-space-header">
           <div className="sidebar-space-title-group">
