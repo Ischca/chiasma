@@ -181,39 +181,49 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
-}
-
 fn has_http_error_context(lower: &str, idx: usize, end: usize) -> bool {
-    let prefix_start = floor_char_boundary(lower, idx.saturating_sub(24));
-    let suffix_end = ceil_char_boundary(lower, end.saturating_add(24));
-    let prefix = &lower[prefix_start..idx];
-    let suffix = &lower[end..suffix_end];
-    [
+    let prefix_raw = &lower[..idx];
+    let prefix_trimmed = prefix_raw.trim_end_matches([' ', '\t', ':', '=', '"', '\'']);
+    let has_http_prefix = [
         "http",
+        "http/1.0",
+        "http/1.1",
+        "http/2",
+        "http/3",
         "status",
+        "status_code",
+        "statuscode",
+        "status-code",
+        "http_status",
+        "httpstatus",
+        "http_code",
+        "error_code",
+        "err_code",
         "error",
         "err",
-        "code",
-        "response",
-        "returned",
-        "failed with",
     ]
     .iter()
-    .any(|kw| prefix.contains(kw))
-        || [
-            "unauthorized",
-            "too many requests",
-            "rate limit",
-            "overloaded",
-        ]
-        .iter()
-        .any(|kw| suffix.contains(kw))
+    .any(|kw| {
+        prefix_trimmed.ends_with(kw) && {
+            let before = prefix_trimmed.len() - kw.len();
+            before == 0 || !is_id_char(prefix_trimmed.as_bytes()[before - 1])
+        }
+    });
+    if has_http_prefix {
+        return true;
+    }
+    let preceded_by_kv = prefix_raw.trim_end().ends_with(['=', ':']);
+    if preceded_by_kv {
+        return false;
+    }
+    let suffix_trimmed = lower[end..].trim_start();
+    [
+        "unauthorized",
+        "too many requests",
+        "overloaded",
+    ]
+    .iter()
+    .any(|kw| suffix_trimmed.starts_with(kw))
 }
 
 fn is_invalid_model_text(lower: &str) -> bool {
@@ -654,8 +664,24 @@ mod tests {
             ExitFailureKind::Other
         );
         assert_eq!(
+            classify_cli_failure("", "error: request_id=401"),
+            ExitFailureKind::Other
+        );
+        assert_eq!(
+            classify_cli_failure(r#"{"error":{"id":401,"request_id":429,"trace":529},"status":200}"#, ""),
+            ExitFailureKind::Other
+        );
+        assert_eq!(
+            classify_cli_failure("", "HTTP 429 request_id=401"),
+            ExitFailureKind::RateLimited
+        );
+        assert_eq!(
             classify_cli_failure("", "HTTP/1.1 401 Unauthorized"),
             ExitFailureKind::NotLoggedIn
+        );
+        assert_eq!(
+            classify_cli_failure("", "HTTP/1.1 401 token expired"),
+            ExitFailureKind::OAuthExpired
         );
         assert_eq!(
             classify_cli_failure("", "API status: 429 too many requests"),
