@@ -1334,8 +1334,12 @@ impl ChiaCoordinator {
 
     fn is_completion_outcome_history(h: &ChiaHistoryEntry) -> bool {
         h.event_type == "outcome"
-            || (h.event_type == "synthesis" && h.outcome != "failed")
-            || h.outcome == "completed"
+            || h.event_type == "synthesis"
+            || matches!(h.outcome.as_str(), "completed" | "failed" | "partial_failure" | "interrupted")
+    }
+
+    fn is_failure_outcome(outcome: &str) -> bool {
+        matches!(outcome, "failed" | "partial_failure" | "interrupted")
     }
 
     fn resolve_project_name_for_id(&self, project_id: &str) -> Option<String> {
@@ -1449,11 +1453,21 @@ impl ChiaCoordinator {
                         )
                     })
                     .or(top_cand);
+                if let Some((summary, outcome, _, pid, pname)) = latest_outcome {
+                    if Self::is_failure_outcome(outcome) && wait_cand.is_none() {
+                        return (pid.clone(), pname.clone(), summary.clone());
+                    }
+                }
                 let pid = wait_cand.map(|c| c.project_id.clone());
                 let pname = wait_cand.map(|c| c.project_name.clone());
                 let summary = wait_cand
                     .map(|c| c.reason.clone())
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        latest_outcome
+                            .filter(|(_, out, _, _, _)| Self::is_failure_outcome(out))
+                            .map(|(s, _, _, _, _)| s.clone())
+                    })
                     .unwrap_or_else(|| self.decision.summary.clone());
                 (pid, pname, summary)
             }
@@ -1539,6 +1553,11 @@ impl ChiaCoordinator {
             .as_ref()
             .is_some_and(|(_, _, ts, _, _)| *ts > 0 && now_epoch.saturating_sub(*ts) <= RECENT_COMPLETION_WINDOW_SECS);
 
+        let latest_is_failure = latest_is_recent
+            && latest_outcome
+                .as_ref()
+                .is_some_and(|(_, out, _, _, _)| Self::is_failure_outcome(out));
+
         let (phase, label, is_active) = if paused {
             ("paused", "一時停止", false)
         } else if disabled {
@@ -1552,6 +1571,7 @@ impl ChiaCoordinator {
         } else if self.decision.state == ChiaLifecycleState::WaitingHuman
             || approval_bot.is_some()
             || waiting_candidate
+            || latest_is_failure
         {
             ("waiting_human", "判断待ち", false)
         } else if latest_is_recent {
@@ -3474,6 +3494,50 @@ mod tests {
         assert_eq!(exec_act.get("targetProjectId").and_then(JsonValue::as_str), Some("p2"));
         assert_eq!(exec_act.get("targetProjectName").and_then(JsonValue::as_str), Some("Project Two"));
         assert_eq!(exec_act.get("workSummary").and_then(JsonValue::as_str), Some("P2のバグ修正 (developer)"));
+    }
+
+    #[test]
+    fn test_chia_activity_partial_or_full_failure_never_reports_completed() {
+        let mut coord = ChiaCoordinator::default();
+        let inf = HashSet::new();
+        coord.decision.state = ChiaLifecycleState::Monitoring;
+        coord.decision.permitted_project_count = 1;
+
+        coord.push_history(
+            1000,
+            "synthesis",
+            Some("p1"),
+            Some("Project One"),
+            Some("s1"),
+            "synthesize_bots",
+            "派生Bot 1/2件が失敗: 統合結果",
+            "失敗あり",
+            "partial_failure",
+        );
+        let partial = coord.build_activity_json_value(false, false, false, &inf, 1010);
+        assert_activity_phase(&partial, "waiting_human", false, 0);
+        assert_eq!(
+            partial.get("latestOutcome").and_then(|v| v.get("outcome")).and_then(JsonValue::as_str),
+            Some("partial_failure")
+        );
+
+        coord.push_history(
+            1015,
+            "synthesis",
+            Some("p1"),
+            Some("Project One"),
+            Some("s1"),
+            "synthesize_bots",
+            "派生Bot全2件が失敗",
+            "全失敗",
+            "failed",
+        );
+        let failed = coord.build_activity_json_value(false, false, false, &inf, 1020);
+        assert_activity_phase(&failed, "waiting_human", false, 0);
+        assert_eq!(
+            failed.get("latestOutcome").and_then(|v| v.get("outcome")).and_then(JsonValue::as_str),
+            Some("failed")
+        );
     }
 }
 

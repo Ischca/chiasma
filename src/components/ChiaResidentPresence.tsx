@@ -106,8 +106,12 @@ function ChiaPopoverContent(props: {
   onOpenAttentionQueue: () => void;
 }) {
   const { chiaActivity, chiaStatus, onClose, onToggleResidentPause, onOpenAttentionQueue } = props;
-  const topReason = chiaStatus?.decision.topCandidate?.reason;
-  const rationale = topReason || chiaStatus?.decision.summary || chiaActivity.workSummary;
+  const topCand = chiaStatus?.decision.topCandidate;
+  const topReason =
+    topCand && (!chiaActivity.targetProjectId || topCand.projectId === chiaActivity.targetProjectId)
+      ? topCand.reason
+      : undefined;
+  const rationale = chiaActivity.rationale || topReason || chiaActivity.workSummary;
 
   return (
     <div

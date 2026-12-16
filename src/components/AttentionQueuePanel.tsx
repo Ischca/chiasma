@@ -187,12 +187,14 @@ function resolveBannerTopTarget(
   top: ChiaStatusResponse["decision"]["topCandidate"] | undefined,
   topMatchesTarget: boolean
 ): string {
+  const phase = chiaActivity?.phase;
+  if (phase === "disconnected" || phase === "disabled") return "";
   if (chiaActivity?.targetProjectName) {
-    return topMatchesTarget && top
-      ? `${chiaActivity.targetProjectName} / ${top.title}`
-      : chiaActivity.targetProjectName;
+    const fallbackTitle = topMatchesTarget ? top?.title : undefined;
+    const title = chiaActivity.targetTitle ?? fallbackTitle;
+    return title ? `${chiaActivity.targetProjectName} / ${title}` : chiaActivity.targetProjectName;
   }
-  return top ? `${top.projectName} / ${top.title}` : "";
+  return top && !chiaActivity ? `${top.projectName} / ${top.title}` : "";
 }
 
 function isTopMatchingTarget(
@@ -226,6 +228,20 @@ function resolveBannerSummary(
   return chiaStatus ? chiaStatus.decision.summary : "待機中";
 }
 
+function isActivityOnline(phase: ChiaActivityState["phase"] | undefined): boolean {
+  return phase !== "disconnected" && phase !== "disabled";
+}
+
+function resolveBannerReason(
+  chiaActivity: ChiaActivityState | undefined,
+  top: ChiaStatusResponse["decision"]["topCandidate"] | undefined,
+  topMatches: boolean
+): string {
+  if (!isActivityOnline(chiaActivity?.phase)) return "";
+  if (chiaActivity?.rationale) return chiaActivity.rationale;
+  return topMatches && top ? top.reason : "";
+}
+
 function readBannerViewModel(
   chiaActivity: ChiaActivityState | undefined,
   chiaStatus: ChiaStatusResponse | null | undefined,
@@ -233,15 +249,17 @@ function readBannerViewModel(
 ) {
   const top = chiaStatus?.decision.topCandidate;
   const topMatches = isTopMatchingTarget(top, chiaActivity?.targetProjectId);
+  const phase = chiaActivity?.phase;
   return {
     appearance: chiaStatus?.appearance,
-    phase: chiaActivity?.phase,
+    phase,
     phaseLabel: chiaActivity?.label,
     mood: resolveBannerMood(chiaActivity, chiaStatus, chiaBots),
     summaryText: resolveBannerSummary(chiaActivity, chiaStatus),
     topTarget: resolveBannerTopTarget(chiaActivity, top, topMatches),
-    topReason: topMatches && top ? top.reason : "",
+    topReason: resolveBannerReason(chiaActivity, top, topMatches),
     latestOutcome: formatBannerOutcome(chiaActivity),
+    showBotsStrip: isActivityOnline(phase) && phase !== "paused",
   };
 }
 
@@ -318,7 +336,7 @@ function ChiaSummaryBanner(props: {
         </div>
       )}
       <ChiaInsightsRow chiaGrowth={chiaGrowth} />
-      <ChiaBotsStrip chiaBots={chiaBots} />
+      {vm.showBotsStrip && <ChiaBotsStrip chiaBots={chiaBots} />}
       {canDelegateToChia && onDelegateToChia && (
         <ChiaRequestRow onDelegateToChia={onDelegateToChia} />
       )}

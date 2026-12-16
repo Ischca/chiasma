@@ -225,12 +225,27 @@ impl ResidentAttentionItem {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TrackedAutonomousRun {
+    pub run_key: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub session_id: String,
+    pub action_kind: String,
+    pub summary: String,
+    pub expected_turn_seq: u64,
+    pub started_at_epoch: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct ResidentAgentManager {
     pub runtime: ResidentRuntimeStore,
     pub chia: crate::chia::ChiaCoordinator,
+    pub coordinator_tick_active: bool,
+    pub collecting_projects: HashSet<String>,
     pub in_flight_projects: HashSet<String>,
     pub in_flight_sessions: HashSet<String>,
+    pub tracked_autonomous_runs: Vec<TrackedAutonomousRun>,
     pub dispatching_chia_bots: bool,
     pub chia_evaluating: bool,
     pub chia_delegating: bool,
@@ -1858,6 +1873,8 @@ struct ResidentOutcomeSample {
 struct ProjectTickContext {
     action_summary: Option<String>,
     outcome_samples: Vec<ResidentOutcomeSample>,
+    launched_run: Option<TrackedAutonomousRun>,
+    finalized_outcome: Option<(String, String, String, String, bool)>,
 }
 
 fn evaluate_single_project(
@@ -2292,21 +2309,34 @@ fn process_target_session(
             }
             return Err(err);
         }
-        if let Some(actual_seq) = state.runner.snapshot(&target.session_id).map(|s| s.turn_seq) {
-            if actual_seq != pre_turn_seq + 1 {
-                let _ = patch_auto_resume_state(
-                    state,
-                    storage_root,
-                    &target.session_id,
-                    today,
-                    count_today + 1,
-                    &target.stop_reason,
-                    false,
-                    now_epoch,
-                    Some(actual_seq),
-                );
-            }
+        let seq_for_track = state
+            .runner
+            .snapshot(&target.session_id)
+            .map(|s| s.turn_seq)
+            .unwrap_or(pre_turn_seq + 1);
+        if seq_for_track != pre_turn_seq + 1 {
+            let _ = patch_auto_resume_state(
+                state,
+                storage_root,
+                &target.session_id,
+                today,
+                count_today + 1,
+                &target.stop_reason,
+                false,
+                now_epoch,
+                Some(seq_for_track),
+            );
         }
+        tick_ctx.launched_run = Some(TrackedAutonomousRun {
+            run_key: format!("auto_resume:{}:{}:{}", proj.id, target.session_id, seq_for_track),
+            project_id: proj.id.clone(),
+            project_name: proj.name.clone(),
+            session_id: target.session_id.clone(),
+            action_kind: "auto_resume".to_string(),
+            summary: format!("自動再開: {}", target.title),
+            expected_turn_seq: seq_for_track,
+            started_at_epoch: now_epoch,
+        });
         tick_ctx.action_summary = Some(format!("自動再開: {}", target.title));
         return Ok(());
     }
@@ -2590,13 +2620,29 @@ fn execute_resident_pr_plan(
                     .unwrap_or("");
                 let (_, _, pr_is_rework) = pr_event_attempt_info(prev_pa, trigger, &head_sha);
                 if after.status.contains("push 済み") {
-                    tick_ctx.action_summary = Some(format!("PR #{pr_num} 修正を push"));
+                    let msg = format!("PR #{pr_num} 修正を push");
+                    tick_ctx.action_summary = Some(msg.clone());
+                    tick_ctx.finalized_outcome = Some((
+                        format!("pr-push-ok:{}:pr{pr_num}:{head_sha}", proj.id),
+                        "auto_fix_pr".to_string(),
+                        msg,
+                        "completed".to_string(),
+                        false,
+                    ));
                     tick_ctx.outcome_samples.push(ResidentOutcomeSample {
                         key: format!("pr-push-ok:{}:pr{pr_num}:{head_sha}", proj.id),
                         is_rework: pr_is_rework,
                         is_failure: false,
                     });
                 } else {
+                    let msg = format!("PR #{pr_num} の push に失敗: {}", after.status);
+                    tick_ctx.finalized_outcome = Some((
+                        format!("pr-push-fail:{}:pr{pr_num}:{head_sha}", proj.id),
+                        "auto_fix_pr".to_string(),
+                        msg,
+                        "failed".to_string(),
+                        true,
+                    ));
                     tick_ctx.outcome_samples.push(ResidentOutcomeSample {
                         key: format!("pr-push-fail:{}:pr{pr_num}:{head_sha}", proj.id),
                         is_rework: pr_is_rework,
@@ -2819,14 +2865,27 @@ fn execute_resident_pr_fix_plan(
         }
         return Err(err);
     }
-    if let Some(actual_seq) = state.runner.snapshot(&target.session_id).map(|s| s.turn_seq) {
-        if actual_seq != pre_turn_seq + 1 {
-            if let Some(ref mut la) = next_state.last_action {
-                la.turn_seq = Some(actual_seq);
-            }
-            let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
+    let seq_for_track = state
+        .runner
+        .snapshot(&target.session_id)
+        .map(|s| s.turn_seq)
+        .unwrap_or(pre_turn_seq + 1);
+    if seq_for_track != pre_turn_seq + 1 {
+        if let Some(ref mut la) = next_state.last_action {
+            la.turn_seq = Some(seq_for_track);
         }
+        let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
     }
+    tick_ctx.launched_run = Some(TrackedAutonomousRun {
+        run_key: format!("auto_fix_pr:{}:{}:{}", proj.id, target.session_id, seq_for_track),
+        project_id: proj.id.clone(),
+        project_name: proj.name.clone(),
+        session_id: target.session_id.clone(),
+        action_kind: "auto_fix_pr".to_string(),
+        summary: summary.clone(),
+        expected_turn_seq: seq_for_track,
+        started_at_epoch: crate::now_epoch_secs(),
+    });
     tick_ctx.action_summary = Some(summary);
     Ok(())
 }
@@ -2917,7 +2976,7 @@ fn run_resident_project_tick_with_mode(
     let all_projects = lock_or_recover(&state.project_registry).projects.clone();
     let real_harness_lessons = state.count_real_harness_lessons(&all_projects);
     let mut mgr = lock_or_recover(&state.resident_agent);
-    mgr.in_flight_projects.remove(&proj.id);
+    mgr.collecting_projects.remove(&proj.id);
     let resolved_waits = update_attention_wait_timings(
         &mut mgr.runtime.attention_wait_started_at,
         &proj.id,
@@ -3373,7 +3432,7 @@ impl DesktopAppState {
         session_id: &str,
         plan_key: &str,
     ) {
-        let (should_run, task_lines) = {
+        let (should_run, task_lines, failed_count, total_count) = {
             let mgr = lock_or_recover(&self.resident_agent);
             if mgr.runtime.global_paused {
                 return;
@@ -3399,6 +3458,8 @@ impl DesktopAppState {
             {
                 return;
             }
+            let failed = related.iter().filter(|t| t.status == "failed").count();
+            let total = related.len();
             let lines: Vec<String> = related
                 .iter()
                 .map(|t| {
@@ -3416,7 +3477,7 @@ impl DesktopAppState {
                     )
                 })
                 .collect();
-            (true, lines)
+            (true, lines, failed, total)
         };
         if !should_run {
             return;
@@ -3465,7 +3526,21 @@ impl DesktopAppState {
                 mgr.chia
                     .integrated_session_keys
                     .insert(plan_key.to_string());
-                mgr.chia.decision.summary = summary.clone();
+                let plan_outcome = if failed_count == 0 {
+                    "ok"
+                } else if failed_count >= total_count {
+                    "failed"
+                } else {
+                    "partial_failure"
+                };
+                let effective_summary = if failed_count == 0 {
+                    summary.clone()
+                } else if failed_count >= total_count {
+                    format!("派生Bot全{total_count}件が失敗: {summary}")
+                } else {
+                    format!("派生Bot {failed_count}/{total_count}件が失敗: {summary}")
+                };
+                mgr.chia.decision.summary = effective_summary.clone();
                 mgr.chia.push_history(
                     now_epoch,
                     "synthesis",
@@ -3473,9 +3548,9 @@ impl DesktopAppState {
                     project_name.as_deref(),
                     Some(session_id),
                     "synthesize_bots",
-                    &summary,
+                    &effective_summary,
                     &reason,
-                    "ok",
+                    plan_outcome,
                 );
             }
             Err(err) => {
@@ -4043,28 +4118,138 @@ impl DesktopAppState {
         }
     }
 
+    pub(crate) fn reconcile_tracked_autonomous_runs(&self) {
+        let now_epoch = crate::now_epoch_secs();
+        let chiasma_home = self.chiasma_home_dir();
+        let runs_snapshot = {
+            let mgr = lock_or_recover(&self.resident_agent);
+            mgr.tracked_autonomous_runs.clone()
+        };
+        if runs_snapshot.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        let mut active_projects = HashSet::new();
+        let mut any_finalized = false;
+        for run in runs_snapshot {
+            match self.runner.snapshot(&run.session_id) {
+                Some(snap) if snap.status == SessionStatus::Running => {
+                    active_projects.insert(run.project_id.clone());
+                    remaining.push(run);
+                }
+                Some(snap) if snap.status == SessionStatus::AwaitingApproval => {
+                    remaining.push(run);
+                }
+                Some(snap) if snap.status == SessionStatus::Completed => {
+                    let mut mgr = lock_or_recover(&self.resident_agent);
+                    if let Some(err) = last_turn_failed_reason(&snap.events) {
+                        let msg = format!("{} 失敗: {err}", run.summary);
+                        Self::finalize_tracked_run(&mut mgr, &run, "failed", &msg, true, now_epoch);
+                    } else {
+                        let reply = extract_last_reply_summary(&snap.events);
+                        let msg = if reply.trim().is_empty() {
+                            run.summary.clone()
+                        } else {
+                            reply
+                        };
+                        Self::finalize_tracked_run(&mut mgr, &run, "completed", &msg, false, now_epoch);
+                    }
+                    any_finalized = true;
+                }
+                Some(_) | None => {
+                    let mut mgr = lock_or_recover(&self.resident_agent);
+                    let msg = format!("{} が中断されました", run.summary);
+                    Self::finalize_tracked_run(&mut mgr, &run, "interrupted", &msg, true, now_epoch);
+                    any_finalized = true;
+                }
+            }
+        }
+        let prev_in_flight = {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            let prev = mgr.in_flight_projects.clone();
+            mgr.tracked_autonomous_runs = remaining;
+            mgr.in_flight_projects = active_projects;
+            if any_finalized {
+                let _ = mgr.chia.save(&chiasma_home);
+            }
+            prev
+        };
+        let now_in_flight = lock_or_recover(&self.resident_agent).in_flight_projects.clone();
+        if any_finalized || prev_in_flight != now_in_flight {
+            self.emit_chia_activity_update("autonomous_run_reconciled");
+        }
+    }
+
+    fn insert_recorded_outcome_key(keys: &mut Vec<String>, key: String) -> bool {
+        if keys.iter().any(|k| k == &key) {
+            return false;
+        }
+        keys.push(key);
+        if keys.len() > 256 {
+            let excess = keys.len() - 256;
+            keys.drain(0..excess);
+        }
+        true
+    }
+
+    fn finalize_tracked_run(
+        mgr: &mut ResidentAgentManager,
+        run: &TrackedAutonomousRun,
+        outcome_str: &str,
+        summary: &str,
+        is_failure: bool,
+        now_epoch: u64,
+    ) {
+        if Self::insert_recorded_outcome_key(
+            &mut mgr.chia.growth.recorded_outcome_keys,
+            run.run_key.clone(),
+        ) {
+            mgr.chia.push_history(
+                now_epoch,
+                "outcome",
+                Some(&run.project_id),
+                Some(&run.project_name),
+                Some(&run.session_id),
+                &run.action_kind,
+                summary,
+                "実ターンの実行結果",
+                outcome_str,
+            );
+            mgr.chia
+                .growth
+                .record_outcome_observation(&run.run_key, false, is_failure);
+            if let Some(rt) = mgr.runtime.projects.get_mut(&run.project_id) {
+                rt.last_outcome = outcome_str.to_string();
+                rt.last_action_summary = Some(summary.to_string());
+                if is_failure {
+                    rt.last_error = Some(summary.to_string());
+                } else {
+                    rt.last_error = None;
+                }
+            }
+        }
+    }
+
     fn tick_resident_agents_inner(&self, async_arc: Option<std::sync::Arc<Self>>) {
+        self.reconcile_tracked_autonomous_runs();
         self.reconcile_and_dispatch_chia_bots();
         if let Some(bg_arc) = async_arc {
             {
                 let mut mgr = lock_or_recover(&self.resident_agent);
-                if !mgr.in_flight_projects.insert("__coordinator__".to_string()) {
+                if mgr.coordinator_tick_active {
                     return;
                 }
+                mgr.coordinator_tick_active = true;
             }
             if std::thread::Builder::new()
                 .name("chiasma-resident-coordinator".to_string())
                 .spawn(move || {
                     bg_arc.tick_resident_agents_pipeline();
-                    lock_or_recover(&bg_arc.resident_agent)
-                        .in_flight_projects
-                        .remove("__coordinator__");
+                    lock_or_recover(&bg_arc.resident_agent).coordinator_tick_active = false;
                 })
                 .is_err()
             {
-                lock_or_recover(&self.resident_agent)
-                    .in_flight_projects
-                    .remove("__coordinator__");
+                lock_or_recover(&self.resident_agent).coordinator_tick_active = false;
             }
         } else {
             self.tick_resident_agents_pipeline();
@@ -4132,7 +4317,7 @@ impl DesktopAppState {
                 if rt.next_allowed_tick_epoch > now_epoch {
                     continue;
                 }
-                if !mgr.in_flight_projects.insert(proj.id.clone()) {
+                if !mgr.collecting_projects.insert(proj.id.clone()) {
                     continue;
                 }
                 let pr_att = mgr
@@ -4300,6 +4485,8 @@ fn record_planned_execution_outcome(
     action_kind: &str,
     summary: Option<&str>,
     outcome_samples: &[ResidentOutcomeSample],
+    launched_run: Option<TrackedAutonomousRun>,
+    finalized_outcome: Option<(String, String, String, String, bool)>,
     now_epoch: u64,
     is_error: bool,
 ) {
@@ -4327,24 +4514,59 @@ fn record_planned_execution_outcome(
         rt.next_allowed_tick_epoch = now_epoch + backoff_secs(rt.consecutive_failures);
         rt.last_outcome = "error_backoff".to_string();
         rt.last_error = Some(err_text.to_string());
-    } else if let Some(sum) = summary {
-        let rt = mgr.runtime.projects.entry(proj.id.clone()).or_default();
-        rt.consecutive_failures = 0;
-        rt.next_allowed_tick_epoch = 0;
-        rt.last_outcome = "acted".to_string();
-        rt.last_error = None;
-        rt.last_action_summary = Some(sum.to_string());
-        mgr.chia.push_history(
-            now_epoch,
-            "action_executed",
-            Some(&proj.id),
-            Some(&proj.name),
-            Some(session_id),
-            action_kind,
-            sum,
-            "LLM判断と権限再検証に基づく自律実行",
-            "acted",
-        );
+        if DesktopAppState::insert_recorded_outcome_key(
+            &mut mgr.chia.growth.recorded_outcome_keys,
+            format!("launch-err:{}:{}:{}:{now_epoch}", proj.id, session_id, action_kind),
+        ) {
+            mgr.chia.push_history(
+                now_epoch,
+                "outcome",
+                Some(&proj.id),
+                Some(&proj.name),
+                Some(session_id),
+                action_kind,
+                err_text,
+                "自律実行起動エラー",
+                "failed",
+            );
+        }
+    } else {
+        if let Some(run) = launched_run {
+            let already = mgr
+                .tracked_autonomous_runs
+                .iter()
+                .any(|r| r.run_key == run.run_key || r.session_id == run.session_id);
+            if !already {
+                mgr.in_flight_projects.insert(run.project_id.clone());
+                mgr.tracked_autonomous_runs.push(run);
+            }
+        }
+        if let Some((key, kind, sum, outcome_str, _is_err)) = finalized_outcome {
+            if DesktopAppState::insert_recorded_outcome_key(
+                &mut mgr.chia.growth.recorded_outcome_keys,
+                key,
+            ) {
+                mgr.chia.push_history(
+                    now_epoch,
+                    "outcome",
+                    Some(&proj.id),
+                    Some(&proj.name),
+                    Some(session_id),
+                    &kind,
+                    &sum,
+                    "確定した自律実行結果",
+                    &outcome_str,
+                );
+            }
+        }
+        if let Some(sum) = summary {
+            let rt = mgr.runtime.projects.entry(proj.id.clone()).or_default();
+            rt.consecutive_failures = 0;
+            rt.next_allowed_tick_epoch = 0;
+            rt.last_outcome = "acted".to_string();
+            rt.last_error = None;
+            rt.last_action_summary = Some(sum.to_string());
+        }
     }
     let _ = mgr.runtime.save(chiasma_home);
     let _ = mgr.chia.save(chiasma_home);
@@ -4383,7 +4605,11 @@ fn execute_planned_auto_resume(
     );
     match res {
         Ok(()) => {
-            if tick_ctx.action_summary.is_some() || !tick_ctx.outcome_samples.is_empty() {
+            if tick_ctx.action_summary.is_some()
+                || !tick_ctx.outcome_samples.is_empty()
+                || tick_ctx.launched_run.is_some()
+                || tick_ctx.finalized_outcome.is_some()
+            {
                 record_planned_execution_outcome(
                     state,
                     proj,
@@ -4392,6 +4618,8 @@ fn execute_planned_auto_resume(
                     "auto_resume",
                     tick_ctx.action_summary.as_deref(),
                     &tick_ctx.outcome_samples,
+                    tick_ctx.launched_run.take(),
+                    tick_ctx.finalized_outcome.take(),
                     now_epoch,
                     false,
                 );
@@ -4413,6 +4641,8 @@ fn execute_planned_auto_resume(
                 "auto_resume",
                 Some(&err),
                 &tick_ctx.outcome_samples,
+                None,
+                None,
                 now_epoch,
                 true,
             );
@@ -4463,7 +4693,11 @@ fn execute_planned_pr_fix(
     );
     match res {
         Ok(()) => {
-            if tick_ctx.action_summary.is_some() || !tick_ctx.outcome_samples.is_empty() {
+            if tick_ctx.action_summary.is_some()
+                || !tick_ctx.outcome_samples.is_empty()
+                || tick_ctx.launched_run.is_some()
+                || tick_ctx.finalized_outcome.is_some()
+            {
                 record_planned_execution_outcome(
                     state,
                     proj,
@@ -4472,6 +4706,8 @@ fn execute_planned_pr_fix(
                     "auto_fix_pr",
                     tick_ctx.action_summary.as_deref(),
                     &tick_ctx.outcome_samples,
+                    tick_ctx.launched_run.take(),
+                    tick_ctx.finalized_outcome.take(),
                     now_epoch,
                     false,
                 );
@@ -4486,6 +4722,8 @@ fn execute_planned_pr_fix(
                 "auto_fix_pr",
                 Some(&err),
                 &tick_ctx.outcome_samples,
+                None,
+                None,
                 now_epoch,
                 true,
             );
@@ -7181,6 +7419,126 @@ mod tests {
             mutations_raw.contains("chia_activity_updated"),
             "mutations={mutations_raw}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_autonomous_run_tracking_separates_collection_from_execution_and_dedups_across_restart() {
+        let root = make_temp_dir("chia-auto-track");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        assert!(crate::WorktreeManager::run_git(&repo, &["init", "-b", "main"]).expect("init").status.success());
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent.enabled = true;
+            p.resident_agent.permission = ResidentPermission::AutoFix;
+        }
+
+        // 1. Candidate-collection-only lock (`collecting_projects` / `coordinator_tick_active`) MUST NOT report executing
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.decision.permitted_project_count = 1;
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Monitoring;
+            mgr.coordinator_tick_active = true;
+            mgr.collecting_projects.insert(pid.clone());
+            let act = mgr.chia.build_activity_json_value(
+                false,
+                false,
+                false,
+                &mgr.in_flight_projects,
+                1000,
+            );
+            assert_eq!(act.get("phase").and_then(JsonValue::as_str), Some("monitoring"));
+            assert_eq!(act.get("isActive").and_then(JsonValue::as_bool), Some(false));
+            mgr.collecting_projects.remove(&pid);
+            mgr.coordinator_tick_active = false;
+        }
+
+        // 2. Real launched autonomous run -> in_flight_projects marks executing, then finalizes without duplication
+        let run_ok = TrackedAutonomousRun {
+            run_key: format!("auto_resume:{pid}:s-run-1:1"),
+            project_id: pid.clone(),
+            project_name: "repo".to_string(),
+            session_id: "s-run-1".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "自動再開: テスト".to_string(),
+            expected_turn_seq: 1,
+            started_at_epoch: 1000,
+        };
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.in_flight_projects.insert(pid.clone());
+            mgr.tracked_autonomous_runs.push(run_ok.clone());
+            let act = mgr.chia.build_activity_json_value(
+                false,
+                false,
+                false,
+                &mgr.in_flight_projects,
+                1005,
+            );
+            assert_eq!(act.get("phase").and_then(JsonValue::as_str), Some("executing"));
+
+            DesktopAppState::finalize_tracked_run(
+                &mut mgr,
+                &run_ok,
+                "completed",
+                "自動再開が完了",
+                false,
+                1010,
+            );
+            mgr.tracked_autonomous_runs.clear();
+            mgr.in_flight_projects.clear();
+            let _ = mgr.chia.save(&state.chiasma_home_dir());
+            assert_eq!(mgr.chia.history.len(), 1);
+            assert_eq!(mgr.chia.history[0].outcome, "completed");
+        }
+
+        // 3. Simulated restart: re-finalizing same run_key must NOT duplicate history or growth observations
+        let chiasma_home = state.chiasma_home_dir();
+        let mut reloaded = ResidentAgentManager::load(&chiasma_home);
+        DesktopAppState::finalize_tracked_run(
+            &mut reloaded,
+            &run_ok,
+            "completed",
+            "自動再開が完了",
+            false,
+            1020,
+        );
+        assert_eq!(reloaded.chia.history.len(), 1);
+
+        // 4. Failed autonomous run surfaces waiting_human, NOT completed/success
+        let run_fail = TrackedAutonomousRun {
+            run_key: format!("auto_fix_pr:{pid}:s-run-2:2"),
+            project_id: pid.clone(),
+            project_name: "repo".to_string(),
+            session_id: "s-run-2".to_string(),
+            action_kind: "auto_fix_pr".to_string(),
+            summary: "PR #12 修正".to_string(),
+            expected_turn_seq: 2,
+            started_at_epoch: 1030,
+        };
+        DesktopAppState::finalize_tracked_run(
+            &mut reloaded,
+            &run_fail,
+            "failed",
+            "PR #12 修正に失敗",
+            true,
+            1035,
+        );
+        let fail_act = reloaded.chia.build_activity_json_value(
+            false,
+            false,
+            false,
+            &reloaded.in_flight_projects,
+            1040,
+        );
+        assert_eq!(fail_act.get("phase").and_then(JsonValue::as_str), Some("waiting_human"));
+        assert_eq!(fail_act.get("isActive").and_then(JsonValue::as_bool), Some(false));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

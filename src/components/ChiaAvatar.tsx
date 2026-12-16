@@ -77,26 +77,29 @@ export function chiaLifecycleToMood(state: ChiaLifecycleState | undefined): Chia
   }
 }
 
-export function chiaActivityPhaseToMood(phase: ChiaActivityPhase | undefined): ChiaMood {
-  switch (phase) {
-    case "paused":
-    case "disabled":
-      return "paused";
-    case "disconnected":
-      return "disconnected";
-    case "judging":
-    case "delegating":
-      return "thinking";
-    case "executing":
-      return "working";
-    case "waiting_human":
-      return "waiting_human";
-    case "completed":
-      return "success";
-    case "monitoring":
-    case undefined:
-      return "idle";
+const ACTIVITY_PHASE_MOODS: Record<ChiaActivityPhase, ChiaMood> = {
+  paused: "paused",
+  disabled: "paused",
+  disconnected: "disconnected",
+  judging: "thinking",
+  delegating: "thinking",
+  executing: "working",
+  waiting_human: "waiting_human",
+  completed: "success",
+  monitoring: "idle",
+};
+
+const FAILURE_OUTCOMES = new Set(["failed", "partial_failure", "interrupted"]);
+
+export function chiaActivityPhaseToMood(
+  phase: ChiaActivityPhase | undefined,
+  latestOutcome?: string
+): ChiaMood {
+  if (!phase) return "idle";
+  if (phase === "completed" && latestOutcome && FAILURE_OUTCOMES.has(latestOutcome)) {
+    return "waiting_human";
   }
+  return ACTIVITY_PHASE_MOODS[phase];
 }
 
 export function botTaskStatusToMood(status: string): ChiaMood {

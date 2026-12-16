@@ -6824,17 +6824,21 @@ export function App() {
       ]);
       if (!st && !cSt) {
         setChiaConnectionLost(true);
+        setChiaBots(null);
+        setResidentAttention([]);
         return;
       }
       setChiaConnectionLost(false);
       if (st) setResidentStatus(st);
       setResidentAttention(att);
       if (cSt) setChiaStatus(cSt);
-      if (cBots) setChiaBots(cBots);
+      setChiaBots(cBots ?? null);
       if (cKarte) setChiaKarte(cKarte);
       if (cGrowth) setChiaGrowth(cGrowth);
     } catch {
       setChiaConnectionLost(true);
+      setChiaBots(null);
+      setResidentAttention([]);
     }
   }, []);
 
@@ -6845,14 +6849,20 @@ export function App() {
         residentStatus,
         chiaBots,
         attentionItems: residentAttention,
-        connectionLost: chiaConnectionLost,
+        connectionLost: chiaConnectionLost || (stateLoaded && !bridgeConnected),
       }),
-    [chiaStatus, residentStatus, chiaBots, residentAttention, chiaConnectionLost]
+    [chiaStatus, residentStatus, chiaBots, residentAttention, chiaConnectionLost, stateLoaded, bridgeConnected]
   );
 
   useEffect(() => {
     document.documentElement.dataset["chiaPhase"] = chiaActivity.phase;
   }, [chiaActivity.phase]);
+
+  useEffect(() => {
+    if (stateLoaded && bridgeConnected) {
+      void refreshResidentState();
+    }
+  }, [stateLoaded, bridgeConnected, refreshResidentState]);
 
   useEffect(() => {
     if (!stateLoaded) return;
@@ -6992,6 +7002,12 @@ export function App() {
     activeProject?.name,
     residentAttention,
   ]);
+
+  useEffect(() => {
+    if (stateLoaded && bridgeConnected) {
+      void refreshResidentState();
+    }
+  }, [stateLoaded, bridgeConnected, refreshResidentState]);
 
   useEffect(() => {
     if (!stateLoaded) return;

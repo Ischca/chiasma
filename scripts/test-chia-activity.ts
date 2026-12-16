@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { chiaActivityPhaseToMood } from "../src/components/ChiaAvatar";
 import {
   deriveChiaActivityState,
   type ChiaBotsResponse,
@@ -375,5 +376,144 @@ describe("deriveChiaActivityState", () => {
     expect(synState.targetProjectId).toBe("p2");
     expect(synState.targetProjectName).toBe("Project 2");
     expect(synState.latestOutcome?.summary).toBe("P2の統合結果を完了");
+    expect(chiaActivityPhaseToMood(synState.phase, synState.latestOutcome?.outcome)).toBe("success");
+
+    const partialFailStatus = makeChiaStatus({
+      history: [
+        {
+          id: "h-pf",
+          timestampEpoch: 1005,
+          eventType: "synthesis",
+          projectId: "p2",
+          projectName: "Project 2",
+          actionKind: "synthesize_bots",
+          summary: "派生Bot 1/2件が失敗",
+          reason: "一部失敗",
+          outcome: "partial_failure",
+        },
+      ],
+    });
+    const partialState = deriveChiaActivityState({
+      chiaStatus: partialFailStatus,
+      residentStatus: multiResident,
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 1010,
+    });
+    expect(partialState.phase).toBe("waiting_human");
+    expect(chiaActivityPhaseToMood(partialState.phase, partialState.latestOutcome?.outcome)).toBe(
+      "waiting_human"
+    );
+    expect(chiaActivityPhaseToMood("completed", "failed")).toBe("waiting_human");
+  });
+
+  test("uses waiting project B instead of monitoring topCandidate A and clears stale bots on disconnect/recovery", () => {
+    const statusWithTopA = makeChiaStatus({
+      decision: {
+        evaluatedAtEpoch: 1000,
+        state: "monitoring",
+        summary: "Project A を監視中",
+        candidateCount: 1,
+        permittedProjectCount: 2,
+        topCandidate: {
+          projectId: "p1",
+          projectName: "Project A",
+          sessionId: "s-a",
+          title: "Aの監視タスク",
+          stopReason: "needs_input",
+          score: 10,
+          actionKind: "monitor",
+          reason: "Aの監視理由",
+          executableAutonomously: false,
+        },
+      },
+      activity: {
+        phase: "monitoring",
+        label: "監視中",
+        isActive: false,
+        targetProjectId: "p1",
+        targetProjectName: "Project A",
+        workSummary: "Project A を監視中",
+        activeBots: [],
+        activeBotCount: 0,
+        updatedAtEpoch: 1000,
+      },
+    });
+    const multiResident: ResidentStatusResponse = {
+      status: "ok",
+      paused: false,
+      projects: [
+        { ...makeResidentStatus(true, false, false).projects[0]!, projectId: "p1", projectName: "Project A" },
+        { ...makeResidentStatus(true, false, false).projects[0]!, projectId: "p2", projectName: "Project B" },
+      ],
+    };
+    const waitingB = deriveChiaActivityState({
+      chiaStatus: statusWithTopA,
+      residentStatus: multiResident,
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [
+        {
+          projectId: "p2",
+          projectName: "Project B",
+          id: "s-b",
+          kind: "quick_session",
+          title: "Bの承認待ち作業",
+          agent: "claude",
+          stopReason: "approval_wait",
+          reasonLabel: "承認待ち",
+          questionSummary: "Bの判断待ち理由",
+          waitingMs: 5000,
+        },
+      ],
+      connectionLost: false,
+      nowEpoch: 1005,
+    });
+    expect(waitingB.phase).toBe("waiting_human");
+    expect(waitingB.targetProjectId).toBe("p2");
+    expect(waitingB.targetProjectName).toBe("Project B");
+    expect(waitingB.targetSessionId).toBe("s-b");
+    expect(waitingB.targetTitle).toBe("Bの承認待ち作業");
+    expect(waitingB.rationale).toBe("Bの判断待ち理由");
+    expect(waitingB.workSummary).toBe("Bの判断待ち理由");
+
+    const disconnected = deriveChiaActivityState({
+      chiaStatus: makeChiaStatus({
+        history: [
+          {
+            id: "h1",
+            timestampEpoch: 1000,
+            eventType: "outcome",
+            projectId: "p1",
+            projectName: "Project A",
+            actionKind: "auto_fix_pr",
+            summary: "古い完了",
+            reason: "完了",
+            outcome: "completed",
+          },
+        ],
+      }),
+      residentStatus: multiResident,
+      chiaBots: RUNNING_BOTS,
+      attentionItems: [],
+      connectionLost: true,
+      nowEpoch: 1005,
+    });
+    expect(disconnected.phase).toBe("disconnected");
+    expect(disconnected.isActive).toBe(false);
+    expect(disconnected.activeBots.length).toBe(0);
+    expect(disconnected.latestOutcome).toBeUndefined();
+    expect(disconnected.targetProjectId).toBeUndefined();
+
+    const recovered = deriveChiaActivityState({
+      chiaStatus: makeChiaStatus(),
+      residentStatus: multiResident,
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 1020,
+    });
+    expect(recovered.phase).toBe("monitoring");
+    expect(recovered.activeBotCount).toBe(0);
   });
 });

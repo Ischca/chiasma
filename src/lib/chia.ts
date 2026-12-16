@@ -130,6 +130,9 @@ export interface ChiaActivityState {
   isActive: boolean;
   targetProjectId?: string | undefined;
   targetProjectName?: string | undefined;
+  targetSessionId?: string | undefined;
+  targetTitle?: string | undefined;
+  rationale?: string | undefined;
   workSummary: string;
   activeBots: ChiaActiveBotSummary[];
   activeBotCount: number;
@@ -521,11 +524,16 @@ function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusRe
   };
 }
 
+function isFailureOutcome(outcome: string | undefined): boolean {
+  return outcome === "failed" || outcome === "partial_failure" || outcome === "interrupted";
+}
+
 function isCompletionOutcomeHistory(entry: ChiaHistoryEntry): boolean {
   return (
     entry.eventType === "outcome" ||
-    (entry.eventType === "synthesis" && entry.outcome !== "failed") ||
-    entry.outcome === "completed"
+    entry.eventType === "synthesis" ||
+    entry.outcome === "completed" ||
+    isFailureOutcome(entry.outcome)
   );
 }
 
@@ -666,45 +674,167 @@ function firstDefinedString(values: readonly (string | undefined)[]): string | u
   return values.find((v) => typeof v === "string" && v.length > 0);
 }
 
-function resolveExecutingProjectId(
-  chiaStatus: ChiaStatusResponse | null,
-  residentStatus: ResidentStatusResponse | null,
-  activeBots: ChiaActiveBotSummary[]
-): string | undefined {
-  const runningBot = activeBots.find((b) => b.status === "running");
-  const inFlight = residentStatus?.projects.find((p) => p.enabled && p.inFlight);
-  return firstDefinedString([
-    runningBot?.projectId,
-    inFlight?.projectId,
-    chiaStatus?.activity?.targetProjectId,
-  ]);
+function isWaitingCandidate(c: ChiaCandidate | undefined): boolean {
+  return (
+    c?.actionKind === "confirm_near_completion" || c?.actionKind === "escalate_attention"
+  );
 }
 
-function resolvePrimaryProjectIdForPhase(params: {
-  phase: ChiaActivityPhase;
+interface ResolvedChiaTargetInfo {
+  targetProjectId?: string | undefined;
+  targetProjectName?: string | undefined;
+  targetSessionId?: string | undefined;
+  targetTitle?: string | undefined;
+  rationale?: string | undefined;
+}
+
+function resolveWaitingFailureTarget(params: {
+  chiaStatus: ChiaStatusResponse | null;
+  residentStatus: ResidentStatusResponse | null;
+  latestOutcome: ChiaLatestOutcome | undefined;
+}): ResolvedChiaTargetInfo | undefined {
+  const { chiaStatus, residentStatus, latestOutcome } = params;
+  if (!latestOutcome?.isRecent || !isFailureOutcome(latestOutcome.outcome)) return undefined;
+  const hist = chiaStatus?.history.find(isCompletionOutcomeHistory);
+  const pid = hist?.projectId;
+  return {
+    targetProjectId: pid,
+    targetProjectName:
+      latestOutcome.projectName ??
+      resolveProjectNameById(pid, chiaStatus, residentStatus, latestOutcome),
+    targetSessionId: hist?.sessionId,
+    targetTitle: latestOutcome.summary,
+    rationale: hist?.reason || latestOutcome.summary,
+  };
+}
+
+function resolveWaitingCandOrAtt(
+  chiaStatus: ChiaStatusResponse | null,
+  attentionItems: readonly ResidentAttentionItem[]
+): ResolvedChiaTargetInfo | undefined {
+  const waitCand = chiaStatus?.candidates.find(isWaitingCandidate);
+  if (waitCand) {
+    return {
+      targetProjectId: waitCand.projectId,
+      targetProjectName: waitCand.projectName,
+      targetSessionId: waitCand.sessionId,
+      targetTitle: waitCand.title,
+      rationale: waitCand.reason,
+    };
+  }
+  const firstAtt = attentionItems[0];
+  if (!firstAtt) return undefined;
+  return {
+    targetProjectId: firstAtt.projectId,
+    targetProjectName: firstAtt.projectName,
+    targetSessionId: firstAtt.id,
+    targetTitle: firstAtt.title,
+    rationale: firstAtt.questionSummary,
+  };
+}
+
+function resolveWaitingHumanTarget(params: {
   chiaStatus: ChiaStatusResponse | null;
   residentStatus: ResidentStatusResponse | null;
   activeBots: ChiaActiveBotSummary[];
   attentionItems: readonly ResidentAttentionItem[];
-}): string | undefined {
-  const { phase, chiaStatus, residentStatus, activeBots, attentionItems } = params;
-  const backendPid = chiaStatus?.activity?.targetProjectId;
-  const topPid = chiaStatus?.decision.topCandidate?.projectId;
-  const attPid = attentionItems[0]?.projectId;
-  if (phase === "executing") {
-    return resolveExecutingProjectId(chiaStatus, residentStatus, activeBots);
+  latestOutcome: ChiaLatestOutcome | undefined;
+}): ResolvedChiaTargetInfo {
+  const { chiaStatus, residentStatus, activeBots, attentionItems, latestOutcome } = params;
+  const waitBot = activeBots.find((b) => isBotAwaitingApproval(b.status));
+  if (waitBot) {
+    return {
+      targetProjectId: waitBot.projectId,
+      targetProjectName: resolveProjectNameById(
+        waitBot.projectId,
+        chiaStatus,
+        residentStatus,
+        latestOutcome
+      ),
+      targetSessionId: waitBot.sessionId,
+      targetTitle: waitBot.objective,
+      rationale: `承認待ち: ${waitBot.objective} (${waitBot.role})`,
+    };
   }
-  if (phase === "waiting_human") {
-    const waitBot = activeBots.find((b) => isBotAwaitingApproval(b.status));
-    return firstDefinedString([waitBot?.projectId, topPid, attPid, backendPid]);
+  const candOrAtt = resolveWaitingCandOrAtt(chiaStatus, attentionItems);
+  if (candOrAtt) return candOrAtt;
+  const failTarget = resolveWaitingFailureTarget(params);
+  if (failTarget) return failTarget;
+  const top = chiaStatus?.decision.topCandidate;
+  return {
+    targetProjectId: top?.projectId,
+    targetProjectName: top?.projectName,
+    targetSessionId: top?.sessionId,
+    targetTitle: top?.title,
+    rationale: top?.reason ?? chiaStatus?.decision.summary,
+  };
+}
+
+function resolveExecutingTarget(params: {
+  chiaStatus: ChiaStatusResponse | null;
+  residentStatus: ResidentStatusResponse | null;
+  activeBots: ChiaActiveBotSummary[];
+  latestOutcome: ChiaLatestOutcome | undefined;
+}): ResolvedChiaTargetInfo {
+  const { chiaStatus, residentStatus, activeBots, latestOutcome } = params;
+  const runningBot = activeBots.find((b) => b.status === "running");
+  if (runningBot) {
+    return {
+      targetProjectId: runningBot.projectId,
+      targetProjectName: resolveProjectNameById(
+        runningBot.projectId,
+        chiaStatus,
+        residentStatus,
+        latestOutcome
+      ),
+      targetSessionId: runningBot.sessionId,
+      targetTitle: runningBot.objective,
+      rationale: `${runningBot.objective} (${runningBot.role})`,
+    };
   }
-  if (phase === "completed") {
-    return firstDefinedString([
-      chiaStatus?.history.find(isCompletionOutcomeHistory)?.projectId,
-      backendPid,
-    ]);
-  }
-  return firstDefinedString([topPid, backendPid, attPid]);
+  const inFlight = residentStatus?.projects.find((p) => p.enabled && p.inFlight);
+  const pid = inFlight?.projectId ?? chiaStatus?.activity?.targetProjectId;
+  const cand = pid ? chiaStatus?.candidates.find((c) => c.projectId === pid) : undefined;
+  return {
+    targetProjectId: pid,
+    targetProjectName: resolveProjectNameById(pid, chiaStatus, residentStatus, latestOutcome),
+    targetSessionId: cand?.sessionId,
+    targetTitle: cand?.title,
+    rationale: cand?.reason,
+  };
+}
+
+function resolveCompletedTarget(
+  chiaStatus: ChiaStatusResponse | null,
+  residentStatus: ResidentStatusResponse | null,
+  latestOutcome: ChiaLatestOutcome | undefined
+): ResolvedChiaTargetInfo {
+  const hist = chiaStatus?.history.find(isCompletionOutcomeHistory);
+  const pid = firstDefinedString([hist?.projectId, chiaStatus?.activity?.targetProjectId]);
+  const fallbackName = resolveProjectNameById(pid, chiaStatus, residentStatus, latestOutcome);
+  return {
+    targetProjectId: pid,
+    targetProjectName: firstDefinedString([latestOutcome?.projectName, fallbackName]),
+    targetSessionId: hist?.sessionId,
+    targetTitle: latestOutcome?.summary,
+    rationale: firstDefinedString([hist?.reason, latestOutcome?.summary]),
+  };
+}
+
+function resolveMonitoringTarget(
+  chiaStatus: ChiaStatusResponse | null,
+  residentStatus: ResidentStatusResponse | null,
+  latestOutcome: ChiaLatestOutcome | undefined
+): ResolvedChiaTargetInfo {
+  const top = chiaStatus?.decision.topCandidate;
+  const pid = top?.projectId ?? chiaStatus?.activity?.targetProjectId;
+  return {
+    targetProjectId: pid,
+    targetProjectName: resolveProjectNameById(pid, chiaStatus, residentStatus, latestOutcome),
+    targetSessionId: top?.sessionId,
+    targetTitle: top?.title,
+    rationale: top?.reason ?? chiaStatus?.decision.summary,
+  };
 }
 
 function resolveChiaTarget(params: {
@@ -714,43 +844,40 @@ function resolveChiaTarget(params: {
   activeBots: ChiaActiveBotSummary[];
   attentionItems: readonly ResidentAttentionItem[];
   latestOutcome: ChiaLatestOutcome | undefined;
-}): { targetProjectId?: string | undefined; targetProjectName?: string | undefined } {
+}): ResolvedChiaTargetInfo {
   const { phase, chiaStatus, residentStatus, latestOutcome } = params;
-  const pid = resolvePrimaryProjectIdForPhase(params);
-  const resolvedName = resolveProjectNameById(pid, chiaStatus, residentStatus, latestOutcome);
-  const pname = phase === "completed" ? (latestOutcome?.projectName ?? resolvedName) : resolvedName;
-  return { targetProjectId: pid, targetProjectName: pname };
+  if (phase === "executing") return resolveExecutingTarget(params);
+  if (phase === "waiting_human") return resolveWaitingHumanTarget(params);
+  if (phase === "completed") return resolveCompletedTarget(chiaStatus, residentStatus, latestOutcome);
+  return resolveMonitoringTarget(chiaStatus, residentStatus, latestOutcome);
 }
 
-function buildWaitingHumanSummary(
-  activeBots: ChiaActiveBotSummary[],
-  chiaStatus: ChiaStatusResponse | null,
-  attentionItems: readonly ResidentAttentionItem[]
+function readMatchingBackendSummary(
+  phase: ChiaActivityPhase,
+  target: ResolvedChiaTargetInfo,
+  chiaStatus: ChiaStatusResponse | null
 ): string | undefined {
-  const waitBot = activeBots.find((b) => isBotAwaitingApproval(b.status));
-  return firstDefinedString([
-    waitBot ? `承認待ち: ${waitBot.objective} (${waitBot.role})` : undefined,
-    chiaStatus?.decision.topCandidate?.reason,
-    attentionItems[0]?.questionSummary,
-    "人間の確認待ちがあります",
-  ]);
+  const act = chiaStatus?.activity;
+  if (!act || act.phase !== phase || !act.workSummary) return undefined;
+  const samePid = !target.targetProjectId || act.targetProjectId === target.targetProjectId;
+  return samePid ? act.workSummary : undefined;
 }
 
 function buildChiaWorkSummary(params: {
   phase: ChiaActivityPhase;
+  target: ResolvedChiaTargetInfo;
   chiaStatus: ChiaStatusResponse | null;
   activeBots: ChiaActiveBotSummary[];
-  attentionItems: readonly ResidentAttentionItem[];
   latestOutcome: ChiaLatestOutcome | undefined;
 }): string {
-  const { phase, chiaStatus, activeBots, attentionItems, latestOutcome } = params;
-  const act = chiaStatus?.activity;
-  if (act && act.phase === phase && act.workSummary) return act.workSummary;
+  const { phase, target, chiaStatus, activeBots, latestOutcome } = params;
+  const backendSummary = readMatchingBackendSummary(phase, target, chiaStatus);
+  if (backendSummary) return backendSummary;
   const runningBot = activeBots.find((b) => b.status === "running");
   const queuedCount = activeBots.filter((b) => b.status === "queued").length;
   const byPhase: Partial<Record<ChiaActivityPhase, string | undefined>> = {
     executing: runningBot ? `${runningBot.objective} (${runningBot.role})` : "自律実行中",
-    waiting_human: buildWaitingHumanSummary(activeBots, chiaStatus, attentionItems),
+    waiting_human: firstDefinedString([target.rationale, target.targetTitle, "人間の確認待ちがあります"]),
     completed: latestOutcome?.summary ?? "直近の作業を完了しました",
     monitoring:
       queuedCount > 0 ? `依存待ち・起動待機中の派生 Bot が ${queuedCount} 件あります` : undefined,
@@ -803,7 +930,9 @@ function resolveActiveChiaPhase(params: {
   }
   if (isChiaExecuting(params)) return "executing";
   if (isChiaWaitingHuman(params)) return "waiting_human";
-  if (params.latestOutcome && params.latestOutcome.isRecent) return "completed";
+  if (params.latestOutcome && params.latestOutcome.isRecent) {
+    return isFailureOutcome(params.latestOutcome.outcome) ? "waiting_human" : "completed";
+  }
   return "monitoring";
 }
 
@@ -846,9 +975,9 @@ function buildRunningOrIdleActivity(params: {
     ...target,
     workSummary: buildChiaWorkSummary({
       phase,
+      target,
       chiaStatus,
       activeBots: visibleBots,
-      attentionItems,
       latestOutcome,
     }),
     activeBots: visibleBots,
@@ -875,7 +1004,7 @@ export function deriveChiaActivityState(params: {
       phase: "disconnected",
       workSummary: "ブリッジとの接続が切断されています",
       nowEpoch,
-      latestOutcome,
+      latestOutcome: undefined,
     });
   }
   if (isChiaPaused(chiaStatus, residentStatus)) {
