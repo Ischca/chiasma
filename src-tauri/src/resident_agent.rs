@@ -10096,4 +10096,147 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_synthesis_initial_oauth_failure_suppresses_retries_and_integrates_once_after_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chiasma-chia-synth-oauth");
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        let calls_log = root.join("calls.log");
+        let auth_ok_flag = root.join("auth_ok");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir .chiasma");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"s-synth","title":"Synth Session","agent":"claude_code","status":"idle","sessionLogs":[]}]}"#,
+        )
+        .expect("ws");
+
+        let mock_claude = bin_dir.join("claude");
+        let script = format!(
+            "#!/bin/sh\necho call >> \"{}\"\nif [ -f \"{}\" ]; then\n  printf '%s\\n' '{{\"summary\":\"統合完了\",\"reason\":\"次の作業へ\"}}'\n  exit 0\nfi\necho 'Error: OAuth token has expired. Please run claude auth login' >&2\nexit 1\n",
+            calls_log.display(),
+            auth_ok_flag.display()
+        );
+        fs::write(&mock_claude, script).expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        if let Some(tc) = lock_or_recover(&state.toolchains).iter_mut().find(|t| t.id == "claude_code") {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"claude_code","chiaModelId":"claude-opus-5.5","chiaEffort":"high"}"#,
+            )
+            .expect("save settings");
+
+        let proj_id = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects[0].id = "proj-s".to_string();
+            reg.projects[0].name = "ProjS".to_string();
+            reg.projects[0].resident_agent.enabled = true;
+            reg.projects[0].id.clone()
+        };
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.decision.permitted_project_count = 1;
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Monitoring;
+            mgr.chia.bots.tasks.push(crate::chia_bots::ChiaBotTask {
+                id: "t-synth-1".to_string(),
+                plan_id: "plan-synth-1".to_string(),
+                bot_id: "b-synth-1".to_string(),
+                project_id: proj_id,
+                session_id: "s-synth".to_string(),
+                role: crate::chia_bots::ChiaBotRole::Researcher,
+                objective: "Synth Objective".to_string(),
+                depends_on: Vec::new(),
+                status: "completed".to_string(),
+                retry_count: 0,
+                required_permission: ResidentPermission::Observe,
+                agent_override: Some("claude_code".to_string()),
+                execution_session_id: None,
+                execution_pid: None,
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                turn_seq: None,
+                started_at_epoch: Some(100),
+                result_summary: Some("research ok".to_string()),
+                error_message: None,
+                paused_by_global: false,
+                updated_at_epoch: 110,
+            });
+        }
+
+        // 1. Initial synthesis fails with OAuth expiry
+        state.synthesize_finished_chia_plans(Vec::new());
+        let calls_after_first = fs::read_to_string(&calls_log).unwrap_or_default();
+        assert_eq!(calls_after_first.lines().count(), 1);
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            let err = mgr.chia.last_llm_error.as_ref().expect("llm error set");
+            assert!(err.auth_required);
+            assert_eq!(err.source, "synthesis");
+            assert_eq!(err.target_project_id.as_deref(), Some("proj-s"));
+            assert_eq!(err.target_session_id.as_deref(), Some("s-synth"));
+            assert!(!mgr.chia.integrated_session_keys.contains("plan-synth-1"));
+        }
+
+        // 2. Repeated ticks while waiting for auth are suppressed (no extra CLI invocations)
+        state.synthesize_finished_chia_plans(Vec::new());
+        state.synthesize_finished_chia_plans(Vec::new());
+        let calls_during_wait = fs::read_to_string(&calls_log).unwrap_or_default();
+        assert_eq!(calls_during_wait.lines().count(), 1);
+
+        // 3. After auth recovers, synthesis runs once and marks plan-synth-1 integrated
+        fs::write(&auth_ok_flag, "ok").expect("write auth_ok");
+        let recovered_provider = crate::providers::ProviderAuthQuotaStatus {
+            id: "claude_code".to_string(),
+            display_name: "Claude Code".to_string(),
+            available: true,
+            logged_in: true,
+            auth_method: "claude.ai".to_string(),
+            account_email: Some("user@example.com".to_string()),
+            plan_label: Some("Pro".to_string()),
+            remaining_percent: None,
+            used_percent: None,
+            quota_window_label: None,
+            resets_at_epoch: None,
+            secondary_remaining_percent: None,
+            secondary_window_label: None,
+            usage_summary: String::new(),
+            login_command_hint: "claude auth login".to_string(),
+            cooldown_until_epoch: None,
+            cooldown_reason: None,
+            exhausted_models: Vec::new(),
+            status_level: "ok".to_string(),
+            accounts_info: Default::default(),
+        };
+        assert!(state.notify_chia_provider_statuses_updated(&[recovered_provider]));
+        state.synthesize_finished_chia_plans(Vec::new());
+        state.synthesize_finished_chia_plans(Vec::new());
+        let calls_after_recovery = fs::read_to_string(&calls_log).unwrap_or_default();
+        assert_eq!(calls_after_recovery.lines().count(), 2);
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.last_llm_error.is_none());
+            assert!(mgr.chia.integrated_session_keys.contains("plan-synth-1"));
+            let synth_count = mgr
+                .chia
+                .history
+                .iter()
+                .filter(|h| h.event_type == "synthesis" && h.session_id.as_deref() == Some("s-synth"))
+                .count();
+            assert_eq!(synth_count, 1);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
