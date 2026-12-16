@@ -812,4 +812,123 @@ describe("deriveChiaActivityState", () => {
     expect(boundEffortForShortTurn("high", false)).toBe("high");
     expect(boundEffortForShortTurn("persistent", true)).toBe("low");
   });
+
+  test("keeps auth failure target separate from parallel awaiting_approval and switches cleanly after recovery", () => {
+    const authErr = {
+      code: "oauth_expired",
+      kindLabel: "OAuth 期限切れ",
+      provider: "claude_code",
+      providerLabel: "Claude Code",
+      accountId: "default",
+      modelId: "claude-opus-5.5",
+      reason: "OAuth トークンが期限切れです",
+      recoveryAction: "再ログインしてください",
+      authRequired: true,
+      occurredAtEpoch: 2000,
+      source: "delegation" as const,
+      targetProjectId: "proj-b",
+      targetProjectName: "ProjB",
+      targetSessionId: "s-b1",
+      targetTitle: "Beta Auth Target",
+    };
+    const approvalRun = {
+      projectId: "proj-a",
+      projectName: "ProjA",
+      sessionId: "s-a1",
+      kind: "quick_session",
+      status: "awaiting_approval",
+      summary: "Alpha 承認待ち",
+    };
+    const statusDuringAuthWait = makeChiaStatus({
+      decision: {
+        state: "waiting_human",
+        permittedProjectCount: 2,
+        summary: "Claude Code の認証待ち",
+        evaluatedAtEpoch: 2000,
+        lastError: "",
+      },
+      llmError: authErr,
+      activity: {
+        phase: "waiting_human",
+        label: "認証待ち",
+        isActive: false,
+        targetProjectId: "proj-b",
+        targetProjectName: "ProjB",
+        targetSessionId: "s-b1",
+        targetTitle: "Beta Auth Target",
+        workSummary: "Claude Code の認証待ち (OAuth 期限切れ)",
+        activeBots: [],
+        activeBotCount: 0,
+        activeRuns: [approvalRun],
+        llmError: authErr,
+        approvalWait: {
+          source: "run",
+          projectId: "proj-a",
+          projectName: "ProjA",
+          sessionId: "s-a1",
+          title: "Alpha 承認待ち",
+          summary: "承認待ち: Alpha 承認待ち",
+        },
+        updatedAtEpoch: 2005,
+      },
+    });
+    const actDuringWait = deriveChiaActivityState({
+      chiaStatus: statusDuringAuthWait,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 2005,
+    });
+    expect(actDuringWait.phase).toBe("waiting_human");
+    expect(actDuringWait.label).toBe("認証待ち");
+    expect(actDuringWait.targetProjectId).toBe("proj-b");
+    expect(actDuringWait.targetSessionId).toBe("s-b1");
+    expect(actDuringWait.workSummary).toContain("認証待ち");
+    expect(actDuringWait.approvalWait?.sessionId).toBe("s-a1");
+
+    const statusAfterRecovery = makeChiaStatus({
+      decision: {
+        state: "waiting_human",
+        permittedProjectCount: 2,
+        summary: "承認待ち",
+        evaluatedAtEpoch: 2010,
+        lastError: "",
+      },
+      activity: {
+        phase: "waiting_human",
+        label: "判断待ち",
+        isActive: false,
+        targetProjectId: "proj-a",
+        targetProjectName: "ProjA",
+        targetSessionId: "s-a1",
+        targetTitle: "Alpha 承認待ち",
+        workSummary: "承認待ち: Alpha 承認待ち",
+        activeBots: [],
+        activeBotCount: 0,
+        activeRuns: [approvalRun],
+        approvalWait: {
+          source: "run",
+          projectId: "proj-a",
+          projectName: "ProjA",
+          sessionId: "s-a1",
+          title: "Alpha 承認待ち",
+          summary: "承認待ち: Alpha 承認待ち",
+        },
+        updatedAtEpoch: 2015,
+      },
+    });
+    const actAfterRecovery = deriveChiaActivityState({
+      chiaStatus: statusAfterRecovery,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 2015,
+    });
+    expect(actAfterRecovery.phase).toBe("waiting_human");
+    expect(actAfterRecovery.label).toBe("判断待ち");
+    expect(actAfterRecovery.targetProjectId).toBe("proj-a");
+    expect(actAfterRecovery.targetSessionId).toBe("s-a1");
+  });
 });

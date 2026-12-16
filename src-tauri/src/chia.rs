@@ -1313,20 +1313,25 @@ impl ChiaCoordinator {
             self.record_human_prompt_episodes(&candidates);
         }
         let reason = Self::format_llm_error_reason(&info);
-        if let Some(top) = candidates.first_mut() {
-            top.reason = reason;
-        }
-        let top = candidates.first().cloned();
-        self.decision.top_candidate = top.clone();
+        // 候補が1件だけのときのみ対象を特定でき、複数候補の評価失敗時は未選択の先頭候補へ帰属させない。
+        let single_target = if candidates.len() == 1 {
+            if let Some(only) = candidates.first_mut() {
+                only.reason = reason;
+            }
+            candidates.first().cloned()
+        } else {
+            None
+        };
+        self.decision.top_candidate = single_target.clone();
         self.decision.candidate_count = candidates.len();
         self.decision.permitted_project_count = permitted_count;
         self.candidates = candidates;
         self.record_llm_error_transition(
             info,
             "evaluation_failed",
-            top.as_ref().map(|c| c.project_id.as_str()),
-            top.as_ref().map(|c| c.project_name.as_str()),
-            top.as_ref().map(|c| c.session_id.as_str()),
+            single_target.as_ref().map(|c| c.project_id.as_str()),
+            single_target.as_ref().map(|c| c.project_name.as_str()),
+            single_target.as_ref().map(|c| c.session_id.as_str()),
             "escalate_attention",
             global_paused,
             now_epoch,
@@ -1878,43 +1883,6 @@ impl ChiaCoordinator {
                 }
             }
             "waiting_human" => {
-                if let Some(b) = approval_bot {
-                    let msg = format!("承認待ち: {} ({})", b.objective, b.role.as_str());
-                    return ActivityTargetResolved {
-                        project_id: Some(b.project_id.clone()),
-                        project_name: self.resolve_project_name_for_id(&b.project_id),
-                        session_id: Some(b.session_id.clone()),
-                        title: Some(b.objective.clone()),
-                        rationale: Some(msg.clone()),
-                        work_summary: msg,
-                    };
-                }
-                if let Some(r) = active_runs.iter().find(|r| r.status == "awaiting_approval") {
-                    let exact_cand = self
-                        .candidates
-                        .iter()
-                        .find(|c| c.project_id == r.project_id && c.session_id == r.session_id);
-                    let pname = (!r.project_name.is_empty())
-                        .then(|| r.project_name.clone())
-                        .or_else(|| self.resolve_project_name_for_id(&r.project_id));
-                    let work_summary = format!("承認待ち: {}", r.summary);
-                    let rationale = exact_cand
-                        .map(|c| c.reason.clone())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| work_summary.clone());
-                    return ActivityTargetResolved {
-                        project_id: Some(r.project_id.clone()),
-                        project_name: pname,
-                        session_id: Some(r.session_id.clone()),
-                        title: Some(
-                            exact_cand
-                                .map(|c| c.title.clone())
-                                .unwrap_or_else(|| r.summary.clone()),
-                        ),
-                        rationale: Some(rationale),
-                        work_summary,
-                    };
-                }
                 if let Some(ref err) = self.last_llm_error {
                     let work_summary = if err.auth_required && !err.provider_label.is_empty() {
                         format!("{} の認証待ち ({})", err.provider_label, err.kind_label)
@@ -1950,6 +1918,43 @@ impl ChiaCoordinator {
                         project_name: err_pname,
                         session_id: err_sid,
                         title: err_title,
+                        rationale: Some(rationale),
+                        work_summary,
+                    };
+                }
+                if let Some(b) = approval_bot {
+                    let msg = format!("承認待ち: {} ({})", b.objective, b.role.as_str());
+                    return ActivityTargetResolved {
+                        project_id: Some(b.project_id.clone()),
+                        project_name: self.resolve_project_name_for_id(&b.project_id),
+                        session_id: Some(b.session_id.clone()),
+                        title: Some(b.objective.clone()),
+                        rationale: Some(msg.clone()),
+                        work_summary: msg,
+                    };
+                }
+                if let Some(r) = active_runs.iter().find(|r| r.status == "awaiting_approval") {
+                    let exact_cand = self
+                        .candidates
+                        .iter()
+                        .find(|c| c.project_id == r.project_id && c.session_id == r.session_id);
+                    let pname = (!r.project_name.is_empty())
+                        .then(|| r.project_name.clone())
+                        .or_else(|| self.resolve_project_name_for_id(&r.project_id));
+                    let work_summary = format!("承認待ち: {}", r.summary);
+                    let rationale = exact_cand
+                        .map(|c| c.reason.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| work_summary.clone());
+                    return ActivityTargetResolved {
+                        project_id: Some(r.project_id.clone()),
+                        project_name: pname,
+                        session_id: Some(r.session_id.clone()),
+                        title: Some(
+                            exact_cand
+                                .map(|c| c.title.clone())
+                                .unwrap_or_else(|| r.summary.clone()),
+                        ),
                         rationale: Some(rationale),
                         work_summary,
                     };
@@ -2133,6 +2138,72 @@ impl ChiaCoordinator {
         }
     }
 
+    fn build_parallel_approval_wait_json(
+        &self,
+        approval_bot: Option<&crate::chia_bots::ChiaBotTask>,
+        active_runs: &[ChiaActiveRunSummary],
+    ) -> Option<JsonValue> {
+        if let Some(b) = approval_bot {
+            let summary = format!("承認待ち: {} ({})", b.objective, b.role.as_str());
+            let mut obj = JsonObjectBuilder::new()
+                .str("source", "bot")
+                .str("projectId", &b.project_id)
+                .str("sessionId", &b.session_id)
+                .str("title", &b.objective)
+                .str("summary", &summary);
+            if let Some(pname) = self.resolve_project_name_for_id(&b.project_id) {
+                obj = obj.str("projectName", &pname);
+            }
+            return Some(obj.build());
+        }
+        if let Some(r) = active_runs.iter().find(|r| r.status == "awaiting_approval") {
+            let exact_cand = self
+                .candidates
+                .iter()
+                .find(|c| c.project_id == r.project_id && c.session_id == r.session_id);
+            let pname = (!r.project_name.is_empty())
+                .then(|| r.project_name.clone())
+                .or_else(|| self.resolve_project_name_for_id(&r.project_id));
+            let title = exact_cand
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| r.summary.clone());
+            let summary = format!("承認待ち: {}", r.summary);
+            let mut obj = JsonObjectBuilder::new()
+                .str("source", "run")
+                .str("projectId", &r.project_id)
+                .str("sessionId", &r.session_id)
+                .str("title", &title)
+                .str("summary", &summary);
+            if let Some(name) = pname {
+                obj = obj.str("projectName", &name);
+            }
+            return Some(obj.build());
+        }
+        None
+    }
+
+    fn append_activity_error_and_approval(
+        &self,
+        mut b: JsonObjectBuilder,
+        paused: bool,
+        disabled: bool,
+        approval_bot: Option<&crate::chia_bots::ChiaBotTask>,
+        effective_runs: &[ChiaActiveRunSummary],
+    ) -> JsonObjectBuilder {
+        if paused || disabled {
+            return b;
+        }
+        if let Some(ref err) = self.last_llm_error {
+            b = b.val("llmError", err.to_json_value());
+        }
+        if let Some(approval_json) =
+            self.build_parallel_approval_wait_json(approval_bot, effective_runs)
+        {
+            b = b.val("approvalWait", approval_json);
+        }
+        b
+    }
+
     #[expect(clippy::too_many_arguments, reason = "活動スナップショット構築に必要な状態と委任対象コンテキストを受け取るため")]
     pub fn build_activity_json_value_with_runs_and_delegation(
         &self,
@@ -2265,11 +2336,13 @@ impl ChiaCoordinator {
         if let Some(ref lo) = latest_outcome {
             b = b.val("latestOutcome", Self::build_latest_outcome_json(lo, latest_is_recent));
         }
-        if !paused && !disabled {
-            if let Some(ref err) = self.last_llm_error {
-                b = b.val("llmError", err.to_json_value());
-            }
-        }
+        b = self.append_activity_error_and_approval(
+            b,
+            paused,
+            disabled,
+            approval_bot,
+            effective_runs,
+        );
         b.build()
     }
 

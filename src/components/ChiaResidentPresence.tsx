@@ -241,6 +241,12 @@ function ChiaPopoverContent(props: {
         onOpenProviderLogin={props.onOpenProviderLogin}
         onRetryChiaEvaluate={props.onRetryChiaEvaluate}
       />
+      {chiaActivity.approvalWait && (chiaActivity.llmError || chiaStatus?.llmError) && (
+        <div className="chia-popover-outcome" data-testid="chia-popover-approval-wait">
+          承認待ち: {chiaActivity.approvalWait.projectName ?? chiaActivity.approvalWait.projectId} /{" "}
+          {chiaActivity.approvalWait.title || chiaActivity.approvalWait.sessionId}
+        </div>
+      )}
       <ChiaPopoverBotList bots={chiaActivity.activeBots} />
       {chiaActivity.latestOutcome && (
         <div className="chia-popover-outcome">

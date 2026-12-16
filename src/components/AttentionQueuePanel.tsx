@@ -369,6 +369,22 @@ function ChiaSummaryLlmError(props: {
   );
 }
 
+function ChiaParallelApprovalBanner(props: {
+  chiaActivity: ChiaActivityState | undefined;
+  chiaStatus: ChiaStatusResponse | null | undefined;
+}) {
+  const approvalWait = props.chiaActivity?.approvalWait;
+  const hasLlmError = Boolean(props.chiaActivity?.llmError || props.chiaStatus?.llmError);
+  if (!approvalWait || !hasLlmError) return null;
+  const targetProject = approvalWait.projectName ?? approvalWait.projectId;
+  const targetTitle = approvalWait.title || approvalWait.sessionId;
+  return (
+    <div className="chia-rationale-text" data-testid="chia-banner-approval-wait">
+      並行中の承認待ち: {targetProject} / {targetTitle}
+    </div>
+  );
+}
+
 function ChiaSummaryBanner(props: {
   chiaActivity: ChiaActivityState | undefined;
   chiaStatus: ChiaStatusResponse | null | undefined;
@@ -436,6 +452,7 @@ function ChiaSummaryBanner(props: {
         onOpenProviderLogin={onOpenProviderLogin}
         onRetryChiaEvaluate={onRetryChiaEvaluate}
       />
+      <ChiaParallelApprovalBanner chiaActivity={chiaActivity} chiaStatus={chiaStatus} />
       <ChiaInsightsRow chiaGrowth={chiaGrowth} />
       {vm.showBotsStrip && <ChiaBotsStrip chiaBots={chiaBots} />}
       {canDelegateToChia && onDelegateToChia && (

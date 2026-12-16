@@ -10239,4 +10239,242 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_auth_failure_separates_parallel_approval_wait_and_multi_candidate_eval_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chiasma-chia-parallel-auth-approval");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo_a.join(".chiasma")).expect("mkdir .chiasma a");
+        fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir .chiasma b");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(
+            repo_a.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-a1","title":"Alpha Approval","agent":"claude_code","status":"awaiting_approval","sessionLogs":[]}
+            ]}"#,
+        )
+        .expect("ws a");
+        fs::write(
+            repo_b.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-b1","title":"Beta Auth Target","agent":"claude_code","status":"needs_decision","stopReason":"disconnected","sessionLogs":[]},
+                {"id":"s-b2","title":"Beta Parallel Approval","agent":"claude_code","status":"awaiting_approval","sessionLogs":[]}
+            ]}"#,
+        )
+        .expect("ws b");
+
+        let mock_claude = bin_dir.join("claude");
+        fs::write(
+            &mock_claude,
+            "#!/bin/sh\necho 'Error: OAuth token has expired. Please run claude auth login' >&2\nexit 1\n",
+        )
+        .expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
+        if let Some(tc) = lock_or_recover(&state.toolchains).iter_mut().find(|t| t.id == "claude_code") {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"claude_code","chiaModelId":"claude-opus-5.5","chiaEffort":"high"}"#,
+            )
+            .expect("save settings");
+
+        let (proj_a, proj_b) = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let mut pa = reg.projects[0].clone();
+            pa.id = "proj-a".to_string();
+            pa.name = "ProjA".to_string();
+            pa.primary_repo_path = Some(repo_a.to_string_lossy().to_string());
+            pa.archived = false;
+            pa.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: Default::default(),
+            };
+            let mut pb = pa.clone();
+            pb.id = "proj-b".to_string();
+            pb.name = "ProjB".to_string();
+            pb.primary_repo_path = Some(repo_b.to_string_lossy().to_string());
+            reg.projects = vec![pa.clone(), pb.clone()];
+            (pa, pb)
+        };
+
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.decision.permitted_project_count = 2;
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Monitoring;
+        }
+
+        // 1. Delegation fails auth on proj-b / s-b1 while proj-a / s-a1 is awaiting_approval
+        let _ = state
+            .plan_and_delegate_chia_bots(&proj_b, "s-b1", "調査して", "quick", None, None, 0)
+            .expect_err("expected oauth error");
+        let approval_run_a = crate::chia::ChiaActiveRunSummary {
+            project_id: "proj-a".to_string(),
+            project_name: "ProjA".to_string(),
+            session_id: "s-a1".to_string(),
+            action_kind: "auto_resume".to_string(),
+            status: "awaiting_approval".to_string(),
+            summary: "Alpha 承認待ち操作".to_string(),
+            started_at_epoch: 100,
+        };
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            let act = mgr.chia.build_activity_json_value_with_runs(
+                false,
+                false,
+                false,
+                &mgr.in_flight_projects,
+                std::slice::from_ref(&approval_run_a),
+                300,
+            );
+            // Primary target & label must stay on proj-b / s-b1 (auth_required), never mixed with s-a1!
+            assert_eq!(act.get("label").and_then(JsonValue::as_str), Some("認証待ち"));
+            assert_eq!(act.get("targetProjectId").and_then(JsonValue::as_str), Some("proj-b"));
+            assert_eq!(act.get("targetSessionId").and_then(JsonValue::as_str), Some("s-b1"));
+            assert!(act
+                .get("workSummary")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains("認証待ち") && !s.contains("承認待ち")));
+            // Parallel approvalWait must still be separately identifiable as proj-a / s-a1
+            assert_eq!(act.pointer("/approvalWait/projectId").and_then(JsonValue::as_str), Some("proj-a"));
+            assert_eq!(act.pointer("/approvalWait/sessionId").and_then(JsonValue::as_str), Some("s-a1"));
+        }
+
+        // 2. Restart preserves proj-b / s-b1 auth origin even when same-project s-b2 is awaiting_approval
+        let reloaded = crate::chia::ChiaCoordinator::load(&state.chiasma_home_dir());
+        let approval_run_b2 = crate::chia::ChiaActiveRunSummary {
+            project_id: "proj-b".to_string(),
+            project_name: "ProjB".to_string(),
+            session_id: "s-b2".to_string(),
+            action_kind: "auto_resume".to_string(),
+            status: "awaiting_approval".to_string(),
+            summary: "Beta 承認待ち操作".to_string(),
+            started_at_epoch: 105,
+        };
+        let act_reloaded = reloaded.build_activity_json_value_with_runs(
+            false,
+            false,
+            false,
+            &HashSet::new(),
+            &[approval_run_b2],
+            310,
+        );
+        assert_eq!(act_reloaded.get("label").and_then(JsonValue::as_str), Some("認証待ち"));
+        assert_eq!(act_reloaded.get("targetSessionId").and_then(JsonValue::as_str), Some("s-b1"));
+        assert_eq!(act_reloaded.pointer("/approvalWait/sessionId").and_then(JsonValue::as_str), Some("s-b2"));
+
+        // 3. After auth recovers, activity transitions cleanly to s-a1 approval wait
+        assert_parallel_recovery_switches_to_approval_wait(&state, approval_run_a);
+
+        // 4. Multi-candidate evaluation failure (2+ candidates) must NOT attribute to unselected first candidate
+        assert_multi_candidate_eval_failure_unattributed(&state, proj_a, proj_b);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn assert_parallel_recovery_switches_to_approval_wait(
+        state: &DesktopAppState,
+        approval_run_a: crate::chia::ChiaActiveRunSummary,
+    ) {
+        let recovered_provider = crate::providers::ProviderAuthQuotaStatus {
+            id: "claude_code".to_string(),
+            display_name: "Claude Code".to_string(),
+            available: true,
+            logged_in: true,
+            auth_method: "claude.ai".to_string(),
+            account_email: Some("user@example.com".to_string()),
+            plan_label: Some("Pro".to_string()),
+            remaining_percent: None,
+            used_percent: None,
+            quota_window_label: None,
+            resets_at_epoch: None,
+            secondary_remaining_percent: None,
+            secondary_window_label: None,
+            usage_summary: String::new(),
+            login_command_hint: "claude auth login".to_string(),
+            cooldown_until_epoch: None,
+            cooldown_reason: None,
+            exhausted_models: Vec::new(),
+            status_level: "ok".to_string(),
+            accounts_info: Default::default(),
+        };
+        assert!(state.notify_chia_provider_statuses_updated(&[recovered_provider]));
+        let mgr = lock_or_recover(&state.resident_agent);
+        let act_recovered = mgr.chia.build_activity_json_value_with_runs(
+            false,
+            false,
+            false,
+            &mgr.in_flight_projects,
+            &[approval_run_a],
+            320,
+        );
+        assert_eq!(act_recovered.get("label").and_then(JsonValue::as_str), Some("判断待ち"));
+        assert_eq!(act_recovered.get("targetProjectId").and_then(JsonValue::as_str), Some("proj-a"));
+        assert_eq!(act_recovered.get("targetSessionId").and_then(JsonValue::as_str), Some("s-a1"));
+        assert!(act_recovered.get("llmError").is_none());
+    }
+
+    fn assert_multi_candidate_eval_failure_unattributed(
+        state: &DesktopAppState,
+        proj_a: ProjectRecord,
+        proj_b: ProjectRecord,
+    ) {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        let cand1 = crate::chia::ChiaCandidate {
+            project_id: "proj-a".to_string(),
+            project_name: "ProjA".to_string(),
+            session_id: "s-a1".to_string(),
+            kind: "quick_session".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "First Candidate".to_string(),
+            permission: "auto_resume".to_string(),
+            action_kind: crate::chia::ChiaActionKind::AutoResume,
+            executable_autonomously: true,
+            reason: "orig 1".to_string(),
+            factors: Default::default(),
+            pr_number: None,
+            pr_url: None,
+            stop_reason: "disconnected".to_string(),
+            waiting_ms: 0,
+            blocked_work_count: 0,
+        };
+        let mut cand2 = cand1.clone();
+        cand2.project_id = "proj-b".to_string();
+        cand2.project_name = "ProjB".to_string();
+        cand2.session_id = "s-b1".to_string();
+        cand2.title = "Second Candidate".to_string();
+        let info = build_chia_llm_error_info(
+            crate::cli_llm::CliLlmError::ExitFailure(crate::cli_llm::ExitFailureKind::OAuthExpired),
+            "claude_code",
+            "default",
+            "claude-opus-5.5",
+            330,
+        );
+        mgr.chia.apply_llm_evaluation_failure_with_info(
+            &[proj_a, proj_b],
+            vec![cand1, cand2],
+            info,
+            false,
+            330,
+        );
+        assert!(mgr.chia.decision.top_candidate.is_none());
+        let act_multi = mgr
+            .chia
+            .build_activity_json_value(false, false, false, &mgr.in_flight_projects, 330);
+        assert_eq!(act_multi.get("label").and_then(JsonValue::as_str), Some("認証待ち"));
+        assert!(act_multi.get("targetProjectId").is_none());
+        assert!(act_multi.get("targetSessionId").is_none());
+    }
 }
