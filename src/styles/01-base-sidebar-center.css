@@ -419,6 +419,13 @@ body {
   min-width: 0;
 }
 
+.center-header-collapsed-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .center-title-dropdown {
   display: flex;
   align-items: center;
@@ -1567,6 +1574,8 @@ body {
   left: 8px;
   width: 288px;
   max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
   z-index: 220;
   padding: 10px 12px;
   display: flex;
@@ -1575,11 +1584,43 @@ body {
   border: 1px solid rgba(255, 255, 255, 0.1);
 }
 
+.chia-header-wrap .codex-inline-popover.chia-resident-popover {
+  left: 0;
+  max-width: calc(100vw - 32px);
+}
+
 .chia-popover-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.chia-popover-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chia-popover-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: #a1a1aa;
+  cursor: pointer;
+  flex-shrink: 0;
+  outline: none;
+}
+
+.chia-popover-close-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f4f4f6;
 }
 
 .chia-popover-project {

@@ -1,12 +1,19 @@
 import React, { useState } from "react";
 import { isImeComposingEvent } from "../lib/ime";
-import type { ChiaBotTask, ChiaBotsResponse, ChiaGrowthResponse, ChiaStatusResponse } from "../lib/chia";
+import type {
+  ChiaActivityState,
+  ChiaBotTask,
+  ChiaBotsResponse,
+  ChiaGrowthResponse,
+  ChiaStatusResponse,
+} from "../lib/chia";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import type { AttentionQueueItem } from "../lib/sessionSupervisor";
 import type { DecisionOption } from "../types/kanban";
 import {
   ChiaAvatar,
   botTaskStatusToMood,
+  chiaActivityPhaseToMood,
   chiaLifecycleToMood,
   deriveBotAvatarConfig,
 } from "./ChiaAvatar";
@@ -18,6 +25,7 @@ export interface AttentionQueuePanelProps {
   autoResumePaused: boolean;
   residentActive?: boolean | undefined;
   residentPaused?: boolean | undefined;
+  chiaActivity?: ChiaActivityState | undefined;
   chiaStatus?: ChiaStatusResponse | null | undefined;
   chiaBots?: ChiaBotsResponse | null | undefined;
   chiaGrowth?: ChiaGrowthResponse | null | undefined;
@@ -174,21 +182,66 @@ function deriveBannerMood(
   return baseMood;
 }
 
-function readBannerViewModel(
+function resolveBannerTopTarget(
+  chiaActivity: ChiaActivityState | undefined,
+  top: ChiaStatusResponse["decision"]["topCandidate"] | undefined,
+  topMatchesTarget: boolean
+): string {
+  if (chiaActivity?.targetProjectName) {
+    return topMatchesTarget && top
+      ? `${chiaActivity.targetProjectName} / ${top.title}`
+      : chiaActivity.targetProjectName;
+  }
+  return top ? `${top.projectName} / ${top.title}` : "";
+}
+
+function isTopMatchingTarget(
+  top: ChiaStatusResponse["decision"]["topCandidate"] | undefined,
+  targetPid: string | undefined
+): boolean {
+  if (!top) return false;
+  return !targetPid || top.projectId === targetPid;
+}
+
+function formatBannerOutcome(chiaActivity: ChiaActivityState | undefined): string {
+  const outcome = chiaActivity?.latestOutcome;
+  return outcome ? `${outcome.summary} (${outcome.outcome})` : "";
+}
+
+function resolveBannerMood(
+  chiaActivity: ChiaActivityState | undefined,
   chiaStatus: ChiaStatusResponse | null | undefined,
   chiaBots: ChiaBotsResponse | null | undefined
 ) {
-  const decision = chiaStatus ? chiaStatus.decision : undefined;
-  const top = decision ? decision.topCandidate : undefined;
-  const latestHistory = chiaStatus ? chiaStatus.history[0] : undefined;
-  const topReason = top ? top.reason : latestHistory ? latestHistory.reason : "";
+  return chiaActivity
+    ? chiaActivityPhaseToMood(chiaActivity.phase)
+    : deriveBannerMood(chiaStatus, chiaBots);
+}
+
+function resolveBannerSummary(
+  chiaActivity: ChiaActivityState | undefined,
+  chiaStatus: ChiaStatusResponse | null | undefined
+): string {
+  if (chiaActivity) return chiaActivity.workSummary;
+  return chiaStatus ? chiaStatus.decision.summary : "待機中";
+}
+
+function readBannerViewModel(
+  chiaActivity: ChiaActivityState | undefined,
+  chiaStatus: ChiaStatusResponse | null | undefined,
+  chiaBots: ChiaBotsResponse | null | undefined
+) {
+  const top = chiaStatus?.decision.topCandidate;
+  const topMatches = isTopMatchingTarget(top, chiaActivity?.targetProjectId);
   return {
-    appearance: chiaStatus ? chiaStatus.appearance : undefined,
-    mood: deriveBannerMood(chiaStatus, chiaBots),
-    summaryText: decision ? decision.summary : "待機中",
-    topTarget: top ? `${top.projectName} / ${top.title}` : "",
-    topReason,
-    latestOutcome: latestHistory ? `${latestHistory.summary} (${latestHistory.outcome})` : "",
+    appearance: chiaStatus?.appearance,
+    phase: chiaActivity?.phase,
+    phaseLabel: chiaActivity?.label,
+    mood: resolveBannerMood(chiaActivity, chiaStatus, chiaBots),
+    summaryText: resolveBannerSummary(chiaActivity, chiaStatus),
+    topTarget: resolveBannerTopTarget(chiaActivity, top, topMatches),
+    topReason: topMatches && top ? top.reason : "",
+    latestOutcome: formatBannerOutcome(chiaActivity),
   };
 }
 
@@ -214,16 +267,18 @@ function ChiaInsightsRow({ chiaGrowth }: { chiaGrowth: ChiaGrowthResponse | null
 }
 
 function ChiaSummaryBanner(props: {
+  chiaActivity: ChiaActivityState | undefined;
   chiaStatus: ChiaStatusResponse | null | undefined;
   chiaBots: ChiaBotsResponse | null | undefined;
   chiaGrowth: ChiaGrowthResponse | null | undefined;
   canDelegateToChia: boolean;
   onDelegateToChia: ((objective: string) => Promise<boolean>) | undefined;
 }) {
-  const { chiaStatus, chiaBots, chiaGrowth, canDelegateToChia, onDelegateToChia } = props;
-  if (!chiaStatus && !canDelegateToChia) return null;
+  const { chiaActivity, chiaStatus, chiaBots, chiaGrowth, canDelegateToChia, onDelegateToChia } =
+    props;
+  if (!chiaActivity && !chiaStatus && !canDelegateToChia) return null;
 
-  const vm = readBannerViewModel(chiaStatus, chiaBots);
+  const vm = readBannerViewModel(chiaActivity, chiaStatus, chiaBots);
 
   return (
     <section className="chia-summary-card" data-testid="chia-summary-card">
@@ -235,6 +290,14 @@ function ChiaSummaryBanner(props: {
           testId="chia-banner-avatar"
         />
         <span className="chia-badge">Chia</span>
+        {vm.phase && vm.phaseLabel && (
+          <span
+            className={`chia-phase-pill chia-phase-pill--${vm.phase}`}
+            data-testid="chia-banner-phase"
+          >
+            {vm.phaseLabel}
+          </span>
+        )}
         <span className="chia-summary-text" data-testid="chia-decision-summary">
           {vm.summaryText}
         </span>
@@ -270,6 +333,7 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
     autoResumePaused,
     residentActive,
     residentPaused,
+    chiaActivity,
     chiaStatus,
     chiaBots,
     chiaGrowth,
@@ -323,6 +387,7 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
       </header>
 
       <ChiaSummaryBanner
+        chiaActivity={chiaActivity}
         chiaStatus={chiaStatus}
         chiaBots={chiaBots}
         chiaGrowth={chiaGrowth}

@@ -13,6 +13,7 @@ import {
   deriveBotAvatarConfig,
   toBotRoleSafe,
 } from "./ChiaAvatar";
+import { IconClose } from "./Icons";
 
 export interface ChiaResidentPresenceProps {
   chiaStatus: ChiaStatusResponse | null;
@@ -127,9 +128,20 @@ function ChiaPopoverContent(props: {
         <span className={`chia-phase-pill chia-phase-pill--${chiaActivity.phase}`}>
           {chiaActivity.label}
         </span>
-        {chiaActivity.targetProjectName && (
-          <span className="chia-popover-project">{chiaActivity.targetProjectName}</span>
-        )}
+        <div className="chia-popover-head-right">
+          {chiaActivity.targetProjectName && (
+            <span className="chia-popover-project">{chiaActivity.targetProjectName}</span>
+          )}
+          <button
+            type="button"
+            className="chia-popover-close-btn"
+            data-testid="chia-popover-close"
+            aria-label="閉じる"
+            onClick={onClose}
+          >
+            <IconClose />
+          </button>
+        </div>
       </div>
       <div className="chia-popover-rationale">{rationale}</div>
       <ChiaPopoverBotList bots={chiaActivity.activeBots} />

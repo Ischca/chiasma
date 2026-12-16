@@ -1332,6 +1332,152 @@ impl ChiaCoordinator {
             .build_string()
     }
 
+    fn is_completion_outcome_history(h: &ChiaHistoryEntry) -> bool {
+        h.event_type == "outcome"
+            || (h.event_type == "synthesis" && h.outcome != "failed")
+            || h.outcome == "completed"
+    }
+
+    fn resolve_project_name_for_id(&self, project_id: &str) -> Option<String> {
+        if project_id.is_empty() {
+            return None;
+        }
+        if let Some(c) = self.decision.top_candidate.as_ref() {
+            if c.project_id == project_id && !c.project_name.trim().is_empty() {
+                return Some(c.project_name.clone());
+            }
+        }
+        if let Some(c) = self
+            .candidates
+            .iter()
+            .find(|c| c.project_id == project_id && !c.project_name.trim().is_empty())
+        {
+            return Some(c.project_name.clone());
+        }
+        self.history.iter().find_map(|h| {
+            if h.project_id.as_deref() == Some(project_id) {
+                h.project_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn resolve_activity_target_and_summary(
+        &self,
+        phase: &str,
+        running_bot: Option<&crate::chia_bots::ChiaBotTask>,
+        approval_bot: Option<&crate::chia_bots::ChiaBotTask>,
+        queued_count: usize,
+        in_flight_projects: &HashSet<String>,
+        latest_outcome: Option<&(String, String, u64, Option<String>, Option<String>)>,
+    ) -> (Option<String>, Option<String>, String) {
+        let top_cand = self
+            .decision
+            .top_candidate
+            .as_ref()
+            .or_else(|| self.candidates.first());
+        match phase {
+            "paused" => {
+                let pid = top_cand.map(|c| c.project_id.clone());
+                let pname = top_cand.map(|c| c.project_name.clone());
+                (pid, pname, "一時停止中です".to_string())
+            }
+            "disabled" => (
+                None,
+                None,
+                "常駐監視が有効なプロジェクトがありません".to_string(),
+            ),
+            "judging" => (
+                top_cand.map(|c| c.project_id.clone()),
+                top_cand.map(|c| c.project_name.clone()),
+                "候補の優先順位と次の一手を LLM で評価中".to_string(),
+            ),
+            "delegating" => (
+                top_cand.map(|c| c.project_id.clone()),
+                top_cand.map(|c| c.project_name.clone()),
+                "派生 Bot の計画・結果統合を実行中".to_string(),
+            ),
+            "executing" => {
+                if let Some(b) = running_bot {
+                    return (
+                        Some(b.project_id.clone()),
+                        self.resolve_project_name_for_id(&b.project_id),
+                        format!("{} ({})", b.objective, b.role.as_str()),
+                    );
+                }
+                let mut sorted_flight: Vec<&String> = in_flight_projects.iter().collect();
+                sorted_flight.sort();
+                let pid = top_cand
+                    .filter(|c| in_flight_projects.contains(&c.project_id))
+                    .map(|c| c.project_id.clone())
+                    .or_else(|| sorted_flight.first().map(|s| (*s).clone()));
+                let pname = pid
+                    .as_deref()
+                    .and_then(|id| self.resolve_project_name_for_id(id));
+                let summary = pid
+                    .as_deref()
+                    .and_then(|id| {
+                        self.candidates
+                            .iter()
+                            .find(|c| c.project_id == id)
+                            .map(|c| c.title.clone())
+                    })
+                    .unwrap_or_else(|| "自律実行中".to_string());
+                (pid, pname, summary)
+            }
+            "waiting_human" => {
+                if let Some(b) = approval_bot {
+                    return (
+                        Some(b.project_id.clone()),
+                        self.resolve_project_name_for_id(&b.project_id),
+                        format!("承認待ち: {} ({})", b.objective, b.role.as_str()),
+                    );
+                }
+                let wait_cand = self
+                    .candidates
+                    .iter()
+                    .find(|c| {
+                        matches!(
+                            c.action_kind,
+                            ChiaActionKind::ConfirmNearCompletion
+                                | ChiaActionKind::EscalateAttention
+                        )
+                    })
+                    .or(top_cand);
+                let pid = wait_cand.map(|c| c.project_id.clone());
+                let pname = wait_cand.map(|c| c.project_name.clone());
+                let summary = wait_cand
+                    .map(|c| c.reason.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.decision.summary.clone());
+                (pid, pname, summary)
+            }
+            "completed" => {
+                if let Some((summary, _, _, pid, pname)) = latest_outcome {
+                    return (pid.clone(), pname.clone(), summary.clone());
+                }
+                (None, None, "直近の作業を完了しました".to_string())
+            }
+            _ => {
+                let pid = top_cand.map(|c| c.project_id.clone());
+                let pname = top_cand.map(|c| c.project_name.clone());
+                let summary = if queued_count > 0 {
+                    format!("依存待ち・起動待機中の派生 Bot が {queued_count} 件あります")
+                } else if self.decision.summary.is_empty() {
+                    "許可済みプロジェクトを監視中".to_string()
+                } else {
+                    self.decision.summary.clone()
+                };
+                (pid, pname, summary)
+            }
+        }
+    }
+
     pub fn build_activity_json_value(
         &self,
         paused: bool,
@@ -1350,38 +1496,48 @@ impl ChiaCoordinator {
             self.bots
                 .tasks
                 .iter()
-                .filter(|t| matches!(t.status.as_str(), "running" | "queued" | "approval_wait"))
+                .filter(|t| {
+                    matches!(
+                        t.status.as_str(),
+                        "running" | "queued" | "awaiting_approval" | "approval_wait"
+                    )
+                })
                 .collect()
         };
-        let running_or_queued = active_bots
+        let running_bot = active_bots.iter().copied().find(|t| t.status == "running");
+        let approval_bot = active_bots
             .iter()
-            .any(|t| matches!(t.status.as_str(), "running" | "queued"));
-        let approval_wait = active_bots.iter().any(|t| t.status == "approval_wait");
+            .copied()
+            .find(|t| matches!(t.status.as_str(), "awaiting_approval" | "approval_wait"));
+        let queued_count = active_bots.iter().filter(|t| t.status == "queued").count();
         let waiting_candidate = self.candidates.iter().any(|c| {
             matches!(
                 c.action_kind,
                 ChiaActionKind::ConfirmNearCompletion | ChiaActionKind::EscalateAttention
             )
         });
-        let has_autonomous = self.candidates.iter().any(|c| c.executable_autonomously);
 
         let latest_outcome = self
             .history
             .iter()
-            .find(|h| {
-                h.event_type == "outcome" || matches!(h.outcome.as_str(), "acted" | "completed")
-            })
+            .find(|h| Self::is_completion_outcome_history(h))
             .map(|h| {
+                let pname = h.project_name.clone().or_else(|| {
+                    h.project_id
+                        .as_deref()
+                        .and_then(|id| self.resolve_project_name_for_id(id))
+                });
                 (
                     h.summary.clone(),
                     h.outcome.clone(),
                     h.timestamp_epoch,
-                    h.project_name.clone(),
+                    h.project_id.clone(),
+                    pname,
                 )
             });
         let latest_is_recent = latest_outcome
             .as_ref()
-            .is_some_and(|(_, _, ts, _)| *ts > 0 && now_epoch.saturating_sub(*ts) <= RECENT_COMPLETION_WINDOW_SECS);
+            .is_some_and(|(_, _, ts, _, _)| *ts > 0 && now_epoch.saturating_sub(*ts) <= RECENT_COMPLETION_WINDOW_SECS);
 
         let (phase, label, is_active) = if paused {
             ("paused", "一時停止", false)
@@ -1391,10 +1547,10 @@ impl ChiaCoordinator {
             ("judging", "LLM判断中", true)
         } else if delegating {
             ("delegating", "委任中", true)
-        } else if !in_flight_projects.is_empty() || running_or_queued || has_autonomous {
+        } else if !in_flight_projects.is_empty() || running_bot.is_some() {
             ("executing", "実行中", true)
         } else if self.decision.state == ChiaLifecycleState::WaitingHuman
-            || approval_wait
+            || approval_bot.is_some()
             || waiting_candidate
         {
             ("waiting_human", "判断待ち", false)
@@ -1404,44 +1560,15 @@ impl ChiaCoordinator {
             ("monitoring", "監視中", false)
         };
 
-        let first_bot = active_bots.first().copied();
-        let top_cand = self.decision.top_candidate.as_ref().or_else(|| self.candidates.first());
-        let target_project_id = first_bot
-            .map(|b| b.project_id.clone())
-            .or_else(|| top_cand.map(|c| c.project_id.clone()));
-        let target_project_name = top_cand
-            .map(|c| c.project_name.clone())
-            .or_else(|| {
-                latest_outcome
-                    .as_ref()
-                    .and_then(|(_, _, _, pname)| pname.clone())
-            });
-
-        let work_summary = match phase {
-            "paused" => "一時停止中です".to_string(),
-            "disabled" => "常駐監視が有効なプロジェクトがありません".to_string(),
-            "judging" => "候補の優先順位と次の一手を LLM で評価中".to_string(),
-            "delegating" => "派生 Bot の計画・結果統合を実行中".to_string(),
-            "executing" => first_bot
-                .map(|b| format!("{} ({})", b.objective, b.role.as_str()))
-                .or_else(|| top_cand.map(|c| c.title.clone()))
-                .unwrap_or_else(|| self.decision.summary.clone()),
-            "waiting_human" => top_cand
-                .map(|c| c.reason.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| self.decision.summary.clone()),
-            "completed" => latest_outcome
-                .as_ref()
-                .map(|(s, _, _, _)| s.clone())
-                .unwrap_or_else(|| "直近の作業を完了しました".to_string()),
-            _ => {
-                if self.decision.summary.is_empty() {
-                    "許可済みプロジェクトを監視中".to_string()
-                } else {
-                    self.decision.summary.clone()
-                }
-            }
-        };
+        let (target_project_id, target_project_name, work_summary) = self
+            .resolve_activity_target_and_summary(
+                phase,
+                running_bot,
+                approval_bot,
+                queued_count,
+                in_flight_projects,
+                latest_outcome.as_ref(),
+            );
 
         let active_bots_json: Vec<JsonValue> = active_bots
             .iter()
@@ -1471,7 +1598,7 @@ impl ChiaCoordinator {
         if let Some(ref pname) = target_project_name {
             b = b.str("targetProjectName", pname);
         }
-        if let Some((summary, outcome, ts, pname)) = latest_outcome {
+        if let Some((summary, outcome, ts, _, pname)) = latest_outcome {
             let mut ob = JsonObjectBuilder::new()
                 .str("summary", &summary)
                 .str("outcome", &outcome)
@@ -3189,6 +3316,164 @@ mod tests {
             stale.get("latestOutcome").and_then(|v| v.get("isRecent")).and_then(JsonValue::as_bool),
             Some(false)
         );
+    }
+
+    fn make_test_bot_task(
+        id: &str,
+        project_id: &str,
+        status: &str,
+        objective: &str,
+    ) -> crate::chia_bots::ChiaBotTask {
+        crate::chia_bots::ChiaBotTask {
+            id: id.to_string(),
+            plan_id: "plan-1".to_string(),
+            bot_id: format!("bot-{id}"),
+            project_id: project_id.to_string(),
+            session_id: format!("s-{project_id}"),
+            role: crate::chia_bots::ChiaBotRole::Developer,
+            objective: objective.to_string(),
+            required_permission: crate::projects::ResidentPermission::AutoFix,
+            agent_override: None,
+            depends_on: Vec::new(),
+            status: status.to_string(),
+            paused_by_global: false,
+            retry_count: 0,
+            worktree_path: None,
+            branch: None,
+            commit_sha: None,
+            execution_session_id: None,
+            execution_pid: None,
+            turn_seq: None,
+            started_at_epoch: Some(990),
+            result_summary: None,
+            error_message: None,
+            updated_at_epoch: 990,
+        }
+    }
+
+    #[test]
+    fn test_chia_activity_distinguishes_queued_awaiting_approval_and_ignores_plan_launch_history() {
+        let mut coord = ChiaCoordinator::default();
+        let inf = HashSet::new();
+        coord.decision.state = ChiaLifecycleState::Monitoring;
+        coord.decision.permitted_project_count = 1;
+
+        // 1. Delegation plan & launch notifications must NOT be treated as latestOutcome / completed
+        coord.push_history(
+            995,
+            "bot_delegated",
+            Some("p1"),
+            Some("Project 1"),
+            Some("s1"),
+            "delegate_bots",
+            "Chia が 2 件の派生Botタスクを計画しました",
+            "委任",
+            "acted",
+        );
+        coord.push_history(
+            996,
+            "action_executed",
+            Some("p1"),
+            Some("Project 1"),
+            Some("s1"),
+            "resident_tick",
+            "自動実行を起動",
+            "許可済みプロジェクトでの自動実行を起動",
+            "acted",
+        );
+
+        // 2. Queued (dependency-waiting) bot must NOT be reported as executing
+        coord.bots.tasks.push(make_test_bot_task("t-queued", "p1", "queued", "依存待ちタスク"));
+        let queued_act = coord.build_activity_json_value(false, false, false, &inf, 1000);
+        assert_activity_phase(&queued_act, "monitoring", false, 1);
+        assert!(queued_act.get("latestOutcome").is_none());
+
+        // 3. awaiting_approval bot must surface as waiting_human
+        coord.bots.tasks.push(make_test_bot_task("t-wait", "p1", "awaiting_approval", "破壊的操作の承認待ち"));
+        let wait_act = coord.build_activity_json_value(false, false, false, &inf, 1000);
+        assert_activity_phase(&wait_act, "waiting_human", false, 2);
+
+        // 4. Synthesis completion DOES count as latestOutcome / completed when bots finish
+        coord.bots.tasks.clear();
+        coord.push_history(
+            1005,
+            "synthesis",
+            Some("p1"),
+            Some("Project 1"),
+            Some("s1"),
+            "synthesize_bots",
+            "全派生Botの結果を統合しました",
+            "完了",
+            "ok",
+        );
+        let synth_act = coord.build_activity_json_value(false, false, false, &inf, 1010);
+        assert_activity_phase(&synth_act, "completed", false, 0);
+        assert_eq!(
+            synth_act
+                .get("latestOutcome")
+                .and_then(|v| v.get("summary"))
+                .and_then(JsonValue::as_str),
+            Some("全派生Botの結果を統合しました")
+        );
+    }
+
+    #[test]
+    fn test_chia_activity_multi_project_target_consistency() {
+        let mut coord = ChiaCoordinator::default();
+        let inf = HashSet::new();
+        coord.decision.state = ChiaLifecycleState::Monitoring;
+        coord.decision.permitted_project_count = 2;
+        coord.candidates.push(ChiaCandidate {
+            project_id: "p1".to_string(),
+            project_name: "Project One".to_string(),
+            session_id: "s1".to_string(),
+            kind: "quick".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "P1 Task".to_string(),
+            permission: "auto_fix".to_string(),
+            action_kind: ChiaActionKind::Monitor,
+            executable_autonomously: true,
+            reason: "監視中".to_string(),
+            factors: ChiaPriorityFactors::default(),
+            pr_number: None,
+            pr_url: None,
+            stop_reason: "needs_input".to_string(),
+            waiting_ms: 0,
+            blocked_work_count: 0,
+        });
+        coord.candidates.push(ChiaCandidate {
+            project_id: "p2".to_string(),
+            project_name: "Project Two".to_string(),
+            session_id: "s2".to_string(),
+            kind: "quick".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "P2 Task".to_string(),
+            permission: "auto_fix".to_string(),
+            action_kind: ChiaActionKind::Monitor,
+            executable_autonomously: false,
+            reason: "".to_string(),
+            factors: ChiaPriorityFactors::default(),
+            pr_number: None,
+            pr_url: None,
+            stop_reason: "".to_string(),
+            waiting_ms: 0,
+            blocked_work_count: 0,
+        });
+        coord.decision.top_candidate = coord.candidates.first().cloned();
+
+        // Unstarted executable_autonomously candidate must NOT force executing
+        let idle_act = coord.build_activity_json_value(false, false, false, &inf, 1000);
+        assert_activity_phase(&idle_act, "monitoring", false, 0);
+
+        // Running bot on p2 must resolve targetProjectId="p2" AND targetProjectName="Project Two"
+        coord.bots.tasks.push(make_test_bot_task("t-p2", "p2", "running", "P2のバグ修正"));
+        let exec_act = coord.build_activity_json_value(false, false, false, &inf, 1000);
+        assert_activity_phase(&exec_act, "executing", true, 1);
+        assert_eq!(exec_act.get("targetProjectId").and_then(JsonValue::as_str), Some("p2"));
+        assert_eq!(exec_act.get("targetProjectName").and_then(JsonValue::as_str), Some("Project Two"));
+        assert_eq!(exec_act.get("workSummary").and_then(JsonValue::as_str), Some("P2のバグ修正 (developer)"));
     }
 }
 

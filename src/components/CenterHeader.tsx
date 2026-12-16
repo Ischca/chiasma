@@ -117,6 +117,7 @@ export interface CenterHeaderProps {
   canDelegateToChia: boolean;
   onDelegateToChia: (objective: string) => Promise<boolean>;
   onToggleResidentPause: () => void;
+  onOpenAttentionQueue: () => void;
 }
 
 function isHotReloadBridge(
@@ -207,45 +208,45 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
               : undefined
           }
         >
+          {isLeftSidebarCollapsed && (
+            <div className="center-header-collapsed-controls" data-chiasma-drag-region="true">
+              <span
+                className="chiasma-brand-badge"
+                data-chiasma-drag-region="true"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  fontWeight: 700,
+                  fontSize: 12.5,
+                  color: "#f8fafc",
+                  marginRight: 4,
+                  userSelect: "none",
+                }}
+              >
+                <IconChiasma />
+                <span>Chiasma</span>
+              </span>
+              <button
+                type="button"
+                className="header-ghost-icon-btn"
+                title="左サイドバーを展開 (⌘B)"
+                onClick={() => setIsLeftSidebarCollapsed(false)}
+              >
+                <IconSidebarLeft />
+              </button>
+              <ChiaResidentPresence
+                compactHeader
+                chiaStatus={props.chiaStatus}
+                chiaActivity={props.chiaActivity}
+                canDelegateToChia={props.canDelegateToChia}
+                onDelegateToChia={props.onDelegateToChia}
+                onToggleResidentPause={props.onToggleResidentPause}
+                onOpenAttentionQueue={props.onOpenAttentionQueue}
+              />
+            </div>
+          )}
           <div className="center-title-dropdown" data-chiasma-drag-region="true">
-            {isLeftSidebarCollapsed && (
-              <>
-                <span
-                  className="chiasma-brand-badge"
-                  data-chiasma-drag-region="true"
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 5,
-                    fontWeight: 700,
-                    fontSize: 12.5,
-                    color: "#f8fafc",
-                    marginRight: 4,
-                    userSelect: "none",
-                  }}
-                >
-                  <IconChiasma />
-                  <span>Chiasma</span>
-                </span>
-                <button
-                  type="button"
-                  className="header-ghost-icon-btn"
-                  title="左サイドバーを展開 (⌘B)"
-                  onClick={() => setIsLeftSidebarCollapsed(false)}
-                >
-                  <IconSidebarLeft />
-                </button>
-                <ChiaResidentPresence
-                  compactHeader
-                  chiaStatus={props.chiaStatus}
-                  chiaActivity={props.chiaActivity}
-                  canDelegateToChia={props.canDelegateToChia}
-                  onDelegateToChia={props.onDelegateToChia}
-                  onToggleResidentPause={props.onToggleResidentPause}
-                  onOpenAttentionQueue={() => setCenterMode("attention_queue")}
-                />
-              </>
-            )}
             {stateLoaded && !activeQuickSession &&
             centerMode === "new_session" &&
             draftSessionConfig.targetEpicId ? (

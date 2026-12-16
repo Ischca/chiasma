@@ -151,6 +151,7 @@ export interface LeftSidebarProps {
   canDelegateToChia: boolean;
   onDelegateToChia: (objective: string) => Promise<boolean>;
   onToggleResidentPause: () => void;
+  onOpenAttentionQueue: () => void;
 }
 
 // eslint-disable-next-line complexity -- 大規模既存左サイドバーコンポーネントのため段階的に分割予定
@@ -342,7 +343,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
           canDelegateToChia={props.canDelegateToChia}
           onDelegateToChia={props.onDelegateToChia}
           onToggleResidentPause={props.onToggleResidentPause}
-          onOpenAttentionQueue={() => setCenterMode("attention_queue")}
+          onOpenAttentionQueue={props.onOpenAttentionQueue}
         />
 
         <div className="sidebar-space-header">
@@ -1161,11 +1162,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                                     : ""
                                 }`}
                                 style={{ outline: "none" }}
-                                onClick={() => {
-                                  setSelectedQuickId(null);
-                                  setSelectedSubItemId(null);
-                                  setCenterMode("attention_queue");
-                                }}
+                                onClick={props.onOpenAttentionQueue}
                               >
                                 <IconLayers />
                                 <span>要対応</span>

@@ -3435,6 +3435,11 @@ impl DesktopAppState {
         );
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
+        let project_name = lock_or_recover(&self.project_registry)
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone());
         let mut mgr = lock_or_recover(&self.resident_agent);
         match llm_res.and_then(|raw| {
             let json = crate::chia::extract_json_object_from_text(&raw)
@@ -3465,7 +3470,7 @@ impl DesktopAppState {
                     now_epoch,
                     "synthesis",
                     Some(project_id),
-                    None,
+                    project_name.as_deref(),
                     Some(session_id),
                     "synthesize_bots",
                     &summary,
@@ -3479,7 +3484,7 @@ impl DesktopAppState {
                     now_epoch,
                     "synthesis_failed",
                     Some(project_id),
-                    None,
+                    project_name.as_deref(),
                     Some(session_id),
                     "synthesize_bots",
                     &msg,
@@ -3696,13 +3701,16 @@ impl DesktopAppState {
                 continue;
             }
             match self.runner.snapshot(exec_sid) {
-                Some(snap) if snap.status == SessionStatus::Running => {}
+                Some(snap) if snap.status == SessionStatus::Running => {
+                    self.sync_chia_task_status(&task.id, "running", "bot_resumed", now_epoch);
+                }
                 Some(snap) if snap.status == SessionStatus::AwaitingApproval => {
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    if let Some(t) = mgr.chia.bots.tasks.iter_mut().find(|t| t.id == task.id) {
-                        t.status = "awaiting_approval".to_string();
-                        t.updated_at_epoch = now_epoch;
-                    }
+                    self.sync_chia_task_status(
+                        &task.id,
+                        "awaiting_approval",
+                        "bot_awaiting_approval",
+                        now_epoch,
+                    );
                 }
                 Some(snap) if snap.status == SessionStatus::Completed => {
                     let head_sha = task.worktree_path.as_deref().and_then(|wt| {
@@ -3788,6 +3796,33 @@ impl DesktopAppState {
         }
         for (pid, sid, plan_key) in finished_plans {
             self.try_synthesize_completed_chia_plan(&pid, &sid, &plan_key);
+        }
+    }
+
+    fn sync_chia_task_status(
+        &self,
+        task_id: &str,
+        target_status: &str,
+        event_reason: &str,
+        now_epoch: u64,
+    ) {
+        let changed = {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            if let Some(t) = mgr.chia.bots.tasks.iter_mut().find(|t| t.id == task_id) {
+                if t.status != target_status {
+                    t.status = target_status.to_string();
+                    t.updated_at_epoch = now_epoch;
+                    let _ = mgr.chia.save(&self.chiasma_home_dir());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.emit_chia_activity_update(event_reason);
         }
     }
 

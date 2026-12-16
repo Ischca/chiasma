@@ -6909,6 +6909,12 @@ export function App() {
     [activeProject?.id, selectedSubItemId, selectedQuickId, refreshResidentState]
   );
 
+  const handleOpenAttentionQueue = useCallback(() => {
+    setSelectedQuickId(null);
+    setSelectedSubItemId(null);
+    setCenterMode("attention_queue");
+  }, []);
+
   const handleToggleChiaKarteLearning = useCallback(async () => {
     const nextEnabled = !(chiaKarte?.learningEnabled ?? true);
     const ok = await setChiaKarteLearning(nextEnabled);
@@ -10284,6 +10290,7 @@ export function App() {
         canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
         onDelegateToChia={handleDelegateToChia}
         onToggleResidentPause={() => void handleToggleResidentPause()}
+        onOpenAttentionQueue={handleOpenAttentionQueue}
         selectedQuickId={selectedQuickId}
         setSelectedQuickId={setSelectedQuickId}
         setSelectedSubItemId={setSelectedSubItemId}
@@ -10377,6 +10384,7 @@ export function App() {
           canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
           onDelegateToChia={handleDelegateToChia}
           onToggleResidentPause={() => void handleToggleResidentPause()}
+          onOpenAttentionQueue={handleOpenAttentionQueue}
           selectedQuickId={selectedQuickId}
           selectedSubItemId={selectedSubItemId}
           setSelectedSubItemId={setSelectedSubItemId}
@@ -10496,6 +10504,7 @@ export function App() {
               autoResumePaused={autoResumePaused}
               residentActive={Boolean(residentStatus?.projects.some((p) => p.enabled))}
               residentPaused={residentStatus?.paused ?? false}
+              chiaActivity={chiaActivity}
               chiaStatus={chiaStatus}
               chiaBots={chiaBots}
               chiaGrowth={chiaGrowth}
