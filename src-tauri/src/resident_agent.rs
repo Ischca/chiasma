@@ -3566,12 +3566,19 @@ impl DesktopAppState {
         );
         let chiasma_home = self.chiasma_home_dir();
         let raw = match self.invoke_chia_llm_detailed(&prompt, system_prompt) {
-            Ok(raw) => raw,
+            Ok(raw) => {
+                if lock_or_recover(&self.resident_agent).runtime.global_paused {
+                    return Err("Chia が一時停止中のため委任できません".to_string());
+                }
+                raw
+            }
             Err(info) => {
                 let err_msg = crate::chia::ChiaCoordinator::format_llm_error_reason(&info);
                 {
                     let mut mgr = lock_or_recover(&self.resident_agent);
-                    let live_paused = mgr.runtime.global_paused;
+                    if mgr.runtime.global_paused {
+                        return Err("Chia が一時停止中のため委任できません".to_string());
+                    }
                     mgr.chia.record_llm_error_transition(
                         *info,
                         "delegation_failed",
@@ -3579,7 +3586,7 @@ impl DesktopAppState {
                         Some(&proj.name),
                         Some(session_id),
                         "delegate_bots",
-                        live_paused,
+                        false,
                         now_epoch,
                     );
                     let _ = mgr.chia.save(&chiasma_home);
@@ -3982,6 +3989,9 @@ impl DesktopAppState {
         });
         let emit_phase = {
             let mut mgr = lock_or_recover(&self.resident_agent);
+            if mgr.runtime.global_paused {
+                return;
+            }
             match parsed_res {
                 Ok((summary, reason)) => {
                     // Mark integrated ONLY on successful synthesis so failures remain retryable and restarts dedup.
@@ -10607,5 +10617,215 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_in_flight_pause_discards_delegation_and_synthesis_results() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let root = make_temp_dir("chiasma-chia-inflight-pause");
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        let started_flag = root.join("started");
+        let release_flag = root.join("release");
+        let mode_file = root.join("mode");
+        let calls_log = root.join("calls.log");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir .chiasma");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"s-1","title":"Target Session","agent":"claude_code","status":"idle","sessionLogs":[]}]}"#,
+        )
+        .expect("ws");
+
+        let mock_claude = bin_dir.join("claude");
+        let script = format!(
+            "#!/bin/sh\necho call >> \"{}\"\ntouch \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nMODE=$(cat \"{}\" 2>/dev/null || echo ok)\nif [ \"$MODE\" = \"oauth\" ]; then\n  echo 'Error: OAuth token has expired. Please run claude auth login' >&2\n  exit 1\nfi\nif [ \"$MODE\" = \"synth_ok\" ]; then\n  printf '%s\\n' '{{\"summary\":\"統合済み\",\"reason\":\"完了\"}}'\n  exit 0\nfi\nprintf '%s\\n' '{{\"intentSummary\":\"委任計画\",\"tasks\":[{{\"role\":\"researcher\",\"objective\":\"調査\",\"dependsOnIndices\":[]}}]}}'\n",
+            calls_log.display(),
+            started_flag.display(),
+            release_flag.display(),
+            mode_file.display(),
+        );
+        fs::write(&mock_claude, script).expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = Arc::new(DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true));
+        if let Some(tc) = lock_or_recover(&state.toolchains).iter_mut().find(|t| t.id == "claude_code") {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"claude_code","chiaModelId":"claude-opus-5.5","chiaEffort":"high"}"#,
+            )
+            .expect("save settings");
+
+        let proj = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects[0].id = "proj-p".to_string();
+            reg.projects[0].name = "ProjP".to_string();
+            reg.projects[0].resident_agent.enabled = true;
+            reg.projects[0].clone()
+        };
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.decision.permitted_project_count = 1;
+            mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Monitoring;
+            mgr.chia.decision.summary = "初期サマリー".to_string();
+        }
+
+        // Helper closure to run a synchronized in-flight pause step
+        let wait_started = || {
+            for _ in 0..200 {
+                if started_flag.exists() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            panic!("mock claude did not start in time");
+        };
+
+        // 1. Delegation in-flight pause on OAuth failure -> discarded, no error/history/manual resend
+        fs::write(&mode_file, "oauth").expect("mode oauth");
+        let s1 = Arc::clone(&state);
+        let p1 = proj.clone();
+        let h1 = std::thread::spawn(move || {
+            s1.plan_and_delegate_chia_bots(&p1, "s-1", "手動委任", "quick", None, None, 0)
+        });
+        wait_started();
+        lock_or_recover(&state.resident_agent).runtime.global_paused = true;
+        fs::write(&release_flag, "go").expect("release");
+        assert!(h1.join().expect("join h1").is_err());
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.last_llm_error.is_none());
+            assert!(mgr.chia.history.is_empty());
+            assert!(mgr.chia.bots.tasks.is_empty());
+            assert_eq!(mgr.chia.decision.summary, "初期サマリー");
+        }
+        // Resuming and ticking must NOT resend the discarded manual delegation
+        let _ = fs::remove_file(&started_flag);
+        fs::write(&mode_file, "eval_ok").expect("mode eval_ok");
+        lock_or_recover(&state.resident_agent).runtime.global_paused = false;
+        state.tick_resident_agents();
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.bots.tasks.is_empty());
+            assert!(mgr
+                .chia
+                .history
+                .iter()
+                .all(|h| h.event_type != "bot_delegated" && h.event_type != "delegation_failed"));
+        }
+        let _ = fs::remove_file(&release_flag);
+
+        // 2. Synthesis in-flight pause on success & OAuth failure -> both discarded
+        lock_or_recover(&state.resident_agent)
+            .chia
+            .bots
+            .tasks
+            .push(crate::chia_bots::ChiaBotTask {
+                id: "t-sync-1".to_string(),
+                plan_id: "plan-sync-1".to_string(),
+                bot_id: "b-sync-1".to_string(),
+                project_id: "proj-p".to_string(),
+                session_id: "s-1".to_string(),
+                role: crate::chia_bots::ChiaBotRole::Researcher,
+                objective: "調査".to_string(),
+                depends_on: Vec::new(),
+                status: "completed".to_string(),
+                retry_count: 0,
+                required_permission: ResidentPermission::Observe,
+                agent_override: Some("claude_code".to_string()),
+                execution_session_id: None,
+                execution_pid: None,
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                turn_seq: None,
+                started_at_epoch: Some(100),
+                result_summary: Some("ok".to_string()),
+                error_message: None,
+                paused_by_global: false,
+                updated_at_epoch: 110,
+            });
+        run_inflight_synthesis_pause_case(
+            &state,
+            &started_flag,
+            &release_flag,
+            &mode_file,
+            "synth_ok",
+        );
+        run_inflight_synthesis_pause_case(
+            &state,
+            &started_flag,
+            &release_flag,
+            &mode_file,
+            "oauth",
+        );
+
+        // 3. Resume -> synthesis runs exactly once
+        let _ = fs::remove_file(&started_flag);
+        fs::write(&mode_file, "synth_ok").expect("mode synth_ok");
+        lock_or_recover(&state.resident_agent).runtime.global_paused = false;
+        state.synthesize_finished_chia_plans(Vec::new());
+        state.synthesize_finished_chia_plans(Vec::new());
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.integrated_session_keys.contains("plan-sync-1"));
+            assert_eq!(mgr.chia.decision.summary, "統合済み");
+            assert_eq!(
+                mgr.chia
+                    .history
+                    .iter()
+                    .filter(|h| h.event_type == "synthesis")
+                    .count(),
+                1
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn run_inflight_synthesis_pause_case(
+        state: &std::sync::Arc<DesktopAppState>,
+        started_flag: &Path,
+        release_flag: &Path,
+        mode_file: &Path,
+        mode: &str,
+    ) {
+        let _ = fs::remove_file(started_flag);
+        let _ = fs::remove_file(release_flag);
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.runtime.global_paused = false;
+            mgr.chia.decision.summary = "初期サマリー".to_string();
+            mgr.chia.last_llm_error = None;
+            mgr.chia.history.clear();
+        }
+        fs::write(mode_file, mode).expect("write mode");
+        let s = std::sync::Arc::clone(state);
+        let h = std::thread::spawn(move || {
+            s.try_synthesize_completed_chia_plan("proj-p", "s-1", "plan-sync-1");
+        });
+        for _ in 0..200 {
+            if started_flag.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(started_flag.exists(), "mock claude did not start in time");
+        lock_or_recover(&state.resident_agent).runtime.global_paused = true;
+        fs::write(release_flag, "go").expect("release");
+        h.join().expect("join synthesis");
+        let mgr = lock_or_recover(&state.resident_agent);
+        assert!(!mgr.chia.integrated_session_keys.contains("plan-sync-1"));
+        assert_eq!(mgr.chia.decision.summary, "初期サマリー");
+        assert!(mgr.chia.last_llm_error.is_none());
+        assert!(mgr.chia.history.is_empty());
     }
 }
