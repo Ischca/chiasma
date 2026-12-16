@@ -153,6 +153,12 @@ export interface ChiaActivityState {
   updatedAtEpoch: number;
 }
 
+export interface ChiaModelSpec {
+  agent: string;
+  model: string;
+  effort: string;
+}
+
 export interface ChiaStatusResponse {
   status: string;
   name: string;
@@ -163,6 +169,7 @@ export interface ChiaStatusResponse {
   candidates: ChiaCandidate[];
   history: ChiaHistoryEntry[];
   activity?: ChiaActivityState | undefined;
+  modelSpec?: ChiaModelSpec | undefined;
 }
 
 export type KarteCategory =
@@ -542,6 +549,15 @@ function parseActivityState(raw: unknown): ChiaActivityState | undefined {
   };
 }
 
+function parseModelSpec(raw: unknown): ChiaModelSpec | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const agent = strOr(raw, "agent");
+  const model = strOr(raw, "model");
+  const effort = strOr(raw, "effort");
+  if (!agent || !model) return undefined;
+  return { agent, model, effort };
+}
+
 function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusResponse | null {
   if (!data || data["status"] !== "ok") return null;
   const candidatesRaw = Array.isArray(data["candidates"]) ? data["candidates"] : [];
@@ -560,6 +576,7 @@ function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusRe
       .map(parseHistoryEntry)
       .filter((h): h is ChiaHistoryEntry => h !== null),
     activity: parseActivityState(data["activity"]),
+    modelSpec: parseModelSpec(data["modelSpec"]),
   };
 }
 

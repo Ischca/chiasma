@@ -9,10 +9,10 @@ import {
   type ChiaOutfit,
 } from "../lib/chia";
 import {
-  AGENT_LABELS,
   UNIFIED_MODEL_CATALOG,
-  formatModelEffortBadge,
+  getEffortShortLabel,
   getModelSpecById,
+  normalizeEffortForSpec,
 } from "../lib/modelCatalog";
 import type { ResidentPermission, ResidentStatusResponse } from "../lib/residentAgent";
 import type { AgentKind, ReasoningEffort } from "../types/kanban";
@@ -63,6 +63,12 @@ export interface SettingsChiaTabProps {
       ) => Promise<void> | void)
     | undefined;
 }
+
+const CHIA_PROVIDER_LABELS: Record<AgentKind, string> = {
+  claude_code: "Claude Code",
+  codex: "OpenAI Codex",
+  antigravity: "Antigravity",
+};
 
 const BASE_OPTIONS: ChiaBaseShape[] = ["prism", "sprout", "cloud", "star"];
 const BG_OPTIONS: ChiaBgColor[] = ["indigo", "mint", "peach", "sky", "lavender", "amber"];
@@ -169,9 +175,18 @@ function ChiaModelCard(props: SettingsChiaTabProps) {
   } = props;
 
   const isFollow = chiaModelMode === "follow_conductor";
-  const effectiveAgent = isFollow ? defaultConductorAgent : chiaAgent;
-  const effectiveModelId = isFollow ? defaultConductorModelId : chiaModelId;
-  const effectiveEffort = isFollow ? defaultConductorEffort : chiaEffort;
+  const rawAgent = isFollow ? defaultConductorAgent : chiaAgent;
+  const rawModelId = isFollow ? defaultConductorModelId : chiaModelId;
+  const rawEffort = isFollow ? defaultConductorEffort : chiaEffort;
+  const effectiveSpec = getModelSpecById(rawModelId, rawAgent);
+  const effectiveAgent = effectiveSpec.agent;
+  const effectiveEffort = normalizeEffortForSpec(effectiveSpec, rawEffort);
+  const effectiveEffortLabel = getEffortShortLabel(
+    effectiveEffort,
+    effectiveSpec.id,
+    effectiveAgent
+  );
+  const providerLabel = CHIA_PROVIDER_LABELS[effectiveAgent];
 
   return (
     <div className="settings-card">
@@ -182,9 +197,15 @@ function ChiaModelCard(props: SettingsChiaTabProps) {
             既定では「統括 (Conductor)」設定を動的に継承します。必要な場合のみ個別指定できます。
           </div>
         </div>
-        <span className="settings-role-model-badge" data-testid="chia-effective-model-summary">
-          現在: {AGENT_LABELS[effectiveAgent].name} /{" "}
-          {formatModelEffortBadge(effectiveModelId, effectiveEffort, effectiveAgent)}
+        <span
+          className="settings-role-model-badge"
+          data-testid="chia-effective-model-summary"
+          data-agent={effectiveAgent}
+          data-model={effectiveSpec.id}
+          data-effort={effectiveEffort}
+        >
+          現在: プロバイダー {providerLabel} / モデル {effectiveSpec.label} / 推論{" "}
+          {effectiveEffortLabel}
         </span>
       </div>
 
@@ -195,7 +216,12 @@ function ChiaModelCard(props: SettingsChiaTabProps) {
             data-testid="chia-model-mode-follow"
             className={`settings-agent-pill-btn ${isFollow ? "active" : ""}`}
             style={{ outline: "none" }}
-            onClick={() => setChiaModelMode("follow_conductor")}
+            onClick={() => {
+              setChiaModelMode("follow_conductor");
+              setChiaAgent(defaultConductorAgent);
+              setChiaModelId(defaultConductorModelId);
+              setChiaEffort(defaultConductorEffort);
+            }}
           >
             統括モデルに合わせる
           </button>
@@ -215,7 +241,12 @@ function ChiaModelCard(props: SettingsChiaTabProps) {
             data-testid="chia-model-reset"
             className="project-hub-ghost-btn"
             style={{ outline: "none" }}
-            onClick={() => setChiaModelMode("follow_conductor")}
+            onClick={() => {
+              setChiaModelMode("follow_conductor");
+              setChiaAgent(defaultConductorAgent);
+              setChiaModelId(defaultConductorModelId);
+              setChiaEffort(defaultConductorEffort);
+            }}
           >
             統括設定に戻す
           </button>
