@@ -1,11 +1,12 @@
 import React, { useState } from "react";
 import { isImeComposingEvent } from "../lib/ime";
-import type {
-  ChiaActivityState,
-  ChiaBotTask,
-  ChiaBotsResponse,
-  ChiaGrowthResponse,
-  ChiaStatusResponse,
+import {
+  formatLlmErrorTargetLabel,
+  type ChiaActivityState,
+  type ChiaBotTask,
+  type ChiaBotsResponse,
+  type ChiaGrowthResponse,
+  type ChiaStatusResponse,
 } from "../lib/chia";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import type { AttentionQueueItem } from "../lib/sessionSupervisor";
@@ -321,6 +322,7 @@ function ChiaSummaryLlmError(props: {
   const err = resolveSummaryLlmError(props.chiaActivity, props.chiaStatus);
   if (!err) return null;
   const modelSuffix = err.modelId ? ` (${err.modelId})` : "";
+  const errorTargetLabel = formatLlmErrorTargetLabel(err, props.chiaStatus);
 
   return (
     <div className="chia-llm-error-box" data-testid="chia-attention-llm-error">
@@ -333,6 +335,15 @@ function ChiaSummaryLlmError(props: {
           </span>
         )}
       </div>
+      {errorTargetLabel && (
+        <div
+          className="chia-llm-error-target"
+          data-testid="chia-attention-error-target"
+          title={errorTargetLabel}
+        >
+          対象: {errorTargetLabel}
+        </div>
+      )}
       <div className="chia-llm-error-reason" data-testid="chia-attention-error-reason">
         {err.reason}
       </div>

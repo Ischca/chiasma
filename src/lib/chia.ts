@@ -948,6 +948,23 @@ function formatLlmErrorRationale(llmError: ChiaLlmErrorInfo): string {
     : llmError.reason;
 }
 
+export function formatLlmErrorTargetLabel(
+  err: ChiaLlmErrorInfo,
+  chiaStatus?: ChiaStatusResponse | null
+): string {
+  const projectLabel = err.targetProjectName ?? err.targetProjectId;
+  const matchedTitle = err.targetSessionId
+    ? findCandidateByTarget(
+        chiaStatus?.candidates ?? [],
+        err.targetProjectId,
+        err.targetSessionId
+      )?.title
+    : undefined;
+  const sessionLabel = err.targetTitle ?? matchedTitle ?? err.targetSessionId;
+  if (projectLabel && sessionLabel) return `${projectLabel} / ${sessionLabel}`;
+  return projectLabel ?? sessionLabel ?? "";
+}
+
 function resolveLlmErrorTitle(
   llmError: ChiaLlmErrorInfo,
   chiaStatus: ChiaStatusResponse | null,

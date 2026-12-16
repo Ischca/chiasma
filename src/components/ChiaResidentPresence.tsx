@@ -1,11 +1,11 @@
 import React, { useState } from "react";
 import { isImeComposingEvent } from "../lib/ime";
-import type {
-  ChiaActiveBotSummary,
-  ChiaActivityState,
-  ChiaAppearanceConfig,
-  ChiaLlmErrorInfo,
-  ChiaStatusResponse,
+import {
+  formatLlmErrorTargetLabel,
+  type ChiaActiveBotSummary,
+  type ChiaActivityState,
+  type ChiaAppearanceConfig,
+  type ChiaStatusResponse,
 } from "../lib/chia";
 import {
   ChiaAvatar,
@@ -131,26 +131,6 @@ function formatChiaTargetLabel(chiaActivity: ChiaActivityState): string {
   return joinProjectAndSession(projectLabel, sessionLabel);
 }
 
-function formatLlmErrorTargetLabel(
-  err: ChiaLlmErrorInfo,
-  chiaActivity: ChiaActivityState
-): string {
-  const fallbackFromActivity = Boolean(chiaActivity.llmError);
-  const projectLabel =
-    err.targetProjectName ??
-    err.targetProjectId ??
-    (fallbackFromActivity
-      ? chiaActivity.targetProjectName ?? chiaActivity.targetProjectId
-      : undefined);
-  const sessionLabel =
-    err.targetTitle ??
-    err.targetSessionId ??
-    (fallbackFromActivity
-      ? chiaActivity.targetTitle ?? chiaActivity.targetSessionId
-      : undefined);
-  return joinProjectAndSession(projectLabel, sessionLabel);
-}
-
 function ChiaPopoverLlmError(props: {
   chiaActivity: ChiaActivityState;
   chiaStatus: ChiaStatusResponse | null;
@@ -161,7 +141,7 @@ function ChiaPopoverLlmError(props: {
   const err = resolvePopoverLlmError(props.chiaActivity, props.chiaStatus);
   if (!err) return null;
   const modelSuffix = err.modelId ? ` / ${err.modelId}` : "";
-  const errorTargetLabel = formatLlmErrorTargetLabel(err, props.chiaActivity);
+  const errorTargetLabel = formatLlmErrorTargetLabel(err, props.chiaStatus);
   return (
     <div className="chia-llm-error-box" data-testid="chia-popover-llm-error">
       <div className="chia-llm-error-head">
