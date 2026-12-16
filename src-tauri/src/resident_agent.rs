@@ -10477,4 +10477,135 @@ mod tests {
         assert!(act_multi.get("targetProjectId").is_none());
         assert!(act_multi.get("targetSessionId").is_none());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_auth_wait_preserves_unselected_or_known_target_across_normal_ticks_and_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chiasma-chia-tick-preserve");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        let bin_dir = root.join("bin");
+        let calls_log = root.join("calls.log");
+        fs::create_dir_all(repo_a.join(".chiasma")).expect("mkdir .chiasma a");
+        fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir .chiasma b");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(
+            repo_a.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-a1","title":"Alpha Candidate","agent":"claude_code","status":"needs_decision","stopReason":"disconnected","sessionLogs":[{"id":"u1","role":"user","timestamp":"","content":"a"}]}
+            ]}"#,
+        )
+        .expect("ws a");
+        fs::write(
+            repo_b.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-b1","title":"Beta Candidate","agent":"claude_code","status":"needs_decision","stopReason":"disconnected","sessionLogs":[{"id":"u2","role":"user","timestamp":"","content":"b"}]}
+            ]}"#,
+        )
+        .expect("ws b");
+
+        let mock_claude = bin_dir.join("claude");
+        let script = format!(
+            "#!/bin/sh\necho call >> \"{}\"\necho 'Error: OAuth token has expired. Please run claude auth login' >&2\nexit 1\n",
+            calls_log.display()
+        );
+        fs::write(&mock_claude, script).expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
+        if let Some(tc) = lock_or_recover(&state.toolchains).iter_mut().find(|t| t.id == "claude_code") {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"claude_code","chiaModelId":"claude-opus-5.5","chiaEffort":"high"}"#,
+            )
+            .expect("save settings");
+
+        let (_proj_a, proj_b) = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let mut pa = reg.projects[0].clone();
+            pa.id = "proj-a".to_string();
+            pa.name = "ProjA".to_string();
+            pa.primary_repo_path = Some(repo_a.to_string_lossy().to_string());
+            pa.archived = false;
+            pa.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::AutoResume,
+                auto_worktree_reclaim: Default::default(),
+            };
+            let mut pb = pa.clone();
+            pb.id = "proj-b".to_string();
+            pb.name = "ProjB".to_string();
+            pb.primary_repo_path = Some(repo_b.to_string_lossy().to_string());
+            reg.projects = vec![pa.clone(), pb.clone()];
+            (pa, pb)
+        };
+
+        // 1. Multi-candidate evaluation fails during normal tick -> top_candidate stays None
+        state.tick_resident_agents();
+        assert_eq!(fs::read_to_string(&calls_log).unwrap_or_default().lines().count(), 1);
+
+        // 2. Subsequent normal ticks preserve None top_candidate, suppress duplicate LLM calls, and forbid autonomy
+        state.tick_resident_agents();
+        state.tick_resident_agents();
+        assert_eq!(fs::read_to_string(&calls_log).unwrap_or_default().lines().count(), 1);
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.decision.top_candidate.is_none());
+            assert!(mgr.chia.candidates.iter().all(|c| !c.executable_autonomously));
+            let act = mgr
+                .chia
+                .build_activity_json_value(false, false, false, &mgr.in_flight_projects, 400);
+            assert!(act.get("targetProjectId").is_none());
+            assert!(act.get("targetSessionId").is_none());
+        }
+
+        // 3. Persist & reload preserves unselected target across normal cross-project evaluation
+        let mut reloaded = crate::chia::ChiaCoordinator::load(&state.chiasma_home_dir());
+        let projects_snap = lock_or_recover(&state.project_registry).projects.clone();
+        reloaded.evaluate_cross_project_with_lessons(
+            &projects_snap,
+            &Default::default(),
+            &Default::default(),
+            &HashSet::new(),
+            0,
+            false,
+            410,
+        );
+        assert!(reloaded.decision.top_candidate.is_none());
+        assert!(reloaded.candidates.iter().all(|c| !c.executable_autonomously));
+
+        // 4. Identified failure on proj-b / chia-proj-b (not in candidates) is never replaced by proj-a / s-a1
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.last_llm_error = None;
+        }
+        let _ = state
+            .plan_and_delegate_chia_bots(&proj_b, "chia-proj-b", "調査して", "quick", None, None, 0)
+            .expect_err("expected oauth error");
+        let calls_before_ticks = fs::read_to_string(&calls_log).unwrap_or_default().lines().count();
+        state.tick_resident_agents();
+        assert_eq!(
+            fs::read_to_string(&calls_log).unwrap_or_default().lines().count(),
+            calls_before_ticks
+        );
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.decision.top_candidate.is_none());
+            assert!(mgr.chia.candidates.iter().all(|c| !c.executable_autonomously));
+            let act = mgr
+                .chia
+                .build_activity_json_value(false, false, false, &mgr.in_flight_projects, 420);
+            assert_eq!(act.get("targetProjectId").and_then(JsonValue::as_str), Some("proj-b"));
+            assert_eq!(act.get("targetSessionId").and_then(JsonValue::as_str), Some("chia-proj-b"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

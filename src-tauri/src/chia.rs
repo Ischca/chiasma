@@ -1375,7 +1375,24 @@ impl ChiaCoordinator {
         };
         self.decision.candidate_count = candidates.len();
         self.decision.permitted_project_count = permitted_count;
-        self.decision.top_candidate = candidates.first().cloned();
+        // 失敗元が特定済みのときのみ一致候補を top_candidate に残し、未特定時は None を維持する。
+        self.decision.top_candidate = self.last_llm_error.as_ref().and_then(|err| {
+            if err.target_project_id.is_none() && err.target_session_id.is_none() {
+                return None;
+            }
+            candidates
+                .iter()
+                .find(|c| {
+                    err.target_project_id
+                        .as_deref()
+                        .is_none_or(|pid| c.project_id == pid)
+                        && err
+                            .target_session_id
+                            .as_deref()
+                            .is_none_or(|sid| c.session_id == sid)
+                })
+                .cloned()
+        });
         self.candidates = candidates;
     }
 
