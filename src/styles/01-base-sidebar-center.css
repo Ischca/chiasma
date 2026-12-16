@@ -1626,6 +1626,8 @@ body {
 .chia-popover-project {
   font-size: 11px;
   color: #93c5fd;
+  min-width: 0;
+  max-width: 170px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1635,6 +1637,8 @@ body {
   font-size: 12px;
   line-height: 1.4;
   color: #e4e4e7;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .chia-popover-bots {
@@ -1700,13 +1704,24 @@ body {
   color: #d4d4d8;
 }
 
+.chia-llm-error-target {
+  font-size: 11px;
+  color: #93c5fd;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
 .chia-llm-error-reason {
   color: #e4e4e7;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .chia-llm-error-recovery {
   font-size: 11px;
   color: #fde68a;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .chia-llm-error-actions {

@@ -4,6 +4,7 @@ import type {
   ChiaActiveBotSummary,
   ChiaActivityState,
   ChiaAppearanceConfig,
+  ChiaLlmErrorInfo,
   ChiaStatusResponse,
 } from "../lib/chia";
 import {
@@ -116,6 +117,40 @@ function resolvePopoverLlmError(
   return pausedOrDisabled ? undefined : (chiaActivity.llmError ?? chiaStatus?.llmError);
 }
 
+function joinProjectAndSession(
+  projectLabel: string | undefined,
+  sessionLabel: string | undefined
+): string {
+  if (projectLabel && sessionLabel) return `${projectLabel} / ${sessionLabel}`;
+  return projectLabel ?? sessionLabel ?? "";
+}
+
+function formatChiaTargetLabel(chiaActivity: ChiaActivityState): string {
+  const projectLabel = chiaActivity.targetProjectName ?? chiaActivity.targetProjectId;
+  const sessionLabel = chiaActivity.targetTitle ?? chiaActivity.targetSessionId;
+  return joinProjectAndSession(projectLabel, sessionLabel);
+}
+
+function formatLlmErrorTargetLabel(
+  err: ChiaLlmErrorInfo,
+  chiaActivity: ChiaActivityState
+): string {
+  const fallbackFromActivity = Boolean(chiaActivity.llmError);
+  const projectLabel =
+    err.targetProjectName ??
+    err.targetProjectId ??
+    (fallbackFromActivity
+      ? chiaActivity.targetProjectName ?? chiaActivity.targetProjectId
+      : undefined);
+  const sessionLabel =
+    err.targetTitle ??
+    err.targetSessionId ??
+    (fallbackFromActivity
+      ? chiaActivity.targetTitle ?? chiaActivity.targetSessionId
+      : undefined);
+  return joinProjectAndSession(projectLabel, sessionLabel);
+}
+
 function ChiaPopoverLlmError(props: {
   chiaActivity: ChiaActivityState;
   chiaStatus: ChiaStatusResponse | null;
@@ -126,6 +161,7 @@ function ChiaPopoverLlmError(props: {
   const err = resolvePopoverLlmError(props.chiaActivity, props.chiaStatus);
   if (!err) return null;
   const modelSuffix = err.modelId ? ` / ${err.modelId}` : "";
+  const errorTargetLabel = formatLlmErrorTargetLabel(err, props.chiaActivity);
   return (
     <div className="chia-llm-error-box" data-testid="chia-popover-llm-error">
       <div className="chia-llm-error-head">
@@ -137,6 +173,15 @@ function ChiaPopoverLlmError(props: {
           </span>
         )}
       </div>
+      {errorTargetLabel && (
+        <div
+          className="chia-llm-error-target"
+          data-testid="chia-popover-llm-error-target"
+          title={errorTargetLabel}
+        >
+          対象: {errorTargetLabel}
+        </div>
+      )}
       <div className="chia-llm-error-reason">{err.reason}</div>
       {err.recoveryAction && (
         <div className="chia-llm-error-recovery">復旧手段: {err.recoveryAction}</div>
@@ -219,8 +264,14 @@ function ChiaPopoverContent(props: {
           {chiaActivity.label}
         </span>
         <div className="chia-popover-head-right">
-          {chiaActivity.targetProjectName && (
-            <span className="chia-popover-project">{chiaActivity.targetProjectName}</span>
+          {formatChiaTargetLabel(chiaActivity) && (
+            <span
+              className="chia-popover-project"
+              data-testid="chia-popover-target"
+              title={formatChiaTargetLabel(chiaActivity)}
+            >
+              {formatChiaTargetLabel(chiaActivity)}
+            </span>
           )}
           <button
             type="button"
@@ -321,9 +372,13 @@ function ChiaDockCard(props: {
             {chiaActivity.label}
           </span>
         </div>
-        {chiaActivity.targetProjectName && (
-          <div className="chia-resident-target" title={chiaActivity.targetProjectName}>
-            {chiaActivity.targetProjectName}
+        {formatChiaTargetLabel(chiaActivity) && (
+          <div
+            className="chia-resident-target"
+            data-testid="chia-dock-target"
+            title={formatChiaTargetLabel(chiaActivity)}
+          >
+            {formatChiaTargetLabel(chiaActivity)}
           </div>
         )}
         <div className="chia-resident-work" data-testid="chia-dock-work" title={chiaActivity.workSummary}>
@@ -409,6 +464,10 @@ export const ChiaResidentPresence = React.memo<ChiaResidentPresenceProps>((props
   );
 
   if (props.compactHeader) {
+    const headerTargetLabel = formatChiaTargetLabel(chiaActivity);
+    const headerTitle = headerTargetLabel
+      ? `Chia (${chiaActivity.label} / ${headerTargetLabel}): ${chiaActivity.workSummary}`
+      : `Chia (${chiaActivity.label}): ${chiaActivity.workSummary}`;
     return (
       <div className="chia-header-wrap">
         <button
@@ -416,7 +475,7 @@ export const ChiaResidentPresence = React.memo<ChiaResidentPresenceProps>((props
           className={`chia-header-pill chia-header-pill--${chiaActivity.phase}`}
           data-testid="chia-header-pill"
           aria-expanded={open}
-          title={`Chia (${chiaActivity.label}): ${chiaActivity.workSummary}`}
+          title={headerTitle}
           onClick={() => setOpen((v) => !v)}
         >
           <ChiaAvatar config={appearance} mood={mood} size={20} testId="chia-header-avatar" />
