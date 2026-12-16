@@ -1007,7 +1007,7 @@ impl ChiaCoordinator {
             .map(str::trim)
             .ok_or_else(|| "Chia 評価に actionKind が含まれていません".to_string())?;
         let action_kind = parse_action_kind(action_str)
-            .ok_or_else(|| format!("不正な actionKind です: {action_str}"))?;
+            .ok_or_else(|| "Chia 評価に不正な actionKind が指定されました".to_string())?;
         let reason = json
             .get("reason")
             .and_then(JsonValue::as_str)
@@ -2498,11 +2498,9 @@ fn resolve_candidate_index(
         let idx = candidates
             .iter()
             .position(|c| c.candidate_key() == k)
-            .ok_or_else(|| format!("実在しない候補キーが指定されました: {k}"))?;
+            .ok_or_else(|| "実在しない候補キーが指定されました".to_string())?;
         if candidates[idx].session_id != sid {
-            return Err(format!(
-                "候補キー '{k}' と selectedSessionId '{sid}' が矛盾しています"
-            ));
+            return Err("指定された候補キーと selectedSessionId が矛盾しています".to_string());
         }
         return Ok(idx);
     }
@@ -2512,12 +2510,10 @@ fn resolve_candidate_index(
         .filter(|(_, c)| c.session_id == sid)
         .map(|(i, _)| i);
     let Some(first) = matched.next() else {
-        return Err(format!("実在しない候補セッションが指定されました: {sid}"));
+        return Err("実在しない候補セッションが指定されました".to_string());
     };
     if matched.next().is_some() {
-        return Err(format!(
-            "セッション '{sid}' に複数候補があるため candidateKey の指定が必要です"
-        ));
+        return Err("複数候補が存在するため candidateKey の指定が必要です".to_string());
     }
     Ok(first)
 }
@@ -2613,7 +2609,7 @@ fn parse_explicit_actions(
             .map(str::trim)
             .ok_or_else(|| "actions 要素に actionKind が必要です".to_string())?;
         let action_kind = parse_action_kind(action_raw)
-            .ok_or_else(|| format!("不正な actionKind です: {action_raw}"))?;
+            .ok_or_else(|| "actions 要素に不正な actionKind が指定されました".to_string())?;
         let idx = resolve_candidate_index(candidates, key, sid)?;
         validate_action_for_candidate(&candidates[idx], action_kind)?;
         let ck = candidates[idx].candidate_key();

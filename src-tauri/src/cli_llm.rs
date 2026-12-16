@@ -19,7 +19,8 @@ pub struct CliLlmRequest<'a> {
     pub isolated: bool,
 }
 
-const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+const MAX_FAILURE_CAPTURE_BYTES: usize = 64 * 1024;
+const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitFailureKind {
@@ -102,7 +103,7 @@ fn is_oauth_expired_text(lower: &str) -> bool {
                 || lower.contains("revoked")
                 || lower.contains("re-authenticate")
                 || lower.contains("reauthenticate")))
-        || ((lower.contains("401") || lower.contains("authentication_error"))
+        || ((contains_http_status_code(lower, "401") || lower.contains("authentication_error"))
             && lower.contains("expired"))
 }
 
@@ -126,7 +127,7 @@ fn is_not_logged_in_text(lower: &str) -> bool {
     .any(|p| lower.contains(p))
         || (lower.contains("please run") && lower.contains("login"))
         || (lower.contains("api key") && lower.contains("required"))
-        || lower.contains("401")
+        || contains_http_status_code(lower, "401")
 }
 
 fn is_rate_limited_text(lower: &str) -> bool {
@@ -135,18 +136,84 @@ fn is_rate_limited_text(lower: &str) -> bool {
         "rate_limit",
         "ratelimit",
         "too many requests",
-        "429",
         "quota exceeded",
         "insufficient_quota",
         "usage limit",
         "credit balance",
         "overloaded",
-        "529",
     ]
     .iter()
     .any(|p| lower.contains(p))
+        || contains_http_status_code(lower, "429")
+        || contains_http_status_code(lower, "529")
         || (lower.contains("quota")
             && (lower.contains("limit") || lower.contains("exceeded") || lower.contains("exhausted")))
+}
+
+/// Matches an HTTP status code only when bounded as a standalone numeric token in an HTTP/status/error context,
+/// avoiding false positives from request IDs or model names (e.g. `req_40123`, `gpt-429-preview`, `trace-529-1`).
+fn contains_http_status_code(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let code_bytes = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(code) {
+        let idx = start + rel;
+        let end = idx + code_bytes.len();
+        let prev_ok = idx == 0 || !is_id_char(bytes[idx - 1]);
+        let next_ok = end == bytes.len() || !is_id_char(bytes[end]);
+        if prev_ok && next_ok && has_http_error_context(lower, idx, end) {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn is_id_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn has_http_error_context(lower: &str, idx: usize, end: usize) -> bool {
+    let prefix_start = floor_char_boundary(lower, idx.saturating_sub(24));
+    let suffix_end = ceil_char_boundary(lower, end.saturating_add(24));
+    let prefix = &lower[prefix_start..idx];
+    let suffix = &lower[end..suffix_end];
+    [
+        "http",
+        "status",
+        "error",
+        "err",
+        "code",
+        "response",
+        "returned",
+        "failed with",
+    ]
+    .iter()
+    .any(|kw| prefix.contains(kw))
+        || [
+            "unauthorized",
+            "too many requests",
+            "rate limit",
+            "overloaded",
+        ]
+        .iter()
+        .any(|kw| suffix.contains(kw))
 }
 
 fn is_invalid_model_text(lower: &str) -> bool {
@@ -295,19 +362,34 @@ fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Resu
     }
 }
 
-fn read_bounded_and_drain<R: Read>(mut reader: R) -> Vec<u8> {
+fn read_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut truncated = false;
     while let Ok(n) = reader.read(&mut chunk) {
         if n == 0 {
             break;
         }
-        if buf.len() < MAX_CAPTURE_BYTES {
-            let remaining = MAX_CAPTURE_BYTES - buf.len();
-            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+        if buf.len() < max_bytes {
+            let remaining = max_bytes - buf.len();
+            let take = n.min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
     }
-    buf
+    (buf, truncated)
+}
+
+fn failure_stdout_slice(stdout_text: &str) -> &str {
+    if stdout_text.len() <= MAX_FAILURE_CAPTURE_BYTES {
+        stdout_text
+    } else {
+        &stdout_text[..floor_char_boundary(stdout_text, MAX_FAILURE_CAPTURE_BYTES)]
+    }
 }
 
 fn run_child(mut cmd: std::process::Command, timeout: Duration) -> Result<String, CliLlmError> {
@@ -320,23 +402,26 @@ fn run_child(mut cmd: std::process::Command, timeout: Duration) -> Result<String
     let stdout_handle = child
         .stdout
         .take()
-        .map(|s| std::thread::spawn(move || read_bounded_and_drain(s)));
+        .map(|s| std::thread::spawn(move || read_bounded_and_drain(s, MAX_STDOUT_BYTES)));
     let stderr_handle = child
         .stderr
         .take()
-        .map(|s| std::thread::spawn(move || read_bounded_and_drain(s)));
+        .map(|s| std::thread::spawn(move || read_bounded_and_drain(s, MAX_FAILURE_CAPTURE_BYTES).0));
     let success = wait_with_timeout(&mut child, timeout)?;
-    let stdout_bytes = stdout_handle
+    let (stdout_bytes, stdout_truncated) = stdout_handle
         .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+        .unwrap_or((Vec::new(), false));
     let stderr_bytes = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
     if !success {
-        let kind = classify_cli_failure(&stdout_text, &stderr_text);
+        let kind = classify_cli_failure(failure_stdout_slice(&stdout_text), &stderr_text);
         return Err(CliLlmError::ExitFailure(kind));
+    }
+    if stdout_truncated {
+        return Err(CliLlmError::ExitFailure(ExitFailureKind::Other));
     }
     if stdout_text.is_empty() {
         let kind = classify_cli_failure("", &stderr_text);
@@ -556,5 +641,43 @@ mod tests {
         assert_eq!(err.code(), "oauth_expired");
         assert!(err.is_auth_required());
         assert!(!format!("{err:?}").contains("sk-secret-token-12345"));
+    }
+
+    #[test]
+    fn classify_cli_failure_ignores_numeric_ids_and_model_names() {
+        assert_eq!(
+            classify_cli_failure("", "Error: request_id=req_40123 failed while calling gpt-429-preview"),
+            ExitFailureKind::Other
+        );
+        assert_eq!(
+            classify_cli_failure("", "trace-529-1 expired session metadata"),
+            ExitFailureKind::Other
+        );
+        assert_eq!(
+            classify_cli_failure("", "HTTP/1.1 401 Unauthorized"),
+            ExitFailureKind::NotLoggedIn
+        );
+        assert_eq!(
+            classify_cli_failure("", "API status: 429 too many requests"),
+            ExitFailureKind::RateLimited
+        );
+        assert_eq!(
+            classify_cli_failure("", "HTTP/2 529 overloaded"),
+            ExitFailureKind::RateLimited
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_child_preserves_valid_stdout_larger_than_64kib() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "python3 -c 'print(\"a\" * 98304)'",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let out = run_child(cmd, Duration::from_secs(5)).expect("must return full >64KiB stdout");
+        assert_eq!(out.len(), 98304);
     }
 }
