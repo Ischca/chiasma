@@ -253,12 +253,13 @@ pub struct TrackedAutonomousRun {
     pub action_kind: String,
     pub summary: String,
     pub expected_turn_seq: u64,
+    pub runner_instance_id: String,
     pub started_at_epoch: u64,
 }
 
 impl TrackedAutonomousRun {
     pub fn to_json_value(&self) -> JsonValue {
-        JsonObjectBuilder::new()
+        let mut b = JsonObjectBuilder::new()
             .str("runKey", &self.run_key)
             .str("growthKey", &self.growth_key)
             .bool_val("isRework", self.is_rework)
@@ -268,8 +269,11 @@ impl TrackedAutonomousRun {
             .str("actionKind", &self.action_kind)
             .str("summary", &self.summary)
             .num_u64("expectedTurnSeq", self.expected_turn_seq)
-            .num_u64("startedAtEpoch", self.started_at_epoch)
-            .build()
+            .num_u64("startedAtEpoch", self.started_at_epoch);
+        if !self.runner_instance_id.is_empty() {
+            b = b.str("runnerInstanceId", &self.runner_instance_id);
+        }
+        b.build()
     }
 
     pub fn from_json_value(v: &JsonValue) -> Option<Self> {
@@ -299,6 +303,11 @@ impl TrackedAutonomousRun {
             .unwrap_or("")
             .to_string();
         let expected_turn_seq = v.get("expectedTurnSeq").and_then(JsonValue::as_u64).unwrap_or(1);
+        let runner_instance_id = v
+            .get("runnerInstanceId")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
         let started_at_epoch = v.get("startedAtEpoch").and_then(JsonValue::as_u64).unwrap_or(0);
         Some(Self {
             run_key,
@@ -310,6 +319,7 @@ impl TrackedAutonomousRun {
             action_kind,
             summary,
             expected_turn_seq,
+            runner_instance_id,
             started_at_epoch,
         })
     }
@@ -1165,6 +1175,13 @@ fn evaluate_fix_turn_outcome(
             reason: "対象リポジトリが修正開始時と一致しないため push を中止しました".to_string(),
         };
     }
+    if let Some(ref expected_rid) = last_action.runner_instance_id {
+        if expected_rid != state.runner.instance_id() {
+            return FixTurnOutcome::Interrupted {
+                reason: "再起動により修正ターンのランナーが切り替わったため push を中止しました".to_string(),
+            };
+        }
+    }
     let Some(snap) = state.runner.snapshot(&target.session_id) else {
         return FixTurnOutcome::Interrupted {
             reason: "再起動等により修正ターンの実行履歴が失われたため push を中止しました".to_string(),
@@ -1460,6 +1477,7 @@ fn patch_auto_resume_state(
     escalated: bool,
     now_epoch: u64,
     pending_turn_seq: Option<u64>,
+    pending_runner_instance_id: Option<&str>,
 ) -> Result<(), String> {
     let mut b = JsonObjectBuilder::new()
         .str("dateKey", date_key)
@@ -1469,6 +1487,9 @@ fn patch_auto_resume_state(
         .bool_val("escalatedToHuman", escalated);
     if let Some(seq) = pending_turn_seq {
         b = b.num_u64("pendingTurnSeq", seq);
+    }
+    if let Some(rid) = pending_runner_instance_id.filter(|s| !s.is_empty()) {
+        b = b.str("pendingRunnerInstanceId", rid);
     }
     let ar_val = b.build();
     let saved = patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
@@ -1499,19 +1520,27 @@ fn classify_failure_reason(err: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn collect_pending_auto_resume_sessions(parsed: &JsonValue) -> Vec<(String, u64)> {
+fn collect_pending_auto_resume_sessions(parsed: &JsonValue) -> Vec<(String, u64, Option<String>)> {
     let mut out = Vec::new();
     let mut push_from = |s: &JsonValue| {
         let Some(sid) = s.get("id").and_then(JsonValue::as_str) else {
             return;
         };
-        if let Some(seq) = s
-            .get("autoResumeState")
-            .and_then(|ar| ar.get("pendingTurnSeq"))
+        let Some(ar) = s.get("autoResumeState") else {
+            return;
+        };
+        if let Some(seq) = ar
+            .get("pendingTurnSeq")
             .and_then(JsonValue::as_u64)
             .filter(|&n| n > 0)
         {
-            out.push((sid.to_string(), seq));
+            let rid = ar
+                .get("pendingRunnerInstanceId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string);
+            out.push((sid.to_string(), seq, rid));
         }
     };
     if let Some(quicks) = parsed.get("quickSessions").and_then(JsonValue::as_array) {
@@ -1616,6 +1645,7 @@ fn apply_auto_resume_reconcile_to_session(
     let protected = is_protected_reconcile_state(obj);
     if let Some(JsonValue::Object(ref mut ar)) = obj.get_mut("autoResumeState") {
         ar.remove("pendingTurnSeq");
+        ar.remove("pendingRunnerInstanceId");
         if !protected && succeeded {
             ar.insert("lastStopReason".to_string(), JsonValue::Str(String::new()));
             ar.insert("escalatedToHuman".to_string(), JsonValue::Bool(false));
@@ -1678,11 +1708,23 @@ fn reconcile_pending_auto_resumes_for_project_with_outcomes(
     if pending.is_empty() {
         return false;
     }
+    let current_runner_id = state.runner.instance_id();
     let mut any_updated = false;
-    for (sid, expected_seq) in pending {
-        let outcome_key = format!("auto-resume-outcome:{project_id}:{sid}:seq{expected_seq}");
+    for (sid, expected_seq, expected_runner_id) in pending {
+        let outcome_key = match expected_runner_id.as_deref() {
+            Some(rid) => format!("auto-resume-outcome:{project_id}:{sid}:{rid}:seq{expected_seq}"),
+            None => format!("auto-resume-outcome:{project_id}:{sid}:seq{expected_seq}"),
+        };
         let is_rework = session_auto_resume_is_retry(parsed, &sid);
-        let Some(snap_seq) = state.runner.snapshot_with_seq(&sid) else {
+        let runner_mismatch = expected_runner_id
+            .as_deref()
+            .is_some_and(|rid| rid != current_runner_id);
+        let snap_seq_opt = if runner_mismatch {
+            None
+        } else {
+            state.runner.snapshot_with_seq(&sid)
+        };
+        let Some(snap_seq) = snap_seq_opt else {
             let _ = patch_session_json_in_workspace_with_kind(
                 state,
                 storage_root,
@@ -2286,6 +2328,7 @@ fn process_target_session(
                 true,
                 now_epoch,
                 None,
+                None,
             )?;
             attention_items.retain(|a| {
                 !(a.session_id == target.session_id && a.stop_reason == target.stop_reason)
@@ -2335,6 +2378,7 @@ fn process_target_session(
             .runner
             .snapshot(&target.session_id)
             .map_or(0, |s| s.turn_seq);
+        let runner_id = state.runner.instance_id().to_string();
         patch_auto_resume_state(
             state,
             storage_root,
@@ -2345,6 +2389,7 @@ fn process_target_session(
             false,
             now_epoch,
             Some(pre_turn_seq + 1),
+            Some(&runner_id),
         )?;
         let prompt = if target.stop_reason == "disconnected" {
             "接続が切断されたため、前回の作業の続きから再開してください。"
@@ -2377,6 +2422,7 @@ fn process_target_session(
                 &target.stop_reason,
                 false,
                 now_epoch,
+                None,
                 None,
             );
             if err.contains("利用できない") || err.contains("モックが見つからない") {
@@ -2418,13 +2464,17 @@ fn process_target_session(
                 false,
                 now_epoch,
                 Some(seq_for_track),
+                Some(&runner_id),
             );
         }
         tick_ctx.launched_run = Some(TrackedAutonomousRun {
-            run_key: format!("auto_resume:{}:{}:{}", proj.id, target.session_id, seq_for_track),
+            run_key: format!(
+                "auto_resume:{}:{}:{}:{}",
+                proj.id, target.session_id, runner_id, seq_for_track
+            ),
             growth_key: format!(
-                "auto-resume-outcome:{}:{}:seq{}",
-                proj.id, target.session_id, seq_for_track
+                "auto-resume-outcome:{}:{}:{}:seq{}",
+                proj.id, target.session_id, runner_id, seq_for_track
             ),
             is_rework: count_today >= 1,
             project_id: proj.id.clone(),
@@ -2433,6 +2483,7 @@ fn process_target_session(
             action_kind: "auto_resume".to_string(),
             summary: format!("自動再開: {}", target.title),
             expected_turn_seq: seq_for_track,
+            runner_instance_id: runner_id,
             started_at_epoch: now_epoch,
         });
         tick_ctx.action_summary = Some(format!("自動再開: {}", target.title));
@@ -2918,11 +2969,13 @@ fn execute_resident_pr_fix_plan(
         .runner
         .snapshot(&target.session_id)
         .map_or(0, |s| s.turn_seq);
+    let runner_id = state.runner.instance_id().to_string();
     if let Some(ref mut la) = next_state.last_action {
         la.local_head_sha = pre_local_head;
         la.pr_number = Some(pr_num);
         la.repo_path = Some(primary.to_string());
         la.turn_seq = Some(pre_turn_seq + 1);
+        la.runner_instance_id = Some(runner_id.clone());
     }
     if !patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state)? {
         return Err("prAutopilot 状態の永続化に失敗したため修正起動を中止しました".to_string());
@@ -2974,7 +3027,10 @@ fn execute_resident_pr_fix_plan(
         }
         let _ = patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state);
     }
-    let run_key = format!("auto_fix_pr:{}:{}:{}", proj.id, target.session_id, seq_for_track);
+    let run_key = format!(
+        "auto_fix_pr:{}:{}:{}:{}",
+        proj.id, target.session_id, runner_id, seq_for_track
+    );
     tick_ctx.launched_run = Some(TrackedAutonomousRun {
         run_key: run_key.clone(),
         growth_key: run_key,
@@ -2985,6 +3041,7 @@ fn execute_resident_pr_fix_plan(
         action_kind: "auto_fix_pr".to_string(),
         summary: summary.clone(),
         expected_turn_seq: seq_for_track,
+        runner_instance_id: runner_id,
         started_at_epoch: crate::now_epoch_secs(),
     });
     tick_ctx.action_summary = Some(summary);
@@ -4261,7 +4318,15 @@ impl DesktopAppState {
         let mut remaining = Vec::new();
         let mut active_projects = HashSet::new();
         let mut any_finalized = false;
+        let current_runner_id = self.runner.instance_id().to_string();
         for run in runs_snapshot {
+            if !run.runner_instance_id.is_empty() && run.runner_instance_id != current_runner_id {
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                let msg = format!("{} は再起動により中断されました", run.summary);
+                Self::finalize_tracked_run(&mut mgr, &run, "interrupted", &msg, true, now_epoch);
+                any_finalized = true;
+                continue;
+            }
             match self.runner.snapshot_with_seq(&run.session_id) {
                 Some(snap_seq) if snap_seq.snapshot.turn_seq != run.expected_turn_seq => {
                     let mut mgr = lock_or_recover(&self.resident_agent);
@@ -5454,6 +5519,7 @@ mod tests {
             false,
             1_765_670_400,
             None,
+            None,
         )
         .is_err());
 
@@ -5523,6 +5589,7 @@ mod tests {
             pr_number: Some(10),
             repo_path: Some(repo.to_string_lossy().to_string()),
             turn_seq: Some(1),
+            runner_instance_id: None,
         };
 
         // 1. ランナー履歴なし（再起動後など）は Interrupted として扱い push しない
@@ -6148,6 +6215,7 @@ mod tests {
             pr_number: Some(42),
             repo_path: Some(repo.to_string_lossy().to_string()),
             turn_seq: Some(1),
+            runner_instance_id: None,
         });
         let mut att_push_block = Vec::new();
         let mut ctx_push_block = ProjectTickContext::default();
@@ -6189,6 +6257,7 @@ mod tests {
             pr_number: Some(42),
             repo_path: Some(repo.to_string_lossy().to_string()),
             turn_seq: Some(1),
+            runner_instance_id: None,
         });
         let mut att_ok = Vec::new();
         let mut ctx_ok = ProjectTickContext::default();
@@ -7618,6 +7687,7 @@ mod tests {
             action_kind: "auto_resume".to_string(),
             summary: "自動再開: テスト".to_string(),
             expected_turn_seq: 1,
+            runner_instance_id: state.runner.instance_id().to_string(),
             started_at_epoch: 1000,
         };
         {
@@ -7672,6 +7742,7 @@ mod tests {
             action_kind: "auto_fix_pr".to_string(),
             summary: "PR #12 修正".to_string(),
             expected_turn_seq: 2,
+            runner_instance_id: state.runner.instance_id().to_string(),
             started_at_epoch: 1030,
         };
         DesktopAppState::finalize_tracked_run(
@@ -7764,6 +7835,7 @@ mod tests {
             action_kind: "auto_resume".to_string(),
             summary: "自動再開: 承認フロー".to_string(),
             expected_turn_seq: apr_snap.turn_seq,
+            runner_instance_id: state.runner.instance_id().to_string(),
             started_at_epoch: 1000,
         };
         lock_or_recover(&state.resident_agent)
@@ -7864,6 +7936,7 @@ mod tests {
                 action_kind: "auto_fix_pr".to_string(),
                 summary: "PR #55 修正".to_string(),
                 expected_turn_seq: seq1_snap.turn_seq,
+                runner_instance_id: state.runner.instance_id().to_string(),
                 started_at_epoch: 1010,
             });
         state.reconcile_tracked_autonomous_runs();
@@ -7906,6 +7979,7 @@ mod tests {
                 action_kind: "auto_fix_pr".to_string(),
                 summary: "PR #56 修正".to_string(),
                 expected_turn_seq: fail_snap.turn_seq,
+                runner_instance_id: state.runner.instance_id().to_string(),
                 started_at_epoch: 1020,
             });
         state.reconcile_tracked_autonomous_runs();
@@ -7939,6 +8013,7 @@ mod tests {
             action_kind: "auto_resume".to_string(),
             summary: "自動再開: 再起動テスト".to_string(),
             expected_turn_seq: 4,
+            runner_instance_id: state.runner.instance_id().to_string(),
             started_at_epoch: 1030,
         };
         record_planned_execution_outcome(
@@ -8041,6 +8116,231 @@ mod tests {
         record_finalized_outcomes(&mut reloaded, &proj, &tick_ctx.finalized_outcomes, 2010);
         assert_eq!(reloaded.chia.history.len(), 2);
         assert_eq!(reloaded.chia.growth.observed_outcome_total, 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_restart_reused_turn_seq_records_separately_and_isolates_old_tracking() {
+        let (root, repo, state1, pid) = setup_resident_test_state("chia-restart-seq-reuse");
+        let chiasma_home = state1.chiasma_home_dir();
+        let rid1 = state1.runner.instance_id().to_string();
+
+        let cmd1 = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"BOOT1_TURN1_OK"}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":5}}'"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state1
+            .runner
+            .spawn_session_process("sess-reused", crate::AgentKind::Codex, &cmd1, &[])
+            .expect("spawn boot1");
+        let snap1 = wait_runner_snapshot(&state1.runner, "sess-reused", |s| {
+            s.status == SessionStatus::Completed
+        });
+        assert_eq!(snap1.turn_seq, 1);
+
+        let run_boot1 = TrackedAutonomousRun {
+            run_key: format!("auto_resume:{pid}:sess-reused:{rid1}:{}", snap1.turn_seq),
+            growth_key: format!("auto-resume-outcome:{pid}:sess-reused:{rid1}:seq{}", snap1.turn_seq),
+            is_rework: false,
+            project_id: pid.clone(),
+            project_name: "repo".to_string(),
+            session_id: "sess-reused".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "自動再開: Boot1".to_string(),
+            expected_turn_seq: snap1.turn_seq,
+            runner_instance_id: rid1.clone(),
+            started_at_epoch: 2000,
+        };
+        lock_or_recover(&state1.resident_agent)
+            .tracked_autonomous_runs
+            .push(run_boot1.clone());
+        state1.reconcile_tracked_autonomous_runs();
+        // Duplicate notification on same execution must still be ignored
+        {
+            let mut mgr = lock_or_recover(&state1.resident_agent);
+            DesktopAppState::finalize_tracked_run(
+                &mut mgr,
+                &run_boot1,
+                "completed",
+                "BOOT1_TURN1_OK",
+                false,
+                2005,
+            );
+            apply_outcome_samples_to_growth(
+                &mut mgr.chia.growth,
+                &[ResidentOutcomeSample {
+                    key: run_boot1.growth_key.clone(),
+                    is_rework: false,
+                    is_failure: false,
+                }],
+            );
+            assert_eq!(mgr.chia.history.len(), 1);
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 1);
+            let _ = mgr.chia.save(&chiasma_home);
+        }
+
+        // Simulate restart: new LiveProcessRunner (turn_seq resets to 1, new runner_instance_id)
+        let state2 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let rid2 = state2.runner.instance_id().to_string();
+        assert_ne!(rid1, rid2);
+
+        let cmd2 = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"BOOT2_TURN1_OK"}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":5}}'"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state2
+            .runner
+            .spawn_session_process("sess-reused", crate::AgentKind::Codex, &cmd2, &[])
+            .expect("spawn boot2");
+        let snap2 = wait_runner_snapshot(&state2.runner, "sess-reused", |s| {
+            s.status == SessionStatus::Completed
+        });
+        assert_eq!(snap2.turn_seq, 1);
+
+        let run_boot2 = TrackedAutonomousRun {
+            run_key: format!("auto_resume:{pid}:sess-reused:{rid2}:{}", snap2.turn_seq),
+            growth_key: format!("auto-resume-outcome:{pid}:sess-reused:{rid2}:seq{}", snap2.turn_seq),
+            is_rework: false,
+            project_id: pid.clone(),
+            project_name: "repo".to_string(),
+            session_id: "sess-reused".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "自動再開: Boot2".to_string(),
+            expected_turn_seq: snap2.turn_seq,
+            runner_instance_id: rid2,
+            started_at_epoch: 2010,
+        };
+        lock_or_recover(&state2.resident_agent)
+            .tracked_autonomous_runs
+            .push(run_boot2);
+        state2.reconcile_tracked_autonomous_runs();
+        {
+            let mgr = lock_or_recover(&state2.resident_agent);
+            assert_eq!(mgr.chia.history.len(), 2);
+            assert_eq!(mgr.chia.history[0].summary, "BOOT2_TURN1_OK");
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 2);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_restart_isolates_old_tracking_and_pr_last_action_from_new_turn_seq() {
+        let (root, repo, state1, pid) = setup_resident_test_state("chia-restart-isolate");
+        let rid1 = state1.runner.instance_id().to_string();
+
+        let state3 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let cmd2 = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"echo '{"jsonrpc":"2.0","method":"item/agentMessage/completed","params":{"text":"BOOT2_TURN1_OK"}}';
+                   echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"durationMs":5}}'"#
+                    .to_string(),
+            ],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state3
+            .runner
+            .spawn_session_process("sess-stale", crate::AgentKind::Codex, &cmd2, &[])
+            .expect("spawn boot3 stale");
+        let stale_snap = wait_runner_snapshot(&state3.runner, "sess-stale", |s| {
+            s.status == SessionStatus::Completed
+        });
+        assert_eq!(stale_snap.turn_seq, 1);
+        lock_or_recover(&state3.resident_agent)
+            .tracked_autonomous_runs
+            .push(TrackedAutonomousRun {
+                run_key: format!("auto_fix_pr:{pid}:sess-stale:{rid1}:1"),
+                growth_key: format!("auto_fix_pr:{pid}:sess-stale:{rid1}:1"),
+                is_rework: false,
+                project_id: pid,
+                project_name: "repo".to_string(),
+                session_id: "sess-stale".to_string(),
+                action_kind: "auto_fix_pr".to_string(),
+                summary: "PR #99 修正".to_string(),
+                expected_turn_seq: 1,
+                runner_instance_id: rid1.clone(),
+                started_at_epoch: 2001,
+            });
+        state3.reconcile_tracked_autonomous_runs();
+        {
+            let mgr = lock_or_recover(&state3.resident_agent);
+            assert_eq!(mgr.chia.history.len(), 1);
+            assert_eq!(mgr.chia.history[0].outcome, "interrupted");
+            assert!(!mgr.chia.history[0].summary.contains("BOOT2_TURN1_OK"));
+            assert_eq!(mgr.chia.growth.observed_outcome_total, 1);
+        }
+
+        // Old PrLastAction from Boot1 must also be rejected as Interrupted on Boot3
+        let scan_target = SessionScanTarget {
+            session_id: "sess-stale".to_string(),
+            kind: "quick".to_string(),
+            epic_id: None,
+            epic_name: None,
+            title: "t".to_string(),
+            agent_slug: "codex".to_string(),
+            model_variant: None,
+            approval_mode: None,
+            external_session_id: None,
+            worktree_path: Some(repo.to_string_lossy().to_string()),
+            worktree_branch: Some("main".to_string()),
+            worktree_mode: None,
+            base_branch: "main".to_string(),
+            pr_number: None,
+            pr_url: None,
+            open_prs: Vec::new(),
+            open_issue_numbers: Vec::new(),
+            pr_autopilot_mode: "auto_fix".to_string(),
+            pr_autopilot_state_json: None,
+            stop_reason: String::new(),
+            manually_stopped: false,
+            has_pending_approval: false,
+            question_summary: String::new(),
+            has_queued_turn: false,
+            auto_resume_count_today: 0,
+            auto_resume_date_key: String::new(),
+            auto_resume_last_reason: String::new(),
+            auto_resume_last_attempt_ms: 0,
+            auto_resume_escalated: false,
+            blocked_work_count: 0,
+        };
+        let old_la = crate::resident_pr::PrLastAction {
+            kind: "enqueue_fix".to_string(),
+            trigger: "ci_failure".to_string(),
+            head_sha: "sha-old".to_string(),
+            at_epoch: 2000,
+            local_head_sha: None,
+            pr_number: Some(99),
+            repo_path: Some(repo.to_string_lossy().to_string()),
+            turn_seq: Some(1),
+            runner_instance_id: Some(rid1),
+        };
+        let outcome = evaluate_fix_turn_outcome(
+            &state3,
+            &repo.to_string_lossy(),
+            &scan_target,
+            99,
+            "sha-old",
+            &old_la,
+        );
+        assert!(matches!(outcome, FixTurnOutcome::Interrupted { .. }));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1316,6 +1316,7 @@ fn write_stdin_lines(stdin_arc: &Arc<Mutex<Option<ChildStdin>>>, lines: &[String
 pub const SESSION_BUSY: &str = "この会話の実行が完了するのを待っています";
 
 struct LiveProcessRunnerInner {
+    instance_id: String,
     launch_lock: Mutex<()>,
     processes: Mutex<HashMap<String, Arc<Mutex<ManagedProcess>>>>,
     seq_counter: Arc<std::sync::atomic::AtomicU64>,
@@ -1327,7 +1328,15 @@ struct LiveProcessRunnerInner {
 
 impl Default for LiveProcessRunnerInner {
     fn default() -> Self {
+        static RUNNER_INSTANCE_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = RUNNER_INSTANCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let instance_id = format!("r-{}-{nanos}-{seq}", std::process::id());
         Self {
+            instance_id,
             launch_lock: Mutex::new(()),
             processes: Mutex::new(HashMap::new()),
             seq_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -1359,6 +1368,10 @@ impl LiveProcessRunner {
         Self {
             inner: Arc::new(LiveProcessRunnerInner::default()),
         }
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.inner.instance_id
     }
 
     pub fn session_busy(&self, id: &str) -> bool {
