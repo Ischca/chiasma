@@ -4397,7 +4397,7 @@ impl DesktopAppState {
         let current_runner_id = self.runner.instance_id();
         let mut out = Vec::new();
         for run in runs {
-            if !run.runner_instance_id.is_empty() && run.runner_instance_id != current_runner_id {
+            if run.runner_instance_id.is_empty() || run.runner_instance_id != current_runner_id {
                 continue;
             }
             let Some(snap) = self.runner.snapshot(&run.session_id) else {
@@ -8899,6 +8899,107 @@ mod tests {
             assert!(mgr.active_delegations.is_empty());
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_legacy_unidentified_run_excluded_from_status_activity_before_reconcile() {
+        let (root, repo, state, pid) = setup_resident_test_state("chia-legacy-active-run-filter");
+        let chiasma_home = state.chiasma_home_dir();
+        let current_rid = state.runner.instance_id().to_string();
+
+        // Spawn two live running sessions (turn_seq = 1)
+        let sleep_cmd = crate::AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            cwd: repo.to_string_lossy().to_string(),
+            mode: crate::SessionMode::StructuredStream,
+        };
+        state
+            .runner
+            .spawn_session_process("sess-shared", crate::AgentKind::Codex, &sleep_cmd, &[])
+            .expect("spawn shared");
+        state
+            .runner
+            .spawn_session_process("sess-valid", crate::AgentKind::Codex, &sleep_cmd, &[])
+            .expect("spawn valid");
+        wait_runner_snapshot(&state.runner, "sess-shared", |s| s.status == SessionStatus::Running);
+        wait_runner_snapshot(&state.runner, "sess-valid", |s| s.status == SessionStatus::Running);
+        let shared_seq = state.runner.snapshot("sess-shared").map(|s| s.turn_seq).unwrap_or(0);
+        let valid_seq = state.runner.snapshot("sess-valid").map(|s| s.turn_seq).unwrap_or(0);
+
+        // Persist legacy runtime state with a tracked run lacking runnerInstanceId (same session_id & turn_seq)
+        let legacy_runtime = format!(
+            r#"{{
+                "globalPaused": false,
+                "trackedAutonomousRuns": [
+                    {{
+                        "runKey": "legacy-shared-run",
+                        "projectId": "{pid}",
+                        "projectName": "Proj",
+                        "sessionId": "sess-shared",
+                        "actionKind": "auto_resume",
+                        "summary": "旧版の未識別実行",
+                        "expectedTurnSeq": {shared_seq},
+                        "startedAtEpoch": 1000
+                    }}
+                ]
+            }}"#
+        );
+        fs::write(chiasma_home.join("resident-agent.json"), legacy_runtime).expect("write legacy runtime");
+
+        // Restore manager from disk WITHOUT running reconcile_tracked_autonomous_runs()
+        let mut restored_mgr = ResidentAgentManager::load(&chiasma_home);
+        restored_mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Monitoring;
+        restored_mgr.chia.decision.permitted_project_count = 1;
+        // Also add a mismatched-runner run and a legitimate current-runner run
+        restored_mgr.tracked_autonomous_runs.push(TrackedAutonomousRun {
+            run_key: "stale-other-runner".to_string(),
+            project_id: pid.clone(),
+            project_name: "Proj".to_string(),
+            session_id: "sess-shared".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "別ランナーの旧実行".to_string(),
+            expected_turn_seq: shared_seq,
+            runner_instance_id: "other-runner-id".to_string(),
+            started_at_epoch: 1005,
+            growth_key: String::new(),
+            is_rework: false,
+        });
+        restored_mgr.tracked_autonomous_runs.push(TrackedAutonomousRun {
+            run_key: "valid-current-runner".to_string(),
+            project_id: pid,
+            project_name: "Proj".to_string(),
+            session_id: "sess-valid".to_string(),
+            action_kind: "auto_resume".to_string(),
+            summary: "正規の実行".to_string(),
+            expected_turn_seq: valid_seq,
+            runner_instance_id: current_rid,
+            started_at_epoch: 1010,
+            growth_key: String::new(),
+            is_rework: false,
+        });
+        *lock_or_recover(&state.resident_agent) = restored_mgr;
+
+        // Immediately query GET /api/chia/status before any background tick/reconcile runs
+        let status_raw = crate::server::LocalBridgeServer::route_request(&state, "GET", "/api/chia/status", "");
+        let status_json = JsonValue::parse(&status_raw).expect("parse /api/chia/status");
+        let activity = status_json.get("activity").expect("activity");
+        assert_eq!(activity.get("phase").and_then(JsonValue::as_str), Some("executing"));
+        assert_eq!(activity.get("targetSessionId").and_then(JsonValue::as_str), Some("sess-valid"));
+        let active_runs = activity
+            .get("activeRuns")
+            .and_then(|v| match v {
+                JsonValue::Array(arr) => Some(arr),
+                _ => None,
+            })
+            .expect("activeRuns array");
+        assert_eq!(active_runs.len(), 1, "legacy/mismatched runs must be excluded");
+        assert_eq!(active_runs[0].get("sessionId").and_then(JsonValue::as_str), Some("sess-valid"));
+        assert_eq!(active_runs[0].get("summary").and_then(JsonValue::as_str), Some("正規の実行"));
+
+        let _ = state.runner.kill_session("sess-shared");
+        let _ = state.runner.kill_session("sess-valid");
         let _ = fs::remove_dir_all(&root);
     }
 }
