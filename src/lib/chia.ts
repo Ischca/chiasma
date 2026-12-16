@@ -1,4 +1,5 @@
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
+import type { ResidentAttentionItem, ResidentStatusResponse } from "./residentAgent";
 import { isJsonRecord, readJsonRecord } from "./workspaceGuards";
 
 export type ChiaLifecycleState =
@@ -95,6 +96,47 @@ export const DEFAULT_CHIA_APPEARANCE: ChiaAppearanceConfig = {
   accessory: "antenna",
 };
 
+export type ChiaActivityPhase =
+  | "monitoring"
+  | "judging"
+  | "delegating"
+  | "executing"
+  | "waiting_human"
+  | "completed"
+  | "paused"
+  | "disabled"
+  | "disconnected";
+
+export interface ChiaActiveBotSummary {
+  id: string;
+  role: string;
+  objective: string;
+  status: string;
+  sessionId: string;
+  projectId: string;
+}
+
+export interface ChiaLatestOutcome {
+  summary: string;
+  outcome: string;
+  timestampEpoch: number;
+  projectName?: string | undefined;
+  isRecent: boolean;
+}
+
+export interface ChiaActivityState {
+  phase: ChiaActivityPhase;
+  label: string;
+  isActive: boolean;
+  targetProjectId?: string | undefined;
+  targetProjectName?: string | undefined;
+  workSummary: string;
+  activeBots: ChiaActiveBotSummary[];
+  activeBotCount: number;
+  latestOutcome?: ChiaLatestOutcome | undefined;
+  updatedAtEpoch: number;
+}
+
 export interface ChiaStatusResponse {
   status: string;
   name: string;
@@ -104,6 +146,7 @@ export interface ChiaStatusResponse {
   decision: ChiaDecision;
   candidates: ChiaCandidate[];
   history: ChiaHistoryEntry[];
+  activity?: ChiaActivityState | undefined;
 }
 
 export type KarteCategory =
@@ -383,6 +426,80 @@ function parseAppearance(raw: unknown): ChiaAppearanceConfig {
   };
 }
 
+const ACTIVITY_PHASES: readonly ChiaActivityPhase[] = [
+  "monitoring",
+  "judging",
+  "delegating",
+  "executing",
+  "waiting_human",
+  "completed",
+  "paused",
+  "disabled",
+  "disconnected",
+];
+
+const ACTIVITY_LABELS: Record<ChiaActivityPhase, string> = {
+  monitoring: "監視中",
+  judging: "LLM判断中",
+  delegating: "委任中",
+  executing: "実行中",
+  waiting_human: "判断待ち",
+  completed: "完了",
+  paused: "一時停止",
+  disabled: "無効",
+  disconnected: "通信断",
+};
+
+const RECENT_COMPLETION_WINDOW_SECS = 120;
+
+function parseActiveBotSummary(raw: unknown): ChiaActiveBotSummary | null {
+  if (!isJsonRecord(raw)) return null;
+  const id = strOr(raw, "id");
+  if (!id) return null;
+  return {
+    id,
+    role: strOr(raw, "role", "researcher"),
+    objective: strOr(raw, "objective"),
+    status: strOr(raw, "status", "running"),
+    sessionId: strOr(raw, "sessionId"),
+    projectId: strOr(raw, "projectId"),
+  };
+}
+
+function parseLatestOutcome(raw: unknown): ChiaLatestOutcome | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const summary = strOr(raw, "summary");
+  if (!summary) return undefined;
+  return {
+    summary,
+    outcome: strOr(raw, "outcome", "acted"),
+    timestampEpoch: numOr(raw, "timestampEpoch"),
+    projectName: typeof raw["projectName"] === "string" ? raw["projectName"] : undefined,
+    isRecent: raw["isRecent"] === true,
+  };
+}
+
+function parseActivityState(raw: unknown): ChiaActivityState | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const phase = pickEnum(raw["phase"], ACTIVITY_PHASES, "monitoring");
+  const botsRaw = Array.isArray(raw["activeBots"]) ? raw["activeBots"] : [];
+  const activeBots = botsRaw
+    .map(parseActiveBotSummary)
+    .filter((b): b is ChiaActiveBotSummary => b !== null);
+  return {
+    phase,
+    label: strOr(raw, "label", ACTIVITY_LABELS[phase]),
+    isActive: raw["isActive"] === true,
+    targetProjectId: typeof raw["targetProjectId"] === "string" ? raw["targetProjectId"] : undefined,
+    targetProjectName: typeof raw["targetProjectName"] === "string" ? raw["targetProjectName"] : undefined,
+    workSummary: strOr(raw, "workSummary"),
+    activeBots,
+    activeBotCount: numOr(raw, "activeBotCount", activeBots.length),
+    latestOutcome: parseLatestOutcome(raw["latestOutcome"]),
+    updatedAtEpoch: numOr(raw, "updatedAtEpoch"),
+  };
+}
+
 function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusResponse | null {
   if (!data || data["status"] !== "ok") return null;
   const candidatesRaw = Array.isArray(data["candidates"]) ? data["candidates"] : [];
@@ -400,7 +517,292 @@ function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusRe
     history: historyRaw
       .map(parseHistoryEntry)
       .filter((h): h is ChiaHistoryEntry => h !== null),
+    activity: parseActivityState(data["activity"]),
   };
+}
+
+function resolveLatestChiaOutcome(
+  chiaStatus: ChiaStatusResponse | null,
+  nowEpoch: number
+): ChiaLatestOutcome | undefined {
+  const backendOutcome = chiaStatus?.activity?.latestOutcome;
+  if (backendOutcome) {
+    const isRecent =
+      backendOutcome.timestampEpoch > 0 &&
+      nowEpoch - backendOutcome.timestampEpoch <= RECENT_COMPLETION_WINDOW_SECS;
+    return { ...backendOutcome, isRecent };
+  }
+  const h = chiaStatus?.history.find(
+    (entry) =>
+      entry.eventType === "outcome" || entry.outcome === "acted" || entry.outcome === "completed"
+  );
+  if (!h) return undefined;
+  return {
+    summary: h.summary,
+    outcome: h.outcome,
+    timestampEpoch: h.timestampEpoch,
+    projectName: h.projectName,
+    isRecent: h.timestampEpoch > 0 && nowEpoch - h.timestampEpoch <= RECENT_COMPLETION_WINDOW_SECS,
+  };
+}
+
+function collectLiveChiaBots(
+  chiaBots: ChiaBotsResponse | null,
+  backendAct: ChiaActivityState | undefined
+): ChiaActiveBotSummary[] {
+  const liveBots: ChiaActiveBotSummary[] = (chiaBots?.tasks ?? [])
+    .filter((t) => t.status === "running" || t.status === "queued" || t.status === "approval_wait")
+    .map((t) => ({
+      id: t.id,
+      role: t.role,
+      objective: t.objective,
+      status: t.status,
+      sessionId: t.sessionId,
+      projectId: t.projectId,
+    }));
+  return liveBots.length > 0 ? liveBots : (backendAct?.activeBots ?? []);
+}
+
+function isChiaDisabled(
+  chiaStatus: ChiaStatusResponse | null,
+  residentStatus: ResidentStatusResponse | null
+): boolean {
+  const hasEnabled = residentStatus
+    ? residentStatus.projects.some((p) => p.enabled)
+    : (chiaStatus?.decision.permittedProjectCount ?? 0) > 0;
+  return (
+    chiaStatus?.decision.state === "disabled" ||
+    chiaStatus?.activity?.phase === "disabled" ||
+    !hasEnabled
+  );
+}
+
+function isChiaPaused(
+  chiaStatus: ChiaStatusResponse | null,
+  residentStatus: ResidentStatusResponse | null
+): boolean {
+  return (
+    chiaStatus?.paused === true ||
+    residentStatus?.paused === true ||
+    chiaStatus?.decision.state === "paused" ||
+    chiaStatus?.activity?.phase === "paused"
+  );
+}
+
+function isChiaExecuting(params: {
+  chiaStatus: ChiaStatusResponse | null;
+  residentStatus: ResidentStatusResponse | null;
+  activeBots: ChiaActiveBotSummary[];
+}): boolean {
+  const { chiaStatus, residentStatus, activeBots } = params;
+  if (chiaStatus?.activity?.phase === "executing") return true;
+  if (residentStatus?.projects.some((p) => p.enabled && p.inFlight)) return true;
+  if (activeBots.some((b) => b.status === "running" || b.status === "queued")) return true;
+  return chiaStatus?.candidates.some((c) => c.executableAutonomously) ?? false;
+}
+
+function isChiaWaitingHuman(params: {
+  chiaStatus: ChiaStatusResponse | null;
+  activeBots: ChiaActiveBotSummary[];
+  attentionItems: readonly ResidentAttentionItem[];
+}): boolean {
+  const { chiaStatus, activeBots, attentionItems } = params;
+  return (
+    chiaStatus?.activity?.phase === "waiting_human" ||
+    chiaStatus?.decision.state === "waiting_human" ||
+    activeBots.some((b) => b.status === "approval_wait") ||
+    attentionItems.length > 0
+  );
+}
+
+function firstDefinedString(values: readonly (string | undefined)[]): string | undefined {
+  return values.find((v) => typeof v === "string" && v.length > 0);
+}
+
+function resolveChiaTarget(
+  chiaStatus: ChiaStatusResponse | null,
+  activeBots: ChiaActiveBotSummary[],
+  attentionItems: readonly ResidentAttentionItem[],
+  latestOutcome: ChiaLatestOutcome | undefined
+): { targetProjectId?: string | undefined; targetProjectName?: string | undefined } {
+  const backendAct = chiaStatus ? chiaStatus.activity : undefined;
+  const topCand = chiaStatus ? chiaStatus.decision.topCandidate : undefined;
+  const firstBot = activeBots[0];
+  const firstAtt = attentionItems[0];
+  return {
+    targetProjectId: firstDefinedString([
+      firstBot ? firstBot.projectId : undefined,
+      backendAct ? backendAct.targetProjectId : undefined,
+      topCand ? topCand.projectId : undefined,
+      firstAtt ? firstAtt.projectId : undefined,
+    ]),
+    targetProjectName: firstDefinedString([
+      backendAct ? backendAct.targetProjectName : undefined,
+      topCand ? topCand.projectName : undefined,
+      firstAtt ? firstAtt.projectName : undefined,
+      latestOutcome ? latestOutcome.projectName : undefined,
+    ]),
+  };
+}
+
+function buildChiaWorkSummary(params: {
+  phase: ChiaActivityPhase;
+  chiaStatus: ChiaStatusResponse | null;
+  activeBots: ChiaActiveBotSummary[];
+  attentionItems: readonly ResidentAttentionItem[];
+  latestOutcome: ChiaLatestOutcome | undefined;
+}): string {
+  const { phase, chiaStatus, activeBots, attentionItems, latestOutcome } = params;
+  const act = chiaStatus ? chiaStatus.activity : undefined;
+  const backendSummary = act ? act.workSummary : undefined;
+  if (backendSummary) return backendSummary;
+  const firstBot = activeBots[0];
+  const topCand = chiaStatus ? chiaStatus.decision.topCandidate : undefined;
+  const firstAtt = attentionItems[0];
+  const decisionSummary = chiaStatus ? chiaStatus.decision.summary : undefined;
+  const byPhase: Partial<Record<ChiaActivityPhase, string | undefined>> = {
+    executing: firstBot ? `${firstBot.objective} (${firstBot.role})` : "自律実行中",
+    waiting_human: firstDefinedString([
+      topCand ? topCand.reason : undefined,
+      firstAtt ? firstAtt.questionSummary : undefined,
+      "人間の確認待ちがあります",
+    ]),
+    completed: latestOutcome ? latestOutcome.summary : "直近の作業を完了しました",
+  };
+  return firstDefinedString([byPhase[phase], decisionSummary]) ?? "許可済みプロジェクトを監視中";
+}
+
+function buildInactiveChiaActivity(params: {
+  phase: "disconnected" | "paused" | "disabled";
+  workSummary: string;
+  nowEpoch: number;
+  latestOutcome: ChiaLatestOutcome | undefined;
+  backendAct?: ChiaActivityState | undefined;
+}): ChiaActivityState {
+  const target =
+    params.phase === "paused" && params.backendAct
+      ? {
+          targetProjectId: params.backendAct.targetProjectId,
+          targetProjectName: params.backendAct.targetProjectName,
+        }
+      : {};
+  return {
+    phase: params.phase,
+    label: ACTIVITY_LABELS[params.phase],
+    isActive: false,
+    ...target,
+    workSummary: params.workSummary,
+    activeBots: [],
+    activeBotCount: 0,
+    latestOutcome: params.latestOutcome,
+    updatedAtEpoch: params.nowEpoch,
+  };
+}
+
+function resolveActiveChiaPhase(params: {
+  chiaStatus: ChiaStatusResponse | null;
+  residentStatus: ResidentStatusResponse | null;
+  activeBots: ChiaActiveBotSummary[];
+  attentionItems: readonly ResidentAttentionItem[];
+  latestOutcome: ChiaLatestOutcome | undefined;
+}): ChiaActivityPhase {
+  const act = params.chiaStatus ? params.chiaStatus.activity : undefined;
+  const backendPhase = act ? act.phase : undefined;
+  if (backendPhase === "judging" || backendPhase === "delegating") {
+    return backendPhase;
+  }
+  if (isChiaExecuting(params)) return "executing";
+  if (isChiaWaitingHuman(params)) return "waiting_human";
+  if (params.latestOutcome && params.latestOutcome.isRecent) return "completed";
+  return "monitoring";
+}
+
+function buildRunningOrIdleActivity(params: {
+  chiaStatus: ChiaStatusResponse | null;
+  residentStatus: ResidentStatusResponse | null;
+  chiaBots: ChiaBotsResponse | null;
+  attentionItems: readonly ResidentAttentionItem[];
+  latestOutcome: ChiaLatestOutcome | undefined;
+  nowEpoch: number;
+}): ChiaActivityState {
+  const { chiaStatus, residentStatus, chiaBots, attentionItems, latestOutcome, nowEpoch } = params;
+  const backendAct = chiaStatus ? chiaStatus.activity : undefined;
+  const activeBots = collectLiveChiaBots(chiaBots, backendAct);
+  const target = resolveChiaTarget(chiaStatus, activeBots, attentionItems, latestOutcome);
+  const phase = resolveActiveChiaPhase({
+    chiaStatus,
+    residentStatus,
+    activeBots,
+    attentionItems,
+    latestOutcome,
+  });
+  const isActive = phase === "judging" || phase === "delegating" || phase === "executing";
+  const visibleBots = isActive || phase === "waiting_human" ? activeBots : [];
+  return {
+    phase,
+    label: ACTIVITY_LABELS[phase],
+    isActive,
+    ...target,
+    workSummary: buildChiaWorkSummary({
+      phase,
+      chiaStatus,
+      activeBots: visibleBots,
+      attentionItems,
+      latestOutcome,
+    }),
+    activeBots: visibleBots,
+    activeBotCount: visibleBots.length,
+    latestOutcome,
+    updatedAtEpoch: backendAct ? backendAct.updatedAtEpoch : nowEpoch,
+  };
+}
+
+export function deriveChiaActivityState(params: {
+  chiaStatus: ChiaStatusResponse | null;
+  residentStatus: ResidentStatusResponse | null;
+  chiaBots: ChiaBotsResponse | null;
+  attentionItems: readonly ResidentAttentionItem[];
+  connectionLost: boolean;
+  nowEpoch?: number | undefined;
+}): ChiaActivityState {
+  const nowEpoch = params.nowEpoch ?? Math.floor(Date.now() / 1000);
+  const { chiaStatus, residentStatus, chiaBots, attentionItems, connectionLost } = params;
+  const latestOutcome = resolveLatestChiaOutcome(chiaStatus, nowEpoch);
+
+  if (connectionLost) {
+    return buildInactiveChiaActivity({
+      phase: "disconnected",
+      workSummary: "ブリッジとの接続が切断されています",
+      nowEpoch,
+      latestOutcome,
+    });
+  }
+  if (isChiaPaused(chiaStatus, residentStatus)) {
+    return buildInactiveChiaActivity({
+      phase: "paused",
+      workSummary: "一時停止中です",
+      nowEpoch,
+      latestOutcome,
+      backendAct: chiaStatus ? chiaStatus.activity : undefined,
+    });
+  }
+  if (isChiaDisabled(chiaStatus, residentStatus)) {
+    return buildInactiveChiaActivity({
+      phase: "disabled",
+      workSummary: "常駐監視が有効なプロジェクトがありません",
+      nowEpoch,
+      latestOutcome,
+    });
+  }
+
+  return buildRunningOrIdleActivity({
+    chiaStatus,
+    residentStatus,
+    chiaBots,
+    attentionItems,
+    latestOutcome,
+    nowEpoch,
+  });
 }
 
 export async function fetchChiaStatus(): Promise<ChiaStatusResponse | null> {
@@ -670,7 +1072,7 @@ function parseBotTask(raw: unknown): ChiaBotTask | null {
 }
 
 export async function fetchChiaBots(): Promise<ChiaBotsResponse | null> {
-  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/bots`);
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/bots?read_only=1`);
   const data = await readJsonRecord(res);
   if (!data || data["status"] !== "ok") return null;
   const botsRaw = Array.isArray(data["bots"]) ? data["bots"] : [];

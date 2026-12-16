@@ -260,6 +260,8 @@ pub enum McpBoardMutationKind {
     SessionLink(session_links::SessionLinkChange),
     /// A session's AI or the orchestrator reviewer proposed starting a separate session.
     SessionProposal(session_proposals::SessionProposal),
+    /// Built-in Chia coordinator activity state transitioned (for prompt UI refresh).
+    ChiaActivityUpdated { phase: String },
 }
 
 #[derive(Debug, Clone)]
@@ -352,7 +354,8 @@ impl DesktopAppState {
             } => (card_id.as_str(), None, Some((subtask_id.as_str(), *completed))),
             McpBoardMutationKind::SpawnedSubagent { .. }
             | McpBoardMutationKind::SessionLink(_)
-            | McpBoardMutationKind::SessionProposal(_) => return,
+            | McpBoardMutationKind::SessionProposal(_)
+            | McpBoardMutationKind::ChiaActivityUpdated { .. } => return,
         };
         let stage_label = move_col.map(|c| match c {
             "done" => "完了",

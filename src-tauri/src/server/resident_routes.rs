@@ -46,6 +46,7 @@ fn handle_pause_toggle(state: &DesktopAppState, body: &str) -> String {
     if !paused {
         state.reconcile_and_dispatch_chia_bots();
     }
+    state.emit_chia_activity_update(if paused { "paused" } else { "resumed" });
     JsonObjectBuilder::new()
         .str("status", "ok")
         .bool_val("paused", paused)
@@ -490,12 +491,20 @@ impl LocalBridgeServer {
                 let model_spec = state.resolve_chia_model_spec(None);
                 let mgr = lock_or_recover(&state.resident_agent);
                 let base_json = mgr.chia.build_status_json(mgr.runtime.global_paused);
+                let activity_val = mgr.chia.build_activity_json_value(
+                    mgr.runtime.global_paused,
+                    mgr.chia_evaluating,
+                    mgr.chia_delegating,
+                    &mgr.in_flight_projects,
+                    crate::now_epoch_secs(),
+                );
                 if let Ok(JsonValue::Object(mut obj)) = JsonValue::parse(&base_json) {
                     let mut spec_obj = std::collections::BTreeMap::new();
                     spec_obj.insert("agent".to_string(), JsonValue::Str(model_spec.agent));
                     spec_obj.insert("model".to_string(), JsonValue::Str(model_spec.model));
                     spec_obj.insert("effort".to_string(), JsonValue::Str(model_spec.effort));
                     obj.insert("modelSpec".to_string(), JsonValue::Object(spec_obj));
+                    obj.insert("activity".to_string(), activity_val);
                     JsonValue::Object(obj).to_json_string()
                 } else {
                     base_json
@@ -515,13 +524,31 @@ impl LocalBridgeServer {
             ("POST", "/api/chia/karte/delete") => handle_karte_delete(state, body),
             ("POST", "/api/chia/karte/learning") => handle_karte_learning(state, body),
             ("GET", "/api/chia/bots") => {
-                state.reconcile_and_dispatch_chia_bots();
+                let read_only = _raw_target
+                    .split('?')
+                    .nth(1)
+                    .is_some_and(|q| q.split('&').any(|p| p == "read_only=1"));
+                if !read_only {
+                    state.reconcile_and_dispatch_chia_bots();
+                }
                 let mgr = lock_or_recover(&state.resident_agent);
                 mgr.chia.bots.build_json()
             }
-            ("POST", "/api/chia/bots/delegate") => handle_bots_delegate(state, body),
-            ("POST", "/api/chia/bots/complete") => handle_bots_complete(state, body),
-            ("POST", "/api/chia/bots/control") => handle_bots_control(state, body),
+            ("POST", "/api/chia/bots/delegate") => {
+                let res = handle_bots_delegate(state, body);
+                state.emit_chia_activity_update("delegated");
+                res
+            }
+            ("POST", "/api/chia/bots/complete") => {
+                let res = handle_bots_complete(state, body);
+                state.emit_chia_activity_update("bot_completed");
+                res
+            }
+            ("POST", "/api/chia/bots/control") => {
+                let res = handle_bots_control(state, body);
+                state.emit_chia_activity_update("bot_controlled");
+                res
+            }
             ("GET", "/api/chia/growth") => {
                 let mgr = lock_or_recover(&state.resident_agent);
                 mgr.chia.growth.build_json()

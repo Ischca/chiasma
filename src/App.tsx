@@ -16,6 +16,7 @@ import {
   correctChiaKarteEntry,
   delegateChiaBots,
   deleteChiaKarteEntry,
+  deriveChiaActivityState,
   fetchChiaBots,
   fetchChiaGrowth,
   fetchChiaKarte,
@@ -6809,23 +6810,49 @@ export function App() {
   const [chiaBots, setChiaBots] = useState<ChiaBotsResponse | null>(null);
   const [chiaKarte, setChiaKarte] = useState<ChiaKarteResponse | null>(null);
   const [chiaGrowth, setChiaGrowth] = useState<ChiaGrowthResponse | null>(null);
+  const [chiaConnectionLost, setChiaConnectionLost] = useState(false);
 
   const refreshResidentState = useCallback(async () => {
-    const [st, att, cSt, cBots, cKarte, cGrowth] = await Promise.all([
-      fetchResidentStatus(),
-      fetchResidentAttention(),
-      fetchChiaStatus(),
-      fetchChiaBots(),
-      fetchChiaKarte(),
-      fetchChiaGrowth(),
-    ]);
-    if (st) setResidentStatus(st);
-    setResidentAttention(att);
-    if (cSt) setChiaStatus(cSt);
-    if (cBots) setChiaBots(cBots);
-    if (cKarte) setChiaKarte(cKarte);
-    if (cGrowth) setChiaGrowth(cGrowth);
+    try {
+      const [st, att, cSt, cBots, cKarte, cGrowth] = await Promise.all([
+        fetchResidentStatus(),
+        fetchResidentAttention(),
+        fetchChiaStatus(),
+        fetchChiaBots(),
+        fetchChiaKarte(),
+        fetchChiaGrowth(),
+      ]);
+      if (!st && !cSt) {
+        setChiaConnectionLost(true);
+        return;
+      }
+      setChiaConnectionLost(false);
+      if (st) setResidentStatus(st);
+      setResidentAttention(att);
+      if (cSt) setChiaStatus(cSt);
+      if (cBots) setChiaBots(cBots);
+      if (cKarte) setChiaKarte(cKarte);
+      if (cGrowth) setChiaGrowth(cGrowth);
+    } catch {
+      setChiaConnectionLost(true);
+    }
   }, []);
+
+  const chiaActivity = useMemo(
+    () =>
+      deriveChiaActivityState({
+        chiaStatus,
+        residentStatus,
+        chiaBots,
+        attentionItems: residentAttention,
+        connectionLost: chiaConnectionLost,
+      }),
+    [chiaStatus, residentStatus, chiaBots, residentAttention, chiaConnectionLost]
+  );
+
+  useEffect(() => {
+    document.documentElement.dataset["chiaPhase"] = chiaActivity.phase;
+  }, [chiaActivity.phase]);
 
   useEffect(() => {
     if (!stateLoaded) return;
@@ -9230,6 +9257,19 @@ export function App() {
     setToastMessage,
     showToastWithAction,
   });
+  const handleBoardMutations = useCallback(
+    (mutations: readonly unknown[]) => {
+      ingestBoardMutations(mutations);
+      const hasChiaUpdate = mutations.some(
+        (m) => isJsonRecord(m) && m["kind"] === "chia_activity_updated"
+      );
+      if (hasChiaUpdate) {
+        void refreshResidentState();
+      }
+    },
+    [ingestBoardMutations, refreshResidentState]
+  );
+
   const {
     fetchAndMergeEpicBoardFromBackend,
     handleGraduateEpicBoardEntry,
@@ -9243,7 +9283,7 @@ export function App() {
     handleMarkPrReady,
   } = useEpicSharedBoardAndKanban({
     stateLoaded,
-    onBoardMutations: ingestBoardMutations,
+    onBoardMutations: handleBoardMutations,
     epics,
     setEpics,
     activeEpicId,

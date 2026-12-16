@@ -1332,6 +1332,159 @@ impl ChiaCoordinator {
             .build_string()
     }
 
+    pub fn build_activity_json_value(
+        &self,
+        paused: bool,
+        evaluating: bool,
+        delegating: bool,
+        in_flight_projects: &HashSet<String>,
+        now_epoch: u64,
+    ) -> JsonValue {
+        const RECENT_COMPLETION_WINDOW_SECS: u64 = 120;
+        let disabled = self.decision.state == ChiaLifecycleState::Disabled
+            || self.decision.permitted_project_count == 0;
+
+        let active_bots: Vec<&crate::chia_bots::ChiaBotTask> = if paused || disabled {
+            Vec::new()
+        } else {
+            self.bots
+                .tasks
+                .iter()
+                .filter(|t| matches!(t.status.as_str(), "running" | "queued" | "approval_wait"))
+                .collect()
+        };
+        let running_or_queued = active_bots
+            .iter()
+            .any(|t| matches!(t.status.as_str(), "running" | "queued"));
+        let approval_wait = active_bots.iter().any(|t| t.status == "approval_wait");
+        let waiting_candidate = self.candidates.iter().any(|c| {
+            matches!(
+                c.action_kind,
+                ChiaActionKind::ConfirmNearCompletion | ChiaActionKind::EscalateAttention
+            )
+        });
+        let has_autonomous = self.candidates.iter().any(|c| c.executable_autonomously);
+
+        let latest_outcome = self
+            .history
+            .iter()
+            .find(|h| {
+                h.event_type == "outcome" || matches!(h.outcome.as_str(), "acted" | "completed")
+            })
+            .map(|h| {
+                (
+                    h.summary.clone(),
+                    h.outcome.clone(),
+                    h.timestamp_epoch,
+                    h.project_name.clone(),
+                )
+            });
+        let latest_is_recent = latest_outcome
+            .as_ref()
+            .is_some_and(|(_, _, ts, _)| *ts > 0 && now_epoch.saturating_sub(*ts) <= RECENT_COMPLETION_WINDOW_SECS);
+
+        let (phase, label, is_active) = if paused {
+            ("paused", "一時停止", false)
+        } else if disabled {
+            ("disabled", "無効", false)
+        } else if evaluating {
+            ("judging", "LLM判断中", true)
+        } else if delegating {
+            ("delegating", "委任中", true)
+        } else if !in_flight_projects.is_empty() || running_or_queued || has_autonomous {
+            ("executing", "実行中", true)
+        } else if self.decision.state == ChiaLifecycleState::WaitingHuman
+            || approval_wait
+            || waiting_candidate
+        {
+            ("waiting_human", "判断待ち", false)
+        } else if latest_is_recent {
+            ("completed", "完了", false)
+        } else {
+            ("monitoring", "監視中", false)
+        };
+
+        let first_bot = active_bots.first().copied();
+        let top_cand = self.decision.top_candidate.as_ref().or_else(|| self.candidates.first());
+        let target_project_id = first_bot
+            .map(|b| b.project_id.clone())
+            .or_else(|| top_cand.map(|c| c.project_id.clone()));
+        let target_project_name = top_cand
+            .map(|c| c.project_name.clone())
+            .or_else(|| {
+                latest_outcome
+                    .as_ref()
+                    .and_then(|(_, _, _, pname)| pname.clone())
+            });
+
+        let work_summary = match phase {
+            "paused" => "一時停止中です".to_string(),
+            "disabled" => "常駐監視が有効なプロジェクトがありません".to_string(),
+            "judging" => "候補の優先順位と次の一手を LLM で評価中".to_string(),
+            "delegating" => "派生 Bot の計画・結果統合を実行中".to_string(),
+            "executing" => first_bot
+                .map(|b| format!("{} ({})", b.objective, b.role.as_str()))
+                .or_else(|| top_cand.map(|c| c.title.clone()))
+                .unwrap_or_else(|| self.decision.summary.clone()),
+            "waiting_human" => top_cand
+                .map(|c| c.reason.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.decision.summary.clone()),
+            "completed" => latest_outcome
+                .as_ref()
+                .map(|(s, _, _, _)| s.clone())
+                .unwrap_or_else(|| "直近の作業を完了しました".to_string()),
+            _ => {
+                if self.decision.summary.is_empty() {
+                    "許可済みプロジェクトを監視中".to_string()
+                } else {
+                    self.decision.summary.clone()
+                }
+            }
+        };
+
+        let active_bots_json: Vec<JsonValue> = active_bots
+            .iter()
+            .map(|b| {
+                JsonObjectBuilder::new()
+                    .str("id", &b.id)
+                    .str("role", b.role.as_str())
+                    .str("objective", &b.objective)
+                    .str("status", &b.status)
+                    .str("sessionId", &b.session_id)
+                    .str("projectId", &b.project_id)
+                    .build()
+            })
+            .collect();
+
+        let mut b = JsonObjectBuilder::new()
+            .str("phase", phase)
+            .str("label", label)
+            .bool_val("isActive", is_active)
+            .str("workSummary", &work_summary)
+            .num_u64("activeBotCount", active_bots_json.len() as u64)
+            .val("activeBots", JsonValue::Array(active_bots_json))
+            .num_u64("updatedAtEpoch", now_epoch);
+        if let Some(ref pid) = target_project_id {
+            b = b.str("targetProjectId", pid);
+        }
+        if let Some(ref pname) = target_project_name {
+            b = b.str("targetProjectName", pname);
+        }
+        if let Some((summary, outcome, ts, pname)) = latest_outcome {
+            let mut ob = JsonObjectBuilder::new()
+                .str("summary", &summary)
+                .str("outcome", &outcome)
+                .num_u64("timestampEpoch", ts)
+                .bool_val("isRecent", latest_is_recent);
+            if let Some(p) = pname {
+                ob = ob.str("projectName", &p);
+            }
+            b = b.val("latestOutcome", ob.build());
+        }
+        b.build()
+    }
+
     pub fn build_history_json(&self) -> String {
         let arr = self
             .history
@@ -2941,6 +3094,101 @@ mod tests {
             120,
         );
         assert_eq!(restored.growth.metrics.human_prompt_count, 3);
+    }
+
+    fn assert_activity_phase(
+        val: &JsonValue,
+        expected_phase: &str,
+        expected_active: bool,
+        expected_bot_count: u64,
+    ) {
+        assert_eq!(val.get("phase").and_then(JsonValue::as_str), Some(expected_phase));
+        assert_eq!(val.get("isActive").and_then(JsonValue::as_bool), Some(expected_active));
+        assert_eq!(val.get("activeBotCount").and_then(JsonValue::as_u64), Some(expected_bot_count));
+    }
+
+    #[test]
+    fn test_chia_activity_snapshot_phases_and_safety_precedence() {
+        let mut coord = ChiaCoordinator::default();
+        let inf = HashSet::new();
+
+        coord.decision.state = ChiaLifecycleState::Disabled;
+        coord.decision.permitted_project_count = 0;
+        let disabled = coord.build_activity_json_value(false, true, true, &inf, 1000);
+        assert_activity_phase(&disabled, "disabled", false, 0);
+
+        coord.decision.state = ChiaLifecycleState::Monitoring;
+        coord.decision.permitted_project_count = 1;
+        assert_activity_phase(&coord.build_activity_json_value(false, false, false, &inf, 1000), "monitoring", false, 0);
+        assert_activity_phase(&coord.build_activity_json_value(false, true, false, &inf, 1000), "judging", true, 0);
+        assert_activity_phase(&coord.build_activity_json_value(false, false, true, &inf, 1000), "delegating", true, 0);
+
+        let mut inf_active = HashSet::new();
+        inf_active.insert("p1".to_string());
+        coord.bots.tasks.push(crate::chia_bots::ChiaBotTask {
+            id: "b1".to_string(),
+            plan_id: "plan1".to_string(),
+            bot_id: "bot1".to_string(),
+            project_id: "p1".to_string(),
+            session_id: "s1".to_string(),
+            role: crate::chia_bots::ChiaBotRole::Developer,
+            objective: "テスト修正".to_string(),
+            required_permission: crate::projects::ResidentPermission::AutoFix,
+            agent_override: None,
+            depends_on: Vec::new(),
+            status: "running".to_string(),
+            paused_by_global: false,
+            retry_count: 0,
+            worktree_path: None,
+            branch: None,
+            commit_sha: None,
+            execution_session_id: None,
+            execution_pid: None,
+            turn_seq: None,
+            started_at_epoch: Some(990),
+            result_summary: None,
+            error_message: None,
+            updated_at_epoch: 990,
+        });
+        let executing = coord.build_activity_json_value(false, false, false, &inf_active, 1000);
+        assert_activity_phase(&executing, "executing", true, 1);
+        assert_eq!(executing.get("targetProjectId").and_then(JsonValue::as_str), Some("p1"));
+
+        let paused = coord.build_activity_json_value(true, true, true, &inf_active, 1000);
+        assert_activity_phase(&paused, "paused", false, 0);
+    }
+
+    #[test]
+    fn test_chia_activity_snapshot_completion_recency() {
+        let mut coord = ChiaCoordinator::default();
+        let inf = HashSet::new();
+        coord.decision.state = ChiaLifecycleState::Monitoring;
+        coord.decision.permitted_project_count = 1;
+        coord.push_history(
+            950,
+            "outcome",
+            Some("p1"),
+            Some("P1"),
+            Some("s1"),
+            "auto_fix_pr",
+            "PR修正を完了",
+            "完了",
+            "acted",
+        );
+
+        let recent = coord.build_activity_json_value(false, false, false, &inf, 1020);
+        assert_activity_phase(&recent, "completed", false, 0);
+        assert_eq!(
+            recent.get("latestOutcome").and_then(|v| v.get("isRecent")).and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        let stale = coord.build_activity_json_value(false, false, false, &inf, 1200);
+        assert_activity_phase(&stale, "monitoring", false, 0);
+        assert_eq!(
+            stale.get("latestOutcome").and_then(|v| v.get("isRecent")).and_then(JsonValue::as_bool),
+            Some(false)
+        );
     }
 }
 

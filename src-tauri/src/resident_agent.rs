@@ -232,6 +232,8 @@ pub struct ResidentAgentManager {
     pub in_flight_projects: HashSet<String>,
     pub in_flight_sessions: HashSet<String>,
     pub dispatching_chia_bots: bool,
+    pub chia_evaluating: bool,
+    pub chia_delegating: bool,
     pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub pr_attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub notified_keys: HashSet<String>,
@@ -2979,7 +2981,54 @@ fn run_resident_project_tick_with_mode(
     let _ = mgr.chia.save(chiasma_home);
 }
 
+enum ChiaActivityFlag {
+    Evaluating,
+    Delegating,
+}
+
+struct ChiaActivityFlagGuard<'a> {
+    state: &'a DesktopAppState,
+    flag: ChiaActivityFlag,
+}
+
+impl<'a> ChiaActivityFlagGuard<'a> {
+    fn enter(state: &'a DesktopAppState, flag: ChiaActivityFlag) -> Self {
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            match flag {
+                ChiaActivityFlag::Evaluating => mgr.chia_evaluating = true,
+                ChiaActivityFlag::Delegating => mgr.chia_delegating = true,
+            }
+        }
+        let phase = match flag {
+            ChiaActivityFlag::Evaluating => "judging",
+            ChiaActivityFlag::Delegating => "delegating",
+        };
+        state.emit_chia_activity_update(phase);
+        Self { state, flag }
+    }
+}
+
+impl Drop for ChiaActivityFlagGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut mgr = lock_or_recover(&self.state.resident_agent);
+            match self.flag {
+                ChiaActivityFlag::Evaluating => mgr.chia_evaluating = false,
+                ChiaActivityFlag::Delegating => mgr.chia_delegating = false,
+            }
+        }
+        self.state.emit_chia_activity_update("settled");
+    }
+}
+
 impl DesktopAppState {
+    pub(crate) fn emit_chia_activity_update(&self, phase: &str) {
+        self.record_mcp_board_mutation(crate::McpBoardMutationKind::ChiaActivityUpdated {
+            phase: phase.to_string(),
+        });
+    }
+
     pub fn tick_resident_agents(&self) {
         self.tick_resident_agents_inner(None);
     }
@@ -3081,6 +3130,7 @@ impl DesktopAppState {
             (kh, gd)
         };
         let system_prompt = "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
+        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
         let prompt = format!(
             "次の依頼を解釈し、必要な派生 Bot タスク計画を JSON のみで返してください。\n\
              プロジェクト: {}\n\
@@ -3105,6 +3155,7 @@ impl DesktopAppState {
         if lock_or_recover(&self.resident_agent).runtime.global_paused {
             return Err("Chia が一時停止中のため委任できません".to_string());
         }
+        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
         let raw = self.invoke_chia_llm(&prompt, system_prompt)?;
         let plan = crate::chia_bots::parse_and_validate_delegation_plan(
             &raw,
@@ -3238,6 +3289,7 @@ impl DesktopAppState {
             })
             .collect();
         let system_prompt = "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
+        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
         let prompt = format!(
             "以下の候補一覧を評価し、最優先候補と次の行動を JSON のみで返してください。\n\
              カルテ支援方針（抽象化済み）: {karte_guides}\n\
@@ -3261,7 +3313,10 @@ impl DesktopAppState {
             let _ = mgr.chia.save(&chiasma_home);
             return mgr.chia.build_status_json(true);
         }
-        let llm_res = self.invoke_chia_llm(&prompt, system_prompt);
+        let llm_res = {
+            let _evaluating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Evaluating);
+            self.invoke_chia_llm(&prompt, system_prompt)
+        };
         let mut mgr = lock_or_recover(&self.resident_agent);
         let live_paused = mgr.runtime.global_paused;
         if live_paused {
@@ -3306,6 +3361,9 @@ impl DesktopAppState {
             }
         }
         let _ = mgr.chia.save(&chiasma_home);
+        drop(mgr);
+        self.emit_chia_activity_update("evaluated");
+        let mgr = lock_or_recover(&self.resident_agent);
         mgr.chia.build_status_json(live_paused)
     }
 
@@ -3363,6 +3421,7 @@ impl DesktopAppState {
         if !should_run {
             return;
         }
+        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
         let prompt = format!(
             "派生 Bot の実行結果を統合し、最終要約と判断理由を JSON のみで返してください。\n\
              対象セッション: {session_id} (計画ID: {plan_key})\n\
@@ -3905,6 +3964,7 @@ impl DesktopAppState {
         } else {
             format!("\n【先行Botからの引き継ぎ成果】\n{}\n", handoff_notes.join("\n"))
         };
+        let _delegating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Delegating);
         let prompt = format!(
             "あなたは Chia から委任された {} 担当 Bot です。\n対象プロジェクト: {}\n目的: {}{}\n安全境界に従い、完了条件を満たす結果を簡潔に報告してください。",
             task.role.label_ja(),
@@ -7001,5 +7061,91 @@ mod tests {
         assert_eq!(restored.observed_outcome_total, 2);
         assert_eq!(restored.observed_rework_count, 1);
         assert_eq!(restored.observed_failure_count, 1);
+    }
+
+    #[test]
+    fn test_chia_display_routes_never_invoke_llm_or_dispatch_tasks_and_emit_sync_mutations() {
+        let root = make_temp_dir("chia-display-readonly");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir");
+        assert!(crate::WorktreeManager::run_git(&repo, &["init", "-b", "main"]).expect("init").status.success());
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = reg.find_by_id_mut(&pid).expect("proj");
+            p.resident_agent.enabled = true;
+            p.resident_agent.permission = ResidentPermission::AutoFix;
+        }
+        // Seed a queued bot task
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.bots.tasks.push(crate::chia_bots::ChiaBotTask {
+                id: "t-ro-1".to_string(),
+                plan_id: "plan-ro".to_string(),
+                bot_id: "bot-ro".to_string(),
+                project_id: pid.clone(),
+                session_id: "s-ro".to_string(),
+                role: crate::chia_bots::ChiaBotRole::Researcher,
+                objective: "調査".to_string(),
+                required_permission: crate::projects::ResidentPermission::AutoFix,
+                agent_override: None,
+                depends_on: Vec::new(),
+                status: "queued".to_string(),
+                paused_by_global: false,
+                retry_count: 0,
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                execution_session_id: None,
+                execution_pid: None,
+                turn_seq: None,
+                started_at_epoch: None,
+                result_summary: None,
+                error_message: None,
+                updated_at_epoch: 100,
+            });
+        }
+
+        // Read-only display routes must NOT dispatch queued task or invoke LLM
+        let status_raw = crate::server::LocalBridgeServer::route_request(&state, "GET", "/api/chia/status", "");
+        let status_json = JsonValue::parse(&status_raw).expect("status json");
+        assert_eq!(status_json.get("status").and_then(JsonValue::as_str), Some("ok"));
+        assert!(status_json.get("activity").is_some(), "activity field must be present");
+
+        let bots_ro_raw = crate::server::LocalBridgeServer::route_request(
+            &state,
+            "GET",
+            "/api/chia/bots?read_only=1",
+            "",
+        );
+        let bots_ro_json = JsonValue::parse(&bots_ro_raw).expect("bots json");
+        let task_status = bots_ro_json
+            .get("tasks")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|t| t.get("status"))
+            .and_then(JsonValue::as_str);
+        assert_eq!(task_status, Some("queued"), "read_only=1 must not dispatch queued tasks");
+
+        // Pause toggle emits chia_activity_updated mutation for prompt UI sync
+        let _ = crate::server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/pause",
+            r#"{"paused":true}"#,
+        );
+        let mutations_raw = crate::server::LocalBridgeServer::route_request(
+            &state,
+            "GET",
+            "/api/board/mutations?since_rev=0",
+            "",
+        );
+        assert!(
+            mutations_raw.contains("chia_activity_updated"),
+            "mutations={mutations_raw}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
