@@ -10,6 +10,7 @@ import {
 } from "../lib/chia";
 import {
   UNIFIED_MODEL_CATALOG,
+  boundEffortForShortTurn,
   getEffortShortLabel,
   getModelSpecById,
   normalizeEffortForSpec,
@@ -180,9 +181,16 @@ function ChiaModelCard(props: SettingsChiaTabProps) {
   const rawEffort = isFollow ? defaultConductorEffort : chiaEffort;
   const effectiveSpec = getModelSpecById(rawModelId, rawAgent);
   const effectiveAgent = effectiveSpec.agent;
-  const effectiveEffort = normalizeEffortForSpec(effectiveSpec, rawEffort);
+  const configuredEffort = normalizeEffortForSpec(effectiveSpec, rawEffort);
+  const effectiveEffort = boundEffortForShortTurn(configuredEffort, false);
+  const isShortTurnBounded = effectiveEffort !== configuredEffort;
   const effectiveEffortLabel = getEffortShortLabel(
     effectiveEffort,
+    effectiveSpec.id,
+    effectiveAgent
+  );
+  const configuredEffortLabel = getEffortShortLabel(
+    configuredEffort,
     effectiveSpec.id,
     effectiveAgent
   );
@@ -196,6 +204,15 @@ function ChiaModelCard(props: SettingsChiaTabProps) {
           <div className="settings-row-desc">
             既定では「統括 (Conductor)」設定を動的に継承します。必要な場合のみ個別指定できます。
           </div>
+          {isShortTurnBounded && (
+            <div
+              className="settings-row-desc"
+              data-testid="chia-short-turn-effort-note"
+            >
+              ※ {effectiveSpec.label} の {configuredEffortLabel} 指定時、Chia の短時間推論では実効{" "}
+              {effectiveEffortLabel}（{effectiveEffort}）で実行されます。
+            </div>
+          )}
         </div>
         <span
           className="settings-role-model-badge"
@@ -203,9 +220,11 @@ function ChiaModelCard(props: SettingsChiaTabProps) {
           data-agent={effectiveAgent}
           data-model={effectiveSpec.id}
           data-effort={effectiveEffort}
+          data-configured-effort={configuredEffort}
         >
           現在: プロバイダー {providerLabel} / モデル {effectiveSpec.label} / 推論{" "}
           {effectiveEffortLabel}
+          {isShortTurnBounded ? `（指定: ${configuredEffortLabel}）` : ""}
         </span>
       </div>
 

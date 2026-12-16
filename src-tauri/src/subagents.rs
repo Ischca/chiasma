@@ -418,9 +418,31 @@ impl DesktopAppState {
         &self,
         fallback_agent: Option<&str>,
     ) -> ResolvedRoleSpec {
+        self.resolve_chia_model_spec_details(fallback_agent).0
+    }
+
+    /// Resolves Chia's effective model spec (bounded for short-turn one-shot CLI inference)
+    /// alongside the raw configured effort before short-turn bounding.
+    pub(crate) fn resolve_chia_model_spec_details(
+        &self,
+        fallback_agent: Option<&str>,
+    ) -> (ResolvedRoleSpec, String) {
         let conductor = self.resolve_role_spec(ModelRole::Conductor, fallback_agent);
+        let bound_chia_spec = |agent: String, model: String, configured_effort: String| {
+            let effective_effort =
+                agent_kanban_core::runner::bound_effort_for_short_turn(&configured_effort, false)
+                    .to_string();
+            (
+                ResolvedRoleSpec {
+                    agent,
+                    model,
+                    effort: effective_effort,
+                },
+                configured_effort,
+            )
+        };
         let Ok(parsed) = JsonValue::parse(&self.load_global_settings_json()) else {
-            return conductor;
+            return bound_chia_spec(conductor.agent, conductor.model, conductor.effort);
         };
         let mode = parsed
             .get("chiaModelMode")
@@ -428,7 +450,7 @@ impl DesktopAppState {
             .map(str::trim)
             .unwrap_or("follow_conductor");
         if mode != "custom" {
-            return conductor;
+            return bound_chia_spec(conductor.agent, conductor.model, conductor.effort);
         }
         let read_str = |key: &str| -> Option<String> {
             parsed
@@ -442,19 +464,15 @@ impl DesktopAppState {
         let custom_agent = read_str("chiaAgent").filter(|a| supported_agent(a));
         let custom_effort = read_str("chiaEffort");
         if custom_model.is_none() && custom_agent.is_none() && custom_effort.is_none() {
-            return conductor;
+            return bound_chia_spec(conductor.agent, conductor.model, conductor.effort);
         }
         let catalog = lock_or_recover(&self.cached_model_catalog).0.clone();
         let model = custom_model.unwrap_or_else(|| conductor.model.clone());
         let agent = custom_agent
             .or_else(|| self.infer_agent_for_model(&model, &catalog))
             .unwrap_or_else(|| conductor.agent.clone());
-        let effort = custom_effort.unwrap_or_else(|| conductor.effort.clone());
-        ResolvedRoleSpec {
-            agent,
-            model,
-            effort,
-        }
+        let configured_effort = custom_effort.unwrap_or_else(|| conductor.effort.clone());
+        bound_chia_spec(agent, model, configured_effort)
     }
 
     pub(crate) fn resolve_role_model(&self, role: ModelRole) -> (String, String) {

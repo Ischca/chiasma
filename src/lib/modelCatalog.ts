@@ -809,6 +809,14 @@ export function normalizeEffortForSpec(
   return spec.defaultEffort;
 }
 
+export function boundEffortForShortTurn(
+  effort: ReasoningEffort,
+  lightweight = false
+): ReasoningEffort {
+  if (effort !== "persistent") return effort;
+  return lightweight ? "low" : "xhigh";
+}
+
 function pickSelectionModelId(
   selection: Partial<ModelEffortConfig> | null | undefined,
   usesFallbackProvider: boolean,

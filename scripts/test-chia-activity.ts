@@ -5,6 +5,12 @@ import {
   type ChiaBotsResponse,
   type ChiaStatusResponse,
 } from "../src/lib/chia";
+import {
+  boundEffortForShortTurn,
+  getEffortShortLabel,
+  getModelSpecById,
+  normalizeEffortForSpec,
+} from "../src/lib/modelCatalog";
 import type { ResidentStatusResponse } from "../src/lib/residentAgent";
 
 function makeChiaStatus(overrides: Partial<ChiaStatusResponse> = {}): ChiaStatusResponse {
@@ -793,5 +799,17 @@ describe("deriveChiaActivityState", () => {
     expect(actNoTarget.targetSessionId).toBeUndefined();
     expect(actNoTarget.targetTitle).toBeUndefined();
     expect(actNoTarget.workSummary).toBe("派生 Bot の計画・結果統合を実行中");
+  });
+
+  test("boundEffortForShortTurn bounds persistent to xhigh for Chia display while preserving other efforts", () => {
+    const astra = getModelSpecById("gpt-6.3-astra", "codex");
+    const configured = normalizeEffortForSpec(astra, "persistent");
+    const effective = boundEffortForShortTurn(configured, false);
+    expect(configured).toBe("persistent");
+    expect(effective).toBe("xhigh");
+    expect(getEffortShortLabel(effective, astra.id, astra.agent)).toBe("極高");
+    expect(getEffortShortLabel(configured, astra.id, astra.agent)).toBe("Persistent");
+    expect(boundEffortForShortTurn("high", false)).toBe("high");
+    expect(boundEffortForShortTurn("persistent", true)).toBe("low");
   });
 });

@@ -1844,6 +1844,116 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         );
     }
 
+    fn assert_chia_status_model_spec(
+        state: &DesktopAppState,
+        expected_agent: &str,
+        expected_model: &str,
+        expected_effort: &str,
+        expected_configured_effort: &str,
+    ) {
+        let (eff_spec, cfg_effort) = state.resolve_chia_model_spec_details(None);
+        assert_eq!(
+            (eff_spec.agent.as_str(), eff_spec.model.as_str(), eff_spec.effort.as_str(), cfg_effort.as_str()),
+            (expected_agent, expected_model, expected_effort, expected_configured_effort)
+        );
+        let status_raw = crate::server::LocalBridgeServer::route_request(state, "GET", "/api/chia/status", "");
+        let status_json = crate::JsonValue::parse(&status_raw).expect("parse status");
+        let ms = status_json.get("modelSpec").expect("modelSpec");
+        assert_eq!(ms.get("agent").and_then(crate::JsonValue::as_str), Some(expected_agent));
+        assert_eq!(ms.get("model").and_then(crate::JsonValue::as_str), Some(expected_model));
+        assert_eq!(ms.get("effort").and_then(crate::JsonValue::as_str), Some(expected_effort));
+        assert_eq!(
+            ms.get("configuredEffort").and_then(crate::JsonValue::as_str),
+            Some(expected_configured_effort)
+        );
+    }
+
+    #[test]
+    fn test_chia_short_turn_bounds_persistent_to_xhigh_across_inheritance_api_and_cli_args() {
+        let (root, repo) = init_git_repo_with_mock_codex("chia-short-turn-bound");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let args_log = root.join("codex-args.log");
+        let codex_bin = bin_dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\necho '{{\"ok\":true}}'\n",
+            args_log.display()
+        );
+        fs::write(&codex_bin, script).expect("write mock codex");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&codex_bin).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&codex_bin, perms).expect("chmod");
+        }
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        {
+            let mut tcs = lock_or_recover(&state.toolchains);
+            if let Some(tc) = tcs.iter_mut().find(|t| t.id == "codex") {
+                tc.available = true;
+                tc.binary_path = Some(codex_bin.to_string_lossy().to_string());
+            }
+        }
+
+        // Case A: follow_conductor with GPT-6.3 Astra persistent
+        state
+            .save_global_settings_json(
+                r#"{
+                    "defaultConductorAgent": "codex",
+                    "defaultConductorModelId": "gpt-6.3-astra",
+                    "defaultConductorEffort": "persistent",
+                    "defaultWorkerAgent": "codex",
+                    "defaultWorkerModelId": "gpt-6.3-astra",
+                    "defaultWorkerEffort": "persistent",
+                    "chiaModelMode": "follow_conductor"
+                }"#,
+            )
+            .expect("save follow_conductor persistent");
+
+        // Conductor and Worker roles must retain persistent untouched
+        assert_eq!(state.resolve_role_spec(crate::subagents::ModelRole::Conductor, None).effort, "persistent");
+        assert_eq!(state.resolve_role_spec(crate::subagents::ModelRole::Worker, None).effort, "persistent");
+
+        assert_chia_status_model_spec(&state, "codex", "gpt-6.3-astra", "xhigh", "persistent");
+        state.invoke_chia_llm("check follow", "").expect("invoke chia follow");
+
+        // Case B: custom Chia override with GPT-6.3 Astra persistent while Conductor is claude_code high
+        state
+            .save_global_settings_json(
+                r#"{
+                    "defaultConductorAgent": "claude_code",
+                    "defaultConductorModelId": "claude-opus-5.5",
+                    "defaultConductorEffort": "high",
+                    "chiaModelMode": "custom",
+                    "chiaAgent": "codex",
+                    "chiaModelId": "gpt-6.3-astra",
+                    "chiaEffort": "persistent"
+                }"#,
+            )
+            .expect("save custom persistent");
+
+        assert_chia_status_model_spec(&state, "codex", "gpt-6.3-astra", "xhigh", "persistent");
+        state.invoke_chia_llm("check custom", "").expect("invoke chia custom");
+
+        let logged = fs::read_to_string(&args_log).expect("read codex-args.log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 codex CLI invocations");
+        for line in lines {
+            assert!(
+                line.contains("model_reasoning_effort=\"xhigh\"") || line.contains("model_reasoning_effort=xhigh"),
+                "expected bounded xhigh effort in CLI args, got: {line}"
+            );
+            assert!(
+                !line.contains("persistent"),
+                "short-turn CLI args must never receive persistent, got: {line}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn test_chia_bots_dispatch_passes_3_provider_args_and_updates_on_reuse() {
         let (root, repo) = init_git_repo_with_mock_codex("chiabots-3providers");

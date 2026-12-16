@@ -488,7 +488,7 @@ impl LocalBridgeServer {
                 mgr.build_attention_json()
             }
             ("GET", "/api/chia/status") => {
-                let model_spec = state.resolve_chia_model_spec(None);
+                let (model_spec, configured_effort) = state.resolve_chia_model_spec_details(None);
                 let runs_snapshot = {
                     let mgr = lock_or_recover(&state.resident_agent);
                     mgr.tracked_autonomous_runs.clone()
@@ -510,6 +510,7 @@ impl LocalBridgeServer {
                     spec_obj.insert("agent".to_string(), JsonValue::Str(model_spec.agent));
                     spec_obj.insert("model".to_string(), JsonValue::Str(model_spec.model));
                     spec_obj.insert("effort".to_string(), JsonValue::Str(model_spec.effort));
+                    spec_obj.insert("configuredEffort".to_string(), JsonValue::Str(configured_effort));
                     obj.insert("modelSpec".to_string(), JsonValue::Object(spec_obj));
                     obj.insert("activity".to_string(), activity_val);
                     JsonValue::Object(obj).to_json_string()

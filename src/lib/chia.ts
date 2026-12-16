@@ -157,6 +157,7 @@ export interface ChiaModelSpec {
   agent: string;
   model: string;
   effort: string;
+  configuredEffort?: string | undefined;
 }
 
 export interface ChiaStatusResponse {
@@ -554,8 +555,11 @@ function parseModelSpec(raw: unknown): ChiaModelSpec | undefined {
   const agent = strOr(raw, "agent");
   const model = strOr(raw, "model");
   const effort = strOr(raw, "effort");
+  const configuredEffort = strOr(raw, "configuredEffort") || undefined;
   if (!agent || !model) return undefined;
-  return { agent, model, effort };
+  return configuredEffort
+    ? { agent, model, effort, configuredEffort }
+    : { agent, model, effort };
 }
 
 function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusResponse | null {
