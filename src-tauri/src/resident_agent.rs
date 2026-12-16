@@ -9795,4 +9795,89 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_delegation_validation_error_never_leaks_secrets_to_api_history_or_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chiasma-chia-deleg-secret");
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(repo.join(".chiasma")).expect("mkdir .chiasma");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(
+            repo.join(".chiasma/workspace-state.json"),
+            r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[
+                {"id":"s-delsec","title":"Del Secret","agent":"claude_code","status":"needs_decision","stopReason":"disconnected","sessionLogs":[{"id":"u1","role":"user","timestamp":"","content":"check"}]}
+            ]}"#,
+        )
+        .expect("write ws");
+
+        let mock_claude = bin_dir.join("claude");
+        fs::write(
+            &mock_claude,
+            "#!/bin/sh\n\
+             echo '{\"intentSummary\":\"ok\",\"tasks\":[{\"role\":\"sk-secret-role-999\",\"objective\":\"x\"}]}'\n",
+        )
+        .expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        if let Some(tc) = lock_or_recover(&state.toolchains).iter_mut().find(|t| t.id == "claude_code") {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"claude_code","chiaModelId":"claude-opus-5.5","chiaEffort":"high"}"#,
+            )
+            .expect("save settings");
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let mut proj = reg.projects[0].clone();
+            proj.id = "proj-delsec".to_string();
+            proj.name = "DelSecProj".to_string();
+            proj.primary_repo_path = Some(repo.to_string_lossy().to_string());
+            proj.archived = false;
+            proj.resident_agent = ResidentAgentConfig {
+                enabled: true,
+                permission: ResidentPermission::Observe,
+                auto_worktree_reclaim: Default::default(),
+            };
+            reg.projects = vec![proj];
+        }
+
+        let api_resp = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/delegate",
+            r#"{"projectId":"proj-delsec","sessionId":"s-delsec","objective":"調査して"}"#,
+        );
+        let parsed_resp = JsonValue::parse(&api_resp).expect("valid json");
+        assert_eq!(parsed_resp.get("status").and_then(JsonValue::as_str), Some("error"));
+        assert!(
+            !api_resp.contains("sk-secret-role-999"),
+            "delegate API/toast response leaked secret: {api_resp}"
+        );
+
+        let chiasma_home = state.chiasma_home_dir();
+        let chia_state_path = crate::chia::ChiaCoordinator::file_path(&chiasma_home);
+        if chia_state_path.exists() {
+            let disk_state = fs::read_to_string(&chia_state_path).expect("read chia-state.json");
+            assert!(!disk_state.contains("sk-secret-role-999"), "chia-state leaked secret");
+        }
+        let bots_state_path = crate::chia_bots::ChiaBotPool::file_path(&chiasma_home);
+        if bots_state_path.exists() {
+            let bots_disk = fs::read_to_string(&bots_state_path).expect("read chia-bots.json");
+            assert!(!bots_disk.contains("sk-secret-role-999"), "chia-bots leaked secret");
+        }
+        let mgr = lock_or_recover(&state.resident_agent);
+        assert!(!mgr.chia.build_history_json().contains("sk-secret-role-999"));
+        assert!(!mgr.chia.build_status_json(false).contains("sk-secret-role-999"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
