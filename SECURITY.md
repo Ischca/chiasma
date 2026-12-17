@@ -46,31 +46,46 @@ Please include:
 1. **Build or verify your trusted key list out-of-band / GitHub 外の独立経路で確認した鍵のみを信頼**:
    - If a GitHub account is compromised, files in the repository (including any bundled `allowed_signers`) and keys on the GitHub profile could also be altered. Do **not** blindly trust keys fetched from the repository itself; compare the public key fingerprint against an independent channel outside GitHub (to be linked here once published) and use only keys you have verified out-of-band.
    - GitHub アカウントが乗っ取られた場合、リポジトリ内のファイル（同梱された `allowed_signers` を含む）やプロフィールの公開鍵も改ざんされ得ます。リポジトリ内の鍵を無条件に信頼せず、GitHub 外の独立した確認経路（公開後に記載）で照合した公開鍵のみを手元の信頼済み鍵一覧に登録して使用してください。
-2. **Fetch tags and verify signatures (stop on any error) / タグ取得と署名検証（失敗時は即中断）**:
-   - Using an SSH `allowed_signers` file containing only keys verified out-of-band (and an optional `gpg.ssh.revocationFile` to reject revoked keys):
+2. **Fetch tags and verify signatures against a fixed tag object ID (stop on any error) / タグ取得と単一タグオブジェクトの署名検証（失敗時は即中断）**:
+   - **Recommended helper script (SSH)**: After inspecting [`scripts/verify-release-tag.sh`](scripts/verify-release-tag.sh) from a trusted checkout and obtaining the fingerprint out-of-band, run:
+     ```bash
+     ./scripts/verify-release-tag.sh \
+       --tag "vX.Y.Z" \
+       --expected-fingerprint "SHA256:<OUT_OF_BAND_FINGERPRINT>" \
+       --public-key "/path/to/verified_key.pub"
+     ```
+     *(Pass `--revocation-file "/path/to/revoked_keys"` if maintaining a local SSH revocation list. On success, the script outputs `VERIFIED_COMMIT=<sha>` and a ready-to-run `Next: git -C ... checkout <sha>` command without altering your local tags.)*
+   - **Manual SSH verification** (using an `allowed_signers` file containing only keys verified out-of-band):
      ```bash
      git fetch --tags origin && \
+     TAG_OID="$(git rev-parse -q --verify "refs/tags/vX.Y.Z^{tag}")" && \
+     [[ "$(git cat-file tag "${TAG_OID}" | awk '/^$/ {exit} /^tag / {print substr($0, 5); exit}')" == "vX.Y.Z" ]] && \
      git -c gpg.ssh.allowedSignersFile="/path/to/verified_allowed_signers" \
          -c gpg.ssh.revocationFile="/path/to/revoked_keys" \
-         verify-tag "vX.Y.Z"
+         verify-tag "${TAG_OID}" && \
+     VERIFIED_COMMIT="$(git rev-parse -q --verify "${TAG_OID}^{commit}")"
      ```
      *(If no revocation file is maintained locally, omit `-c gpg.ssh.revocationFile=...` and remove any revoked key directly from `verified_allowed_signers`.)*
-   - Or, if using a GPG key verified against the out-of-band fingerprint and checked for revocation (refreshing keys/revocations before verifying):
+   - **Manual GPG verification** (using a GPG key verified against the out-of-band fingerprint and checked for revocation):
      ```bash
      git fetch --tags origin && \
      gpg --refresh-keys && \
-     git verify-tag "vX.Y.Z"
+     TAG_OID="$(git rev-parse -q --verify "refs/tags/vX.Y.Z^{tag}")" && \
+     [[ "$(git cat-file tag "${TAG_OID}" | awk '/^$/ {exit} /^tag / {print substr($0, 5); exit}')" == "vX.Y.Z" ]] && \
+     git verify-tag "${TAG_OID}" && \
+     VERIFIED_COMMIT="$(git rev-parse -q --verify "${TAG_OID}^{commit}")"
      ```
-   - Chaining with `&&` ensures verification stops immediately if fetching tags, refreshing revocation status, or verifying the signature fails. / `&&` で連結しているため、タグ取得・失効情報更新・署名検証のいずれかが失敗した場合は即座に停止します。
+   - Chaining with `&&` and pinning `TAG_OID` ensures fetching, tag-name matching, revocation checking, signature verification, and commit resolution all operate on the exact same tag object and stop immediately on any failure. / `&&` による連結と `TAG_OID` の固定により、取得・タグ名一致・失効確認・署名検証・コミット解決のすべてを同一タグオブジェクトに対して行い、失敗時は即座に停止します。
 3. **Confirm signer identity and fingerprint match out-of-band records / 署名者とフィンガープリントの一致を確認**:
-   - Before checking out any code, inspect the `git verify-tag` output and confirm that it reports a good/valid, non-revoked signature matching the maintainer identity and public key fingerprint verified via the independent channel outside GitHub. If anything fails or does not match, **stop immediately and do not check out the tag**.
-   - チェックアウトする前に `git verify-tag` の出力を確認し、GitHub 外の独立経路で照合したメンテナー ID・公開鍵フィンガープリントと一致する有効（未失効）な署名であることを確認してください。一致しない場合やエラーが出た場合は**直ちに中止し、チェックアウトしないでください**。
-4. **Check out only the verified tag / 確認済みタグのソースのみをチェックアウト**:
-   - Only after the signature and fingerprint match are confirmed, switch to the exact commit referenced by that verified tag:
+   - Before checking out any code, inspect the `verify-release-tag.sh` / `git verify-tag` output and confirm that it reports a good/valid, non-revoked signature matching the maintainer identity and public key fingerprint verified via the independent channel outside GitHub. If anything fails or does not match, **stop immediately and do not check out any commit**.
+   - チェックアウトする前に `verify-release-tag.sh` / `git verify-tag` の出力を確認し、GitHub 外の独立経路で照合したメンテナー ID・公開鍵フィンガープリントと一致する有効（未失効）な署名であることを確認してください。一致しない場合やエラーが出た場合は**直ちに中止し、チェックアウトしないでください**。
+4. **Check out only the verified commit SHA / 確認済みコミット SHA のみをチェックアウト**:
+   - Only after the signature and fingerprint match are confirmed, run the `Next:` checkout command printed by `verify-release-tag.sh` (substituting the printed commit SHA directly), or if using the manual commands above where `VERIFIED_COMMIT` was set in your shell:
      ```bash
-     git checkout "tags/vX.Y.Z"
+     git checkout "<VERIFIED_COMMIT_SHA>"
      ```
-   - Build or inspect only the source checked out at `"tags/vX.Y.Z"`. / 署名とフィンガープリントの一致を確認したあとにのみ、`git checkout "tags/vX.Y.Z"` でそのタグが指すコミットへ切り替えて利用してください。
+     *(If using the manual steps above in the same shell, you may run `git checkout "${VERIFIED_COMMIT}"`.)*
+   - Build or inspect only the source checked out at that verified commit SHA. / 署名とフィンガープリントの一致を確認したあとにのみ、`verify-release-tag.sh` が出力した `Next:` の `git checkout <確定済みSHA>`（または同一シェルで手動設定した `VERIFIED_COMMIT`）で検証済みコミットへ直接切り替えて利用してください。
 
 ### 3. Key Rotation & Revocation / 鍵の更新・失効手順
 > **Important**: Removing a signing key from a GitHub account does **not** automatically invalidate local `git verify-tag` checks against previously cached `allowed_signers` files or local GPG keyrings.

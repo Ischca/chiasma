@@ -60,7 +60,7 @@ GitHub アカウント（`Ischca`）が乗っ取られると、リポジトリ�
 
 ## 4. リリースタグ保護（Tag Rulesets）
 
-現在タグ保護が未設定のため、公式リリース導入前までに `target: tag`（対象: `refs/tags/v*`）の Ruleset を**作成制御用**と**更新・削除禁止用**の 2 つに分けて作成し、本人のタグ作成を妨げずに改ざん・削除を防止します。
+現在タグ保護が未設定のため、公式リリース導入前までに `target: tag`（対象: `refs/tags/v*`）の Ruleset を**作成制御用**と**更新・削除禁止用**の 2 つに分けて作成し、本人のタグ作成を妨げずに改ざん・削除を防止します。具体的な適用・確認・復旧コマンドと JSON 定義は [`GITHUB_SETTINGS_APPLY_GUIDE.md`](GITHUB_SETTINGS_APPLY_GUIDE.md) を参照してください。
 
 - [ ] **作成制限 Ruleset（例: `release-tag-creation`）**:
   - 対象パターン: `refs/tags/v*`
