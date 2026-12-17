@@ -2384,7 +2384,7 @@ impl OrchestratorStore {
             for run in &inner.records {
                 run_cwds.insert(run.id.clone(), run.cwd.clone());
                 if !run.is_direct_managed()
-                    && !matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
+                    && !matches!(run.status.as_str(), "paused" | "complete" | "needs_input" | "queued")
                     && run.review_baseline_head.is_empty()
                     && !run.activity.iter().any(|a| a.is_worker())
                     && Path::new(&run.cwd).join(".git").exists()
