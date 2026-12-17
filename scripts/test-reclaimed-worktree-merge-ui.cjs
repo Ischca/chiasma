@@ -143,11 +143,20 @@ async function openChangesPanel(page) {
   return panel;
 }
 
-/** Clicks "baseへマージ" in the Changes tab of the selected session, and returns the toast that names its branch. */
-async function mergeFromChangesTab(page, name) {
+/** Clicks "baseへマージ" in the Changes tab, verifies confirmation flow, and returns the merge toast. */
+async function mergeFromChangesTab(page, name, options = {}) {
   const panel = await openChangesPanel(page);
   await waitFor(async () => (await panel.innerText()).includes(fileOf(name)), 'the Changes tab to list ' + fileOf(name), 20_000);
   await panel.locator('button.codex-changes-notice-btn', { hasText: 'baseへマージ' }).click();
+  const confirmBar = panel.locator('[data-testid="changes-action-confirm"]');
+  await confirmBar.waitFor({ timeout: 10_000 });
+  if (options.testCancelFirst) {
+    await panel.locator('[data-testid="changes-confirm-cancel"]').click();
+    await confirmBar.waitFor({ state: 'hidden', timeout: 5_000 });
+    await panel.locator('button.codex-changes-notice-btn', { hasText: 'baseへマージ' }).click();
+    await confirmBar.waitFor({ timeout: 10_000 });
+  }
+  await panel.locator('[data-testid="changes-confirm-execute"]').click();
   const toast = page.locator('.toast-bar');
   return waitFor(async () => {
     const text = (await toast.isVisible()) ? await toast.innerText() : '';
@@ -199,7 +208,7 @@ async function verify() {
     await page.goto(qa.base);
     await page.locator('.conductor-item').first().waitFor({ timeout: 20_000 });
 
-    const merged = await mergeFromChangesTab(page, ITEM);
+    const merged = await mergeFromChangesTab(page, ITEM, { testCancelFirst: true });
     await screenshot(page, 'epic-item');
     await assertCleanedUp(qa, ITEM, merged);
     console.log('PASS: merging a reclaimed Epic item deletes its branch and record');

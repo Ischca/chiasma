@@ -117,7 +117,7 @@ export const SettingsPaneHeader = React.memo<SettingsPaneHeaderProps>(
 
     return (
       <div className="settings-pane-header">
-        <div>
+        <div className="settings-pane-header-main">
           <h3 className="settings-pane-title">
             {settingsTab === "browser" ? (
               browserExtensionsSubview ? (
@@ -151,7 +151,12 @@ export const SettingsPaneHeader = React.memo<SettingsPaneHeaderProps>(
           </h3>
           <div className="settings-pane-subtitle">{subtitle}</div>
         </div>
-        <button type="button" className="header-ghost-icon-btn" onClick={onClose}>
+        <button
+          type="button"
+          className="header-ghost-icon-btn"
+          data-testid="settings-modal-close"
+          onClick={onClose}
+        >
           閉じる
         </button>
       </div>

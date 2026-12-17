@@ -791,6 +791,72 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
     (prev.turnChildren.size === 0 && next.turnChildren.size === 0))
 ));
 
+function summarizeFoldedHistory(entries: TimelineGroup[]): {
+  latestStepSummary: string;
+  timeRange: string;
+} {
+  let rawStepSummary = "";
+  let firstTs = "";
+  let lastTs = "";
+  for (const g of entries) {
+    const e = g.entries[0];
+    if (!e) continue;
+    const ts = e.timestamp.trim();
+    if (ts) {
+      if (!firstTs) firstTs = ts;
+      lastTs = ts;
+    }
+    const content = e.content.replace(/\s+/g, " ").trim();
+    if (content) rawStepSummary = content;
+  }
+  const latestStepSummary =
+    rawStepSummary.length > 48 ? `${rawStepSummary.slice(0, 48)}…` : rawStepSummary;
+  const timeRange = firstTs && lastTs && firstTs !== lastTs ? `${firstTs}〜${lastTs}` : lastTs || firstTs;
+  return { latestStepSummary, timeRange };
+}
+
+function buildFoldedHistoryCounts(
+  entries: TimelineGroup[],
+  toolResults: Map<SessionLogEntry, SessionLogEntry>
+) {
+  const diagEntries = entries
+    .map((g) => g.entries[0])
+    .filter((entry): entry is SessionLogEntry => Boolean(entry && entry.eventKind === "stderr_line"));
+  const aggregatedDiags = aggregateDiagnosticEntries(diagEntries);
+  const diagByRepId = new Map(aggregatedDiags.map((item) => [item.representative.id, item]));
+  const nonDiagGroups = entries.filter(({ entries: [entry] }) => entry?.eventKind !== "stderr_line");
+  const toolCount = nonDiagGroups.filter(({ entries: [entry] }) =>
+    entry && (entry.eventKind === "tool_call" || entry.eventKind === "file_diff") && !isErrorEntry(entry)
+  ).length;
+  const errorCount = nonDiagGroups.filter(({ entries: [entry] }) =>
+    entry && (isErrorEntry(entry) || toolResults.get(entry)?.isError)
+  ).length;
+  const warningCount = aggregatedDiags.filter((d) => d.classification.severity === "warning").length;
+  const infoCount = aggregatedDiags.filter((d) => d.classification.severity === "info").length;
+  const stepCount = nonDiagGroups.length + aggregatedDiags.length;
+  return { diagByRepId, toolCount, errorCount, warningCount, infoCount, stepCount };
+}
+
+function FoldedHistoryBadges(props: {
+  countText: string;
+  latestStepSummary: string;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+}) {
+  return (
+    <>
+      <span className="chat-turn-history-count">{props.countText}</span>
+      {props.latestStepSummary && (
+        <span className="chat-turn-history-preview">{props.latestStepSummary}</span>
+      )}
+      {props.errorCount > 0 && <span className="chat-turn-history-errors">エラー {props.errorCount}</span>}
+      {props.warningCount > 0 && <span className="chat-turn-history-warnings">警告 {props.warningCount}</span>}
+      {props.infoCount > 0 && <span className="chat-turn-history-info">案内 {props.infoCount}</span>}
+    </>
+  );
+}
+
 export const ChatTimeline = React.memo<ChatTimelineProps>(({
   logs,
   isRunning,
@@ -1161,21 +1227,16 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       folded = [];
       const key = firstFolded.key;
       const open = expandedTurnHistory[key] ?? inSubagentPane;
-      const diagEntries = entries
-        .map((g) => g.entries[0])
-        .filter((entry): entry is SessionLogEntry => Boolean(entry && entry.eventKind === "stderr_line"));
-      const aggregatedDiags = aggregateDiagnosticEntries(diagEntries);
-      const diagByRepId = new Map(aggregatedDiags.map((item) => [item.representative.id, item]));
-      const nonDiagGroups = entries.filter(({ entries: [entry] }) => entry?.eventKind !== "stderr_line");
-      const toolCount = nonDiagGroups.filter(({ entries: [entry] }) =>
-        entry && (entry.eventKind === "tool_call" || entry.eventKind === "file_diff") && !isErrorEntry(entry)
-      ).length;
-      const errorCount = nonDiagGroups.filter(({ entries: [entry] }) =>
-        entry && (isErrorEntry(entry) || toolResults.get(entry)?.isError)
-      ).length;
-      const warningCount = aggregatedDiags.filter((d) => d.classification.severity === "warning").length;
-      const infoCount = aggregatedDiags.filter((d) => d.classification.severity === "info").length;
-      const stepCount = nonDiagGroups.length + aggregatedDiags.length;
+      const {
+        diagByRepId,
+        toolCount,
+        errorCount,
+        warningCount,
+        infoCount,
+        stepCount,
+      } = buildFoldedHistoryCounts(entries, toolResults);
+      const { latestStepSummary, timeRange } = summarizeFoldedHistory(entries);
+      const countText = `${stepCount}ステップ${toolCount > 0 ? ` · ツール ${toolCount}` : ""}${timeRange ? ` · ${timeRange}` : ""}`;
       rows.push(
         <details
           key={key}
@@ -1190,33 +1251,36 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
           <summary className="chat-turn-history-toggle">
             {running ? <span className="mini-status-dot running" /> : <IconTerminal />}
             <span className="chat-turn-history-title">作業ログ</span>
-            <span className="chat-turn-history-count">
-              {stepCount}ステップ{toolCount > 0 ? ` · ツール ${toolCount}` : ""}
-            </span>
-            {errorCount > 0 && <span className="chat-turn-history-errors">エラー {errorCount}</span>}
-            {warningCount > 0 && <span className="chat-turn-history-warnings">警告 {warningCount}</span>}
-            {infoCount > 0 && <span className="chat-turn-history-info">案内 {infoCount}</span>}
+            <FoldedHistoryBadges
+              countText={countText}
+              latestStepSummary={latestStepSummary}
+              errorCount={errorCount}
+              warningCount={warningCount}
+              infoCount={infoCount}
+            />
             <span className={`chat-chevron${open ? " open" : ""}`}><IconChevronDown /></span>
           </summary>
-          {open && <div className="chat-turn-history-body">
-            {entries.map((group) => {
-              const entry = group.entries[0];
-              if (!entry) return null;
-              if (entry.eventKind === "stderr_line") {
-                const diagItem = diagByRepId.get(entry.id);
-                if (!diagItem) return null;
-                return (
-                  <DiagnosticLogCard
-                    key={diagItem.representative.id}
-                    item={diagItem}
-                    isExpanded={!!expandedTools[diagItem.representative.id]}
-                    onToggle={handleToggleTool}
-                  />
-                );
-              }
-              return renderResponseGroup(group, null, toolResults.get(entry), active && !finishedStreams.has(entry.streamPid));
-            })}
-          </div>}
+          {open && (
+            <div className="chat-turn-history-body">
+              {entries.map((group) => {
+                const entry = group.entries[0];
+                if (!entry) return null;
+                const diagItem = entry.eventKind === "stderr_line" ? diagByRepId.get(entry.id) : undefined;
+                if (diagItem) {
+                  return (
+                    <DiagnosticLogCard
+                      key={diagItem.representative.id}
+                      item={diagItem}
+                      isExpanded={!!expandedTools[diagItem.representative.id]}
+                      onToggle={handleToggleTool}
+                    />
+                  );
+                }
+                if (entry.eventKind === "stderr_line") return null;
+                return renderResponseGroup(group, null, toolResults.get(entry), active && !finishedStreams.has(entry.streamPid));
+              })}
+            </div>
+          )}
         </details>
       );
     };

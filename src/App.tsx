@@ -49,13 +49,15 @@ import {
   applyTurnSummaryToSession,
   computeEpicStageFromItems,
   getEpicStatusCategoryUnified,
-  resolveEpicStage,
   resolveManagedRunIndicator,
   resolveManagedStatusForSession,
   resolvePostTurnTransition,
   resolveQuickSessionPlacement,
   resolveQuickSessionStage,
   resolveRunStartStage,
+  findLatestErrorSinceLastUser,
+  hasAssistantReplySinceLastUser,
+  isSessionDone,
   resolveSessionStopReasonFor,
   resolveSubItemPlacement,
   resolveSubItemStage,
@@ -63,8 +65,15 @@ import {
 } from "./lib/sessionStatus";
 import { resolveQuickStatusCategory, type QuickStatusCategory } from "./lib/sessionStatusIndicator";
 import {
+  countOverviewFilteredSessions,
+  doesEpicMatchOverviewFilter,
+} from "./lib/overviewFilter";
+import {
   AUTH_REQUIRED_MANAGED_STATUS,
   isAuthRequiredSummary,
+  type ManagedRunDescriptor,
+  type ManagedRunFailureInfo,
+  resolveManagedRunFailureInfo,
   resolveManagedRunStatus,
 } from "./lib/providerAuth";
 import { queueTerminalInitialInput } from "./lib/terminalInitialInput";
@@ -451,6 +460,29 @@ export function App() {
   const latestGlobalPayloadRef = useRef<string>("");
   const globalSaveTimerRef = useRef<number | undefined>(undefined);
   const globalSaveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const [globalSaveState, setGlobalSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const globalSaveUiSeqRef = useRef<number>(0);
+  const globalSaveResetTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(globalSaveResetTimerRef.current);
+    };
+  }, []);
+
+  const applyGlobalSaveOutcome = (ok: boolean, uiSeq: number) => {
+    if (globalSaveUiSeqRef.current !== uiSeq) return;
+    if (!ok) {
+      setGlobalSaveState("error");
+      return;
+    }
+    setGlobalSaveState("saved");
+    globalSaveResetTimerRef.current = window.setTimeout(() => {
+      if (globalSaveUiSeqRef.current === uiSeq) {
+        setGlobalSaveState("idle");
+      }
+    }, 2400);
+  };
 
   const flushGlobalSettingsNow = async (): Promise<boolean> => {
     window.clearTimeout(globalSaveTimerRef.current);
@@ -462,6 +494,9 @@ export function App() {
     if (!payload || payload === lastSavedGlobalJsonRef.current) {
       return true;
     }
+    const uiSeq = globalSaveUiSeqRef.current;
+    window.clearTimeout(globalSaveResetTimerRef.current);
+    setGlobalSaveState("saving");
     try {
       localStorage.setItem(LOCAL_STORAGE_GLOBAL_SETTINGS_KEY, payload);
     } catch {
@@ -487,7 +522,17 @@ export function App() {
         }
       });
     globalSaveInFlightRef.current = req;
-    return req;
+    const ok = await req;
+    const latest = latestGlobalPayloadRef.current;
+    if (latest && latest !== lastSavedGlobalJsonRef.current && latest !== payload) {
+      return flushGlobalSettingsNow();
+    }
+    if (latest && latest === lastSavedGlobalJsonRef.current && globalSaveUiSeqRef.current !== uiSeq) {
+      setGlobalSaveState("idle");
+      return true;
+    }
+    applyGlobalSaveOutcome(ok, uiSeq);
+    return ok;
   };
 
   // Unified Role-Based Default Agent, Model & Reasoning Effort Settings (overridable per session/action)
@@ -583,6 +628,7 @@ export function App() {
   const [stoppingSessionId, setStoppingSessionId] = useState<string>();
   const currentOrchestrators = useRef(new Map<string, string>());
   const [managedRunStates, setManagedRunStates] = useState<Record<string, string>>({});
+  const [managedRunFailures, setManagedRunFailures] = useState<Record<string, ManagedRunFailureInfo>>({});
   // Stream recovery waits until restored "running" sessions are checked against the backend.
   const [runningReconcilePending, setRunningReconcilePending] = useState(false);
   const runningReconcileGenerationRef = useRef(0);
@@ -828,6 +874,28 @@ export function App() {
   const [resizingPane, setResizingPane] = useState<"left" | "right" | null>(
     null
   );
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280
+  );
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const paneResizeBoundsRef = useRef({
+    isLeftSidebarCollapsed,
+    leftSidebarWidth,
+    isRightSideOpen,
+    rightPanelWidth,
+    rightPanelExpanded,
+  });
+  paneResizeBoundsRef.current = {
+    isLeftSidebarCollapsed,
+    leftSidebarWidth,
+    isRightSideOpen,
+    rightPanelWidth,
+    rightPanelExpanded,
+  };
 
   useEffect(() => {
     if (!resizingPane) return;
@@ -837,13 +905,19 @@ export function App() {
     document.body.style.cursor = "col-resize";
 
     const handlePointerMove = (e: PointerEvent) => {
+      const bounds = paneResizeBoundsRef.current;
+      const minCenterReadableWidth = 320;
       if (resizingPane === "left") {
         if (e.clientX < 100) {
           setIsLeftSidebarCollapsed(true);
           setResizingPane(null);
           return;
         }
-        const maxLeft = Math.max(220, window.innerWidth - 420);
+        const effectiveRight =
+          !bounds.isRightSideOpen || bounds.rightPanelExpanded
+            ? 0
+            : (bounds.rightPanelWidth ?? Math.min(480, Math.round(window.innerWidth * 0.4)));
+        const maxLeft = Math.max(180, window.innerWidth - effectiveRight - minCenterReadableWidth);
         const clamped = Math.max(
           180,
           Math.min(560, Math.min(maxLeft, Math.round(e.clientX)))
@@ -861,7 +935,8 @@ export function App() {
           setResizingPane(null);
           return;
         }
-        const maxRight = Math.max(320, window.innerWidth - 360);
+        const effectiveLeft = bounds.isLeftSidebarCollapsed ? 0 : bounds.leftSidebarWidth;
+        const maxRight = Math.max(260, window.innerWidth - effectiveLeft - minCenterReadableWidth);
         const clamped = Math.max(
           260,
           Math.min(1050, Math.min(maxRight, Math.round(rawRight)))
@@ -3433,8 +3508,16 @@ export function App() {
       return;
     }
     if (globalPayload === lastSavedGlobalJsonRef.current) {
+      globalSaveUiSeqRef.current += 1;
+      window.clearTimeout(globalSaveResetTimerRef.current);
+      if (!globalSaveInFlightRef.current) {
+        setGlobalSaveState("idle");
+      }
       return;
     }
+    globalSaveUiSeqRef.current += 1;
+    window.clearTimeout(globalSaveResetTimerRef.current);
+    setGlobalSaveState("saving");
     window.clearTimeout(globalSaveTimerRef.current);
     globalSaveTimerRef.current = window.setTimeout(() => {
       globalSaveTimerRef.current = undefined;
@@ -3649,8 +3732,30 @@ export function App() {
     isSessionRunning: composerRunning,
   }), [composerQueuedTurnId, composerSessionId, turnDispatchBySession, composerRunning, composerManagedRunning, managedRunStates, composerStopping, composerPendingApproval]);
   const composerDeliveryPhase = resolveTurnDeliveryPhase({ ...composerDeliveryInput, now: Date.now() });
-  const composerAuthRequired = !!composerSession && !composerRunning &&
-    resolveSessionStopReasonFor(composerSession, managedRunStates) === "auth_required";
+  const composerStopReason =
+    composerSession && !composerRunning
+      ? resolveSessionStopReasonFor(composerSession, managedRunStates)
+      : "none";
+  const composerAuthRequired = composerStopReason === "auth_required";
+  const composerHasLatestFailure = Boolean(
+    composerSession && !composerRunning && findLatestErrorSinceLastUser(composerSession.sessionLogs)
+  );
+  const composerHasAssistantReply = hasAssistantReplySinceLastUser(
+    composerSession?.sessionLogs
+  );
+  const composerManagedStatus = composerSession
+    ? resolveManagedStatusForSession(composerSession.id, managedRunStates)
+    : undefined;
+  const composerIsCompleted = Boolean(
+    composerSession &&
+      ("health" in composerSession
+        ? isSessionDone({ ...composerSession, managedStatus: composerManagedStatus })
+        : isSessionDone({
+            ...composerSession,
+            stage: resolveQuickSessionStage(composerSession),
+            managedStatus: composerManagedStatus,
+          }))
+  );
   const composerActivityInput = {
     stopping: composerStopping,
     running: composerRunning,
@@ -3658,9 +3763,13 @@ export function App() {
     phase: composerDeliveryPhase,
     needsDecision: composerNeedsDecision,
     authRequired: composerAuthRequired,
+    stopReason: composerStopReason,
+    hasLatestFailure: composerHasLatestFailure,
     managedPlanQueued,
     pendingTurnCount,
     hasLogs: !!composerSession?.sessionLogs?.length,
+    hasAssistantReply: composerHasAssistantReply,
+    isCompleted: composerIsCompleted,
   };
   const composerStatusLabel = resolveComposerStatusLabel(composerActivityInput);
   const [, bumpDeliveryClock] = useState(0);
@@ -6980,12 +7089,15 @@ export function App() {
   );
 
   const handleUpdateChiaAppearance = useCallback(
-    async (patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => {
+    async (patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }): Promise<boolean> => {
       const updated = await updateChiaAppearance(patch);
       if (updated) {
         await refreshResidentState();
         setToastMessage(patch.reset ? "Chia の外見を初期化しました" : "Chia の外見を更新しました");
+        return true;
       }
+      setToastMessage("Chia の外見更新に失敗しました");
+      return false;
     },
     [refreshResidentState]
   );
@@ -6995,6 +7107,7 @@ export function App() {
       epics,
       quickSessions,
       managedRunStates,
+      managedRunFailures,
       trackers: autoResumeTrackers,
       providerStatuses,
       autoResumeEnabled,
@@ -7009,6 +7122,7 @@ export function App() {
     epics,
     quickSessions,
     managedRunStates,
+    managedRunFailures,
     autoResumeTrackers,
     providerStatuses,
     autoResumeEnabled,
@@ -7401,6 +7515,32 @@ export function App() {
     );
   };
 
+  const nextManagedRunFailureMap = (
+    previous: Record<string, ManagedRunFailureInfo>,
+    key: string,
+    nextFailure: ManagedRunFailureInfo | null
+  ): Record<string, ManagedRunFailureInfo> => {
+    const cur = previous[key];
+    if (!nextFailure) {
+      if (!cur) return previous;
+      const { [key]: _removed, ...rest } = previous;
+      return rest;
+    }
+    if (
+      cur &&
+      cur.kind === nextFailure.kind &&
+      cur.runId === nextFailure.runId &&
+      cur.rawStatus === nextFailure.rawStatus &&
+      cur.message === nextFailure.message &&
+      cur.agent === nextFailure.agent &&
+      cur.updatedAtEpochMs === nextFailure.updatedAtEpochMs &&
+      cur.updatedAt === nextFailure.updatedAt
+    ) {
+      return previous;
+    }
+    return { ...previous, [key]: nextFailure };
+  };
+
   const clearMissingManagedRun = (kind: "goal" | "orchestrator", sid: string) => {
     const key = `${kind}:${sid}`;
     if (kind === "orchestrator") currentOrchestrators.current.delete(sid);
@@ -7410,6 +7550,7 @@ export function App() {
       const { [key]: _removed, ...next } = previous;
       return next;
     });
+    setManagedRunFailures((previous) => nextManagedRunFailureMap(previous, key, null));
   };
 
   const trackManagedRunMembership = (
@@ -7429,16 +7570,8 @@ export function App() {
 
   const handleManagedRunState = (
     kind: "goal" | "orchestrator",
-    run:
-      | {
-          id: string;
-          session_id: string;
-          status: string;
-          last_error?: string | undefined;
-          resume_requires_answer?: boolean | undefined;
-        }
-      | undefined,
-    fallbackSessionId?: string  
+    run: ManagedRunDescriptor | undefined,
+    fallbackSessionId?: string
   ) => {
     const sid = run?.session_id ?? fallbackSessionId;
     if (!sid) return;
@@ -7467,11 +7600,56 @@ export function App() {
     ].includes(otherStatus);
     const status = resolveManagedRunStatus(run);
     setManagedRunStates((previous) => previous[key] === status ? previous : { ...previous, [key]: status });
+    const failureInfo = resolveManagedRunFailureInfo(kind, run, status);
+    setManagedRunFailures((previous) => nextManagedRunFailureMap(previous, key, failureInfo));
     if (!directTurnsInFlight.current.has(sid) && !otherActive) {
       syncManagedSessionIndicator(sid, status);
     }
     if (run.status !== "paused") {
       clearStoppedSessionSummary(sid);
+    }
+  };
+
+  const focusGoalAnswerInput = (sessionId: string) => {
+    const scope =
+      document.querySelector(`.codex-chat-stage[data-session-id="${CSS.escape(sessionId)}"]`) ??
+      document;
+    const input = scope.querySelector('textarea[aria-label="ゴールへの回答"]');
+    if (input instanceof HTMLTextAreaElement) {
+      input.scrollIntoView({ behavior: "smooth", block: "center" });
+      input.focus();
+    }
+    setToastMessage("継続ゴールを再開するには、判断や補足を入力して「回答して再開」を押してください");
+  };
+
+  const handleManagedRunRetry = async (sessionId: string) => {
+    const failure =
+      managedRunFailures[`orchestrator:${sessionId}`] ??
+      managedRunFailures[`goal:${sessionId}`];
+    if (!failure) return;
+    if (failure.kind === "goal" && failure.rawStatus === "needs_input") {
+      focusGoalAnswerInput(sessionId);
+      return;
+    }
+    try {
+      if (failure.kind === "orchestrator") {
+        const data = await goalRequest<{ run?: OrchestratorRun }>("/api/orchestrator/action", {
+          id: failure.runId,
+          action: "resume",
+        });
+        if (data.run) handleManagedRunState("orchestrator", data.run, sessionId);
+        setOrchestratorRefresh((value) => value + 1);
+      } else {
+        const data = await goalRequest<{ goal?: ContinuousGoal }>("/api/goals/action", {
+          id: failure.runId,
+          action: "resume",
+        });
+        if (data.goal) handleManagedRunState("goal", data.goal, sessionId);
+        setGoalRefresh((value) => value + 1);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "再開に失敗しました";
+      setToastMessage(`⚠ 管理実行の再開に失敗しました: ${msg}`);
     }
   };
 
@@ -9584,7 +9762,7 @@ export function App() {
   const getEpicStatusCategory = (
     ep: EpicGroup
   ): "attention" | "running" | "review_or_todo" | "done" =>
-    getEpicStatusCategoryUnified(ep);
+    getEpicStatusCategoryUnified(ep, managedRunStates);
 
   // 単発セッションの分類もボードと同じ配置判定から決める
   const getQuickStatusCategory = (qs: QuickStandaloneSession): QuickStatusCategory =>
@@ -9622,7 +9800,7 @@ export function App() {
       return leftSortDir === "desc" ? -cmp : cmp;
     });
     return sorted;
-  }, [epics, leftSearchQuery, leftShowFilter, leftSortBy, leftSortDir]);
+  }, [epics, managedRunStates, leftSearchQuery, leftShowFilter, leftSortBy, leftSortDir]);
 
   const sidebarFilteredQuicks = useMemo(() => {
     const q = leftSearchQuery.trim().toLowerCase();
@@ -9657,32 +9835,16 @@ export function App() {
 
   // 2. All-Epics Overview Board Filtered & Sorted Epics and Quick Sessions
   const overviewFilteredEpics = useMemo(() => {
-    const q = overviewSearchQuery.trim().toLowerCase();
-    const filtered = epics.filter((ep) => {
-      const epStage = resolveEpicStage(ep);
-      if (q) {
-        const matchName = ep.name.toLowerCase().includes(q);
-        const matchSub = ep.items.some(
-          (i) =>
-            i.title.toLowerCase().includes(q) ||
-            i.prOrIssueCode.toLowerCase().includes(q)
-        );
-        if (!matchName && !matchSub) return false;
-      }
-      if (overviewAgentFilter !== "all") {
-        const hasAgent = ep.items.some(
-          (i) => getEffectiveAgentForItem(i) === overviewAgentFilter
-        );
-        if (!hasAgent) return false;
-      }
-      const cat = getEpicStatusCategory(ep);
-      if (overviewStatusFilter === "attention") return cat === "attention";
-      if (overviewStatusFilter === "running") return cat === "running";
-      if (overviewStatusFilter === "in_review") return epStage === "in_review";
-      if (overviewStatusFilter === "todo") return epStage === "todo";
-      if (overviewStatusFilter === "hide_done") return epStage !== "done";
-      return true;
-    });
+    const filtered = epics.filter((ep) =>
+      doesEpicMatchOverviewFilter({
+        epic: ep,
+        searchQuery: overviewSearchQuery,
+        agentFilter: overviewAgentFilter,
+        statusFilter: overviewStatusFilter,
+        getEffectiveAgent: getEffectiveAgentForItem,
+        getEpicStatusCategory,
+      })
+    );
 
     if (overviewSortBy === "manual") return filtered;
 
@@ -9711,6 +9873,7 @@ export function App() {
     });
   }, [
     epics,
+    managedRunStates,
     overviewSearchQuery,
     overviewStatusFilter,
     overviewAgentFilter,
@@ -9748,6 +9911,7 @@ export function App() {
     });
   }, [
     quickSessions,
+    managedRunStates,
     overviewSearchQuery,
     overviewStatusFilter,
     overviewAgentFilter,
@@ -10290,6 +10454,16 @@ export function App() {
     </div>
   );
 
+  const effectiveLeftSidebarWidth = isLeftSidebarCollapsed
+    ? 0
+    : Math.min(
+        leftSidebarWidth,
+        Math.max(
+          180,
+          viewportWidth - (isRightSideOpen && !rightPanelExpanded ? 260 : 0) - 320
+        )
+      );
+
   return (
     <ProviderAuthContext.Provider value={providerAuthActions}>
     <ReplyPolishProvider settings={replyPolishSettings} modelId={replyPolishModel.modelId} effort={replyPolishModel.effort}>
@@ -10298,7 +10472,7 @@ export function App() {
       style={
         // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- CSSカスタムプロパティのinline style指定にはReact.CSSPropertiesへの型アサーションが必要なため
         {
-          "--left-sidebar-width": `${isLeftSidebarCollapsed ? 0 : leftSidebarWidth}px`,
+          "--left-sidebar-width": `${effectiveLeftSidebarWidth}px`,
         } as React.CSSProperties
       }
     >
@@ -10308,7 +10482,7 @@ export function App() {
         setIsLeftSidebarCollapsed={setIsLeftSidebarCollapsed}
         resizingPane={resizingPane}
         setResizingPane={setResizingPane}
-        leftSidebarWidth={leftSidebarWidth}
+        leftSidebarWidth={effectiveLeftSidebarWidth}
         setLeftSidebarWidth={setLeftSidebarWidth}
         isNativeDesktop={isNativeDesktop}
         stateLoaded={stateLoaded}
@@ -10386,6 +10560,8 @@ export function App() {
         isLeftFilterNonDefault={isLeftFilterNonDefault}
         sidebarFilteredEpics={sidebarFilteredEpics}
         sidebarFilteredQuicks={sidebarFilteredQuicks}
+        totalEpicsCount={epics.length}
+        totalQuicksCount={quickSessions.length}
         getEpicStatusCategory={getEpicStatusCategory}
         getQuickStatusCategory={getQuickStatusCategory}
         renderSidebarEpicRow={renderSidebarEpicRow}
@@ -10436,6 +10612,22 @@ export function App() {
           currentWorktreeBranch={currentWorktreeBranch}
           currentWorktreePath={currentWorktreePath}
           totalSessionsCount={totalSessionsCount}
+          filteredEpicsCount={overviewFilteredEpics.length}
+          filteredSessionsCount={countOverviewFilteredSessions({
+            filteredEpics: overviewFilteredEpics,
+            filteredQuicks: overviewFilteredQuicks,
+            searchQuery: overviewSearchQuery,
+            agentFilter: overviewAgentFilter,
+            statusFilter: overviewStatusFilter,
+            filterSubOnly: overviewFilterSubOnly,
+            getEffectiveAgent: getEffectiveAgentForItem,
+            managedRunStates,
+          })}
+          isOverviewFiltered={
+            overviewSearchQuery.trim() !== "" ||
+            overviewStatusFilter !== "all" ||
+            overviewAgentFilter !== "all"
+          }
           overviewLayout={overviewLayout}
           setOverviewLayout={setOverviewLayout}
           editingTitleTarget={editingTitleTarget}
@@ -10488,6 +10680,11 @@ export function App() {
             <QuickSessionStage
               session={activeQuickSession}
               managedStatus={resolveManagedStatusForSession(activeQuickSession.id, managedRunStates)}
+              managedRunFailure={
+                managedRunFailures[`orchestrator:${activeQuickSession.id}`] ??
+                managedRunFailures[`goal:${activeQuickSession.id}`]
+              }
+              handleManagedRetry={() => void handleManagedRunRetry(activeQuickSession.id)}
               proposalHandlers={proposalHandlers}
               workspaceInfo={workspaceInfo}
               digestCollapsedMap={digestCollapsedMap}
@@ -10545,6 +10742,7 @@ export function App() {
               chiaStatus={chiaStatus}
               chiaBots={chiaBots}
               chiaGrowth={chiaGrowth}
+              chiaAgent={chiaModelMode === "follow_conductor" ? defaultConductorAgent : chiaAgent}
               canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
               onDelegateToChia={handleDelegateToChia}
               onToggleAutoResume={() => setAutoResumeEnabled((v) => !v)}
@@ -10671,6 +10869,8 @@ export function App() {
               quickSessions={quickSessions}
               overviewFilteredEpics={overviewFilteredEpics}
               overviewFilteredQuicks={overviewFilteredQuicks}
+              managedRunStates={managedRunStates}
+              getEffectiveAgentForItem={getEffectiveAgentForItem}
               epicSubCollapsedMap={epicSubCollapsedMap}
               setEpicSubCollapsedMap={setEpicSubCollapsedMap}
               draggedPayload={draggedPayload}
@@ -10754,6 +10954,11 @@ export function App() {
               <FocusedSubSessionStage
                 focusedSubItem={focusedSubItem}
                 managedStatus={resolveManagedStatusForSession(focusedSubItem.id, managedRunStates)}
+                managedRunFailure={
+                  managedRunFailures[`orchestrator:${focusedSubItem.id}`] ??
+                  managedRunFailures[`goal:${focusedSubItem.id}`]
+                }
+                handleManagedRetry={() => void handleManagedRunRetry(focusedSubItem.id)}
                 proposalHandlers={proposalHandlers}
                 digestCollapsedMap={digestCollapsedMap}
                 setDigestCollapsedMap={setDigestCollapsedMap}
@@ -11283,7 +11488,8 @@ export function App() {
         onCorrectChiaKarteEntry={handleCorrectChiaKarteEntry}
         onDeleteChiaKarteEntry={(id) => void handleDeleteChiaKarteEntry(id)}
         chiaAppearance={chiaStatus?.appearance}
-        onUpdateChiaAppearance={(patch) => void handleUpdateChiaAppearance(patch)}
+        globalSettingsSaveState={globalSaveState}
+        onUpdateChiaAppearance={(patch) => handleUpdateChiaAppearance(patch)}
         projects={projectsPayload.projects}
         residentStatus={residentStatus}
         residentPaused={residentStatus?.paused ?? false}

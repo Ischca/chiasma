@@ -5,11 +5,24 @@ import {
   countEpicPlacements,
   resolveEpicAggregateBadge,
   resolveEpicStage,
+  resolveManagedStatusForSession,
   resolvePlacementDotClass,
   resolveQuickSessionPlacement,
   resolveSubItemPlacement,
 } from "../lib/sessionStatus";
-import type { AgentKind, CenterMode, EpicGroup, QuickStandaloneSession, WorkStage } from "../types/kanban";
+import {
+  countOverviewFilteredSessions,
+  doesSubItemMatchOverviewFilter,
+  filterVisibleSubItems,
+} from "../lib/overviewFilter";
+import type {
+  AgentKind,
+  CenterMode,
+  EpicGroup,
+  EpicSubItem,
+  QuickStandaloneSession,
+  WorkStage,
+} from "../types/kanban";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import {
   IconCheck,
@@ -25,6 +38,89 @@ import {
 } from "./Icons";
 import { type DraggedOverviewPayload, EpicsGroupedList } from "./EpicsGroupedList";
 import type { EditingTitleTargetType } from "./CenterHeader";
+
+function OverviewFilterStatusBar(props: {
+  filteredCount: number;
+  totalCount: number;
+  filteredSessionCount: number;
+  totalSessionCount: number;
+  filterSubOnly: boolean;
+  onToggleSubOnly: () => void;
+  onClearAll: () => void;
+}) {
+  const {
+    filteredCount,
+    totalCount,
+    filteredSessionCount,
+    totalSessionCount,
+    filterSubOnly,
+    onToggleSubOnly,
+    onClearAll,
+  } = props;
+  return (
+    <div className="overview-filter-status-bar" data-testid="overview-filter-status">
+      <span className="overview-filter-status-text">
+        絞り込み中（{filteredCount}/{totalCount} Epic · {filteredSessionCount}/{totalSessionCount} セッション · 内訳:{" "}
+        {filterSubOnly ? "一致するセッションのみ表示" : "全セッション表示"}）
+      </span>
+      <div className="overview-filter-status-actions">
+        <button
+          type="button"
+          data-testid="overview-toggle-sub-only"
+          className={`board-sliders-btn ${filterSubOnly ? "active" : ""}`}
+          style={{ outline: "none" }}
+          onClick={onToggleSubOnly}
+        >
+          <span>{filterSubOnly ? "全セッション表示" : "一致セッションのみ"}</span>
+        </button>
+        <button
+          type="button"
+          data-testid="overview-clear-filters-inline"
+          className="board-sliders-btn"
+          style={{ outline: "none" }}
+          onClick={onClearAll}
+        >
+          <span>条件をクリア</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function OverviewFilterEmptyState(props: {
+  onClearAll: () => void;
+  onCreateNewEpic: () => void;
+}) {
+  return (
+    <div className="empty-board-state" data-testid="overview-empty-state">
+      <span className="empty-board-icon">
+        <IconEpic />
+      </span>
+      <h3 className="empty-board-title">条件に一致するEpicがありません</h3>
+      <p className="empty-board-desc">
+        検索語やステータス・エージェントの条件に一致するEpicが見つかりません。
+      </p>
+      <div className="empty-board-actions">
+        <button
+          type="button"
+          data-testid="overview-empty-clear-btn"
+          className="board-add-action-btn"
+          onClick={props.onClearAll}
+        >
+          <span>条件をクリア</span>
+        </button>
+        <button
+          type="button"
+          className="board-sliders-btn"
+          onClick={props.onCreateNewEpic}
+        >
+          <IconPlus />
+          <span>新しいEpicを作成</span>
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export interface EpicsOverviewBoardProps {
   overviewSearchQuery: string;
@@ -50,6 +146,8 @@ export interface EpicsOverviewBoardProps {
   quickSessions: QuickStandaloneSession[];
   overviewFilteredEpics: EpicGroup[];
   overviewFilteredQuicks: QuickStandaloneSession[];
+  managedRunStates?: Record<string, string> | undefined;
+  getEffectiveAgentForItem?: ((item: EpicSubItem) => AgentKind) | undefined;
   epicSubCollapsedMap: Record<string, boolean>;
   setEpicSubCollapsedMap: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   draggedPayload: DraggedOverviewPayload;
@@ -87,7 +185,7 @@ export interface EpicsOverviewBoardProps {
   handleMoveSubItemBetweenEpics: (fromEpicId: string, itemId: string, toEpicId: string) => void;
 }
 
-// eslint-disable-next-line complexity -- 大規模既存Epic概要ボードコンポーネントのため段階的に分割予定
+// eslint-disable-next-line complexity -- 既存Epic概要ボードコンポーネントのため段階的に分割予定
 export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) => {
   const {
     overviewSearchQuery,
@@ -109,6 +207,8 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
     quickSessions,
     overviewFilteredEpics,
     overviewFilteredQuicks,
+    managedRunStates,
+    getEffectiveAgentForItem,
     epicSubCollapsedMap,
     setEpicSubCollapsedMap,
     draggedPayload,
@@ -133,6 +233,33 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
     handleBundleQuickSessionIntoEpic,
     handleMoveSubItemBetweenEpics,
   } = props;
+
+  const isFilterActive =
+    overviewSearchQuery.trim() !== "" ||
+    overviewStatusFilter !== "all" ||
+    overviewAgentFilter !== "all";
+  const clearAllFilters = () => {
+    setOverviewSearchQuery("");
+    setOverviewStatusFilter("all");
+    setOverviewAgentFilter("all");
+    setOverviewFilterSubOnly(false);
+  };
+  const showFilterEmpty =
+    (epics.length > 0 || quickSessions.length > 0) &&
+    overviewFilteredEpics.length === 0 &&
+    overviewFilteredQuicks.length === 0;
+  const totalSessionCount =
+    epics.reduce((sum, ep) => sum + ep.items.length, 0) + quickSessions.length;
+  const filteredSessionCount = countOverviewFilteredSessions({
+    filteredEpics: overviewFilteredEpics,
+    filteredQuicks: overviewFilteredQuicks,
+    searchQuery: overviewSearchQuery,
+    agentFilter: overviewAgentFilter,
+    statusFilter: overviewStatusFilter,
+    filterSubOnly: overviewFilterSubOnly,
+    getEffectiveAgent: getEffectiveAgentForItem,
+    managedRunStates,
+  });
 
   return (
             <div className="all-epics-overview-wrapper">
@@ -340,23 +467,34 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                 </div>
               </div>
 
-              {overviewLayout === "tiles" ? (
+                    {isFilterActive && (
+                      <OverviewFilterStatusBar
+                        filteredCount={overviewFilteredEpics.length}
+                        totalCount={epics.length}
+                        filteredSessionCount={filteredSessionCount}
+                        totalSessionCount={totalSessionCount}
+                        filterSubOnly={overviewFilterSubOnly}
+                        onToggleSubOnly={() => setOverviewFilterSubOnly((v) => !v)}
+                        onClearAll={clearAllFilters}
+                      />
+                    )}
+                    {showFilterEmpty ? (
+                      <OverviewFilterEmptyState
+                        onClearAll={clearAllFilters}
+                        onCreateNewEpic={handleCreateNewEpic}
+                      />
+                    ) : overviewLayout === "tiles" ? (
                 <>
                   {/* 1. Epic Tiles Grid (or Empty State when 0 Epics) */}
                   {overviewFilteredEpics.length === 0 ? (
-                    <div className="empty-board-state">
+                    isFilterActive ? null : (
+                    <div className="empty-board-state" data-testid="overview-empty-state">
                       <span className="empty-board-icon">
                         <IconEpic />
                       </span>
-                      <h3 className="empty-board-title">
-                        {epics.length === 0
-                          ? "まだEpicがありません"
-                          : "条件に一致するEpicがありません"}
-                      </h3>
+                      <h3 className="empty-board-title">まだEpicがありません</h3>
                       <p className="empty-board-desc">
-                        {epics.length === 0
-                          ? "新しいEpicまたは単発セッションを開始できます。"
-                          : "条件に一致するEpicが見つかりません。"}
+                        新しいEpicまたは単発セッションを開始できます。
                       </p>
                       <div className="empty-board-actions">
                         <button
@@ -377,6 +515,7 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                         </button>
                       </div>
                     </div>
+                    )
                   ) : (
                     <div className="epic-tiles-grid">
                       {/* eslint-disable-next-line complexity -- Epicタイルの状態集計とドラッグ操作描画のため許容 */}
@@ -396,10 +535,10 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                           attention: attentionCount,
                           inReview: inReviewCount,
                           done: doneCount,
-                        } = countEpicPlacements(ep);
+                        } = countEpicPlacements(ep, managedRunStates);
 
                         const { cardHealthClass, badgeClass, badgeText } =
-                          resolveEpicAggregateBadge(ep);
+                          resolveEpicAggregateBadge(ep, managedRunStates);
 
                         const isSubCollapsed = !!epicSubCollapsedMap[ep.id];
                         const isBundleDropTarget =
@@ -417,31 +556,14 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                           editingTitleTarget?.kind === "epic" &&
                           editingTitleTarget.id === ep.id;
 
-                        const visibleSubItems = ep.items.filter((sub) => {
-                          if (
-                            !overviewFilterSubOnly &&
-                            !overviewSearchQuery.trim()
-                          ) {
-                            return true;
-                          }
-                          const q = overviewSearchQuery.trim().toLowerCase();
-                          if (
-                            q &&
-                            !sub.title.toLowerCase().includes(q) &&
-                            !ep.name.toLowerCase().includes(q)
-                          ) {
-                            return false;
-                          }
-                          if (overviewFilterSubOnly) {
-                            const placement = resolveSubItemPlacement(sub);
-                            if (overviewStatusFilter === "attention") {
-                              return placement.lane === "attention" || placement.badge.isAttention;
-                            }
-                            if (overviewStatusFilter === "running") {
-                              return placement.badge.isRunning;
-                            }
-                          }
-                          return true;
+                        const visibleSubItems = filterVisibleSubItems({
+                          epic: ep,
+                          searchQuery: overviewSearchQuery,
+                          agentFilter: overviewAgentFilter,
+                          statusFilter: overviewStatusFilter,
+                          filterSubOnly: overviewFilterSubOnly,
+                          getEffectiveAgent: getEffectiveAgentForItem,
+                          managedRunStates,
                         });
 
                         return (
@@ -649,41 +771,54 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
 
                             {/* 5-Lane Mini Progress Bar */}
                             {totalCount > 0 && (
-                              <div
-                                className="epic-progress-track"
-                                title={`完了 ${doneCount} / 検証中 ${inReviewCount} / 要対応 ${attentionCount} / 実装中 ${inProgressCount} / 未着手 ${todoCount}`}
-                              >
-                                {doneCount > 0 && (
-                                  <span
-                                    className="epic-prog-seg seg-done"
-                                    style={{ flex: doneCount }}
-                                  />
-                                )}
-                                {inReviewCount > 0 && (
-                                  <span
-                                    className="epic-prog-seg seg-review"
-                                    style={{ flex: inReviewCount }}
-                                  />
-                                )}
-                                {attentionCount > 0 && (
-                                  <span
-                                    className="epic-prog-seg seg-attention"
-                                    style={{ flex: attentionCount }}
-                                  />
-                                )}
-                                {inProgressCount > 0 && (
-                                  <span
-                                    className="epic-prog-seg seg-progress"
-                                    style={{ flex: inProgressCount }}
-                                  />
-                                )}
-                                {todoCount > 0 && (
-                                  <span
-                                    className="epic-prog-seg seg-todo"
-                                    style={{ flex: todoCount }}
-                                  />
-                                )}
-                              </div>
+                              <>
+                                <div
+                                  className="epic-progress-track"
+                                  role="img"
+                                  aria-label={`完了 ${doneCount}件、検証中 ${inReviewCount}件、要対応 ${attentionCount}件、実装中 ${inProgressCount}件、未着手 ${todoCount}件`}
+                                  title={`完了 ${doneCount} / 検証中 ${inReviewCount} / 要対応 ${attentionCount} / 実装中 ${inProgressCount} / 未着手 ${todoCount}`}
+                                >
+                                  {doneCount > 0 && (
+                                    <span
+                                      className="epic-prog-seg seg-done"
+                                      style={{ flex: doneCount }}
+                                    />
+                                  )}
+                                  {inReviewCount > 0 && (
+                                    <span
+                                      className="epic-prog-seg seg-review"
+                                      style={{ flex: inReviewCount }}
+                                    />
+                                  )}
+                                  {attentionCount > 0 && (
+                                    <span
+                                      className="epic-prog-seg seg-attention"
+                                      style={{ flex: attentionCount }}
+                                    />
+                                  )}
+                                  {inProgressCount > 0 && (
+                                    <span
+                                      className="epic-prog-seg seg-progress"
+                                      style={{ flex: inProgressCount }}
+                                    />
+                                  )}
+                                  {todoCount > 0 && (
+                                    <span
+                                      className="epic-prog-seg seg-todo"
+                                      style={{ flex: todoCount }}
+                                    />
+                                  )}
+                                </div>
+                                <div className="epic-progress-legend" data-testid="epic-progress-legend">
+                                  {doneCount > 0 && <span>完了 {doneCount}</span>}
+                                  {inReviewCount > 0 && <span>検証 {inReviewCount}</span>}
+                                  {attentionCount > 0 && (
+                                    <span className="is-attention">要対応 {attentionCount}</span>
+                                  )}
+                                  {inProgressCount > 0 && <span>実装 {inProgressCount}</span>}
+                                  {todoCount > 0 && <span>未着手 {todoCount}</span>}
+                                </div>
+                              </>
                             )}
 
                             {/* Drop hint pill when dragging a Quick Session or Sub-Session over this tile */}
@@ -725,7 +860,23 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
 
                               {!isSubCollapsed && (
                                 <ul className="epic-sub-bullet-list">
-                                  {visibleSubItems.map((sub) => (
+                                  {visibleSubItems.map((sub) => {
+                                    const subPlacement = resolveSubItemPlacement(
+                                      sub,
+                                      resolveManagedStatusForSession(sub.id, managedRunStates)
+                                    );
+                                    const subBadge = subPlacement.badge;
+                                    const subMatchesFilter =
+                                      isFilterActive &&
+                                      doesSubItemMatchOverviewFilter({
+                                        sub,
+                                        searchQuery: overviewSearchQuery,
+                                        agentFilter: overviewAgentFilter,
+                                        statusFilter: overviewStatusFilter,
+                                        getEffectiveAgent: getEffectiveAgentForItem,
+                                        managedRunStates,
+                                      });
+                                    return (
                                     <li
                                       key={sub.id}
                                       draggable
@@ -742,9 +893,16 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                                         setDraggedPayload(null);
                                         setDragOverTarget(null);
                                       }}
-                                      className="epic-sub-bullet-item"
+                                      className={`epic-sub-bullet-item ${
+                                        isFilterActive
+                                          ? subMatchesFilter
+                                            ? "is-filter-matched"
+                                            : "is-filter-dimmed"
+                                          : ""
+                                      }`}
                                       role="button"
                                       tabIndex={0}
+                                      aria-label={`${sub.title}（${subBadge.badgeText}）`}
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         setSelectedQuickId(null);
@@ -763,18 +921,23 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                                           setCenterMode("focus_card");
                                         }
                                       }}
-                                      title="クリックで詳細 / ドラッグして別Epicタイルへ移動"
+                                      title={`${subBadge.badgeText}: ${sub.title}`}
                                     >
                                       <span
                                         className={`mini-health-dot ${resolvePlacementDotClass(
-                                          resolveSubItemPlacement(sub)
+                                          subPlacement
                                         )}`}
+                                        aria-hidden="true"
                                       />
                                       <span className="sub-bullet-title">
                                         {sub.title}
                                       </span>
+                                      <span className="sub-bullet-state-label">
+                                        {subBadge.badgeText}
+                                      </span>
                                     </li>
-                                  ))}
+                                    );
+                                  })}
                                 </ul>
                               )}
                             </div>
@@ -840,14 +1003,20 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                             </span>
                             <span
                               className={`mini-health-dot ${resolvePlacementDotClass(
-                                resolveQuickSessionPlacement(qs)
+                                resolveQuickSessionPlacement(
+                                  qs,
+                                  resolveManagedStatusForSession(qs.id, managedRunStates)
+                                )
                               )}`}
                             />
                             <span className="quick-bullet-title">
                               {qs.title}
                             </span>
                             {(() => {
-                              const qBadge = resolveQuickSessionPlacement(qs).badge;
+                              const qBadge = resolveQuickSessionPlacement(
+                                qs,
+                                resolveManagedStatusForSession(qs.id, managedRunStates)
+                              ).badge;
                               if (!qBadge.isAttention && !qBadge.isRunning) return null;
                               return (
                                 <span className={`mc-status-badge ${qBadge.badgeClass}`}>
@@ -882,6 +1051,12 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                   quickSessions={quickSessions}
                   overviewFilteredEpics={overviewFilteredEpics}
                   overviewFilteredQuicks={overviewFilteredQuicks}
+                  overviewSearchQuery={overviewSearchQuery}
+                  overviewAgentFilter={overviewAgentFilter}
+                  overviewStatusFilter={overviewStatusFilter}
+                  overviewFilterSubOnly={overviewFilterSubOnly}
+                  managedRunStates={managedRunStates}
+                  getEffectiveAgentForItem={getEffectiveAgentForItem}
                   epicSubCollapsedMap={epicSubCollapsedMap}
                   setEpicSubCollapsedMap={setEpicSubCollapsedMap}
                   draggedPayload={draggedPayload}

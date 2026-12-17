@@ -15,6 +15,11 @@ import {
   extractSessionLinkMutations,
 } from "../lib/sessionLinkMutations";
 import { computeEpicStageFromItems, resolveSubItemStage } from "../lib/sessionStatus";
+import {
+  applyMarkPrReadySuccess,
+  executeMarkPrReadyRequest,
+  type MarkPrReadyTarget,
+} from "../lib/worktreeGitTarget";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import { asString, isJsonRecord, readJsonRecord } from "../lib/workspaceGuards";
 import type {
@@ -638,33 +643,25 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
     }
   };
 
-  const handleMarkPrReady = (changeId: string) => {
-    let targetTitle = "PR";
-    let targetBranch = "";
-    for (const ep of epics) {
-      const chg = ep.changes.find((c) => c.id === changeId);
-      if (!chg) continue;
-      targetTitle = chg.repoAndPr || chg.title;
-      const matched = ep.items.find((it) => `chg-${it.id}` === chg.id || it.title === chg.title);
-      targetBranch = matched?.worktreeBranch || chg.repoAndPr || chg.id;
-      break;
+  const handleMarkPrReady = async (target: string | MarkPrReadyTarget) => {
+    const result = await executeMarkPrReadyRequest({
+      epics,
+      target,
+      postPrReady: async (branch, prNumber) => {
+        const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/pr-ready`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ branch, prNumber }),
+        });
+        return { ok: res.ok, statusCode: res.status, data: await readJsonRecord(res) };
+      },
+    });
+    if (!result.ok) {
+      setToastMessage(result.toastMessage);
+      return;
     }
-    setEpics((prev) =>
-      prev.map((ep) => ({
-        ...ep,
-        changes: ep.changes.map((c) =>
-          c.id === changeId ? { ...c, ciStatus: "passed", ciStatusLabel: "Ready完了", readyMarked: true } : c
-        ),
-      }))
-    );
-    if (targetBranch) {
-      apiFetch(`${BRIDGE_BASE_URL}/api/worktree/pr-ready`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ branch: targetBranch }),
-      }).catch(() => {});
-    }
-    setToastMessage(`✓ ${targetTitle} をレビュー準備完了 (Ready for Review) に変更しました`);
+    setEpics((prev) => applyMarkPrReadySuccess(prev, result.resolved));
+    setToastMessage(`✓ ${result.resolved.title} をレビュー準備完了 (Ready for Review) に変更しました`);
   };
 
   return {

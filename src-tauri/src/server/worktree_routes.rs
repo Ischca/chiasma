@@ -1416,16 +1416,35 @@ impl LocalBridgeServer {
                 }
             }
             ("POST", "/api/worktree/pr-ready") => {
+                use agent_kanban_core::adapters::github_actions as ga;
                 let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
                 let branch = parsed
                     .get("branch")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
-                if branch.is_empty()
-                    || branch.starts_with('-')
-                    || branch.contains('\0')
-                    || branch.chars().any(char::is_whitespace)
+                let pr_num_val = parsed.get("prNumber").or_else(|| parsed.get("number"));
+                let pr_number = match pr_num_val {
+                    Some(v) if !matches!(v, JsonValue::Null) => {
+                        match ga::validate_positive_number(v.as_u64(), "PR") {
+                            Ok(n) => Some(n),
+                            Err(err) => {
+                                return Some(
+                                    JsonObjectBuilder::new()
+                                        .str("status", "error")
+                                        .str("error", &err)
+                                        .build_string(),
+                                );
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                if pr_number.is_none()
+                    && (branch.is_empty()
+                        || branch.starts_with('-')
+                        || branch.contains('\0')
+                        || branch.chars().any(char::is_whitespace))
                 {
                     return Some(r#"{"status":"error","error":"invalid branch name"}"#.to_string());
                 }
@@ -1434,7 +1453,12 @@ impl LocalBridgeServer {
                 let mut gh_msg = String::new();
                 if std::path::Path::new(&repo_dir).exists() {
                     let mut gh_cmd = std::process::Command::new("gh");
-                    gh_cmd.args(["pr", "ready", branch]).current_dir(&repo_dir);
+                    if let Some(num) = pr_number {
+                        let args = ga::build_pr_ready_args(num, false);
+                        gh_cmd.args(&args).current_dir(&repo_dir);
+                    } else {
+                        gh_cmd.args(["pr", "ready", branch]).current_dir(&repo_dir);
+                    }
                     if let Ok(out) = agent_kanban_core::run_command_bounded(
                         gh_cmd,
                         std::time::Duration::from_secs(15),
@@ -1450,12 +1474,15 @@ impl LocalBridgeServer {
                         .to_string();
                     }
                 }
-                format!(
-                    r#"{{"status":"ok","ghExecuted":{},"branch":"{}","message":"{}"}}"#,
-                    gh_ok,
-                    escape_json_str(branch),
-                    escape_json_str(&gh_msg)
-                )
+                let mut out_builder = JsonObjectBuilder::new()
+                    .str("status", "ok")
+                    .bool_val("ghExecuted", gh_ok)
+                    .str("branch", branch)
+                    .str("message", &gh_msg);
+                if let Some(num) = pr_number {
+                    out_builder = out_builder.num_u64("prNumber", num);
+                }
+                out_builder.build_string()
             }
             ("POST", "/api/github/sync") => {
                 let parsed_body = JsonValue::parse(body).unwrap_or(JsonValue::Null);

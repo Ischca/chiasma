@@ -68,6 +68,9 @@ export interface CenterHeaderProps {
   currentWorktreeBranch: string;
   currentWorktreePath: string;
   totalSessionsCount: number;
+  filteredEpicsCount?: number | undefined;
+  filteredSessionsCount?: number | undefined;
+  isOverviewFiltered?: boolean | undefined;
   overviewLayout: "tiles" | "grouped_list";
   setOverviewLayout: React.Dispatch<React.SetStateAction<"tiles" | "grouped_list">>;
   editingTitleTarget: EditingTitleTargetType;
@@ -169,6 +172,9 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
     currentWorktreeBranch,
     currentWorktreePath,
     totalSessionsCount,
+    filteredEpicsCount,
+    filteredSessionsCount,
+    isOverviewFiltered,
     overviewLayout,
     setOverviewLayout,
     editingTitleTarget,
@@ -522,8 +528,10 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
               </div>
             )}
             {stateLoaded && !activeQuickSession && centerMode === "all_epics" && (
-              <span className="codex-meta-tag">
-                全 {epics.length} Epics · {totalSessionsCount} セッション
+              <span className="codex-meta-tag" data-testid="overview-header-counts">
+                {isOverviewFiltered && filteredEpicsCount !== undefined
+                  ? `表示 ${filteredEpicsCount}/${epics.length} Epics · ${filteredSessionsCount ?? totalSessionsCount}/${totalSessionsCount} セッション`
+                  : `全 ${epics.length} Epics · ${totalSessionsCount} セッション`}
               </span>
             )}
             {activeQuickSession && (

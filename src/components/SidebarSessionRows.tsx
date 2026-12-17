@@ -99,6 +99,8 @@ const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => 
             <button
               type="button"
               className="session-item-trigger"
+              aria-label={`${sub.title}（${subPlacement.badge.badgeText}）`}
+              title={`${subPlacement.badge.badgeText}: ${sub.title}`}
               onClick={() => {
                 props.setSelectedQuickId(null);
                 props.setSelectedSubItemId(sub.id);
@@ -382,6 +384,10 @@ export interface SidebarQuickRowProps extends SessionLinkOpenHandlers {
 
 export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
   const { qs } = props;
+  const qsPlacement = resolveQuickSessionPlacement(
+    qs,
+    resolveManagedStatusForSession(qs.id, props.managedRunStates)
+  );
   const isEditing =
     props.editingTitleTarget?.surface === "sidebar" &&
     props.editingTitleTarget.kind === "quick" &&
@@ -421,6 +427,8 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
         <button
           type="button"
           className="session-item-trigger"
+          aria-label={`${qs.title}（${qsPlacement.badge.badgeText}）`}
+          title={`${qsPlacement.badge.badgeText}: ${qs.title}`}
           onClick={() => {
             props.setSelectedQuickId(qs.id);
             props.setSelectedSubItemId(null);

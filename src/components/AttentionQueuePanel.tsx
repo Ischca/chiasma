@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
+import { describeExecutionError } from "../lib/executionError";
 import { isImeComposingEvent } from "../lib/ime";
 import {
   formatLlmErrorTargetLabel,
@@ -10,7 +11,7 @@ import {
 } from "../lib/chia";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import type { AttentionQueueItem } from "../lib/sessionSupervisor";
-import type { DecisionOption } from "../types/kanban";
+import type { AgentKind, DecisionOption } from "../types/kanban";
 import {
   ChiaAvatar,
   botTaskStatusToMood,
@@ -19,6 +20,7 @@ import {
   deriveBotAvatarConfig,
 } from "./ChiaAvatar";
 import { IconCheck, IconChevronRight, IconEpic, IconExternalIde } from "./Icons";
+import { useProviderAuthActions } from "./ProviderAuthContext";
 
 export interface AttentionQueuePanelProps {
   items: AttentionQueueItem[];
@@ -30,6 +32,7 @@ export interface AttentionQueuePanelProps {
   chiaStatus?: ChiaStatusResponse | null | undefined;
   chiaBots?: ChiaBotsResponse | null | undefined;
   chiaGrowth?: ChiaGrowthResponse | null | undefined;
+  chiaAgent?: AgentKind | undefined;
   canDelegateToChia?: boolean | undefined;
   onDelegateToChia?: ((objective: string) => Promise<boolean>) | undefined;
   onToggleAutoResume: () => void;
@@ -313,6 +316,49 @@ function resolveSummaryLlmError(
   return chiaActivity?.llmError ?? chiaStatus?.llmError;
 }
 
+function ChiaFailureHeadline(props: {
+  isAuthFailure: boolean;
+  chiaAgent: AgentKind;
+  auth: ReturnType<typeof useProviderAuthActions>;
+}) {
+  const { isAuthFailure, chiaAgent, auth } = props;
+  return (
+    <div className="chia-failure-headline" data-testid="chia-failure-headline">
+      <div className="chia-failure-next-step">
+        必要な操作:{" "}
+        {isAuthFailure
+          ? `${AGENT_LABELS[chiaAgent].short} の認証が切れています。再ログインして復旧してください。`
+          : "処理が停止しています。詳細を確認し、設定確認または再指示を行ってください。"}
+      </div>
+      {auth && (
+        <div className="chia-recovery-actions" data-testid="chia-recovery-actions">
+          {isAuthFailure && (
+            <button
+              type="button"
+              data-testid="chia-recovery-relogin"
+              data-agent={chiaAgent}
+              className="attention-option-btn recommended"
+              style={{ outline: "none" }}
+              onClick={() => auth.launchLogin(chiaAgent, "internal")}
+            >
+              {`再ログイン（${AGENT_LABELS[chiaAgent].short}）`}
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="chia-recovery-settings"
+            className="attention-option-btn"
+            style={{ outline: "none" }}
+            onClick={() => auth.openAgentSettings()}
+          >
+            エージェント・認証設定を開く
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ChiaSummaryLlmError(props: {
   chiaActivity: ChiaActivityState | undefined;
   chiaStatus: ChiaStatusResponse | null | undefined;
@@ -385,7 +431,7 @@ function ChiaParallelApprovalBanner(props: {
   chiaStatus: ChiaStatusResponse | null | undefined;
 }) {
   const approvalWait = props.chiaActivity?.approvalWait;
-  const hasLlmError = Boolean(props.chiaActivity?.llmError || props.chiaStatus?.llmError);
+  const hasLlmError = Boolean(resolveSummaryLlmError(props.chiaActivity, props.chiaStatus));
   if (!approvalWait || !hasLlmError) return null;
   const targetProject = approvalWait.projectName ?? approvalWait.projectId;
   const targetTitle = approvalWait.title || approvalWait.sessionId;
@@ -396,11 +442,80 @@ function ChiaParallelApprovalBanner(props: {
   );
 }
 
+function ChiaBannerDetails(props: {
+  topTarget: string;
+  topReason: string;
+  latestOutcome: string;
+  chiaGrowth: ChiaGrowthResponse | null | undefined;
+  isFailure: boolean;
+}) {
+  const { topTarget, topReason, latestOutcome, chiaGrowth, isFailure } = props;
+  if (!topTarget && !topReason && !latestOutcome && !chiaGrowth) return null;
+
+  const content = (
+    <>
+      {topTarget && (
+        <div className="chia-rationale-text" data-testid="chia-top-target">
+          対象セッション: {topTarget}
+        </div>
+      )}
+      {topReason && (
+        <div className="chia-rationale-text" data-testid="chia-top-rationale">
+          判断理由: {topReason}
+        </div>
+      )}
+      {latestOutcome && (
+        <div className="chia-rationale-text" data-testid="chia-latest-outcome">
+          直近結果: {latestOutcome}
+        </div>
+      )}
+      <ChiaInsightsRow chiaGrowth={chiaGrowth} />
+    </>
+  );
+
+  if (!isFailure) return content;
+  return (
+    <details className="chia-tech-details" data-testid="chia-tech-details">
+      <summary>技術詳細・判断理由</summary>
+      {content}
+    </details>
+  );
+}
+
+const ACTIVE_CHIA_PHASES = new Set(["judging", "delegating", "executing"]);
+
+function isRecentChiaFailureOutcome(chiaActivity: ChiaActivityState | undefined): boolean {
+  const latest = chiaActivity?.latestOutcome;
+  if (!latest?.isRecent) return false;
+  const outcome = latest.outcome.toLowerCase();
+  return outcome === "failed" || outcome === "error";
+}
+
+function resolveChiaFailureFlags(
+  vm: ReturnType<typeof readBannerViewModel>,
+  chiaActivity: ChiaActivityState | undefined,
+  summaryLlmError: ReturnType<typeof resolveSummaryLlmError>
+): { isFailure: boolean; isAuthFailure: boolean } {
+  const isFailure =
+    Boolean(summaryLlmError) ||
+    vm.phase === "disconnected" ||
+    (!ACTIVE_CHIA_PHASES.has(vm.phase ?? "") &&
+      (isRecentChiaFailureOutcome(chiaActivity) || /失敗|エラー|error|failed/i.test(vm.summaryText)));
+  if (!isFailure) return { isFailure: false, isAuthFailure: false };
+  const text = [vm.summaryText, vm.topReason, vm.latestOutcome, summaryLlmError?.reason]
+    .filter(Boolean)
+    .join(" ");
+  return {
+    isFailure: true,
+    isAuthFailure: Boolean(summaryLlmError?.authRequired) || describeExecutionError(text).kind === "auth",
+  };
+}
 function ChiaSummaryBanner(props: {
   chiaActivity: ChiaActivityState | undefined;
   chiaStatus: ChiaStatusResponse | null | undefined;
   chiaBots: ChiaBotsResponse | null | undefined;
   chiaGrowth: ChiaGrowthResponse | null | undefined;
+  chiaAgent: AgentKind;
   canDelegateToChia: boolean;
   onDelegateToChia: ((objective: string) => Promise<boolean>) | undefined;
   onOpenProviderLogin?: (() => void) | undefined;
@@ -411,17 +526,24 @@ function ChiaSummaryBanner(props: {
     chiaStatus,
     chiaBots,
     chiaGrowth,
+    chiaAgent,
     canDelegateToChia,
     onDelegateToChia,
     onOpenProviderLogin,
     onRetryChiaEvaluate,
   } = props;
+  const auth = useProviderAuthActions();
   if (!chiaActivity && !chiaStatus && !canDelegateToChia) return null;
 
   const vm = readBannerViewModel(chiaActivity, chiaStatus, chiaBots);
+  const summaryLlmError = resolveSummaryLlmError(chiaActivity, chiaStatus);
+  const { isFailure, isAuthFailure } = resolveChiaFailureFlags(vm, chiaActivity, summaryLlmError);
 
   return (
-    <section className="chia-summary-card" data-testid="chia-summary-card">
+    <section
+      className={`chia-summary-card${isFailure ? " is-failure" : ""}`}
+      data-testid="chia-summary-card"
+    >
       <div className="chia-summary-top">
         <ChiaAvatar
           config={vm.appearance}
@@ -442,35 +564,61 @@ function ChiaSummaryBanner(props: {
           {vm.summaryText}
         </span>
       </div>
-      {vm.topTarget && (
-        <div className="chia-rationale-text" data-testid="chia-top-target">
-          対象セッション: {vm.topTarget}
-        </div>
+
+      {summaryLlmError ? (
+        <>
+          <ChiaSummaryLlmError
+            chiaActivity={chiaActivity}
+            chiaStatus={chiaStatus}
+            onOpenProviderLogin={onOpenProviderLogin}
+            onRetryChiaEvaluate={onRetryChiaEvaluate}
+          />
+          <ChiaParallelApprovalBanner chiaActivity={chiaActivity} chiaStatus={chiaStatus} />
+        </>
+      ) : (
+        isFailure && (
+          <ChiaFailureHeadline
+            isAuthFailure={isAuthFailure}
+            chiaAgent={chiaAgent}
+            auth={auth}
+          />
+        )
       )}
-      {vm.topReason && (
-        <div className="chia-rationale-text" data-testid="chia-top-rationale">
-          判断理由: {vm.topReason}
-        </div>
-      )}
-      {vm.latestOutcome && (
-        <div className="chia-rationale-text" data-testid="chia-latest-outcome">
-          直近結果: {vm.latestOutcome}
-        </div>
-      )}
-      <ChiaSummaryLlmError
-        chiaActivity={chiaActivity}
-        chiaStatus={chiaStatus}
-        onOpenProviderLogin={onOpenProviderLogin}
-        onRetryChiaEvaluate={onRetryChiaEvaluate}
+
+      <ChiaBannerDetails
+        topTarget={vm.topTarget}
+        topReason={vm.topReason}
+        latestOutcome={vm.latestOutcome}
+        chiaGrowth={chiaGrowth}
+        isFailure={isFailure}
       />
-      <ChiaParallelApprovalBanner chiaActivity={chiaActivity} chiaStatus={chiaStatus} />
-      <ChiaInsightsRow chiaGrowth={chiaGrowth} />
       {vm.showBotsStrip && <ChiaBotsStrip chiaBots={chiaBots} />}
       {canDelegateToChia && onDelegateToChia && (
-        <ChiaRequestRow onDelegateToChia={onDelegateToChia} />
+        <div className="chia-free-input-section" data-testid="chia-free-input-section">
+          <div className="chia-free-input-label">別の指示を送る（自由入力）</div>
+          <ChiaRequestRow onDelegateToChia={onDelegateToChia} />
+        </div>
       )}
     </section>
   );
+}
+
+type AttentionSortMode = "priority" | "waiting" | "impact";
+
+function sortAttentionItems(
+  items: readonly AttentionQueueItem[],
+  mode: AttentionSortMode
+): AttentionQueueItem[] {
+  const copy = [...items];
+  if (mode === "waiting") {
+    return copy.sort((a, b) => b.waitingMs - a.waitingMs || b.priorityScore - a.priorityScore);
+  }
+  if (mode === "impact") {
+    return copy.sort(
+      (a, b) => b.blockedWorkCount - a.blockedWorkCount || b.waitingMs - a.waitingMs
+    );
+  }
+  return copy.sort((a, b) => b.priorityScore - a.priorityScore);
 }
 
 export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) => {
@@ -484,6 +632,7 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
     chiaStatus,
     chiaBots,
     chiaGrowth,
+    chiaAgent,
     canDelegateToChia,
     onDelegateToChia,
     onToggleAutoResume,
@@ -494,6 +643,9 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
     onOpenSession,
     onSelectDecisionOption,
   } = props;
+  const [sortMode, setSortMode] = useState<AttentionSortMode>("priority");
+  const auth = useProviderAuthActions();
+  const sortedItems = useMemo(() => sortAttentionItems(items, sortMode), [items, sortMode]);
 
   return (
     <div className="attention-queue-panel">
@@ -503,6 +655,31 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
           <span className="attention-queue-count">{items.length}</span>
         </div>
         <div className="attention-queue-controls">
+          <div
+            className="attention-sort-group"
+            role="group"
+            aria-label="並び替え"
+            data-testid="attention-sort-controls"
+          >
+            {(
+              [
+                { id: "priority", label: "優先度順" },
+                { id: "waiting", label: "待ち時間順" },
+                { id: "impact", label: "影響件数順" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`attention-sort-${opt.id}`}
+                className={`board-sliders-btn ${sortMode === opt.id ? "active" : ""}`}
+                style={{ outline: "none" }}
+                onClick={() => setSortMode(opt.id)}
+              >
+                <span>{opt.label}</span>
+              </button>
+            ))}
+          </div>
           {residentActive && onToggleResidentPause && (
             <button
               type="button"
@@ -540,6 +717,7 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
         chiaStatus={chiaStatus}
         chiaBots={chiaBots}
         chiaGrowth={chiaGrowth}
+        chiaAgent={chiaAgent ?? "claude_code"}
         canDelegateToChia={Boolean(canDelegateToChia)}
         onDelegateToChia={onDelegateToChia}
         onOpenProviderLogin={onOpenProviderLogin}
@@ -554,8 +732,8 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
           <h3>要対応のセッションはありません</h3>
         </div>
       ) : (
-        <div className="attention-queue-list">
-          {items.map((item) => (
+        <div className="attention-queue-list" data-testid="attention-queue-list">
+          {sortedItems.map((item) => (
             <article
               key={`${item.projectId ?? "active"}:${item.id}:${item.prNumber ?? "none"}:${item.stopReason}`}
               className="attention-queue-card"
@@ -590,6 +768,17 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
 
               <div className="attention-queue-card-actions">
                 <div className="attention-queue-options">
+                  {item.stopReason === "auth_required" && auth && (
+                    <button
+                      type="button"
+                      data-testid={`attention-relogin-${item.id}`}
+                      className="attention-option-btn recommended"
+                      style={{ outline: "none" }}
+                      onClick={() => auth.launchLogin(item.agent, "internal")}
+                    >
+                      再ログイン
+                    </button>
+                  )}
                   {item.options.slice(0, 3).map((opt) => (
                     <button
                       key={opt.id}
