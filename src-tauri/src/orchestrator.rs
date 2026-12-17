@@ -8471,7 +8471,18 @@ elif "verify a and b" in prompt:
         let wt = PathBuf::from(text(&created, "worktree_path"));
         // Commit shared.txt in parent worktree so both isolated branches can create a merge conflict on it.
         fs::write(wt.join("shared.txt"), "base\n").unwrap();
-        for args in [vec!["add", "shared.txt"], vec!["commit", "-m", "add shared"]] {
+        for args in [
+            vec!["add", "shared.txt"],
+            vec![
+                "-c",
+                "user.name=QA",
+                "-c",
+                "user.email=qa@example.invalid",
+                "commit",
+                "-m",
+                "add shared",
+            ],
+        ] {
             let out = Command::new("git")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -8479,7 +8490,12 @@ elif "verify a and b" in prompt:
                 .current_dir(&wt)
                 .output()
                 .unwrap();
-            assert!(out.status.success());
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
 
         let run_snapshot = {
