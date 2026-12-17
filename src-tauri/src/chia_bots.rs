@@ -3017,13 +3017,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         state.reconcile_and_dispatch_chia_bots();
 
         // Wait until Bot A starts running
-        for _ in 0..40 {
-            if launch_log.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(launch_log.exists(), "Bot A should have started");
+        crate::tests::wait_for_non_empty_file(&launch_log, std::time::Duration::from_secs(10));
 
         // 3. Global pause interrupts Bot A (paused_by_global=true) without touching Bot B (paused_by_global=false)
         let _ = fs::remove_file(&slow_flag);
@@ -3106,12 +3100,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         let resume_resp = LocalBridgeServer::route_request(&state2, "POST", "/api/chia/pause", r#"{"paused":false}"#);
         assert_eq!(JsonValue::parse(&resume_resp).expect("r").get("paused").and_then(JsonValue::as_bool), Some(false));
 
-        for _ in 0..60 {
-            if launch_log.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        crate::tests::wait_for_non_empty_file(launch_log, std::time::Duration::from_secs(10));
         std::thread::sleep(std::time::Duration::from_millis(150));
         let relaunched = fs::read_to_string(launch_log).unwrap_or_default();
         assert!(relaunched.contains("全体停止対象タスク"), "Bot A must relaunch on global resume: {relaunched}");
