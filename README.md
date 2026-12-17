@@ -57,6 +57,15 @@ open ~/Applications/Chiasma.app
 
 ---
 
+## Official Repository & Verification
+
+- **Official Repository**: [`https://github.com/Ischca/chiasma`](https://github.com/Ischca/chiasma) (owned by [`Ischca`](https://github.com/Ischca)).
+- **Current Distribution Status**: Pre-built official binaries ([GitHub Releases](https://github.com/Ischca/chiasma/releases)) are **not published yet**, and signed release tags / maintainer signing keys are **not yet introduced**. `scripts/build-macos-app.sh` uses ad-hoc signing (`-`) by default for local builds only.
+- **Beware of Impersonation & Unofficial Builds**: Forks or mirrors can copy this `README.md` verbatim. Always verify the repository URL and owner (`Ischca/chiasma`), and do not run pre-built binaries distributed from third-party sites or unofficial forks.
+- **Tag Verification (Planned Workflow)**: Once maintainer-signed release tags (`v*`) are introduced, verify a fetched tag against a trusted maintainer public key (and its fingerprint verified via an out-of-band channel outside GitHub) using [`git verify-tag`](https://git-scm.com/docs/git-verify-tag). See [`SECURITY.md`](SECURITY.md) for verification commands, key revocation/rotation procedures, and how to report impersonation or fake artifacts.
+
+---
+
 ## Contributing
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) for architecture guardrails, 2-stage lint/Clippy rules, and verification commands.
