@@ -1384,8 +1384,24 @@ impl DesktopAppState {
         approved: bool,
         allow_always: bool,
     ) -> Result<(), String> {
-        self.runner
+        match self
+            .runner
             .respond_approval(session_id, request_id, approved, allow_always)
+        {
+            Ok(()) => Ok(()),
+            Err(primary_err) => {
+                for pw_sid in self.orchestrator.parallel_worker_sids_for_session(session_id) {
+                    if self
+                        .runner
+                        .respond_approval(&pw_sid, request_id, approved, allow_always)
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(primary_err)
+            }
+        }
     }
 
     /// Returns a live stream snapshot (structured events + raw stdout/stderr lines) for a session.

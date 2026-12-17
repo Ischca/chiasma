@@ -516,6 +516,21 @@ impl OrchestratorRun {
                     .map(|(k, v)| (k.as_str(), v.json()))
                     .collect()),
             ),
+            (
+                "parallel_workers",
+                J::Array(
+                    self.parallel_workers
+                        .iter()
+                        .map(|(task_idx, sid, pid)| {
+                            obj(vec![
+                                ("task_idx", n(*task_idx as u64)),
+                                ("sid", s(sid)),
+                                ("pid", n(*pid)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ])
     }
 
@@ -594,7 +609,20 @@ impl OrchestratorRun {
                 .to_vec(),
             conversation_history: text(v, "conversation_history").into(),
             wait_for_direct_turn: v.get("wait_for_direct_turn") == Some(&J::Bool(true)),
-            parallel_workers: Vec::new(),
+            parallel_workers: v
+                .get("parallel_workers")
+                .and_then(J::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|entry| {
+                            let sid = text(entry, "sid").trim();
+                            let pid = number(entry, "pid");
+                            let task_idx = number(entry, "task_idx") as usize;
+                            (!sid.is_empty() && pid > 0).then(|| (task_idx, sid.to_string(), pid))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             parallel_worktrees: v
                 .get("parallel_worktrees")
                 .and_then(J::as_object)
@@ -662,12 +690,28 @@ impl OrchestratorRun {
 
     fn interrupt_parallel_workers(&mut self, state: &DesktopAppState, sids_to_kill: &mut Vec<String>) {
         for (task_idx, pw_sid, _pw_pid) in std::mem::take(&mut self.parallel_workers) {
-            if let Some(info) = self.parallel_worktrees.remove(&pw_sid) {
-                cleanup_parallel_worktree(state, &info);
+            let mut preserved_notice = None;
+            if let Some(info) = self.parallel_worktrees.get(&pw_sid).cloned() {
+                if worktree_has_unintegrated_changes(&self.cwd, &info) {
+                    preserved_notice = Some(format!(
+                        "未統合の並列作業を保全しました（ブランチ: {}, パス: {}）",
+                        info.branch, info.path
+                    ));
+                } else {
+                    self.parallel_worktrees.remove(&pw_sid);
+                    cleanup_parallel_worktree(state, &info);
+                }
             }
             if let Some(task) = self.subtasks.get_mut(task_idx) {
                 if task.status == "running" {
                     task.status = "pending".into();
+                }
+                if let Some(notice) = preserved_notice {
+                    if task.summary.is_empty() {
+                        task.summary = notice;
+                    } else if !task.summary.contains(&notice) {
+                        task.summary = format!("{notice}\n{}", task.summary);
+                    }
                 }
                 let task_id = task.id.clone();
                 if let Some(activity) = self.activity.iter_mut().rev().find(|a| a.task_id == task_id && a.is_live()) {
@@ -1043,11 +1087,12 @@ impl OrchestratorRun {
                 );
             }
         }
+        let has_parallel = !self.parallel_workers.is_empty();
         let planner_sid = self.planner_sid();
         let Some(activity) = self.activity.last_mut() else {
             return changed;
         };
-        if !activity.is_live() {
+        if !activity.is_live() || (has_parallel && activity.is_worker()) {
             return changed;
         }
         let (sid, origin) = if activity.is_worker() {
@@ -1459,6 +1504,16 @@ fn latest_run_approval_in_records(records: &[OrchestratorRun], session_id: &str)
 }
 
 impl OrchestratorStore {
+    pub fn parallel_worker_sids_for_session(&self, session_id: &str) -> Vec<String> {
+        let inner = lock_or_recover(&self.inner);
+        inner
+            .records
+            .iter()
+            .filter(|run| run.session_id == session_id)
+            .flat_map(|run| run.parallel_workers.iter().map(|(_, sid, _)| sid.clone()))
+            .collect()
+    }
+
     pub(crate) fn latest_run_approval_for_session(&self, session_id: &str) -> Option<String> {
         let inner = lock_or_recover(&self.inner);
         latest_run_approval_in_records(&inner.records, session_id)
@@ -2505,8 +2560,15 @@ impl OrchestratorStore {
                     }
                     (OrchLaunchKind::ParallelWorker { isolated_wt, .. }, Err(err)) => {
                         if let Some(info) = isolated_wt {
-                            cleanup_parallel_worktree(state, &info);
+                            if worktree_has_unintegrated_changes(&run.cwd, &info) {
+                                run.parallel_worktrees.insert(plan.sid.clone(), info);
+                            } else {
+                                cleanup_parallel_worktree(state, &info);
+                            }
                         }
+                        // If sibling parallel workers already launched in this tick, stop them cleanly
+                        // so no orphaned workers keep running while the run is stopped in needs_input.
+                        run.interrupt_parallel_workers(state, &mut stale_sids);
                         changed = true;
                         run.stop_on_launch_failure(&err, None);
                     }
@@ -3711,15 +3773,66 @@ fn cleanup_parallel_worktree(state: &DesktopAppState, info: &ParallelWorktreeInf
     );
 }
 
+fn path_within_scope(changed_file: &str, scope: &str) -> bool {
+    let f = norm_scope_path(changed_file);
+    let s = norm_scope_path(scope);
+    !f.is_empty() && (s.is_empty() || s == "." || f == s || f.starts_with(&format!("{s}/")))
+}
+
+fn parent_matches_run_branch(parent_cwd: &str, expected_branch: &str) -> Result<(), String> {
+    if expected_branch.trim().is_empty() {
+        return Err("親ブランチ名が空のため並列統合できません。".into());
+    }
+    let out = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-C", parent_cwd, "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .map_err(|e| format!("親ブランチの確認に失敗しました: {e}"))?;
+    if !out.status.success() {
+        return Err("親ブランチの確認に失敗しました。".into());
+    }
+    let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if actual != expected_branch.trim() {
+        return Err(format!(
+            "親worktreeのブランチが一致しないため統合を中止しました (expected={expected_branch}, actual={actual})"
+        ));
+    }
+    Ok(())
+}
+
+fn worktree_has_unintegrated_changes(parent_cwd: &str, info: &ParallelWorktreeInfo) -> bool {
+    if !Path::new(&info.path).exists() {
+        return false;
+    }
+    if !is_git_worktree_clean(&info.path) {
+        return true;
+    }
+    let ahead = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-C", parent_cwd, "rev-list", "--count", &format!("HEAD..{}", info.branch)])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
+    // Treat git query failure conservatively as true so unverified work is never force-deleted.
+    ahead.is_none_or(|count| count > 0)
+}
+
 fn integrate_parallel_worktree(
     state: &DesktopAppState,
     parent_cwd: &str,
+    expected_branch: &str,
     info: &ParallelWorktreeInfo,
     task_title: &str,
+    expected_writes: &[String],
     succeeded: bool,
 ) -> Result<(), String> {
     if !succeeded {
-        cleanup_parallel_worktree(state, info);
+        if !worktree_has_unintegrated_changes(parent_cwd, info) {
+            cleanup_parallel_worktree(state, info);
+        }
         return Ok(());
     }
     let run_git = |cwd: &str, args: &[&str]| {
@@ -3730,7 +3843,21 @@ fn integrate_parallel_worktree(
             .args(args)
             .output()
     };
-    let dirty = !is_git_worktree_clean(&info.path);
+    parent_matches_run_branch(parent_cwd, expected_branch)?;
+
+    let status_out = run_git(&info.path, &["status", "--porcelain", "-z"])
+        .map_err(|e| format!("並列worktreeの状態確認に失敗しました: {e}"))?;
+    if !status_out.status.success() {
+        return Err("並列worktreeの状態確認に失敗しました。".into());
+    }
+    let dirty = status_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| entry.len() >= 4)
+        .any(|entry| {
+            let path = &entry[3..];
+            !(path.starts_with(b".chiasma/") || path == b".chiasma")
+        });
     if dirty {
         let add_ok = run_git(&info.path, &["add", "-A", "--", ".", ":!.chiasma"])
             .is_ok_and(|o| o.status.success());
@@ -3750,25 +3877,52 @@ fn integrate_parallel_worktree(
             )
             .is_ok_and(|o| o.status.success());
         if !commit_ok {
-            cleanup_parallel_worktree(state, info);
-            return Err("並列サブタスクの変更をコミットできませんでした。".into());
+            return Err(format!(
+                "並列サブタスクの変更をコミットできませんでした（ブランチ: {}, パス: {}）。",
+                info.branch, info.path
+            ));
         }
     }
-    let ahead = run_git(
+    let ahead_out = run_git(
         parent_cwd,
         &["rev-list", "--count", &format!("HEAD..{}", info.branch)],
     )
-    .ok()
-    .filter(|o| o.status.success())
-    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
-    .unwrap_or(0);
+    .map_err(|e| format!("並列ブランチの差分確認に失敗しました: {e}"))?;
+    if !ahead_out.status.success() {
+        return Err("並列ブランチの差分確認に失敗しました。".into());
+    }
+    let ahead = String::from_utf8_lossy(&ahead_out.stdout)
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| "並列ブランチのコミット数解析に失敗しました。".to_string())?;
     if ahead == 0 {
         cleanup_parallel_worktree(state, info);
         return Ok(());
     }
+    if !expected_writes.is_empty() {
+        let diff_out = run_git(
+            parent_cwd,
+            &["diff", "--name-only", &format!("HEAD...{}", info.branch)],
+        )
+        .map_err(|e| format!("並列変更範囲の確認に失敗しました: {e}"))?;
+        if !diff_out.status.success() {
+            return Err("並列変更範囲の確認に失敗しました。".into());
+        }
+        let changed_files = String::from_utf8_lossy(&diff_out.stdout);
+        for file in changed_files.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            if !expected_writes.iter().any(|w| path_within_scope(file, w)) {
+                return Err(format!(
+                    "許可された変更範囲外のファイルが変更されたため統合を中止しました: {file}（ブランチ: {}, パス: {}）",
+                    info.branch, info.path
+                ));
+            }
+        }
+    }
     if !is_git_worktree_clean(parent_cwd) {
-        cleanup_parallel_worktree(state, info);
-        return Err("親worktreeに未コミットの変更があるため並列作業を安全に統合できません。".into());
+        return Err(format!(
+            "親worktreeに未コミットの変更があるため並列作業を安全に統合できません（ブランチ: {}, パス: {}）。",
+            info.branch, info.path
+        ));
     }
     let merge_ok = run_git(
         parent_cwd,
@@ -3785,8 +3939,10 @@ fn integrate_parallel_worktree(
     .is_ok_and(|o| o.status.success());
     if !merge_ok {
         let _ = run_git(parent_cwd, &["merge", "--abort"]);
-        cleanup_parallel_worktree(state, info);
-        return Err("並列サブタスクの統合でコンフリクトが発生しました。直列で再実行してください。".into());
+        return Err(format!(
+            "並列サブタスクの統合でコンフリクトが発生しました（ブランチ: {}, パス: {}）。",
+            info.branch, info.path
+        ));
     }
     cleanup_parallel_worktree(state, info);
     Ok(())
@@ -4033,7 +4189,28 @@ fn advance_or_plan(
                             && s.pid.map(u64::from) == Some(pw_pid)
                     }) {
                         if live(&snap) {
-                            still_running.push((task_idx, pw_sid, pw_pid));
+                            if run.phase_idle_timeout(&snap, 1200) {
+                                let _ = state.runner.kill_session(&pw_sid);
+                                let mut summary = "タイムアウトしました".to_string();
+                                if let Some(info) = run.parallel_worktrees.get(&pw_sid).cloned() {
+                                    if worktree_has_unintegrated_changes(&run.cwd, &info) {
+                                        summary = format!(
+                                            "{summary}\n未統合の並列作業を保全しました（ブランチ: {}, パス: {}）",
+                                            info.branch, info.path
+                                        );
+                                    } else {
+                                        run.parallel_worktrees.remove(&pw_sid);
+                                        cleanup_parallel_worktree(state, &info);
+                                    }
+                                }
+                                run.record_failure_for_antithrash(&summary);
+                                if let Some(task) = run.subtasks.get_mut(task_idx) {
+                                    task.status = "failed".into();
+                                    task.summary = summary;
+                                }
+                            } else {
+                                still_running.push((task_idx, pw_sid, pw_pid));
+                            }
                         } else {
                             run.record_finished_activity(&snap);
                             let mut summary = worker_report(&snap);
@@ -4052,37 +4229,65 @@ fn advance_or_plan(
                                     format!("{error}\n{summary}")
                                 };
                             }
-                            if let Some(wt_info) = run.parallel_worktrees.remove(&pw_sid) {
-                                let title = run
-                                    .subtasks
-                                    .get(task_idx)
-                                    .map_or("", |t| t.title.as_str());
-                                if let Err(merge_err) = integrate_parallel_worktree(
+                            if let Some(wt_info) = run.parallel_worktrees.get(&pw_sid).cloned() {
+                                let (title, expected_writes) = run.subtasks.get(task_idx).map_or_else(
+                                    || (String::new(), Vec::new()),
+                                    |t| (t.title.clone(), t.writes.clone()),
+                                );
+                                match integrate_parallel_worktree(
                                     state,
                                     &run.cwd,
+                                    &run.branch,
                                     &wt_info,
-                                    title,
+                                    &title,
+                                    &expected_writes,
                                     succeeded,
                                 ) {
-                                    succeeded = false;
-                                    summary = if summary.is_empty() {
-                                        merge_err
-                                    } else {
-                                        format!("{merge_err}\n{summary}")
-                                    };
+                                    Ok(()) => {
+                                        if succeeded || !worktree_has_unintegrated_changes(&run.cwd, &wt_info) {
+                                            run.parallel_worktrees.remove(&pw_sid);
+                                        }
+                                    }
+                                    Err(merge_err) => {
+                                        succeeded = false;
+                                        summary = if summary.is_empty() {
+                                            merge_err
+                                        } else {
+                                            format!("{merge_err}\n{summary}")
+                                        };
+                                    }
                                 }
+                            }
+                            if succeeded {
+                                run.reset_antithrash();
+                            } else {
+                                run.record_failure_for_antithrash(&summary);
                             }
                             if let Some(task) = run.subtasks.get_mut(task_idx) {
                                 task.status = if succeeded { "completed" } else { "failed" }.into();
                                 task.summary = summary;
                             }
                         }
+                    } else if process_alive_since(pw_pid, run.started_at) {
+                        still_running.push((task_idx, pw_sid, pw_pid));
                     } else {
-                        if let Some(wt_info) = run.parallel_worktrees.remove(&pw_sid) {
-                            cleanup_parallel_worktree(state, &wt_info);
+                        let mut preserved = None;
+                        if let Some(wt_info) = run.parallel_worktrees.get(&pw_sid).cloned() {
+                            if worktree_has_unintegrated_changes(&run.cwd, &wt_info) {
+                                preserved = Some(format!(
+                                    "再起動前に中断された並列作業の未統合変更を保全しました（ブランチ: {}, パス: {}）",
+                                    wt_info.branch, wt_info.path
+                                ));
+                            } else {
+                                run.parallel_worktrees.remove(&pw_sid);
+                                cleanup_parallel_worktree(state, &wt_info);
+                            }
                         }
                         if let Some(task) = run.subtasks.get_mut(task_idx) {
-                            if task.status == "running" {
+                            if let Some(notice) = preserved {
+                                task.status = "failed".into();
+                                task.summary = notice;
+                            } else if task.status == "running" {
                                 task.status = "pending".into();
                             }
                         }
@@ -4091,8 +4296,16 @@ fn advance_or_plan(
                 run.parallel_workers = still_running;
             }
             if run.parallel_workers.is_empty() && !run.parallel_worktrees.is_empty() {
-                for (_, info) in std::mem::take(&mut run.parallel_worktrees) {
-                    cleanup_parallel_worktree(state, &info);
+                let stale_keys: Vec<String> = run
+                    .parallel_worktrees
+                    .iter()
+                    .filter(|(_, info)| !worktree_has_unintegrated_changes(&run.cwd, info))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in stale_keys {
+                    if let Some(info) = run.parallel_worktrees.remove(&k) {
+                        cleanup_parallel_worktree(state, &info);
+                    }
                 }
             }
 
@@ -4150,8 +4363,12 @@ fn advance_or_plan(
             }
 
             let mgr = state.worktree_mgr_for_repo(Some(&run.repo));
-            let can_isolate_writes = mgr.is_git_work_tree()
+            let approval_allows_parallel_writes = run.runs_unattended()
+                || matches!(run.approval.as_str(), "auto_approve" | "full_auto" | "plan_only");
+            let can_isolate_writes = approval_allows_parallel_writes
+                && mgr.is_git_work_tree()
                 && mgr.branch_exists(&run.branch)
+                && parent_matches_run_branch(&run.cwd, &run.branch).is_ok()
                 && is_git_worktree_clean(&run.cwd);
             let batch = select_parallel_batch(run, &ready_indices, can_isolate_writes);
 
@@ -7845,6 +8062,7 @@ elif "verify a and b" in prompt:
                     ("prompt", s("AとBを並列実装して検証する")),
                     ("orchestrator_agent", s("codex")),
                     ("worker_agent", s("codex")),
+                    ("approval_mode", s("auto_approve")),
                     ("base_branch", s("main")),
                 ]),
             )
@@ -7982,9 +8200,12 @@ elif "verify a and b" in prompt:
         let info2 = create_parallel_implementer_worktree(&state, &run_snapshot, "pw-c2", "c2").unwrap();
         fs::write(Path::new(&info1.path).join("shared.txt"), "from-1\n").unwrap();
         fs::write(Path::new(&info2.path).join("shared.txt"), "from-2\n").unwrap();
-        assert!(integrate_parallel_worktree(&state, wt.to_str().unwrap(), &info1, "c1", true).is_ok());
-        let conflict_res = integrate_parallel_worktree(&state, wt.to_str().unwrap(), &info2, "c2", true);
+        assert!(integrate_parallel_worktree(&state, wt.to_str().unwrap(), &run_snapshot.branch, &info1, "c1", &[], true).is_ok());
+        let conflict_res = integrate_parallel_worktree(&state, wt.to_str().unwrap(), &run_snapshot.branch, &info2, "c2", &[], true);
         assert!(conflict_res.is_err());
+        // Isolated worktree/branch for conflicted worker must be preserved (not force-deleted)!
+        assert!(Path::new(&info2.path).exists(), "conflicted worktree must be preserved");
+        cleanup_parallel_worktree(&state, &info2);
         // Parent worktree must remain clean without conflict markers!
         assert_eq!(fs::read_to_string(wt.join("shared.txt")).unwrap(), "from-1\n");
         assert!(is_git_worktree_clean(wt.to_str().unwrap()));
@@ -8183,6 +8404,7 @@ else:
                     ("orchestrator_agent", s("codex")),
                     ("orchestrator_model", s("gpt-6-astra@xhigh")),
                     ("worker_agent", s("codex")),
+                    ("approval_mode", s("auto_approve")),
                     ("base_branch", s("main")),
                 ]),
             )
@@ -8220,6 +8442,200 @@ else:
             q_done.activity[0].model,
             plan_prompt(&par_done, None).len(),
             review_prompt(&par_done, None).len(),
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parallel_workers_preserve_artifacts_on_restart_pause_scope_violation_and_route_approvals() {
+        let (root, state) = fixture();
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-par-preserve")),
+                    ("title", s("par-preserve")),
+                    ("prompt", s("保全と承認経路の検証")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("approval_mode", s("ask_permission")),
+                    ("base_branch", s("main")),
+                ]),
+            )
+            .unwrap();
+        let run_id = text(&created, "id").to_string();
+        let wt = PathBuf::from(text(&created, "worktree_path"));
+
+        // 1. ask_permission implementers fall back to serial so approval cards stay on run.session_id.
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = inner.records.iter_mut().find(|r| r.id == run_id).unwrap();
+            run.status = "ready_subtask".into();
+            run.subtasks = vec![
+                OrchestratorSubtask {
+                    id: "subtask-1".into(),
+                    title: "A".into(),
+                    role: "implementer".into(),
+                    prompt: "edit a".into(),
+                    status: "pending".into(),
+                    summary: String::new(),
+                    source: Some(SubtaskSource::Plan),
+                    context_from: None,
+                    writes: vec!["a.txt".into()],
+                    reads: Vec::new(),
+                    shared_resources: Vec::new(),
+                    has_side_effects: false,
+                },
+                OrchestratorSubtask {
+                    id: "subtask-2".into(),
+                    title: "B".into(),
+                    role: "implementer".into(),
+                    prompt: "edit b".into(),
+                    status: "pending".into(),
+                    summary: String::new(),
+                    source: Some(SubtaskSource::Plan),
+                    context_from: None,
+                    writes: vec!["b.txt".into()],
+                    reads: Vec::new(),
+                    shared_resources: Vec::new(),
+                    has_side_effects: false,
+                },
+            ];
+            let launches = advance_or_plan(&state, run, false).unwrap();
+            assert_eq!(launches.len(), 1);
+            assert!(matches!(launches[0].kind, OrchLaunchKind::Worker { task_idx: 0 }));
+        }
+
+        // 2. parallel_workers + parallel_worktrees roundtrip and preserve unintegrated work on restart/pause.
+        let run_snap = {
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            inner.records.iter().find(|r| r.id == run_id).unwrap().clone()
+        };
+        let pw_sid = format!("{run_id}-w-subtask-1");
+        let info = create_parallel_implementer_worktree(&state, &run_snap, &pw_sid, "A").unwrap();
+        fs::write(Path::new(&info.path).join("unmerged.txt"), "precious\n").unwrap();
+
+        // Scope violation: declared writes=["a.txt"], modified "unmerged.txt" -> must refuse merge & preserve worktree.
+        let scope_err = integrate_parallel_worktree(
+            &state,
+            wt.to_str().unwrap(),
+            &run_snap.branch,
+            &info,
+            "A",
+            &["a.txt".to_string()],
+            true,
+        );
+        assert!(scope_err.is_err());
+        assert!(Path::new(&info.path).exists());
+
+        // Branch mismatch: wrong expected_branch must fail without deleting worktree.
+        let branch_err = integrate_parallel_worktree(
+            &state,
+            wt.to_str().unwrap(),
+            "wrong-branch",
+            &info,
+            "A",
+            &[],
+            true,
+        );
+        assert!(branch_err.is_err());
+        assert!(Path::new(&info.path).exists());
+
+        // Roundtrip persistence + restart recovery preserves unintegrated worktree and marks task failed with notice.
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = inner.records.iter_mut().find(|r| r.id == run_id).unwrap();
+            run.subtasks[0].status = "running".into();
+            run.parallel_workers = vec![(0, pw_sid.clone(), 999_999)];
+            run.parallel_worktrees.insert(pw_sid.clone(), info.clone());
+            let json = run.json();
+            let restored = OrchestratorRun::read(&json).unwrap();
+            assert_eq!(restored.parallel_workers, run.parallel_workers);
+            assert!(restored.parallel_worktrees.contains_key(&pw_sid));
+            *run = restored;
+            let _ = advance_or_plan(&state, run, false).unwrap();
+            assert_eq!(run.subtasks[0].status, "failed");
+            assert!(run.subtasks[0].summary.contains("保全"));
+            assert!(Path::new(&info.path).exists(), "restart recovery must not delete unintegrated worktree");
+        }
+
+        cleanup_parallel_worktree(&state, &info);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parallel_workers_route_approvals_to_active_pw_sid_and_fallback_serial_for_ask_permission() {
+        let (root, state) = fixture();
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-par-appr")),
+                    ("title", s("par-appr")),
+                    ("prompt", s("承認経路の検証")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("approval_mode", s("ask_permission")),
+                    ("base_branch", s("main")),
+                ]),
+            )
+            .unwrap();
+        let run_id = text(&created, "id").to_string();
+        let pw_sid = format!("{run_id}-w-subtask-1");
+
+        assert_eq!(
+            state.orchestrator.parallel_worker_sids_for_session("sess-par-appr").len(),
+            0
+        );
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = inner.records.iter_mut().find(|r| r.id == run_id).unwrap();
+            run.status = "ready_subtask".into();
+            run.subtasks = vec![
+                OrchestratorSubtask {
+                    id: "subtask-1".into(),
+                    title: "A".into(),
+                    role: "implementer".into(),
+                    prompt: "edit a".into(),
+                    status: "pending".into(),
+                    summary: String::new(),
+                    source: Some(SubtaskSource::Plan),
+                    context_from: None,
+                    writes: vec!["a.txt".into()],
+                    reads: Vec::new(),
+                    shared_resources: Vec::new(),
+                    has_side_effects: false,
+                },
+                OrchestratorSubtask {
+                    id: "subtask-2".into(),
+                    title: "B".into(),
+                    role: "implementer".into(),
+                    prompt: "edit b".into(),
+                    status: "pending".into(),
+                    summary: String::new(),
+                    source: Some(SubtaskSource::Plan),
+                    context_from: None,
+                    writes: vec!["b.txt".into()],
+                    reads: Vec::new(),
+                    shared_resources: Vec::new(),
+                    has_side_effects: false,
+                },
+            ];
+            let launches = advance_or_plan(&state, run, false).unwrap();
+            assert_eq!(launches.len(), 1);
+            assert!(matches!(launches[0].kind, OrchLaunchKind::Worker { task_idx: 0 }));
+            run.parallel_workers = vec![(0, pw_sid.clone(), 999_999)];
+        }
+        assert_eq!(
+            state.orchestrator.parallel_worker_sids_for_session("sess-par-appr"),
+            vec![pw_sid]
+        );
+        assert!(
+            state
+                .respond_session_approval_with_policy("sess-par-appr", "req-missing", true, false)
+                .is_err()
         );
         let _ = fs::remove_dir_all(root);
     }
