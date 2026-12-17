@@ -43,6 +43,8 @@ const MAX_ACTIVITY_EVENTS: usize = 256;
 const MAX_RUN_ACTIVITIES: usize = 32;
 const MAX_STORED_RUNS: usize = 40;
 const MAX_REVIEW_ROUNDS: u64 = 12;
+const REVIEW_SKIP_MAX_CHANGED_FILES: usize = 8;
+const REVIEW_SKIP_MAX_CHANGED_LINES: u32 = 400;
 
 fn compact_persisted_event(mut parsed: J) -> J {
     if let J::Object(ref mut fields) = parsed {
@@ -433,6 +435,8 @@ pub struct OrchestratorRun {
     pub verifier_model: String,
     pub verification_gate_summary: String,
     pub verification_gate_fingerprint: String,
+    pub skip_review_on_pass: bool,
+    manual_review_requested: bool,
     pub image_paths: Vec<String>,
     activity: Vec<Activity>,
     submissions: Vec<J>,
@@ -497,6 +501,8 @@ impl OrchestratorRun {
             ("verifier_model", s(&self.verifier_model)),
             ("verification_gate_summary", s(&self.verification_gate_summary)),
             ("verification_gate_fingerprint", s(&self.verification_gate_fingerprint)),
+            ("skip_review_on_pass", J::Bool(self.skip_review_on_pass)),
+            ("manual_review_requested", J::Bool(self.manual_review_requested)),
             ("planner_session_id", s(&self.planner_sid())),
             ("image_paths", J::Array(images)),
             ("submissions", J::Array(self.submissions.clone())),
@@ -604,6 +610,8 @@ impl OrchestratorRun {
             verifier_model: text(v, "verifier_model").into(),
             verification_gate_summary: text(v, "verification_gate_summary").into(),
             verification_gate_fingerprint: text(v, "verification_gate_fingerprint").into(),
+            skip_review_on_pass: v.get("skip_review_on_pass").and_then(J::as_bool).unwrap_or(true),
+            manual_review_requested: v.get("manual_review_requested") == Some(&J::Bool(true)),
             image_paths: parse_image_paths(v),
             submissions: v
                 .get("submissions")
@@ -1297,6 +1305,9 @@ impl OrchestratorRun {
         let model_spec = text(body, "model_spec");
         if !model_spec.is_empty() {
             self.worker_model = model_spec.into();
+        }
+        if let Some(skip) = body.get("skip_review_on_pass").and_then(J::as_bool) {
+            self.skip_review_on_pass = skip;
         }
     }
 
@@ -2066,6 +2077,8 @@ impl OrchestratorStore {
             verifier_model: bound_planner_model(text(body, "verifier_model")),
             verification_gate_summary: String::new(),
             verification_gate_fingerprint: String::new(),
+            skip_review_on_pass: body.get("skip_review_on_pass").and_then(J::as_bool).unwrap_or(true),
+            manual_review_requested: false,
             image_paths: if discussion_only { Vec::new() } else { image_paths },
             activity: Vec::new(),
             submissions,
@@ -2147,6 +2160,9 @@ impl OrchestratorStore {
                     stopped_pw = run.interrupt_live_work(state, &mut sids_to_kill);
                 }
                 "resume" | "review" | "switch_model" => {
+                    if action == "review" {
+                        run.manual_review_requested = true;
+                    }
                     run.add_answer(answer, false);
                     run.apply_config_overrides(state, body);
                     run.updated_at = next_rev();
@@ -2802,6 +2818,7 @@ impl OrchestratorStore {
                     }
                     (OrchLaunchKind::Reviewer { reported_tasks }, Ok(pid)) => {
                         changed = true;
+                        run.manual_review_requested = false;
                         run.start_activity("review", String::new(), pid, reported_tasks);
                         if let Some(last) = run.activity.last_mut() {
                             last.model = plan.model;
@@ -3164,6 +3181,8 @@ impl OrchestratorStore {
             verifier_model: String::new(),
             verification_gate_summary: String::new(),
             verification_gate_fingerprint: String::new(),
+            skip_review_on_pass: body.get("skip_review_on_pass").and_then(J::as_bool).unwrap_or(true),
+            manual_review_requested: false,
             image_paths: Vec::new(),
             activity: Vec::new(),
             submissions: Vec::new(),
@@ -4549,6 +4568,107 @@ fn needs_verification_gate(state: &DesktopAppState, run: &OrchestratorRun) -> bo
         && has_verification_scripts(state)
 }
 
+fn format_review_skip_summary(
+    run: &OrchestratorRun,
+    changed_files: usize,
+    changed_lines: u32,
+) -> String {
+    let gate_line = run
+        .verification_gate_summary
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("status=PASS");
+    let mut lines = vec![
+        format!(
+            "決定論的検証ゲートが通過し差分が小規模なため、全体レビューを省略して完了しました（{}、変更ファイル: {}件、変更行数: {}行）。",
+            gate_line, changed_files, changed_lines
+        ),
+        String::new(),
+        "### サブタスク結果".to_string(),
+    ];
+    for task in &run.subtasks {
+        let summary = task.summary.trim();
+        if summary.is_empty() {
+            lines.push(format!("- **{}** [{}]", task.title, task.status));
+        } else {
+            lines.push(format!(
+                "- **{}** [{}]: {}",
+                task.title,
+                task.status,
+                truncate_utf8_bytes(summary, 240)
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Returns a synthesized `review_summary` when the deterministic verification gate passed on a
+/// small, single-round diff and no interactive decision or manual review is needed.
+fn compute_review_skip_summary(state: &DesktopAppState, run: &OrchestratorRun) -> Option<String> {
+    if !run.skip_review_on_pass
+        || run.manual_review_requested
+        || run.is_direct_managed()
+        || run.rounds > 0
+        || !run.answer.trim().is_empty()
+        || run.consecutive_same_failures > 0
+        || !run.last_error.trim().is_empty()
+        || run.requires_user_decision
+        || !run.question.trim().is_empty()
+        || run.submissions.iter().any(pending_question)
+        || run.activity.iter().any(|a| a.phase == "review")
+    {
+        return None;
+    }
+    if run.subtasks.is_empty() || !run.subtasks.iter().all(|t| t.status == "completed") {
+        return None;
+    }
+    let gate_header = run
+        .verification_gate_summary
+        .trim_start()
+        .lines()
+        .next()
+        .unwrap_or("");
+    if !has_verification_scripts(state)
+        || !gate_header.starts_with("status=PASS")
+        || gate_header.contains("cmd=git diff --check")
+        || run.verification_gate_fingerprint.is_empty()
+    {
+        return None;
+    }
+    let profile_snapshot = lock_or_recover(&state.harness_profile).clone();
+    let current_fp = crate::verification::compute_input_key(
+        &run.repo,
+        &run.cwd,
+        &profile_snapshot,
+        "full",
+    )
+    .map(|k| k.fingerprint_string())?;
+    if current_fp != run.verification_gate_fingerprint {
+        return None;
+    }
+    let mgr = state.worktree_mgr_for_repo(Some(&run.repo));
+    let mut wt = agent_kanban_core::models::WorktreeInfo {
+        branch: run.branch.clone(),
+        base_branch: String::new(),
+        path: run.cwd.clone(),
+        additions: 0,
+        deletions: 0,
+        modified_files: Vec::new(),
+        file_stats: Vec::new(),
+        is_clean: true,
+    };
+    if mgr.inspect_live_worktree(&mut wt).is_err() {
+        return None;
+    }
+    let changed_files = wt.modified_files.len();
+    let changed_lines = wt.additions.saturating_add(wt.deletions);
+    if changed_files > REVIEW_SKIP_MAX_CHANGED_FILES || changed_lines > REVIEW_SKIP_MAX_CHANGED_LINES {
+        return None;
+    }
+    Some(format_review_skip_summary(run, changed_files, changed_lines))
+}
+
 #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
 fn advance_or_plan(
     state: &DesktopAppState,
@@ -5085,6 +5205,13 @@ fn advance_or_plan(
         }
         "ready_review" => {
             if needs_verification_gate(state, run) {
+                return Ok(Vec::new());
+            }
+            if let Some(skip_summary) = compute_review_skip_summary(state, run) {
+                run.review_summary = skip_summary;
+                run.manual_review_requested = false;
+                run.status = "complete".into();
+                run.updated_at = next_rev();
                 return Ok(Vec::new());
             }
             let planner = state.runner.snapshot(&run.planner_sid());
@@ -8284,6 +8411,8 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             limit_policy: "stop".into(),
             verification_gate_summary: String::new(),
             verification_gate_fingerprint: String::new(),
+            skip_review_on_pass: true,
+            manual_review_requested: false,
             recorded_spine_status: String::new(),
             verifier_agent: String::new(),
             verifier_model: String::new(),
@@ -10524,6 +10653,232 @@ elif "impl 1" in prompt:
         eprintln!(
             "EARLY_GATE_BENCH par_ms={par_ms} par_fb={par_fb} overlap_ms={overlap_ms} rel_ms={rel_ms} rel_fb={rel_fb} gate_dur_ms={}",
             ((ge - gs) * 1000.0).round() as u128
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn conditional_review_skip_completes_without_reviewer_and_supports_manual_review() {
+        let (root, state) = fixture();
+        bench_write_mock_cli(&root.join("orch_peer.py"));
+        {
+            let mut profile = lock_or_recover(&state.harness_profile);
+            profile.update_component(
+                agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                "echo ok",
+                "test",
+            );
+        }
+        let (done, _, _, _) = bench_run_and_measure(
+            &state,
+            "skip-review-ok",
+            "関連実装: rel.txtを作成",
+            "auto_approve",
+        );
+        assert_eq!(done.status, "complete");
+        assert!(done.verification_gate_summary.starts_with("status=PASS"));
+        assert!(!done.activity.iter().any(|a| a.phase == "review"), "Reviewer must be skipped");
+        assert_eq!(
+            done.activity.iter().filter(|a| matches!(a.phase.as_str(), "plan" | "review")).count(),
+            1
+        );
+        assert!(done.review_summary.contains("status=PASS"));
+        assert!(done.review_summary.contains("変更ファイル: 1件"));
+        assert!(done.review_summary.contains("Impl Combined"));
+
+        // Explicit manual action("review") must still launch Reviewer on the completed run.
+        state
+            .orchestrator
+            .action(&state, &obj(vec![("id", s(&done.id)), ("action", s("review"))]))
+            .unwrap();
+        let (reviewed, _, _) = bench_pump_via_wakeup(&state, &done.id, Duration::from_secs(15));
+        assert_eq!(reviewed.status, "complete");
+        assert!(reviewed.activity.iter().any(|a| a.phase == "review"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn conditional_review_skip_falls_back_to_reviewer_on_any_disqualifying_condition() {
+        let (root, state) = fixture();
+        let wt_dir = root.join("wt-fallback");
+        fs::create_dir_all(&wt_dir).unwrap();
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec![
+                "-c",
+                "user.name=QA",
+                "-c",
+                "user.email=qa@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(&args)
+                .current_dir(&wt_dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        {
+            let mut profile = lock_or_recover(&state.harness_profile);
+            profile.update_component(
+                agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                "echo ok",
+                "test",
+            );
+        }
+        let wt_str = wt_dir.to_string_lossy().into_owned();
+        let profile_snap = lock_or_recover(&state.harness_profile).clone();
+        fs::write(wt_dir.join("small.txt"), "hello\n").unwrap();
+        let valid_fp = crate::verification::compute_input_key(&wt_str, &wt_str, &profile_snap, "full")
+            .unwrap()
+            .fingerprint_string();
+
+        let make_run = |id: &str| -> OrchestratorRun {
+            let mut r = dummy_dep_test_run();
+            r.id = id.into();
+            r.repo = wt_str.clone();
+            r.cwd = wt_str.clone();
+            r.status = "ready_review".into();
+            r.verification_gate_summary = "status=PASS cmd=echo ok".into();
+            r.verification_gate_fingerprint = valid_fp.clone();
+            r.subtasks = vec![OrchestratorSubtask {
+                id: "subtask-1".into(),
+                title: "impl".into(),
+                role: "implementer".into(),
+                prompt: "p".into(),
+                status: "completed".into(),
+                summary: "done".into(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+                writes: vec!["small.txt".into()],
+                reads: Vec::new(),
+                shared_resources: Vec::new(),
+                has_side_effects: false,
+            }];
+            r
+        };
+
+        // Baseline: all conditions satisfied -> skips review.
+        let mut base = make_run("ok");
+        assert!(advance_or_plan(&state, &mut base, false).unwrap().is_empty());
+        assert_eq!(base.status, "complete");
+
+        // 1. Gate FAIL -> launches Reviewer
+        let mut gate_fail = make_run("gate-fail");
+        gate_fail.verification_gate_summary = "status=FAIL cmd=test".into();
+        assert_eq!(advance_or_plan(&state, &mut gate_fail, false).unwrap().len(), 1);
+
+        // 2. Subtask failed -> launches Reviewer
+        let mut task_fail = make_run("task-fail");
+        task_fail.subtasks[0].status = "failed".into();
+        assert_eq!(advance_or_plan(&state, &mut task_fail, false).unwrap().len(), 1);
+
+        // 3. Round >= 1 (2nd+ review) -> launches Reviewer
+        let mut second_round = make_run("round-2");
+        second_round.rounds = 1;
+        assert_eq!(advance_or_plan(&state, &mut second_round, false).unwrap().len(), 1);
+
+        // 4. User supplement (answer) present -> launches Reviewer
+        let mut with_answer = make_run("answer");
+        with_answer.answer = "追加でこれも確認".into();
+        assert_eq!(advance_or_plan(&state, &mut with_answer, false).unwrap().len(), 1);
+
+        // 5. Fingerprint mismatch -> launches Reviewer
+        let mut bad_fp = make_run("bad-fp");
+        bad_fp.verification_gate_fingerprint = "stale-fp".into();
+        assert_eq!(advance_or_plan(&state, &mut bad_fp, false).unwrap().len(), 1);
+
+        // 6. Setting disabled (skip_review_on_pass = false) -> launches Reviewer
+        let mut disabled = make_run("disabled");
+        disabled.skip_review_on_pass = false;
+        assert_eq!(advance_or_plan(&state, &mut disabled, false).unwrap().len(), 1);
+
+        // 6b. Fallback `git diff --check` gate (no real test script) -> launches Reviewer
+        let mut fallback_gate = make_run("fallback-gate");
+        fallback_gate.verification_gate_summary = "status=PASS cmd=git diff --check".into();
+        assert_eq!(advance_or_plan(&state, &mut fallback_gate, false).unwrap().len(), 1);
+
+        // 7. Large diff (exceeds REVIEW_SKIP_MAX_CHANGED_FILES) -> launches Reviewer
+        for i in 0..=REVIEW_SKIP_MAX_CHANGED_FILES {
+            fs::write(wt_dir.join(format!("extra-{i}.txt")), "x\n").unwrap();
+        }
+        let refreshed_fp = crate::verification::compute_input_key(&wt_str, &wt_str, &profile_snap, "full")
+            .unwrap()
+            .fingerprint_string();
+        let mut large_diff = make_run("large-diff");
+        large_diff.verification_gate_fingerprint = refreshed_fp;
+        assert_eq!(advance_or_plan(&state, &mut large_diff, false).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn benchmark_conditional_review_skip_scenarios() {
+        let (root, state) = fixture();
+        let peer = root.join("orch_peer.py");
+        bench_write_mock_cli(&peer);
+        {
+            let mut profile = lock_or_recover(&state.harness_profile);
+            profile.update_component(
+                agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                "python3 -c 'import time; time.sleep(3)'",
+                "bench",
+            );
+        }
+
+        let run_case = |sid: &str, prompt: &str, skip: bool| -> (u128, usize) {
+            let t0 = std::time::Instant::now();
+            let created = state
+                .orchestrator
+                .create(
+                    &state,
+                    &obj(vec![
+                        ("session_id", s(sid)),
+                        ("title", s(sid)),
+                        ("prompt", s(prompt)),
+                        ("orchestrator_agent", s("codex")),
+                        ("orchestrator_model", s("gpt-6-astra@xhigh")),
+                        ("worker_agent", s("codex")),
+                        ("approval_mode", s("auto_approve")),
+                        ("base_branch", s("main")),
+                        ("skip_review_on_pass", J::Bool(skip)),
+                    ]),
+                )
+                .unwrap();
+            let id = text(&created, "id").to_string();
+            let (done, _, _) = bench_pump_via_wakeup(&state, &id, Duration::from_secs(30));
+            assert_eq!(done.status, "complete");
+            let parent_turns = done
+                .activity
+                .iter()
+                .filter(|a| matches!(a.phase.as_str(), "plan" | "review"))
+                .count();
+            (t0.elapsed().as_millis(), parent_turns)
+        };
+
+        let (base_rel_ms, base_rel_parent) =
+            run_case("bench-base-rel", "関連実装: rel.txtを作成", false);
+        let (skip_rel_ms, skip_rel_parent) =
+            run_case("bench-skip-rel", "関連実装: rel.txtを作成", true);
+        let (base_par_ms, base_par_parent) =
+            run_case("bench-base-par", "並列比較: AとBを実装して検証", false);
+        let (skip_par_ms, skip_par_parent) =
+            run_case("bench-skip-par", "並列比較: AとBを実装して検証", true);
+
+        assert_eq!(base_rel_parent, 2);
+        assert_eq!(skip_rel_parent, 1);
+        assert_eq!(base_par_parent, 2);
+        assert_eq!(skip_par_parent, 1);
+
+        eprintln!(
+            "REVIEW_SKIP_BENCH rel_base_ms={base_rel_ms} rel_base_parent={base_rel_parent} rel_skip_ms={skip_rel_ms} rel_skip_parent={skip_rel_parent} par_base_ms={base_par_ms} par_base_parent={base_par_parent} par_skip_ms={skip_par_ms} par_skip_parent={skip_par_parent}"
         );
         let _ = fs::remove_dir_all(root);
     }
