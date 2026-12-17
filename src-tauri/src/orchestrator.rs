@@ -264,6 +264,21 @@ impl Activity {
                         continue;
                     }
                 }
+            } else if text(&parsed, "kind") == "agent_message" {
+                let incoming_trimmed = text(&parsed, "text").trim().to_string();
+                if !incoming_trimmed.is_empty() {
+                    if let Some(prev) = self.events.last_mut() {
+                        let prev_kind = text(prev, "kind");
+                        let prev_trimmed = text(prev, "text").trim();
+                        if prev_kind == "agent_delta" && incoming_trimmed.starts_with(prev_trimmed) {
+                            *prev = parsed;
+                            continue;
+                        }
+                        if prev_kind == "agent_message" && prev_trimmed == incoming_trimmed {
+                            continue;
+                        }
+                    }
+                }
             }
             self.events.push(parsed);
         }

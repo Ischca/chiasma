@@ -1281,6 +1281,17 @@ impl ManagedProcess {
                 self.seen_tool_call_ids.insert(id.clone());
             }
         }
+        if let StructuredSessionEvent::AgentMessage { ref text } = ev {
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && matches!(
+                    self.events.back(),
+                    Some(StructuredSessionEvent::AgentMessage { text: prev }) if prev.trim() == trimmed
+                )
+            {
+                return;
+            }
+        }
         if self.events.len() >= MAX_EVENTS_PER_SESSION {
             self.events.pop_front();
             self.base_event_seq = self.base_event_seq.saturating_add(1);
@@ -4473,6 +4484,51 @@ while True:
         );
         handle.join().unwrap();
         assert!(gen_after > gen_before);
+    }
+
+    #[test]
+    fn test_push_event_skips_consecutive_duplicate_agent_message() {
+        let mut proc_state = ManagedProcess {
+            pid: 1,
+            agent: AgentKind::ClaudeCode,
+            origin: SessionOrigin::Direct,
+            external_session_id: None,
+            system_model: None,
+            status: SessionStatus::Running,
+            events: VecDeque::new(),
+            raw_lines: VecDeque::new(),
+            base_event_seq: 0,
+            base_raw_line_seq: 0,
+            seen_tool_call_ids: std::collections::HashSet::new(),
+            stdin: Arc::new(Mutex::new(None)),
+            child: None,
+            group_terminated: true,
+            finished_seq: 0,
+            turn_seq: 1,
+            acp: None,
+            codex_children: None,
+            pending_codex_rpc_ids: HashMap::new(),
+            change_notifier: Arc::new((Mutex::new(0), Condvar::new())),
+            finish_wakeup: None,
+        };
+        proc_state.push_event(StructuredSessionEvent::AgentMessage { text: "Hello".into() });
+        proc_state.push_event(StructuredSessionEvent::AgentMessage { text: "Hello ".into() });
+        proc_state.push_event(StructuredSessionEvent::ToolCall {
+            id: "t1".into(),
+            tool_name: "bash".into(),
+            input_summary: "ls".into(),
+        });
+        proc_state.push_event(StructuredSessionEvent::AgentMessage { text: "Hello".into() });
+
+        let msgs: Vec<&str> = proc_state
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                StructuredSessionEvent::AgentMessage { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs, vec!["Hello", "Hello"]);
     }
 
     #[test]
