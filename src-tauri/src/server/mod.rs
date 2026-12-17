@@ -74,7 +74,7 @@ impl LocalBridgeServer {
         let goal_state = Arc::clone(&state);
         std::thread::spawn(move || loop {
             {
-                let (lock, cvar) = &goal_state.tick_wakeup;
+                let (lock, cvar) = &*goal_state.tick_wakeup;
                 let mut pending = lock_or_recover(lock);
                 if !*pending {
                     let (guard, _) = cvar
