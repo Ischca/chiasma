@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import { ExecutionError } from "./ExecutionError";
 import { findFailureDiagnostic, isGenericExitError } from "../lib/executionError";
-import { shouldRenderSubmissionReply, stopReasonTurnId } from "../lib/orchestratorTimeline";
+import { latestRunTurnId, runAwaitsAnswer, shouldRenderSubmissionReply, stopReasonTurnId } from "../lib/orchestratorTimeline";
 import { appendStreamLogEntries, collectDelegatedSubagents, isAssistantReplyEntry, matchToolResults, processIncomingStreamEvents, type DelegatedSubagent } from "../lib/sessionStream";
 import type {
   AgentKind,
@@ -51,6 +51,7 @@ import { SubagentPane, type SubagentPaneGroup } from "./SubagentPane";
 import { activityReply } from "../lib/managedActivityReply";
 import { collectDelegatedTasks, collectOrchestratorTasks, withDelegatedExecutions, type SubagentExecution } from "../lib/subagentTasks";
 import {
+  OrchestratorQuestionPanel,
   OrchestratorRunCard,
   OrchestratorRunControls,
   type OrchestratorActivity,
@@ -1411,6 +1412,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
         onRunUpdated={updateOrchRun}
         providerStatuses={providerStatuses}
         onSwitchModelAndRetry={callbacksRef.current.onSwitchModelAndRetry}
+        answerRenderedElsewhere
       />
     );
     const firstSubtask = run.subtasks[0];
@@ -1554,6 +1556,18 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
           error={run.last_error}
           providerStatuses={providerStatuses}
           currentAgent={run.worker_agent}
+          onSwitchModelAndRetry={callbacksRef.current.onSwitchModelAndRetry}
+        />
+      );
+    }
+    if (runAwaitsAnswer(run)) {
+      const turnsWithRows = [...rowsByTurn].filter(([, rows]) => rows.length > 0).map(([id]) => id);
+      rowsFor(latestRunTurnId(turnsWithRows, turns.map((turn) => turn.key), anchor)).push(
+        <OrchestratorQuestionPanel
+          key={`${run.id}-question`}
+          run={run}
+          onRunUpdated={updateOrchRun}
+          providerStatuses={providerStatuses}
           onSwitchModelAndRetry={callbacksRef.current.onSwitchModelAndRetry}
         />
       );
