@@ -387,7 +387,7 @@ impl OrchestratorSubtask {
                 "orchestrator_review" => Some(SubtaskSource::Review),
                 _ => None,
             },
-            context_from: read_context_from(v),
+            context_from: read_context_from(v).ok().flatten(),
             writes: Self::read_str_list(v, "writes"),
             reads: Self::read_str_list(v, "reads"),
             shared_resources: Self::read_str_list(v, "shared_resources"),
@@ -863,33 +863,54 @@ impl OrchestratorRun {
             .map_or(self.answer.is_empty(), |a| a.answer_len == Some(current_answer_len))
     }
 
-    fn is_redundant_review_task(&self, task: &OrchestratorSubtask, seen: &[OrchestratorSubtask]) -> bool {
-        let t_key = title_key(&task.title);
-        let p_key = title_key(&task.prompt);
-        let matches_task = |other: &OrchestratorSubtask| {
-            (!t_key.is_empty() && title_key(&other.title) == t_key)
-                || (!p_key.is_empty() && title_key(&other.prompt) == p_key)
+    fn has_worker_progress_since(&self, task_id: &str) -> bool {
+        let Some(last_pos) = self
+            .activity
+            .iter()
+            .rposition(|a| a.is_worker() && a.task_id == task_id)
+        else {
+            return false;
         };
-        if seen.iter().any(&matches_task) {
-            return true;
+        self.activity[last_pos + 1..]
+            .iter()
+            .any(|a| a.is_worker() && a.task_id != task_id && a.status == "completed")
+    }
+
+    fn same_review_intent(a: &OrchestratorSubtask, b: &OrchestratorSubtask) -> bool {
+        let p_a = title_key(&a.prompt);
+        let p_b = title_key(&b.prompt);
+        !p_a.is_empty()
+            && p_a == p_b
+            && a.role == b.role
+            && norm_scope_list(&a.writes) == norm_scope_list(&b.writes)
+    }
+
+    fn find_redundant_review_target(
+        &self,
+        task: &OrchestratorSubtask,
+        seen: &[OrchestratorSubtask],
+    ) -> Option<RedundantTarget> {
+        if let Some(pos) = seen.iter().position(|other| Self::same_review_intent(task, other)) {
+            return Some(RedundantTarget::KeptNew(pos));
         }
-        self.subtasks.iter().any(|existing| {
-            if !matches_task(existing) {
+        let pos = self.subtasks.iter().position(|existing| {
+            if !Self::same_review_intent(task, existing) {
                 return false;
             }
+            let same_answer_no_progress = self.task_ran_for_current_answer(&existing.id)
+                && !self.has_worker_progress_since(&existing.id);
             match existing.status.as_str() {
                 "pending" | "running" => true,
-                "completed" => self.task_ran_for_current_answer(&existing.id),
+                "completed" => same_answer_no_progress,
                 "failed" => {
-                    title_key(&existing.title) == t_key
-                        && title_key(&existing.prompt) == p_key
+                    same_answer_no_progress
                         && (self.consecutive_same_failures >= 2
-                            || (existing.source == Some(SubtaskSource::Review)
-                                && self.task_ran_for_current_answer(&existing.id)))
+                            || existing.source == Some(SubtaskSource::Review))
                 }
                 _ => false,
             }
-        })
+        })?;
+        Some(RedundantTarget::Existing(pos))
     }
 
     fn add_review_tasks(&mut self, review: &J) -> Result<(), String> {
@@ -897,9 +918,14 @@ impl OrchestratorRun {
             return Err(LEGACY_REVIEW_LIMIT_ERROR.into());
         }
         let parsed = parse_plan(self, review, SubtaskSource::Review)?;
+        let orig_len = self.subtasks.len();
         let mut tasks = Vec::with_capacity(parsed.len());
+        let mut orig_to_target: Vec<Option<RedundantTarget>> = Vec::with_capacity(parsed.len());
         for task in parsed {
-            if !self.is_redundant_review_task(&task, &tasks) {
+            if let Some(target) = self.find_redundant_review_target(&task, &tasks) {
+                orig_to_target.push(Some(target));
+            } else {
+                orig_to_target.push(Some(RedundantTarget::KeptNew(tasks.len())));
                 tasks.push(task);
             }
         }
@@ -911,18 +937,23 @@ impl OrchestratorRun {
             }
             return Err("重複または進展のない追加作業が提案されたため、続行方針を確認してください。".into());
         }
-        let base_idx = self.subtasks.len();
-        for (i, task) in tasks.iter_mut().enumerate() {
-            task.id = format!("subtask-{}", base_idx + i + 1);
-            if let Some(indices) = &mut task.context_from {
-                indices.retain(|&idx| idx > 0 && idx <= (base_idx + i) as u64);
-            }
+        let insert_pos = self
+            .subtasks
+            .iter()
+            .position(|t| t.status == "pending")
+            .unwrap_or(orig_len);
+        let remap = build_review_remap(orig_len, insert_pos, tasks.len(), &orig_to_target);
+        for (k, task) in tasks.iter_mut().enumerate() {
+            task.id = format!("subtask-{}", orig_len + k + 1);
         }
-        if let Some(pending_pos) = self.subtasks.iter().position(|t| t.status == "pending") {
-            self.subtasks.splice(pending_pos..pending_pos, tasks);
-        } else {
-            self.subtasks.extend(tasks);
+        let mut merged = self.subtasks.clone();
+        remap_subtask_deps(&mut merged, &remap);
+        remap_subtask_deps(&mut tasks, &remap);
+        merged.splice(insert_pos..insert_pos, tasks);
+        if has_dependency_cycle(&merged) {
+            return Err("循環する依存関係(after)が指定されました".into());
         }
+        self.subtasks = merged;
         self.rounds = self.rounds.saturating_add(1);
         self.status = "ready_subtask".into();
         Ok(())
@@ -3189,8 +3220,124 @@ struct PendingOrchLaunch {
     kind: OrchLaunchKind,
 }
 
-fn read_context_from(task: &J) -> Option<Vec<u64>> {
-    task.get("after")?.as_array()?.iter().map(J::as_u64).collect()
+#[derive(Clone, Copy)]
+enum RedundantTarget {
+    Existing(usize),
+    KeptNew(usize),
+}
+
+fn build_review_remap(
+    orig_len: usize,
+    insert_pos: usize,
+    kept_len: usize,
+    orig_to_target: &[Option<RedundantTarget>],
+) -> std::collections::HashMap<u64, u64> {
+    let mut remap = std::collections::HashMap::new();
+    for j in 0..orig_len {
+        let new_num = if j < insert_pos {
+            j + 1
+        } else {
+            j + kept_len + 1
+        };
+        remap.insert((j + 1) as u64, new_num as u64);
+    }
+    for (i, target) in orig_to_target.iter().enumerate() {
+        let old_num = (orig_len + i + 1) as u64;
+        if let Some(t) = target {
+            let new_num = match t {
+                RedundantTarget::Existing(e) => {
+                    if *e < insert_pos {
+                        *e + 1
+                    } else {
+                        *e + kept_len + 1
+                    }
+                }
+                RedundantTarget::KeptNew(k) => insert_pos + *k + 1,
+            };
+            remap.insert(old_num, new_num as u64);
+        }
+    }
+    remap
+}
+
+fn remap_subtask_deps(
+    subtasks: &mut [OrchestratorSubtask],
+    remap: &std::collections::HashMap<u64, u64>,
+) {
+    for task in subtasks.iter_mut() {
+        if let Some(indices) = &mut task.context_from {
+            let mut updated = Vec::with_capacity(indices.len());
+            for idx in indices.iter() {
+                if let Some(&mapped) = remap.get(idx) {
+                    if !updated.contains(&mapped) {
+                        updated.push(mapped);
+                    }
+                }
+            }
+            *indices = updated;
+        }
+    }
+}
+
+fn norm_scope_list(xs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = xs
+        .iter()
+        .map(|s| norm_scope_path(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn dep_dfs_has_cycle(
+    subtasks: &[OrchestratorSubtask],
+    idx: usize,
+    state: &mut [u8],
+) -> bool {
+    match state.get(idx).copied() {
+        Some(1) => return true,
+        Some(2) | None => return false,
+        Some(_) => {}
+    }
+    state[idx] = 1;
+    if let Some(indices) = &subtasks[idx].context_from {
+        for &dep_num in indices {
+            if dep_num == 0 || dep_num as usize > subtasks.len() {
+                continue;
+            }
+            if dep_dfs_has_cycle(subtasks, dep_num as usize - 1, state) {
+                return true;
+            }
+        }
+    }
+    state[idx] = 2;
+    false
+}
+
+fn has_dependency_cycle(subtasks: &[OrchestratorSubtask]) -> bool {
+    let mut state = vec![0_u8; subtasks.len()];
+    (0..subtasks.len()).any(|i| dep_dfs_has_cycle(subtasks, i, &mut state))
+}
+
+fn read_context_from(task: &J) -> Result<Option<Vec<u64>>, String> {
+    let Some(raw) = task.get("after") else {
+        return Ok(None);
+    };
+    if matches!(raw, J::Null) {
+        return Ok(None);
+    }
+    let Some(arr) = raw.as_array() else {
+        return Err("不正な依存関係(after)が指定されました".into());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(num) = item.as_u64() else {
+            return Err("不正な依存関係(after)が指定されました".into());
+        };
+        out.push(num);
+    }
+    Ok(Some(out))
 }
 
 fn parse_plan(
@@ -3210,6 +3357,7 @@ fn parse_plan(
     if items.is_empty() || items.len() > 8 {
         return Err("サブタスク数は1〜8件の範囲で指定してください".into());
     }
+    let max_valid = (base_idx + items.len()) as u64;
     let mut out = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let title = text(item, "title").trim();
@@ -3221,21 +3369,17 @@ fn parse_plan(
             "researcher" | "implementer" | "verifier" => text(item, "role").trim().to_string(),
             _ => "implementer".to_string(),
         };
-        let context_from = match read_context_from(item) {
+        let writes = OrchestratorSubtask::read_str_list(item, "writes");
+        if role == "researcher" && !writes.is_empty() {
+            return Err("researcher には writes を指定できません".into());
+        }
+        let context_from = match read_context_from(item)? {
             Some(indices) => {
-                let max_valid = (base_idx + items.len()) as u64;
                 let self_idx = (base_idx + i + 1) as u64;
-                if indices.iter().any(|&idx| idx == 0 || idx == self_idx)
-                    || (source == SubtaskSource::Plan && indices.iter().any(|&idx| idx > max_valid))
-                {
+                if indices.iter().any(|&idx| idx == 0 || idx == self_idx || idx > max_valid) {
                     return Err("不正な依存関係(after)が指定されました".into());
                 }
-                Some(
-                    indices
-                        .into_iter()
-                        .filter(|&idx| idx > 0 && idx <= max_valid)
-                        .collect(),
-                )
+                Some(indices)
             }
             None => None,
         };
@@ -3248,11 +3392,22 @@ fn parse_plan(
             summary: String::new(),
             source: Some(source),
             context_from,
-            writes: OrchestratorSubtask::read_str_list(item, "writes"),
+            writes,
             reads: OrchestratorSubtask::read_str_list(item, "reads"),
             shared_resources: OrchestratorSubtask::read_str_list(item, "shared_resources"),
             has_side_effects: item.get("has_side_effects") == Some(&J::Bool(true)),
         });
+    }
+    let has_cycle = match source {
+        SubtaskSource::Plan => has_dependency_cycle(&out),
+        SubtaskSource::Review => {
+            let mut combined = run.subtasks.clone();
+            combined.extend(out.iter().cloned());
+            has_dependency_cycle(&combined)
+        }
+    };
+    if has_cycle {
+        return Err("循環する依存関係(after)が指定されました".into());
     }
     if base_idx == 0 {
         let summary = text(value, "summary").trim();
@@ -3405,10 +3560,10 @@ fn append_proposed_titles(prompt: &mut String, run: &OrchestratorRun) {
 }
 
 fn review_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
-    let mut prompt = "全要件を読み取り専用で検証し、最終判定をJSONのみで返してください。afterは参照する先行タスク番号（独立なら[]）。形式: {\"verdict\":\"complete|continue|needs_input\",\"summary\":\"根拠\",\"follow_up_subtasks\":[{\"title\":\"...\",\"role\":\"implementer|verifier\",\"prompt\":\"指示\",\"after\":[1]}],\"question\":\"判断が必要な場合の質問\",\"separate_sessions\":[{\"title\":\"...\",\"prompt\":\"自己完結した指示\",\"reason\":\"...\"}]}".to_string();
+    let mut prompt = "全要件を読み取り専用で検証し、最終判定をJSONのみで返してください。afterは参照する先行タスク番号配列（独立なら[]）。形式: {\"verdict\":\"complete|continue|needs_input\",\"summary\":\"根拠\",\"follow_up_subtasks\":[{\"title\":\"...\",\"role\":\"implementer|verifier\",\"prompt\":\"指示\",\"after\":[1],\"reads\":[\"参照/\"],\"writes\":[\"変更範囲/\"],\"shared_resources\":[\"資源名\"],\"has_side_effects\":false}],\"question\":\"判断が必要な場合の質問\",\"separate_sessions\":[{\"title\":\"...\",\"prompt\":\"自己完結した指示\",\"reason\":\"...\"}]}".to_string();
     prompt.push_str("\n目的と関心の違う作業はfollow_up_subtasksでなくseparate_sessionsへ（別セッション化はユーザーが判断）。");
     prompt.push_str("\n通常の質問や補足を受けても作業を続けてください。ユーザーの判断がなければ進めない場合だけ verdict を needs_input とし、question に理由と質問を記載してください。");
-    prompt.push_str("\n補足と既存の結果を照合し、continue には未達要件を進める作業だけを挙げ、既存・完了・保留タスクと重複する作業や進展のない再実行は追加しないでください。関連する修正と確認は1件にまとめてください。独立に並列化できる編集には \"writes\":[\"path/\"] を付けてください。質問には summary で答えてください。");
+    prompt.push_str("\n補足と既存の結果を照合し、continue には未達要件を進める作業だけを挙げ、既存・完了・保留タスクと重複する作業や進展のない再実行は追加しないでください。関連する修正と確認は1件にまとめてください。独立並列化する場合のみ reads/writes（曖昧なら省略で直列）、shared_resources（競合資源）、has_side_effects（隔離不可ならtrue）を明示してください。質問には summary で答えてください。");
     prompt.push_str("\nsummary/questionはMarkdownで記述(改行\\n、段落\\n\\n、箇条書き- 、要点**太字**、ファイルpath:line)。");
     if previous.is_some() {
         prompt.push_str("\n既出の結果も踏まえて判定してください。");
@@ -3441,7 +3596,7 @@ fn review_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
 
 fn plan_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
     let mut prompt = format!(
-        "読み取り専用で確認しJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら関連する変更と局所テストを1件にまとめ、実質的な独立性や依存関係がある場合だけ2〜4件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[],\"writes\":[\"変更範囲/\"]}}]}}\nsummary/questionはMarkdownで記述(改行\\n、段落\\n\\n、箇条書き- 、要点**太字**、ファイルpath:line)。\nWorktree: {}",
+        "読み取り専用で確認しJSONのみで返してください。質問・説明のみで編集不要なら{{\"mode\":\"direct\",\"summary\":\"回答\",\"subtasks\":[]}}、事前確認が必要なら{{\"mode\":\"needs_input\",\"summary\":\"背景\",\"question\":\"質問\",\"subtasks\":[]}}、作業が必要なら関連する変更と局所テストを1件にまとめ、実質的な独立性や依存関係がある場合だけ2〜4件のサブタスクへ分解{{\"mode\":\"delegate\",\"summary\":\"方針\",\"subtasks\":[{{\"title\":\"名称\",\"role\":\"researcher|implementer|verifier\",\"prompt\":\"対象・要件・検証方法\",\"after\":[],\"reads\":[\"参照/\"],\"writes\":[\"変更範囲/\"],\"shared_resources\":[\"資源名\"],\"has_side_effects\":false}}]}}\n注意: researcherは読み取り専用のためwrites不可。並列実行はreads/writesが明示され重複せず、shared_resources非競合かつhas_side_effects=falseのときのみ有効（曖昧なら省略で直列）。\nsummary/questionはMarkdownで記述(改行\\n、段落\\n\\n、箇条書き- 、要点**太字**、ファイルpath:line)。\nWorktree: {}",
         run.cwd
     );
     append_user_context(&mut prompt, run, previous);
@@ -3732,6 +3887,10 @@ fn subtask_dep_state(subtasks: &[OrchestratorSubtask], idx: usize) -> DepState {
     let Some(indices) = &subtasks[idx].context_from else {
         return DepState::Satisfied;
     };
+    let mut cycle_state = vec![0_u8; subtasks.len()];
+    if dep_dfs_has_cycle(subtasks, idx, &mut cycle_state) {
+        return DepState::Invalid;
+    }
     let mut has_pending = false;
     for &dep_num in indices {
         if dep_num == 0 || dep_num as usize > subtasks.len() || dep_num as usize == idx + 1 {
@@ -3757,6 +3916,22 @@ fn norm_scope_path(raw: &str) -> String {
         .trim_start_matches("./")
         .trim_matches('/')
         .to_string()
+}
+
+fn is_ambiguous_scope_path(raw: &str) -> bool {
+    let norm = norm_scope_path(raw);
+    norm.is_empty()
+        || norm == "."
+        || norm.split('/').any(|seg| seg == ".." || seg == ".")
+        || norm.contains(['*', '?', '[', ']'])
+}
+
+fn has_clear_scope(paths: &[String]) -> bool {
+    !paths.is_empty() && paths.iter().all(|p| !is_ambiguous_scope_path(p))
+}
+
+fn has_ambiguous_optional_reads(reads: &[String]) -> bool {
+    reads.iter().any(|p| is_ambiguous_scope_path(p))
 }
 
 fn paths_overlap(a: &str, b: &str) -> bool {
@@ -3786,12 +3961,16 @@ fn tasks_compatible(
     b: &OrchestratorSubtask,
     can_isolate_writes: bool,
 ) -> bool {
-    if a.has_side_effects || b.has_side_effects {
+    if a.has_side_effects
+        || b.has_side_effects
+        || (a.role == "researcher" && !a.writes.is_empty())
+        || (b.role == "researcher" && !b.writes.is_empty())
+    {
         return false;
     }
     if a.shared_resources
         .iter()
-        .any(|r| b.shared_resources.iter().any(|r2| r == r2))
+        .any(|r| b.shared_resources.iter().any(|r2| r.trim() == r2.trim()))
     {
         return false;
     }
@@ -3799,20 +3978,24 @@ fn tasks_compatible(
         (true, true) => true,
         (true, false) => {
             can_isolate_writes
-                && !b.writes.is_empty()
-                && !a.reads.is_empty()
+                && has_clear_scope(&b.writes)
+                && has_clear_scope(&a.reads)
+                && !has_ambiguous_optional_reads(&b.reads)
                 && !any_paths_overlap(&a.reads, &b.writes)
         }
         (false, true) => {
             can_isolate_writes
-                && !a.writes.is_empty()
-                && !b.reads.is_empty()
+                && has_clear_scope(&a.writes)
+                && has_clear_scope(&b.reads)
+                && !has_ambiguous_optional_reads(&a.reads)
                 && !any_paths_overlap(&b.reads, &a.writes)
         }
         (false, false) => {
             can_isolate_writes
-                && !a.writes.is_empty()
-                && !b.writes.is_empty()
+                && has_clear_scope(&a.writes)
+                && has_clear_scope(&b.writes)
+                && !has_ambiguous_optional_reads(&a.reads)
+                && !has_ambiguous_optional_reads(&b.reads)
                 && !any_paths_overlap(&a.writes, &b.writes)
                 && !any_paths_overlap(&a.writes, &b.reads)
                 && !any_paths_overlap(&b.writes, &a.reads)
@@ -4485,7 +4668,7 @@ fn advance_or_plan(
                     } else {
                         format!("{}-w-{}", run.id, sub.id)
                     };
-                    let read_only = is_read_only_task(sub);
+                    let read_only = is_read_only_task(sub) || sub.role == "researcher";
                     let (cwd, approval, isolated_wt) = if read_only {
                         (run.cwd.clone(), "plan_only".to_string(), None)
                     } else {
@@ -6588,7 +6771,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
                 shared_resources: Vec::new(),
                 has_side_effects: false,
             });
-            let review_json = J::parse(r#"{"verdict":"continue","follow_up_subtasks":[{"title":"修正タスク","role":"implementer","prompt":"まず直す","after":[99]}]}"#).unwrap();
+            let invalid_review_json = J::parse(r#"{"verdict":"continue","follow_up_subtasks":[{"title":"不正タスク","role":"implementer","prompt":"まず直す","after":[99]}]}"#).unwrap();
+            assert!(run.add_review_tasks(&invalid_review_json).is_err());
+
+            let review_json = J::parse(r#"{"verdict":"continue","follow_up_subtasks":[{"title":"修正タスク","role":"implementer","prompt":"まず直す","after":[]}]}"#).unwrap();
             run.add_review_tasks(&review_json).unwrap();
             let pending_titles: Vec<_> = run
                 .subtasks
@@ -6600,7 +6786,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
                 pending_titles,
                 vec!["修正タスク", "既存コード調査", "モジュール実装", "残タスク"]
             );
-            // Invalid index in `after` should filter to empty Some(vec![]) rather than None
             let fix_task = run.subtasks.iter().find(|t| t.title == "修正タスク").unwrap();
             assert_eq!(fix_task.context_from, Some(vec![]));
             run.rounds = MAX_REVIEW_ROUNDS;
@@ -8796,5 +8981,89 @@ else:
             .expect("updated fingerprint");
         assert_ne!(fp1, fp2);
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn dummy_dep_test_run() -> OrchestratorRun {
+        OrchestratorRun::read(&obj(vec![
+            ("id", s("orch-dep-test")),
+            ("session_id", s("sess-dep")),
+            ("title", s("dep test")),
+            ("objective", s("test")),
+            ("repo", s(".")),
+            ("cwd", s(".")),
+            ("branch", s("main")),
+            ("orchestrator_agent", s("codex")),
+            ("orchestrator_model", s("gpt-5.3-codex")),
+            ("worker_agent", s("codex")),
+            ("worker_model", s("gpt-5.3-codex")),
+            ("approval", s("full_auto")),
+            ("status", s("planning")),
+            ("managed_by", s("orchestrator")),
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn parse_plan_rejects_invalid_and_cyclic_after_and_preserves_deps_across_review_insert_and_parallel_checks() {
+        let mut run = dummy_dep_test_run();
+
+        // 1. Invalid `after` values and `researcher` with `writes` must error instead of becoming independent.
+        for bad_json in [
+            r#"{"subtasks":[{"title":"t1","role":"implementer","prompt":"p1","after":[-1]}]}"#,
+            r#"{"subtasks":[{"title":"t1","role":"implementer","prompt":"p1","after":"1"}]}"#,
+            r#"{"subtasks":[{"title":"t1","role":"implementer","prompt":"p1","after":["1"]}]}"#,
+            r#"{"subtasks":[{"title":"t1","role":"implementer","prompt":"p1","after":[99]}]}"#,
+            r#"{"subtasks":[{"title":"t1","role":"implementer","prompt":"p1","after":[1]}]}"#,
+            r#"{"subtasks":[{"title":"t1","role":"implementer","prompt":"p1","after":[2]},{"title":"t2","role":"implementer","prompt":"p2","after":[1]}]}"#,
+            r#"{"subtasks":[{"title":"r1","role":"researcher","prompt":"inspect","writes":["src/"]}]}"#,
+        ] {
+            let parsed = J::parse(bad_json).unwrap();
+            assert!(parse_plan(&mut run, &parsed, SubtaskSource::Plan).is_err(), "expected error for {bad_json}");
+        }
+
+        // 2. Legacy saved subtask JSON without writes/reads/after loads compatibly, and cyclic legacy deps are Invalid.
+        let legacy_json = J::parse(r#"{"id":"subtask-1","title":"legacy","role":"implementer","prompt":"do","status":"pending","summary":""}"#).unwrap();
+        let legacy_task = OrchestratorSubtask::read(&legacy_json);
+        assert_eq!(legacy_task.context_from, None);
+        assert!(legacy_task.writes.is_empty());
+
+        // 3. Plan with 2 tasks: #1 completed, #2 pending depending on #1.
+        let plan_json = J::parse(r#"{"mode":"delegate","summary":"p","subtasks":[{"title":"調査","role":"researcher","prompt":"確認","reads":["src/a.rs"]},{"title":"残実装","role":"implementer","prompt":"実装B","after":[1],"writes":["src/b.rs"]}]}"#).unwrap();
+        run.subtasks = parse_plan(&mut run, &plan_json, SubtaskSource::Plan).unwrap();
+        run.subtasks[0].status = "completed".into();
+
+        // Review proposes:
+        // - duplicate of #1 ("確認") -> dropped & remapped to #1
+        // - same title "残実装" but different prompt/writes -> NOT dropped
+        // - follow-up depending on the dropped task (#3 -> remapped to #1) and the new fix (#4)
+        let review_json = J::parse(r#"{"verdict":"continue","follow_up_subtasks":[{"title":"再調査","role":"researcher","prompt":"確認","reads":["src/a.rs"]},{"title":"残実装","role":"implementer","prompt":"別ファイルCを直す","after":[],"writes":["src/c.rs"]},{"title":"仕上げ確認","role":"verifier","prompt":"Cを確認","after":[3,4],"reads":["src/c.rs"]}]}"#).unwrap();
+        run.add_review_tasks(&review_json).unwrap();
+        // Order after splice before pending #2: [#1 調査(completed), #2 新:残実装(C), #3 新:仕上げ確認, #4 旧:残実装(B)]
+        assert_eq!(run.subtasks.len(), 4);
+        assert_eq!(run.subtasks[1].prompt, "別ファイルCを直す");
+        assert_eq!(run.subtasks[2].context_from, Some(vec![1, 2]));
+        // Existing pending task #4 ("残実装" B) still points to #1 (completed).
+        assert_eq!(run.subtasks[3].context_from, Some(vec![1]));
+        assert_eq!(subtask_dep_state(&run.subtasks, 1), DepState::Satisfied);
+        assert_eq!(subtask_dep_state(&run.subtasks, 2), DepState::Pending);
+        assert_eq!(subtask_dep_state(&run.subtasks, 3), DepState::Satisfied);
+    }
+
+    #[test]
+    fn tasks_compatible_serializes_ambiguous_or_conflicting_or_unisolated_tasks() {
+        let mut run = dummy_dep_test_run();
+        let plan_json = J::parse(r#"{"mode":"delegate","summary":"p","subtasks":[{"title":"実装B","role":"implementer","prompt":"B","after":[],"writes":["src/b.rs"]},{"title":"実装C","role":"implementer","prompt":"C","after":[],"writes":["src/c.rs"]}]}"#).unwrap();
+        run.subtasks = parse_plan(&mut run, &plan_json, SubtaskSource::Plan).unwrap();
+
+        assert_eq!(select_parallel_batch(&run, &[0, 1], true), vec![0, 1]);
+        assert_eq!(select_parallel_batch(&run, &[0, 1], false), vec![0]);
+
+        run.subtasks[0].writes = vec!["src/*".into()];
+        assert_eq!(select_parallel_batch(&run, &[0, 1], true), vec![0]);
+
+        run.subtasks[0].writes = vec!["src/b.rs".into()];
+        run.subtasks[0].shared_resources = vec!["db".into()];
+        run.subtasks[1].shared_resources = vec!["db".into()];
+        assert_eq!(select_parallel_batch(&run, &[0, 1], true), vec![0]);
     }
 }
