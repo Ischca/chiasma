@@ -18,7 +18,11 @@ import type {
 } from "../types/kanban";
 import { SettingsSystemTabs } from "./SettingsSystemTabs";
 import { SettingsAgentsTab } from "./SettingsAgentsTab";
-import { SettingsChiaTab, type ChiaProjectSettingItem } from "./SettingsChiaTab";
+import {
+  SettingsChiaTab,
+  type ChiaAutosaveState,
+  type ChiaProjectSettingItem,
+} from "./SettingsChiaTab";
 import { SettingsBrowserTab } from "./SettingsBrowserTab";
 import type { ChiaAppearanceConfig, ChiaKarteResponse } from "../lib/chia";
 import type { CorrectChiaKarteHandler } from "./ChiaKarteSection";
@@ -105,7 +109,10 @@ export interface SettingsModalProps {
   onCorrectChiaKarteEntry?: CorrectChiaKarteHandler | undefined;
   onDeleteChiaKarteEntry?: ((id: string) => void) | undefined;
   chiaAppearance?: ChiaAppearanceConfig | undefined;
-  onUpdateChiaAppearance?: ((patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => void) | undefined;
+  globalSettingsSaveState?: ChiaAutosaveState | undefined;
+  onUpdateChiaAppearance?:
+    | ((patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => Promise<boolean>)
+    | undefined;
   projects?: readonly ChiaProjectSettingItem[] | undefined;
   residentStatus?: ResidentStatusResponse | null | undefined;
   residentPaused?: boolean | undefined;
@@ -114,7 +121,7 @@ export interface SettingsModalProps {
     | ((
         projectId: string,
         residentAgent: { enabled: boolean; permission: ResidentPermission }
-      ) => Promise<void> | void)
+      ) => Promise<boolean>)
     | undefined;
   defaultWorkerAgent: AgentKind;
   setDefaultWorkerAgent: React.Dispatch<React.SetStateAction<AgentKind>>;
@@ -505,6 +512,7 @@ export const SettingsModal = React.memo<SettingsModalProps>((props) => {
                 onCorrectChiaKarteEntry={props.onCorrectChiaKarteEntry}
                 onDeleteChiaKarteEntry={props.onDeleteChiaKarteEntry}
                 chiaAppearance={props.chiaAppearance}
+                globalSettingsSaveState={props.globalSettingsSaveState}
                 onUpdateChiaAppearance={props.onUpdateChiaAppearance}
                 projects={props.projects}
                 residentStatus={props.residentStatus}

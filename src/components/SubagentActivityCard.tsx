@@ -92,6 +92,61 @@ export function withSubagentExecution<Child extends DelegatedSubagent>(child: Ch
 }
 
 const ACTIVE_SUBAGENT_STATUSES = new Set(["pending", "pending_init", "launched", "running", "awaiting_approval"]);
+const FAILED_SUBAGENT_STATUSES = new Set(["failed", "errored", "not_found"]);
+
+export function getSubagentStatusTone(status: string): "running" | "failed" | "completed" | "idle" {
+  if (ACTIVE_SUBAGENT_STATUSES.has(status)) return "running";
+  if (FAILED_SUBAGENT_STATUSES.has(status)) return "failed";
+  if (status === "completed") return "completed";
+  return "idle";
+}
+
+function extractTimeRange(logs: DelegatedSubagent["logs"]): string {
+  const timestamps = logs.map((l) => l.timestamp.trim()).filter(Boolean);
+  const firstTs = timestamps[0] ?? "";
+  const lastTs = timestamps.at(-1) ?? "";
+  return firstTs && lastTs && firstTs !== lastTs ? `${firstTs}〜${lastTs}` : lastTs;
+}
+
+export function summarizeSubagentProgress(child: Pick<DelegatedSubagent, "logs" | "result" | "prompt">): {
+  summary: string;
+  timeText: string;
+} {
+  const logs = child.logs;
+  const lastContent = [...logs].reverse().find((l) => l.content.trim())?.content ?? "";
+  const rawSummary = (lastContent || child.result || child.prompt || "").replace(/\s+/g, " ").trim();
+  const summary = rawSummary.length > 72 ? `${rawSummary.slice(0, 72)}…` : rawSummary;
+  const stepText = logs.length > 0 ? `${logs.length}件` : "";
+  const timeText = [extractTimeRange(logs), stepText].filter(Boolean).join(" · ");
+  return { summary, timeText };
+}
+
+function SubagentCardFoldBody({
+  child,
+  showResult,
+  live,
+  batchKey,
+}: {
+  child: DelegatedSubagent;
+  showResult: boolean;
+  live: boolean;
+  batchKey: string;
+}) {
+  return (
+    <div className="chat-turn-history-body">
+      {child.id && <code className="chat-subagent-id">{child.id}</code>}
+      {child.prompt && child.prompt !== child.title && <MarkdownMessage text={child.prompt} />}
+      {!!child.statusHistory?.length && (
+        <ol className="chat-subagent-status-history" aria-label="状態の履歴">
+          {child.statusHistory.map((status, index) => (
+            <li key={index}>{statusLabels[status] ?? status}</li>
+          ))}
+        </ol>
+      )}
+      {!showResult && child.result && <PolishedMarkdown text={child.result} live={live} batchKey={batchKey} />}
+    </div>
+  );
+}
 
 function replyPolishProps(child: DelegatedSubagent): { live: boolean; batchKey: string } {
   return {
@@ -108,26 +163,19 @@ export function SubagentActivityCard({
   showResult?: boolean | undefined;
 }) {
   const { live, batchKey } = replyPolishProps(child);
+  const tone = getSubagentStatusTone(child.status);
+  const { summary, timeText } = summarizeSubagentProgress(child);
   return (
-    <div className="chat-subagent" data-subagent-id={child.id}>
+    <div className={`chat-subagent is-${tone}`} data-subagent-id={child.id} data-status-tone={tone}>
       <details className="chat-turn-history-fold">
         <summary className="chat-turn-history-toggle">
-          <span className="chat-subagent-marker" aria-hidden="true" />
+          <span className={`chat-subagent-marker is-${tone}`} aria-hidden="true" />
           <span className="chat-turn-history-title">{child.title}</span>
-          <span className="chat-turn-history-count">{subagentStatusLabel(child.status)}</span>
+          {summary && <span className="chat-subagent-summary">{summary}</span>}
+          {timeText && <span className="chat-subagent-time">{timeText}</span>}
+          <span className={`chat-turn-history-count is-${tone}`}>{subagentStatusLabel(child.status)}</span>
         </summary>
-        <div className="chat-turn-history-body">
-          {child.id && <code className="chat-subagent-id">{child.id}</code>}
-          {child.prompt && child.prompt !== child.title && <MarkdownMessage text={child.prompt} />}
-          {!!child.statusHistory?.length && (
-            <ol className="chat-subagent-status-history" aria-label="状態の履歴">
-              {child.statusHistory.map((status, index) => (
-                <li key={index}>{statusLabels[status] ?? status}</li>
-              ))}
-            </ol>
-          )}
-          {!showResult && child.result && <PolishedMarkdown text={child.result} live={live} batchKey={batchKey} />}
-        </div>
+        <SubagentCardFoldBody child={child} showResult={showResult} live={live} batchKey={batchKey} />
       </details>
       {onOpenDetails && (
         <button type="button" className="chat-subagent-open" onClick={onOpenDetails}

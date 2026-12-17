@@ -161,6 +161,7 @@ const IssueListScrollContent: React.FC<
   limit: number;
   onSelect: (num: number) => void;
   onLoadMore: () => void;
+  onRetry: () => void;
   } & SessionNavigationHandlers
 > = ({
   sessionIndex,
@@ -174,23 +175,54 @@ const IssueListScrollContent: React.FC<
   limit,
   onSelect,
   onLoadMore,
+  onRetry,
 }) => {
   if (listLoading && issues.length === 0) {
-    return <div className="gh-issues-list-empty">読み込み中...</div>;
+    return (
+      <div className="gh-issues-list-empty" data-testid="gh-issues-list-loading">
+        Issue 一覧を読み込み中...
+      </div>
+    );
   }
   if (listError) {
-    return <div className="gh-issues-list-empty">{listError}</div>;
+    return (
+      <div className="gh-issues-list-empty" data-testid="gh-issues-list-error">
+        <p>{listError}</p>
+        <button
+          type="button"
+          className="btn-secondary-sm"
+          data-testid="gh-issues-list-retry"
+          style={{ outline: "none", marginTop: 8 }}
+          onClick={onRetry}
+        >
+          再試行
+        </button>
+      </div>
+    );
   }
   if (!ghAvailable) {
     return (
-      <div className="gh-issues-list-empty">
+      <div className="gh-issues-list-empty" data-testid="gh-issues-list-unauth">
         <IconIssue />
         <p>gh CLI が利用できないか、GitHub に未認証です</p>
+        <button
+          type="button"
+          className="btn-secondary-sm"
+          data-testid="gh-issues-list-retry"
+          style={{ outline: "none", marginTop: 8 }}
+          onClick={onRetry}
+        >
+          再試行
+        </button>
       </div>
     );
   }
   if (issues.length === 0) {
-    return <div className="gh-issues-list-empty">該当する Issue はありません</div>;
+    return (
+      <div className="gh-issues-list-empty" data-testid="gh-issues-list-empty">
+        該当する Issue はありません
+      </div>
+    );
   }
   return (
     <>
@@ -222,15 +254,24 @@ const IssueListScrollContent: React.FC<
 const IssueCountsSummaryBar: React.FC<{
   counts: GitHubIssueCounts | null;
   stateFilter: IssueStateFilter;
+  lastUpdatedAt: string | null;
+  listLoading: boolean;
   onShowClosed: () => void;
-}> = ({ counts, stateFilter, onShowClosed }) => {
-  if (!counts) return null;
+}> = ({ counts, stateFilter, lastUpdatedAt, listLoading, onShowClosed }) => {
+  if (!counts && !lastUpdatedAt) return null;
   return (
-    <div className="gh-issues-counts-bar">
-      <span>
-        Open {counts.open} 件 / Closed {counts.closed} 件
-      </span>
-      {stateFilter === "open" && counts.closed > 0 && (
+    <div className="gh-issues-counts-bar" data-testid="gh-issues-counts-bar">
+      {counts && (
+        <span>
+          Open {counts.open} 件 / Closed {counts.closed} 件
+        </span>
+      )}
+      {lastUpdatedAt && (
+        <span className="gh-last-updated" data-testid="gh-issues-last-updated">
+          {listLoading ? "更新中…" : `最終更新 ${lastUpdatedAt}`}
+        </span>
+      )}
+      {counts && stateFilter === "open" && counts.closed > 0 && (
         <button
           type="button"
           className="gh-issues-counts-hint-btn"
@@ -243,6 +284,29 @@ const IssueCountsSummaryBar: React.FC<{
     </div>
   );
 };
+
+function isGitHubListTrulyEmpty(
+  loading: boolean,
+  error: string | null,
+  ghAvailable: boolean,
+  count: number
+): boolean {
+  return !loading && !error && ghAvailable && count === 0;
+}
+
+function isGitHubEffectiveAvailable(listGh: boolean, detailGh: boolean): boolean {
+  return listGh && detailGh;
+}
+
+async function loadIssuesListPayload(url: string) {
+  const res = await apiFetch(url);
+  const data = await readJsonRecord(res);
+  if (!res.ok || !data) {
+    return { ok: false as const, error: "GitHub Issue 一覧の取得に失敗しました" };
+  }
+  const parsed = parseGitHubIssuesResponse(data);
+  return { ok: true as const, parsed };
+}
 
 export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   const [activeTab, setActiveTab] = useState<GitHubHubTab>("issues");
@@ -260,6 +324,7 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   const [ghAvailable, setGhAvailable] = useState(true);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
 
   const [selectedNumber, setSelectedNumber] = useState<number | null>(null);
   const [detail, setDetail] = useState<GitHubIssueDetail | null>(null);
@@ -288,7 +353,9 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
     setLimit(DEFAULT_ISSUE_LIMIT);
   }, [props.repoPath, stateFilter, labelFilter, submittedSearch]);
 
+  const listSeqRef = useRef(0);
   const fetchIssues = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setListLoading(true);
     setListError(null);
     try {
@@ -299,25 +366,41 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
         searchQuery: submittedSearch,
         limit,
       });
-      const res = await apiFetch(url);
-      const data = await readJsonRecord(res);
-      const parsed = parseGitHubIssuesResponse(data);
-      setGhAvailable(parsed.ghAvailable);
-      if (parsed.counts) setCounts(parsed.counts);
-      if (parsed.error) {
+      const result = await loadIssuesListPayload(url);
+      if (listSeqRef.current !== seq) return;
+      if (!result.ok) {
         setIssues([]);
-        setListError(parsed.error);
+        setSelectedNumber(null);
+        setListError(result.error);
         return;
       }
+      const { parsed } = result;
+      setGhAvailable(parsed.ghAvailable);
+      if (parsed.counts) setCounts(parsed.counts);
+      if (!parsed.ghAvailable || parsed.error) {
+        setIssues([]);
+        setSelectedNumber(null);
+        if (parsed.error) setListError(parsed.error);
+        return;
+      }
+      setDetailGhAvailable(true);
       setIssues(parsed.issues);
-      setSelectedNumber((prev) => {
-        if (prev && parsed.issues.some((i) => i.number === prev)) return prev;
-        return parsed.issues[0]?.number ?? null;
-      });
+      setLastUpdatedAt(
+        new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+      );
+      setSelectedNumber((prev) =>
+        prev && parsed.issues.some((i) => i.number === prev) ? prev : (parsed.issues[0]?.number ?? null)
+      );
     } catch {
-      setListError("GitHub Issue 一覧の取得に失敗しました");
+      if (listSeqRef.current === seq) {
+        setIssues([]);
+        setSelectedNumber(null);
+        setListError("GitHub Issue 一覧の取得に失敗しました");
+      }
     } finally {
-      setListLoading(false);
+      if (listSeqRef.current === seq) {
+        setListLoading(false);
+      }
     }
   }, [props.repoPath, stateFilter, labelFilter, submittedSearch, limit]);
 
@@ -345,17 +428,20 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   }, [fetchIssues]);
 
   useEffect(() => {
+    setDetail(null);
+    setDetailError(null);
+    setDetailGhAvailable(true);
     if (!selectedNumber) {
-      setDetail(null);
-      setDetailError(null);
+      setDetailLoading(false);
       return;
     }
     const controller = new AbortController();
     setDetailLoading(true);
-    setDetailError(null);
     void (async () => {
       try {
-        const res = await apiFetch(buildIssueDetailUrl(props.repoPath, selectedNumber));
+        const res = await apiFetch(buildIssueDetailUrl(props.repoPath, selectedNumber), {
+          signal: controller.signal,
+        });
         const data = await readJsonRecord(res);
         if (controller.signal.aborted) return;
         const parsed = parseGitHubIssueDetailResponse(data);
@@ -519,6 +605,8 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
               <IssueCountsSummaryBar
                 counts={counts}
                 stateFilter={stateFilter}
+                lastUpdatedAt={lastUpdatedAt}
+                listLoading={listLoading}
                 onShowClosed={() => setStateFilter("closed")}
               />
 
@@ -546,6 +634,7 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
                 onLoadMore={() =>
                   setLimit((prev) => Math.min(MAX_ISSUE_LIMIT, prev + ISSUE_LIMIT_STEP))
                 }
+                onRetry={() => void fetchIssues()}
               />
             </div>
           </aside>
@@ -556,7 +645,11 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
               detail={detail}
               loading={detailLoading}
               error={detailError}
-              ghAvailable={detailGhAvailable}
+              ghAvailable={isGitHubEffectiveAvailable(ghAvailable, detailGhAvailable)}
+              listLoading={listLoading}
+              listError={listError}
+              listEmpty={isGitHubListTrulyEmpty(listLoading, listError, ghAvailable, issues.length)}
+              onRetryList={() => void fetchIssues()}
               repoPath={props.repoPath}
               metadata={metadata}
               onRefreshDetail={refreshIssueDetail}

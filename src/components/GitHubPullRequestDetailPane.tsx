@@ -35,6 +35,10 @@ export interface GitHubPullRequestDetailPaneProps {
   loading: boolean;
   error: string | null;
   ghAvailable: boolean;
+  listLoading?: boolean | undefined;
+  listError?: string | null | undefined;
+  listEmpty?: boolean | undefined;
+  onRetryList?: (() => void) | undefined;
   repoPath: string;
   metadata: GitHubMetadataPayload | null;
   onRefreshDetail: () => void;
@@ -475,34 +479,94 @@ const PrUnifiedControls: React.FC<{
   );
 };
 
-function renderPrUnavailableState(props: GitHubPullRequestDetailPaneProps) {
-  if (!props.selectedNumber) {
+function renderPrEmptySelectionState(props: GitHubPullRequestDetailPaneProps) {
+  if (props.listEmpty) {
     return (
-      <div className="gh-issues-detail-empty">
+      <div className="gh-issues-detail-empty" data-testid="gh-pr-detail-empty-list">
         <IconBranch />
-        <p>左の一覧から Pull Request を選択してください</p>
+        <p>表示できる Pull Request がありません</p>
       </div>
     );
   }
-  if (props.loading && !props.detail) {
+  return (
+    <div className="gh-issues-detail-empty">
+      <IconBranch />
+      <p>左の一覧から Pull Request を選択してください</p>
+    </div>
+  );
+}
+
+function renderPrRetryState(
+  testId: string,
+  message: string,
+  onRetry?: () => void
+) {
+  return (
+    <div className="gh-issues-detail-empty" data-testid={testId}>
+      <p>{message}</p>
+      {onRetry && (
+        <button
+          type="button"
+          className="btn-secondary-sm"
+          style={{ outline: "none", marginTop: 8 }}
+          onClick={onRetry}
+        >
+          再試行
+        </button>
+      )}
+    </div>
+  );
+}
+
+function renderPrSelectedDetailUnavailable(props: GitHubPullRequestDetailPaneProps) {
+  const matchedDetail =
+    props.detail && props.detail.number === props.selectedNumber ? props.detail : null;
+  if ((props.loading || (!props.error && props.ghAvailable)) && !matchedDetail) {
     return (
-      <div className="gh-issues-detail-empty">PR #{props.selectedNumber} を読み込み中...</div>
+      <div className="gh-issues-detail-empty" data-testid="gh-pr-detail-loading">
+        PR #{props.selectedNumber} を読み込み中...
+      </div>
     );
   }
-  if (!props.ghAvailable || props.error || !props.detail) {
-    return (
-      <div className="gh-issues-detail-empty">
-        <p>{props.error || "Pull Request の詳細を取得できませんでした"}</p>
-      </div>
+  if (props.error || !matchedDetail) {
+    return renderPrRetryState(
+      "gh-pr-detail-error",
+      props.error || "Pull Request の詳細を取得できませんでした",
+      props.onRefreshDetail
     );
   }
   return null;
 }
 
+function renderPrUnavailableState(props: GitHubPullRequestDetailPaneProps) {
+  if (!props.selectedNumber && props.listLoading) {
+    return (
+      <div className="gh-issues-detail-empty" data-testid="gh-pr-detail-sync-loading">
+        PR 一覧を読み込み中… 完了すると先頭の Pull Request を表示します
+      </div>
+    );
+  }
+  if (props.listError) {
+    return renderPrRetryState("gh-pr-detail-sync-error", props.listError, props.onRetryList);
+  }
+  if (!props.ghAvailable) {
+    const retryHandler = props.selectedNumber ? props.onRefreshDetail : props.onRetryList;
+    return renderPrRetryState(
+      "gh-pr-detail-error",
+      props.error || "gh CLI が利用できないか、GitHub に未認証です",
+      retryHandler
+    );
+  }
+  if (!props.selectedNumber) return renderPrEmptySelectionState(props);
+  return renderPrSelectedDetailUnavailable(props);
+}
+
 export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPaneProps> = (
   props
 ) => {
-  const { detail, epics, quickSessions } = props;
+  const { epics, quickSessions } = props;
+  const detail =
+    props.detail && props.detail.number === props.selectedNumber ? props.detail : null;
   const [activeTab, setActiveTab] = useState<PrDetailTabId>("conversation");
   const commentsRef = useRef<HTMLElement>(null);
 

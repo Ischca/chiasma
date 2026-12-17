@@ -33,7 +33,7 @@ export interface ProjectHubViewProps {
     linkedRepoPaths?: string[] | undefined;
     defaultAgent?: string | undefined;
     defaultApprovalMode?: string | undefined;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   onUpsertKnowledge: (payload: {
     projectId: string;
     key: string;

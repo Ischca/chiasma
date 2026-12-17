@@ -30,6 +30,10 @@ export interface GitHubIssueDetailPaneProps {
   loading: boolean;
   error: string | null;
   ghAvailable: boolean;
+  listLoading?: boolean | undefined;
+  listError?: string | null | undefined;
+  listEmpty?: boolean | undefined;
+  onRetryList?: (() => void) | undefined;
   repoPath: string;
   metadata: GitHubMetadataPayload | null;
   onRefreshDetail: () => void;
@@ -428,8 +432,92 @@ const IssueActivePanelBody: React.FC<{
   return null;
 };
 
+function renderIssueEmptySelectionState(props: GitHubIssueDetailPaneProps) {
+  if (props.listEmpty) {
+    return (
+      <div className="gh-issues-detail-empty" data-testid="gh-issue-detail-empty-list">
+        <IconIssue />
+        <p>表示できる Issue がありません</p>
+      </div>
+    );
+  }
+  return (
+    <div className="gh-issues-detail-empty">
+      <IconIssue />
+      <p>左の一覧から Issue を選択してください</p>
+    </div>
+  );
+}
+
+function renderIssueRetryState(
+  testId: string,
+  message: string,
+  onRetry?: () => void
+) {
+  return (
+    <div className="gh-issues-detail-empty" data-testid={testId}>
+      <p>{message}</p>
+      {onRetry && (
+        <button
+          type="button"
+          className="btn-secondary-sm"
+          style={{ outline: "none", marginTop: 8 }}
+          onClick={onRetry}
+        >
+          再試行
+        </button>
+      )}
+    </div>
+  );
+}
+
+function renderIssueSelectedDetailUnavailable(props: GitHubIssueDetailPaneProps) {
+  const matchedDetail =
+    props.detail && props.detail.number === props.selectedNumber ? props.detail : null;
+  if ((props.loading || (!props.error && props.ghAvailable)) && !matchedDetail) {
+    return (
+      <div className="gh-issues-detail-empty" data-testid="gh-issue-detail-loading">
+        Issue #{props.selectedNumber} を読み込み中...
+      </div>
+    );
+  }
+  if (props.error || !matchedDetail) {
+    return renderIssueRetryState(
+      "gh-issue-detail-error",
+      props.error || "Issue の詳細を取得できませんでした",
+      props.onRefreshDetail
+    );
+  }
+  return null;
+}
+
+function renderIssueUnavailableState(props: GitHubIssueDetailPaneProps) {
+  if (!props.selectedNumber && props.listLoading) {
+    return (
+      <div className="gh-issues-detail-empty" data-testid="gh-issue-detail-sync-loading">
+        Issue 一覧を読み込み中… 完了すると先頭の Issue を表示します
+      </div>
+    );
+  }
+  if (props.listError) {
+    return renderIssueRetryState("gh-issue-detail-sync-error", props.listError, props.onRetryList);
+  }
+  if (!props.ghAvailable) {
+    const retryHandler = props.selectedNumber ? props.onRefreshDetail : props.onRetryList;
+    return renderIssueRetryState(
+      "gh-issue-detail-error",
+      props.error || "gh CLI が利用できないか、GitHub に未認証です",
+      retryHandler
+    );
+  }
+  if (!props.selectedNumber) return renderIssueEmptySelectionState(props);
+  return renderIssueSelectedDetailUnavailable(props);
+}
+
 export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (props) => {
-  const { detail, epics, quickSessions } = props;
+  const { epics, quickSessions } = props;
+  const detail =
+    props.detail && props.detail.number === props.selectedNumber ? props.detail : null;
   const commentsRef = useRef<HTMLElement>(null);
 
   const locations = useMemo(
@@ -445,26 +533,8 @@ export const GitHubIssueDetailPane: React.FC<GitHubIssueDetailPaneProps> = (prop
     [locations.epicMatches]
   );
 
-  if (!props.selectedNumber) {
-    return (
-      <div className="gh-issues-detail-empty">
-        <IconIssue />
-        <p>左の一覧から Issue を選択してください</p>
-      </div>
-    );
-  }
-  if (props.loading && !detail) {
-    return (
-      <div className="gh-issues-detail-empty">Issue #{props.selectedNumber} を読み込み中...</div>
-    );
-  }
-  if (!props.ghAvailable || props.error || !detail) {
-    return (
-      <div className="gh-issues-detail-empty">
-        <p>{props.error || "Issue の詳細を取得できませんでした"}</p>
-      </div>
-    );
-  }
+  const unavailable = renderIssueUnavailableState(props);
+  if (unavailable || !detail) return unavailable;
 
   return (
     <div className="gh-issue-detail-pane">

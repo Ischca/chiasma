@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   DEFAULT_CHIA_APPEARANCE,
   type ChiaAccessory,
@@ -50,8 +50,9 @@ export interface SettingsChiaTabProps {
   onCorrectChiaKarteEntry?: CorrectChiaKarteHandler | undefined;
   onDeleteChiaKarteEntry?: ((id: string) => void) | undefined;
   chiaAppearance?: ChiaAppearanceConfig | undefined;
+  globalSettingsSaveState?: ChiaAutosaveState | undefined;
   onUpdateChiaAppearance?:
-    | ((patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => void)
+    | ((patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => Promise<boolean>)
     | undefined;
   projects?: readonly ChiaProjectSettingItem[] | undefined;
   residentStatus?: ResidentStatusResponse | null | undefined;
@@ -61,7 +62,7 @@ export interface SettingsChiaTabProps {
     | ((
         projectId: string,
         residentAgent: { enabled: boolean; permission: ResidentPermission }
-      ) => Promise<void> | void)
+      ) => Promise<boolean>)
     | undefined;
 }
 
@@ -441,7 +442,6 @@ function ChiaProjectsResidentCard(props: {
   projects: readonly ChiaProjectSettingItem[];
   residentStatus?: ResidentStatusResponse | null | undefined;
   residentPaused?: boolean | undefined;
-  onToggleResidentPause?: (() => void) | undefined;
   onUpdateProjectResident?:
     | ((
         projectId: string,
@@ -449,35 +449,18 @@ function ChiaProjectsResidentCard(props: {
       ) => Promise<void> | void)
     | undefined;
 }) {
-  const {
-    projects,
-    residentStatus,
-    residentPaused,
-    onToggleResidentPause,
-    onUpdateProjectResident,
-  } = props;
+  const { projects, residentStatus, residentPaused, onUpdateProjectResident } = props;
   const activeProjects = projects.filter((p) => !p.archived);
 
   return (
     <div className="settings-card" data-testid="settings-chia-projects-section">
       <div className="settings-role-model-header">
         <div>
-          <div className="settings-row-label">プロジェクト別の常駐監視設定（プロジェクト単位）</div>
+          <div className="settings-row-label">プロジェクト別の常駐監視設定</div>
           <div className="settings-row-desc">
-            使用モデル・外見・カルテは全プロジェクト共通です。常駐監視の有効化と権限範囲のみプロジェクト別に適用されます。
+            常駐監視の有効化と権限範囲のみプロジェクト別に適用されます。
           </div>
         </div>
-        {onToggleResidentPause && (
-          <button
-            type="button"
-            data-testid="settings-chia-resident-pause"
-            className={`project-hub-ghost-btn ${residentPaused ? "active" : ""}`}
-            style={{ outline: "none" }}
-            onClick={onToggleResidentPause}
-          >
-            {residentPaused ? "全体監視を再開" : "全体監視を一時停止"}
-          </button>
-        )}
       </div>
 
       {activeProjects.length === 0 ? (
@@ -508,30 +491,193 @@ function ChiaProjectsResidentCard(props: {
   );
 }
 
-export const SettingsChiaTab = React.memo<SettingsChiaTabProps>((props) => (
-  <div className="settings-section-stack" data-testid="settings-chia-tab">
-    <ChiaModelCard {...props} />
-    <ChiaAppearanceCard
-      appearance={props.chiaAppearance ?? DEFAULT_CHIA_APPEARANCE}
-      paused={Boolean(props.residentPaused)}
-      onUpdate={props.onUpdateChiaAppearance}
-    />
-    {props.chiaKarte && (
-      <div className="settings-card">
-        <ChiaKarteSection
-          chiaKarte={props.chiaKarte}
-          onToggleChiaKarteLearning={props.onToggleChiaKarteLearning}
-          onCorrectChiaKarteEntry={props.onCorrectChiaKarteEntry}
-          onDeleteChiaKarteEntry={props.onDeleteChiaKarteEntry}
+export type ChiaAutosaveState = "idle" | "saving" | "saved" | "error";
+type AutosaveState = ChiaAutosaveState;
+
+function mergeAutosaveStates(a: AutosaveState, b: AutosaveState): AutosaveState {
+  if (a === "error" || b === "error") return "error";
+  if (a === "saving" || b === "saving") return "saving";
+  if (a === "saved" || b === "saved") return "saved";
+  return "idle";
+}
+
+function getAutosaveText(state: AutosaveState, idleLabel: string): string {
+  if (state === "saving") return "自動保存中...";
+  if (state === "saved") return "自動保存しました";
+  if (state === "error") return "自動保存に失敗しました";
+  return idleLabel;
+}
+
+export const SettingsChiaTab = React.memo<SettingsChiaTabProps>((props) => {
+  const [appearanceSaveState, setAppearanceSaveState] = useState<AutosaveState>("idle");
+  const [projectSaveState, setProjectSaveState] = useState<AutosaveState>("idle");
+  const appearanceTimerRef = useRef<number | null>(null);
+  const projectTimerRef = useRef<number | null>(null);
+  const appearanceSeqRef = useRef<number>(0);
+  const projectSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (appearanceTimerRef.current !== null) window.clearTimeout(appearanceTimerRef.current);
+      if (projectTimerRef.current !== null) window.clearTimeout(projectTimerRef.current);
+    };
+  }, []);
+
+  const globalSaveState = mergeAutosaveStates(
+    props.globalSettingsSaveState ?? "idle",
+    appearanceSaveState
+  );
+
+  const handleUpdateAppearance = useCallback(
+    async (patch: Partial<ChiaAppearanceConfig> & { reset?: boolean }) => {
+      if (!props.onUpdateChiaAppearance) return;
+      const seq = ++appearanceSeqRef.current;
+      if (appearanceTimerRef.current !== null) {
+        window.clearTimeout(appearanceTimerRef.current);
+        appearanceTimerRef.current = null;
+      }
+      setAppearanceSaveState("saving");
+      try {
+        const ok = await props.onUpdateChiaAppearance(patch);
+        if (appearanceSeqRef.current !== seq) return;
+        if (!ok) {
+          setAppearanceSaveState("error");
+          return;
+        }
+        setAppearanceSaveState("saved");
+        appearanceTimerRef.current = window.setTimeout(() => {
+          if (appearanceSeqRef.current === seq) {
+            setAppearanceSaveState("idle");
+          }
+        }, 2400);
+      } catch {
+        if (appearanceSeqRef.current === seq) {
+          setAppearanceSaveState("error");
+        }
+      }
+    },
+    [props]
+  );
+
+  const handleUpdateProjectResident = useCallback(
+    async (projectId: string, residentAgent: { enabled: boolean; permission: ResidentPermission }) => {
+      if (!props.onUpdateProjectResident) return;
+      const seq = ++projectSeqRef.current;
+      if (projectTimerRef.current !== null) {
+        window.clearTimeout(projectTimerRef.current);
+        projectTimerRef.current = null;
+      }
+      setProjectSaveState("saving");
+      try {
+        const ok = await props.onUpdateProjectResident(projectId, residentAgent);
+        if (projectSeqRef.current !== seq) return;
+        if (!ok) {
+          setProjectSaveState("error");
+          return;
+        }
+        setProjectSaveState("saved");
+        projectTimerRef.current = window.setTimeout(() => {
+          if (projectSeqRef.current === seq) {
+            setProjectSaveState("idle");
+          }
+        }, 2400);
+      } catch {
+        if (projectSeqRef.current === seq) {
+          setProjectSaveState("error");
+        }
+      }
+    },
+    [props]
+  );
+
+  const paused = Boolean(props.residentPaused);
+
+  return (
+    <div className="settings-section-stack" data-testid="settings-chia-tab">
+      <section className="settings-scope-group" data-testid="settings-chia-global-group">
+        <div className="settings-scope-header">
+          <div className="settings-scope-title-wrap">
+            <span className="settings-scope-title">全プロジェクト共通の設定</span>
+            <span className="settings-scope-tag">アプリ全体</span>
+          </div>
+          <span
+            className={`settings-autosave-status ${globalSaveState}`}
+            data-testid="settings-chia-global-autosave"
+          >
+            {getAutosaveText(globalSaveState, "変更は自動保存されます")}
+          </span>
+        </div>
+        <ChiaModelCard {...props} />
+        <ChiaAppearanceCard
+          appearance={props.chiaAppearance ?? DEFAULT_CHIA_APPEARANCE}
+          paused={paused}
+          onUpdate={props.onUpdateChiaAppearance ? (patch) => void handleUpdateAppearance(patch) : undefined}
         />
-      </div>
-    )}
-    <ChiaProjectsResidentCard
-      projects={props.projects ?? []}
-      residentStatus={props.residentStatus}
-      residentPaused={props.residentPaused}
-      onToggleResidentPause={props.onToggleResidentPause}
-      onUpdateProjectResident={props.onUpdateProjectResident}
-    />
-  </div>
-));
+        {props.chiaKarte && (
+          <div className="settings-card">
+            <ChiaKarteSection
+              chiaKarte={props.chiaKarte}
+              onToggleChiaKarteLearning={props.onToggleChiaKarteLearning}
+              onCorrectChiaKarteEntry={props.onCorrectChiaKarteEntry}
+              onDeleteChiaKarteEntry={props.onDeleteChiaKarteEntry}
+            />
+          </div>
+        )}
+      </section>
+
+      <section className="settings-scope-group" data-testid="settings-chia-project-group">
+        <div className="settings-scope-header">
+          <div className="settings-scope-title-wrap">
+            <span className="settings-scope-title">プロジェクト別の設定</span>
+            <span className="settings-scope-tag">プロジェクト別</span>
+          </div>
+          <span
+            className={`settings-autosave-status ${projectSaveState}`}
+            data-testid="settings-chia-project-autosave"
+          >
+            {getAutosaveText(projectSaveState, "変更はプロジェクト単位で自動保存されます")}
+          </span>
+        </div>
+        <ChiaProjectsResidentCard
+          projects={props.projects ?? []}
+          residentStatus={props.residentStatus}
+          residentPaused={props.residentPaused}
+          onUpdateProjectResident={props.onUpdateProjectResident ? handleUpdateProjectResident : undefined}
+        />
+      </section>
+
+      {props.onToggleResidentPause && (
+        <section className="settings-scope-group" data-testid="settings-chia-control-group">
+          <div className="settings-scope-header">
+            <div className="settings-scope-title-wrap">
+              <span className="settings-scope-title">緊急停止・全体制御</span>
+              <span className="settings-scope-tag">全プロジェクトに影響</span>
+            </div>
+          </div>
+          <div
+            className={`settings-danger-card ${paused ? "is-paused" : ""}`}
+            data-testid="settings-chia-pause-card"
+          >
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div className="settings-row-label">全プロジェクトの常駐監視を一時停止</div>
+              <div className="settings-row-desc">
+                {paused
+                  ? "現在、全プロジェクトの常駐監視が一時停止中です。再開すると各プロジェクトの設定に従って監視を再開します。"
+                  : "すべてのプロジェクトで Chia の自動監視・再開・修復を一時停止します。個別のプロジェクト設定は保持されます。"}
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="settings-chia-resident-pause"
+              className={`project-hub-ghost-btn ${paused ? "active" : ""}`}
+              style={{ outline: "none", flexShrink: 0 }}
+              onClick={props.onToggleResidentPause}
+            >
+              {paused ? "全体監視を再開" : "全体監視を一時停止"}
+            </button>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+});

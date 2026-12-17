@@ -26,7 +26,7 @@ export function isGenericExitError(text: string): boolean {
 }
 
 const AUTH_ERROR_PATTERN =
-  /unauthorized|unauthenticated|authentication|not authenticated|not logged in|auth required|invalid[_ ]api[_ ]key|token expired|expired token|login required|please log ?in|re-?authenticate|\b401\b|ログインが必要|認証が必要/i;
+  /unauthorized|unauthenticated|authentication|not authenticated|not logged in|auth required|invalid[_ ]api[_ ]key|token expired|expired token|login required|please log ?in|re-?authenticate|\b401\b|ログインが必要|認証が必要|認証切れ|再ログイン待ち/i;
 
 /**
  * CLI が「終了コード N」だけを返したとき、同じ実行の stderr から原因の行を探す。

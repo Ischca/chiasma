@@ -1,7 +1,8 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import { extractRecentTurnLogs } from "../lib/epicSummary";
-import { resolveSubItemPlacement } from "../lib/sessionStatus";
+import { resolveStageFailureBannerProps, type ManagedRunFailureInfo } from "../lib/providerAuth";
+import { findLatestErrorSinceLastUser, resolveSubItemPlacement } from "../lib/sessionStatus";
 import { resolveDigestStatusBadge } from "../lib/sessionStatusIndicator";
 import type {
   AgentKind,
@@ -15,6 +16,7 @@ import { AGENT_LABELS } from "../lib/modelCatalog";
 import { ChatTimeline } from "./ChatTimeline";
 import { usePendingApprovalSlot, type InteractiveApprovalCardProps } from "./InteractiveApprovalCard";
 import { SessionProposalCards } from "./SessionProposalCards";
+import { SessionFailureBanner } from "./SessionFailureBanner";
 import type { SessionProposalHandlers } from "../hooks/useSessionProposals";
 import {
   IconChevronDown,
@@ -22,14 +24,6 @@ import {
   IconLightbulb,
   IconSparkles,
 } from "./Icons";
-
-function findLastErrorEntry(logs: SessionLogEntry[]): SessionLogEntry | undefined {
-  for (let i = logs.length - 1; i >= 0; i--) {
-    const l = logs[i];
-    if (l && (l.isError || l.eventKind === "turn_failed")) return l;
-  }
-  return undefined;
-}
 
 interface FocusedDigestCardProps {
   item: EpicSubItem;
@@ -133,6 +127,8 @@ const FocusedSubDigestCard = React.memo<FocusedDigestCardProps>((props) => {
 export interface FocusedSubSessionStageProps {
   focusedSubItem: EpicSubItem;
   managedStatus?: string | undefined;
+  managedRunFailure?: ManagedRunFailureInfo | undefined;
+  handleManagedRetry?: (() => void) | undefined;
   digestCollapsedMap: Record<string, boolean>;
   setDigestCollapsedMap: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   latestDeltaNotice: { sessionId: string; ruleText: string } | null;
@@ -222,7 +218,15 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
     focusedSubItem.sessionLogs
   );
   const effectiveAgent = props.getEffectiveAgentForItem(focusedSubItem);
-  const lastErr = findLastErrorEntry(sessionLogs);
+  const lastErr = findLatestErrorSinceLastUser(sessionLogs);
+  const failureBannerProps = resolveStageFailureBannerProps({
+    managedStatus: props.managedStatus,
+    managedRunFailure: props.managedRunFailure,
+    fallbackSummary: focusedSubItem.stateSummary,
+    defaultAgent: effectiveAgent,
+    onManagedRetry: props.handleManagedRetry,
+    onDirectRetry: props.handleFocusedRetry,
+  });
   const approvalSlot = usePendingApprovalSlot(
     focusedSubItem.id,
     focusedSubItem.pendingApproval,
@@ -230,7 +234,7 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
   );
 
   return (
-    <div className="codex-chat-stage">
+    <div className="codex-chat-stage" data-session-id={focusedSubItem.id}>
       <div className="codex-left-ruler" aria-hidden="true">
         {Array.from({ length: 28 }).map((_, idx) => (
           <span key={idx} className="ruler-tick" />
@@ -268,6 +272,12 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
           }}
           latestDeltaNotice={props.latestDeltaNotice}
           onUndoDeltaReflection={props.handleUndoDeltaReflection}
+        />
+        <SessionFailureBanner
+          sessionId={focusedSubItem.id}
+          errorEntry={lastErr}
+          {...failureBannerProps}
+          isRunning={props.composerRunning}
         />
         <ChatTimeline
           key={focusedSubItem.id}

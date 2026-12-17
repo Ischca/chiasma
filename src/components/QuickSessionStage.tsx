@@ -1,7 +1,8 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import { extractRecentTurnLogs } from "../lib/epicSummary";
-import { resolveQuickSessionPlacement } from "../lib/sessionStatus";
+import { resolveStageFailureBannerProps, type ManagedRunFailureInfo } from "../lib/providerAuth";
+import { findLatestErrorSinceLastUser, resolveQuickSessionPlacement } from "../lib/sessionStatus";
 import { resolveDigestStatusBadge } from "../lib/sessionStatusIndicator";
 import type {
   AgentKind,
@@ -16,6 +17,7 @@ import { AGENT_LABELS } from "../lib/modelCatalog";
 import { ChatTimeline } from "./ChatTimeline";
 import { usePendingApprovalSlot, type InteractiveApprovalCardProps } from "./InteractiveApprovalCard";
 import { SessionProposalCards } from "./SessionProposalCards";
+import { SessionFailureBanner } from "./SessionFailureBanner";
 import type { SessionProposalHandlers } from "../hooks/useSessionProposals";
 import {
   IconChevronDown,
@@ -23,14 +25,6 @@ import {
   IconLightbulb,
   IconSparkles,
 } from "./Icons";
-
-function findLastErrorEntry(logs: SessionLogEntry[]): SessionLogEntry | undefined {
-  for (let i = logs.length - 1; i >= 0; i--) {
-    const l = logs[i];
-    if (l && (l.isError || l.eventKind === "turn_failed")) return l;
-  }
-  return undefined;
-}
 
 interface QuickDigestCardProps {
   session: QuickStandaloneSession;
@@ -135,6 +129,8 @@ const QuickSessionDigestCard = React.memo<QuickDigestCardProps>((props) => {
 export interface QuickSessionStageProps {
   session: QuickStandaloneSession;
   managedStatus?: string | undefined;
+  managedRunFailure?: ManagedRunFailureInfo | undefined;
+  handleManagedRetry?: (() => void) | undefined;
   workspaceInfo: WorkspaceInfo;
   digestCollapsedMap: Record<string, boolean>;
   setDigestCollapsedMap: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
@@ -268,7 +264,15 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
     session.pulseDigest,
     session.sessionLogs
   );
-  const lastErr = findLastErrorEntry(quickLogs);
+  const lastErr = findLatestErrorSinceLastUser(quickLogs);
+  const failureBannerProps = resolveStageFailureBannerProps({
+    managedStatus: props.managedStatus,
+    managedRunFailure: props.managedRunFailure,
+    fallbackSummary: session.summary,
+    defaultAgent: session.agent,
+    onManagedRetry: props.handleManagedRetry,
+    onDirectRetry: props.handleQuickRetry,
+  });
   const approvalSlot = usePendingApprovalSlot(
     session.id,
     session.pendingApproval,
@@ -276,7 +280,7 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
   );
 
   return (
-    <div className="codex-chat-stage">
+    <div className="codex-chat-stage" data-session-id={session.id}>
       <div className="codex-left-ruler" aria-hidden="true">
         {Array.from({ length: 28 }).map((_, idx) => (
           <span key={idx} className="ruler-tick" />
@@ -311,6 +315,12 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           }}
           latestDeltaNotice={props.latestDeltaNotice}
           onUndoDeltaReflection={props.handleUndoDeltaReflection}
+        />
+        <SessionFailureBanner
+          sessionId={session.id}
+          errorEntry={lastErr}
+          {...failureBannerProps}
+          isRunning={props.composerRunning}
         />
         <ChatTimeline
           key={session.id}

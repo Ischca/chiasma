@@ -427,7 +427,7 @@ export function useProjectsAndSpaces(params: UseProjectsAndSpacesParams) {
       autoWorktreeReclaim?: boolean | undefined;
     } | undefined;
   }) => {
-    await mutateProjects("/api/projects/update", patch, "プロジェクトの更新に失敗しました");
+    return mutateProjects("/api/projects/update", patch, "プロジェクトの更新に失敗しました");
   };
 
   const handlePickFolderForProject = async (projectId: string, mode: "primary" | "linked") => {

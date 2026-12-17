@@ -6,6 +6,7 @@ import type {
   ReasoningEffort,
 } from "../types/kanban";
 import { goalRequest, GOAL_UPDATE_REQUIRED } from "../lib/goalClient";
+import { resolveManagedPanelStatusLabel } from "../lib/providerAuth";
 import type { StreamRawEvent } from "../lib/sessionStream";
 import { isGenericExitError } from "../lib/executionError";
 import { shouldPollOrchestratorRun } from "../lib/orchestratorPolling";
@@ -77,7 +78,9 @@ const ORCH_STATUS_LABELS: Record<string, string> = {
 };
 
 function runStatusLabel(run: OrchestratorRun) {
-  return run.waiting_on_direct_turn ? "通常会話の終了待ち" : ORCH_STATUS_LABELS[run.status] || run.status;
+  return run.waiting_on_direct_turn
+    ? "通常会話の終了待ち"
+    : resolveManagedPanelStatusLabel(run, ORCH_STATUS_LABELS);
 }
 
 const ROLE_LABELS: Record<string, string> = {

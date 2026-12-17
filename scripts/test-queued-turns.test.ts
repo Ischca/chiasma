@@ -18,7 +18,16 @@ import {
   type ComposerActivityInput,
   type QueuedTurnBlockerInput,
 } from "../src/lib/queuedTurns";
-import type { SessionLogEntry } from "../src/types/kanban";
+import {
+  findLatestErrorSinceLastUser,
+  hasAssistantReplySinceLastUser,
+  resolveSessionStopReasonFor,
+} from "../src/lib/sessionStatus";
+import { AUTH_REQUIRED_SUMMARY, resolveManagedRunStatus } from "../src/lib/providerAuth";
+import { describeExecutionError } from "../src/lib/executionError";
+import { buildAttentionQueueItems } from "../src/lib/sessionSupervisor";
+import { isAssistantReplyEntry, processIncomingStreamEvents } from "../src/lib/sessionStream";
+import type { EpicGroup, QuickStandaloneSession, SessionLogEntry } from "../src/types/kanban";
 
 function makeQueuedEntry(
   id: string,
@@ -368,5 +377,295 @@ describe("turn dispatch wiring helpers", () => {
   it("formats elapsed time", () => {
     expect(formatRunElapsed(5_000)).toBe("5秒");
     expect(formatRunElapsed(72_000)).toBe("1分12秒");
+  });
+});
+
+describe("unified failure, waiting, and completion states across modes", () => {
+  it("never shows 完了 when latest turn failed (missing workdir, inference error, auth expired, or waiting)", () => {
+    expect(
+      resolveComposerActivityLabel({ ...baseActivity, stopReason: "error", hasLatestFailure: true })
+    ).toBe("エラー停止");
+    expect(
+      resolveComposerActivityLabel({ ...baseActivity, hasLatestFailure: true })
+    ).toBe("エラー停止");
+    expect(
+      resolveComposerActivityLabel({ ...baseActivity, stopReason: "auth_required" })
+    ).toBe("認証待ち");
+    expect(
+      resolveComposerActivityLabel({ ...baseActivity, stopReason: "needs_input" })
+    ).toBe("返答待ち");
+    expect(
+      resolveComposerActivityLabel({ ...baseActivity, stopReason: "approval_wait" })
+    ).toBe("承認待ち");
+    expect(
+      resolveComposerActivityLabel({ ...baseActivity, stopReason: "none", hasLatestFailure: false })
+    ).toBe("完了");
+  });
+
+  it("clears stale error once a newer user turn or turn_completed resolves it", () => {
+    const failedLogs: SessionLogEntry[] = [
+      { id: "u1", role: "user", timestamp: "10:00", content: "run" },
+      { id: "e1", role: "assistant", timestamp: "10:01", content: "ENOENT: worktree missing", isError: true, eventKind: "turn_failed" },
+    ];
+    expect(findLatestErrorSinceLastUser(failedLogs)?.id).toBe("e1");
+
+    const resolvedLogs: SessionLogEntry[] = [
+      ...failedLogs,
+      { id: "c1", role: "tool", timestamp: "10:02", content: "done", eventKind: "turn_completed" },
+    ];
+    expect(findLatestErrorSinceLastUser(resolvedLogs)).toBeUndefined();
+
+    const retriedLogs: SessionLogEntry[] = [
+      ...failedLogs,
+      { id: "u2", role: "user", timestamp: "10:03", content: "retry" },
+      { id: "a2", role: "assistant", timestamp: "10:04", content: "ok" },
+    ];
+    expect(findLatestErrorSinceLastUser(retriedLogs)).toBeUndefined();
+  });
+
+  it("keeps Quick Session, Epic, Orchestrator, and Goal consistent with attention queue and auto-resume", () => {
+    const qsError: QuickStandaloneSession = {
+      id: "qs-err",
+      title: "Quick Workdir Missing",
+      agent: "claude_code",
+      status: "idle",
+      summary: "作業ディレクトリが存在しません",
+      worktreeBranch: "feat/x",
+      worktreePath: "/tmp/missing",
+      updatedAtRank: 1000,
+      lastAgentEventAt: 1000,
+      pulseDigest: { summary: "", blockerReason: "ENOENT: worktree missing", nextStep: "", options: [] },
+      sessionLogs: [
+        { id: "u1", role: "user", timestamp: "10:00", content: "go" },
+        { id: "e1", role: "assistant", timestamp: "10:01", content: "ENOENT: worktree missing", isError: true, eventKind: "turn_failed" },
+      ],
+    };
+
+    const epicAuth: EpicGroup = {
+      id: "ep-1",
+      name: "Epic Auth",
+      createdAt: "2026-01-01",
+      items: [
+        {
+          id: "sub-auth",
+          epicId: "ep-1",
+          title: "Sub Auth Expired",
+          assignedAgent: "codex",
+          stage: "in_progress",
+          health: "needs_decision",
+          worktreeBranch: "feat/y",
+          worktreePath: "/tmp/y",
+          stateSummary: "401 Unauthorized: please login",
+          nextActionText: "再ログイン",
+          updatedAtRank: 2000,
+          lastAgentEventAt: 2000,
+          pulseDigest: { summary: "", blockerReason: "401 Unauthorized", nextStep: "", options: [] },
+          sessionLogs: [
+            { id: "u1", role: "user", timestamp: "10:00", content: "go" },
+            { id: "e1", role: "assistant", timestamp: "10:01", content: "401 Unauthorized", isError: true, eventKind: "turn_failed" },
+          ],
+        },
+      ],
+    };
+
+    const managedRunStates: Record<string, string> = {
+      "orchestrator:qs-err": "failed",
+      "goal:sub-auth": "auth_required",
+    };
+
+    expect(resolveSessionStopReasonFor(qsError, managedRunStates)).toBe("error");
+    expect(resolveSessionStopReasonFor(epicAuth.items[0]!, managedRunStates)).toBe("auth_required");
+
+    const attention = buildAttentionQueueItems({
+      epics: [epicAuth],
+      quickSessions: [qsError],
+      managedRunStates,
+      trackers: {},
+      providerStatuses: [],
+      autoResumeEnabled: true,
+      autoResumePaused: true,
+      nowMs: 10_000,
+    });
+    expect(attention.map((a) => [a.id, a.stopReason])).toEqual([
+      ["qs-err", "cli_error"],
+      ["sub-auth", "auth_required"],
+    ]);
+  });
+
+  it("processIncomingStreamEvents 経由で途中 tool_result 失敗後の正常終了・ユーザー入力のみ・未解消 turn_failed を区別する", () => {
+    const baseInput: ComposerActivityInput = {
+      stopping: false,
+      running: false,
+      phase: { phase: "none" },
+      needsDecision: false,
+      managedPlanQueued: false,
+      pendingTurnCount: 0,
+      hasLogs: true,
+    };
+
+    const recoveredStream = processIncomingStreamEvents({
+      sessionId: "s-recovered",
+      rawEvents: [
+        { kind: "tool_result", text: "exit status 1", is_error: true },
+        { kind: "assistant", text: "別の方法で修正し、テストが通りました。" },
+        { kind: "turn_completed", text: "done" },
+      ],
+    });
+    const recoveredLogs: SessionLogEntry[] = [
+      { id: "u1", role: "user", timestamp: "10:00", content: "直して" },
+      ...recoveredStream.newLogEntries,
+    ];
+    expect(findLatestErrorSinceLastUser(recoveredLogs)).toBeUndefined();
+    const recoveredHasReply = recoveredLogs.some((e) => isAssistantReplyEntry(e) && !e.isError);
+    expect(recoveredHasReply).toBe(true);
+    expect(
+      resolveComposerActivityLabel({
+        ...baseInput,
+        stopReason: "none",
+        hasLatestFailure: false,
+        hasAssistantReply: recoveredHasReply,
+      })
+    ).toBe("完了");
+
+    const userOnlyLogs: SessionLogEntry[] = [
+      { id: "u2", role: "user", timestamp: "10:05", content: "確認中" },
+    ];
+    expect(findLatestErrorSinceLastUser(userOnlyLogs)).toBeUndefined();
+    expect(
+      resolveComposerActivityLabel({
+        ...baseInput,
+        stopReason: "none",
+        hasLatestFailure: false,
+        hasAssistantReply: false,
+        isCompleted: false,
+      })
+    ).toBe("待機中");
+
+    const failedStream = processIncomingStreamEvents({
+      sessionId: "s-failed",
+      rawEvents: [
+        { kind: "tool_result", text: "command failed", is_error: true },
+        { kind: "turn_failed", text: "API 500 Internal Server Error", is_error: true },
+      ],
+    });
+    const failedLogs: SessionLogEntry[] = [
+      { id: "u3", role: "user", timestamp: "10:10", content: "実行して" },
+      ...failedStream.newLogEntries,
+    ];
+    const latestFail = findLatestErrorSinceLastUser(failedLogs);
+    expect(latestFail?.eventKind).toBe("turn_failed");
+    expect(
+      resolveComposerActivityLabel({
+        ...baseInput,
+        stopReason: "none",
+        hasLatestFailure: Boolean(latestFail),
+        hasAssistantReply: false,
+      })
+    ).toBe("エラー停止");
+
+    const needsInputSession: QuickStandaloneSession = {
+      id: "qs-question",
+      title: "Question",
+      agent: "codex",
+      status: "idle",
+      worktreeBranch: "feat/q",
+      worktreePath: "/tmp/q",
+      summary: "どちらにしますか？",
+      updatedAtRank: 1000,
+      lastAgentEventAt: 1000,
+      sessionLogs: [
+        { id: "u4", role: "user", timestamp: "10:15", content: "進めて" },
+        { id: "a4", role: "assistant", timestamp: "10:16", content: "AとBのどちらにしますか？" },
+      ],
+    };
+    const needsInputStop = resolveSessionStopReasonFor(needsInputSession, {});
+    expect(needsInputStop).toBe("needs_input");
+    expect(
+      resolveComposerActivityLabel({
+        ...baseInput,
+        stopReason: needsInputStop,
+        hasLatestFailure: false,
+      })
+    ).toBe("返答待ち");
+  });
+
+  it("Orchestrator 起動失敗・回答必須・認証切れ・再開成功・複数ターン最新判定を正しく判別する", () => {
+    const launchFailStatus = resolveManagedRunStatus({
+      status: "needs_input",
+      last_error: "codex launch failed: binary missing",
+      resume_requires_answer: false,
+    });
+    expect(launchFailStatus).toBe("failed");
+
+    const answerRequiredStatus = resolveManagedRunStatus({
+      status: "needs_input",
+      last_error: "",
+      resume_requires_answer: true,
+    });
+    expect(answerRequiredStatus).toBe("needs_input");
+
+    const authExpiredStatus = resolveManagedRunStatus({
+      status: "needs_input",
+      last_error: "401 Unauthorized",
+      resume_requires_answer: false,
+    });
+    expect(authExpiredStatus).toBe("auth_required");
+    expect(describeExecutionError(AUTH_REQUIRED_SUMMARY).kind).toBe("auth");
+
+    expect(resolveManagedRunStatus({ status: "completed", last_error: "", resume_requires_answer: false })).toBe(
+      "completed"
+    );
+
+    const qsOrch: QuickStandaloneSession = {
+      id: "qs-orch-fail",
+      title: "Orch Launch Fail",
+      agent: "codex",
+      status: "idle",
+      worktreeBranch: "feat/orch",
+      worktreePath: "/tmp/orch",
+      summary: "",
+      updatedAtRank: 1000,
+      lastAgentEventAt: 1000,
+      sessionLogs: [{ id: "u1", role: "user", timestamp: "12:00", content: "進めて" }],
+    };
+
+    const failStop = resolveSessionStopReasonFor(qsOrch, {
+      "orchestrator:qs-orch-fail": launchFailStatus,
+    });
+    expect(failStop).toBe("error");
+    expect(
+      resolveComposerActivityLabel({
+        stopping: false,
+        running: false,
+        phase: { phase: "none" },
+        needsDecision: false,
+        managedPlanQueued: false,
+        pendingTurnCount: 0,
+        hasLogs: true,
+        stopReason: failStop,
+      })
+    ).toBe("エラー停止");
+
+    const multiTurnLogs: SessionLogEntry[] = [
+      { id: "u1", role: "user", timestamp: "12:00", content: "最初" },
+      { id: "a1", role: "assistant", timestamp: "12:01", content: "完了しました", eventKind: "agent_message" },
+      { id: "u2", role: "user", timestamp: "12:02", content: "追加の依頼" },
+    ];
+    expect(hasAssistantReplySinceLastUser(multiTurnLogs)).toBe(false);
+    expect(
+      resolveComposerActivityLabel({
+        stopping: false,
+        running: false,
+        phase: { phase: "none" },
+        needsDecision: false,
+        managedPlanQueued: false,
+        pendingTurnCount: 0,
+        hasLogs: true,
+        stopReason: "none",
+        hasLatestFailure: false,
+        hasAssistantReply: hasAssistantReplySinceLastUser(multiTurnLogs),
+        isCompleted: false,
+      })
+    ).toBe("待機中");
   });
 });

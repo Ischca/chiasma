@@ -1259,6 +1259,8 @@
     top: 0;
     right: 0;
     bottom: 0;
+    width: min(300px, calc(100% - 16px));
+    max-width: 100%;
     z-index: 30;
     box-shadow: -8px 0 24px rgba(0, 0, 0, 0.45);
   }

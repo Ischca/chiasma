@@ -1400,3 +1400,273 @@ button.codex-stage-toggle-btn:disabled {
   font-size: 11.5px;
 }
 
+/* Sidebar Search Meta & 0-Result State (Item 6) */
+.sidebar-search-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sidebar-search-meta {
+  font-size: 11px;
+  color: #a1a1aa;
+  padding: 0 10px 4px;
+}
+
+.sidebar-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 14px 12px;
+  margin: 6px 8px;
+  border-radius: 8px;
+  border: 1px dashed rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.sidebar-search-empty-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #e4e4e7;
+}
+
+.sidebar-search-empty-desc {
+  font-size: 11.5px;
+  color: #a1a1aa;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* Overview Filter Status Bar & Progress Legend (Items 7, 8, 9) */
+.overview-filter-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.24);
+}
+
+.overview-filter-status-text {
+  font-size: 12px;
+  color: #dbeafe;
+}
+
+.overview-filter-status-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.epic-progress-legend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: #a1a1aa;
+  margin-top: 4px;
+}
+
+.epic-progress-legend .is-attention {
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.epic-sub-bullet-item {
+  min-height: 28px;
+  line-height: 1.4;
+}
+
+.sub-bullet-state-label {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: #a1a1aa;
+  flex-shrink: 0;
+  padding-left: 8px;
+}
+
+.epic-sub-bullet-item.is-filter-matched {
+  background: rgba(59, 130, 246, 0.1);
+  border-radius: 6px;
+}
+
+.epic-sub-bullet-item.is-filter-matched .sub-bullet-title {
+  color: #f4f4f6;
+  font-weight: 500;
+}
+
+.epic-sub-bullet-item.is-filter-dimmed .sub-bullet-title {
+  color: #9ca3af;
+}
+
+.epic-sub-bullet-item.is-filter-dimmed .sub-bullet-state-label {
+  color: #a1a1aa;
+}
+
+/* Contrast & Hit-target & Focus Polish (Item 9) */
+.session-item-btn,
+.sub-session-item,
+.session-item-trigger,
+.conductor-item,
+.sidebar-project-row,
+.board-sliders-btn,
+.filter-pill-btn {
+  min-height: 28px;
+}
+
+.session-item-trigger:focus-visible,
+.epic-sub-bullet-item:focus-visible,
+.filter-pill-btn:focus-visible,
+.board-sliders-btn:focus-visible,
+.attention-option-btn:focus-visible,
+.codex-changes-notice-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1.5px rgba(147, 197, 253, 0.75);
+}
+
+/* GitHub Sync Last Updated (Item 13) */
+.gh-last-updated {
+  font-size: 11px;
+  color: #a1a1aa;
+  margin-left: auto;
+}
+
+/* Subagent Progress Summary, Status Highlight, and Detail Controls (Item 10) */
+.chat-subagent.is-running .chat-turn-history-toggle {
+  border-color: rgba(56, 189, 248, 0.36);
+}
+
+.chat-subagent.is-failed .chat-turn-history-toggle {
+  border-color: rgba(248, 113, 113, 0.42);
+}
+
+.chat-subagent-marker.is-running {
+  background: #38bdf8;
+}
+
+.chat-subagent-marker.is-failed {
+  background: #f87171;
+}
+
+.chat-subagent-marker.is-completed {
+  background: #4ade80;
+}
+
+.chat-subagent-summary,
+.chat-turn-history-preview {
+  font-size: 11px;
+  color: #a1a1aa;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.chat-subagent-time {
+  font-size: 10.5px;
+  color: #8e8e98;
+  flex-shrink: 0;
+}
+
+.chat-turn-history-count.is-running,
+.subagent-pane-state.is-running {
+  color: #7dd3fc;
+}
+
+.chat-turn-history-count.is-failed,
+.subagent-pane-state.is-failed {
+  color: #fca5a5;
+}
+
+.subagent-pane-row.is-running {
+  border-left: 2px solid #38bdf8;
+}
+
+.subagent-pane-row.is-failed {
+  border-left: 2px solid #f87171;
+}
+
+.subagent-pane-row-summary {
+  display: block;
+  font-size: 11px;
+  color: #a1a1aa;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-pane-row-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.subagent-detail-topbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.subagent-detail-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Model Popover Full Summary & Search (Item 11) */
+.codex-model-current-summary {
+  padding: 6px 10px;
+  margin: 0 8px 6px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.22);
+  font-size: 11px;
+  color: #dbeafe;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.codex-model-search-row {
+  padding: 0 8px 6px;
+}
+
+.codex-model-search-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f4f6;
+  font-size: 12px;
+  outline: none;
+}
+
+.codex-model-search-input:focus {
+  border-color: rgba(96, 165, 250, 0.6);
+}
+
+.codex-orch-row-main .codex-model-row-meta {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.codex-model-menu {
+  min-width: min(280px, calc(100vw - 32px));
+  max-width: min(380px, calc(100vw - 32px));
+}
+

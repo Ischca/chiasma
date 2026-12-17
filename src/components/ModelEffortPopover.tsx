@@ -26,6 +26,7 @@ import {
   type FlyoutPlacement,
 } from "../lib/flyoutPosition";
 import { useDismissPopover } from "../lib/useDismissPopover";
+import { isImeComposingEvent } from "../lib/ime";
 import { IconCheck } from "./Icons";
 
 export type ExecutionRoleTarget = "planner" | "subagent";
@@ -271,6 +272,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
 }) => {
   const [view, setView] = useState<PopoverView>({ kind: "root" });
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>("all");
+  const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [flyout, setFlyout] = useState<FlyoutTarget | null>(null);
   const [clearingAgent, setClearingAgent] = useState<AgentKind | null>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -278,7 +280,9 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
-  useDismissPopover(true, [popoverRef, flyoutRef], onClose);
+  useDismissPopover(true, [popoverRef, flyoutRef], onClose, {
+    preserveNonEmptyInputOnEscape: true,
+  });
 
   const hasExecutionIntegration = Boolean(
     executionConfig && onChangeExecutionMode
@@ -475,7 +479,15 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
       providerFilter === "all"
         ? sortFlatModels(UNIFIED_MODEL_CATALOG)
         : UNIFIED_MODEL_CATALOG.filter((m) => m.agent === providerFilter);
-    return base;
+    const q = modelSearchQuery.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (m) =>
+        m.label.toLowerCase().includes(q) ||
+        m.shortLabel.toLowerCase().includes(q) ||
+        m.id.toLowerCase().includes(q) ||
+        m.agent.toLowerCase().includes(q)
+    );
   })();
 
   const getRovingItems = (container: HTMLElement | null): HTMLButtonElement[] => {
@@ -572,6 +584,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
 
   // eslint-disable-next-line complexity -- 上下左右キーのディスパッチ処理のため許容
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposingEvent(event)) return;
     const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const inFlyout = Boolean(activeEl && flyoutRef.current?.contains(activeEl));
 
@@ -934,6 +947,27 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
     );
   };
 
+  const currentSummaryText =
+    executionMode === "orchestrator"
+      ? `現在（オーケストレーター）: 計画 ${plannerSpec.label} (${plannerEffShort}) / 実行 ${subagentSpec.label} (${subagentEffShort})`
+      : `現在（標準）: ${standardSpec.label} · 推論 ${getEffortShortLabel(standardEffort, standardSpec.id, standardSpec.agent)}`;
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposingEvent(e)) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      getRovingItems(popoverRef.current)[0]?.focus();
+    } else if (e.key === "Escape" && modelSearchQuery) {
+      e.preventDefault();
+      e.stopPropagation();
+      setModelSearchQuery("");
+    }
+  };
+
+  const showOrchestratorRow = hasExecutionIntegration && providerFilter === "all";
+  const isOrchFlyoutOpen = flyout?.kind === "orchestrator";
+
   const renderRootView = () => (
     <>
       <div className="codex-model-menu-header">
@@ -941,12 +975,31 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
         {renderProviderFilterStrip()}
       </div>
 
+      <div
+        className="codex-model-current-summary"
+        data-testid="model-popover-current-summary"
+      >
+        {currentSummaryText}
+      </div>
+
+      <div className="codex-model-search-row">
+        <input
+          type="text"
+          data-testid="model-popover-search"
+          className="codex-model-search-input"
+          placeholder="モデル名で絞り込み"
+          value={modelSearchQuery}
+          onChange={(e) => setModelSearchQuery(e.target.value)}
+          onKeyDown={handleSearchKeyDown}
+        />
+      </div>
+
       <div className="codex-model-menu-list">
-        {hasExecutionIntegration && providerFilter === "all" && (
+        {showOrchestratorRow && (
           <div
             className={`codex-model-row${
               executionMode === "orchestrator" ? " active" : ""
-            }${flyout?.kind === "orchestrator" ? " is-flyout-open" : ""}`}
+            }${isOrchFlyoutOpen ? " is-flyout-open" : ""}`}
             onMouseEnter={(e) =>
               scheduleFlyoutOpen({ kind: "orchestrator" }, e.currentTarget)
             }
@@ -956,6 +1009,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
               type="button"
               data-flyout-kind="orchestrator"
               aria-pressed={executionMode === "orchestrator"}
+              aria-expanded={isOrchFlyoutOpen}
               className="codex-model-row-main codex-orch-row-main"
               onClick={() => {
                 if (executionMode === "orchestrator") {
@@ -974,7 +1028,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
                   setView({ kind: "orchestrator" });
                 }}
               >
-                {plannerSpec.shortLabel} {plannerEffShort} / {subagentSpec.shortLabel}{" "}
+                計画: {plannerSpec.label} {plannerEffShort} / 実行: {subagentSpec.label}{" "}
                 {subagentEffShort}
               </span>
             </button>
@@ -1047,6 +1101,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
                   }
                   data-flyout-model={hasMultipleEfforts ? m.id : undefined}
                   aria-pressed={isSelected}
+                  aria-expanded={hasMultipleEfforts ? isFlyoutOpen : undefined}
                   className="codex-model-row-main"
                   onClick={() => {
                     if (isSelected && hasMultipleEfforts) {

@@ -120,6 +120,7 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
   const [ghAvailable, setGhAvailable] = useState(true);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
 
   const [selectedNumber, setSelectedNumber] = useState<number | null>(null);
   const [detail, setDetail] = useState<GitHubPrDetail | null>(null);
@@ -127,6 +128,7 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailGhAvailable, setDetailGhAvailable] = useState(true);
   const [detailRefreshSeq, setDetailRefreshSeq] = useState(0);
+  const listSeqRef = useRef(0);
   const onSyncLinkedPrRef = useRef(props.onSyncLinkedPr);
   onSyncLinkedPrRef.current = props.onSyncLinkedPr;
 
@@ -141,6 +143,7 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
   }, [props.initialPrNumber]);
 
   const fetchPrs = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setListLoading(true);
     setListError(null);
     try {
@@ -153,17 +156,45 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
       });
       const res = await apiFetch(url);
       const data = await readJsonRecord(res);
+      if (listSeqRef.current !== seq) return;
+      if (!res.ok || !data) {
+        setPrs([]);
+        setSelectedNumber(null);
+        setListError("GitHub PR 一覧の取得に失敗しました");
+        return;
+      }
       const parsed = parseGitHubPrListResponse(data);
       setGhAvailable(parsed.ghAvailable);
+      if (!parsed.ghAvailable) {
+        setPrs([]);
+        setSelectedNumber(null);
+        return;
+      }
+      setDetailGhAvailable(true);
+      if (parsed.note && parsed.prs.length === 0) {
+        setPrs([]);
+        setSelectedNumber(null);
+        setListError(parsed.note);
+        return;
+      }
       setPrs(parsed.prs);
+      setLastUpdatedAt(
+        new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+      );
       setSelectedNumber((prev) => {
         if (prev && parsed.prs.some((p) => p.number === prev)) return prev;
         return parsed.prs[0]?.number ?? null;
       });
     } catch {
-      setListError("GitHub PR 一覧の取得に失敗しました");
+      if (listSeqRef.current === seq) {
+        setPrs([]);
+        setSelectedNumber(null);
+        setListError("GitHub PR 一覧の取得に失敗しました");
+      }
     } finally {
-      setListLoading(false);
+      if (listSeqRef.current === seq) {
+        setListLoading(false);
+      }
     }
   }, [props.repoPath, stateFilter, labelFilter, authorFilter, props.submittedSearch]);
 
@@ -172,17 +203,20 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
   }, [fetchPrs]);
 
   useEffect(() => {
+    setDetail(null);
+    setDetailError(null);
+    setDetailGhAvailable(true);
     if (!selectedNumber) {
-      setDetail(null);
-      setDetailError(null);
+      setDetailLoading(false);
       return;
     }
     const controller = new AbortController();
     setDetailLoading(true);
-    setDetailError(null);
     void (async () => {
       try {
-        const res = await apiFetch(buildPrDetailUrl(props.repoPath, selectedNumber));
+        const res = await apiFetch(buildPrDetailUrl(props.repoPath, selectedNumber), {
+          signal: controller.signal,
+        });
         const data = await readJsonRecord(res);
         if (controller.signal.aborted) return;
         const parsed = parseGitHubPrDetailResponse(data);
@@ -277,20 +311,52 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
             value={authorFilter}
             onChange={(e) => setAuthorFilter(e.target.value)}
           />
+          {lastUpdatedAt && (
+            <div className="gh-issues-counts-bar" data-testid="gh-prs-last-updated">
+              <span>{prs.length} 件表示</span>
+              <span className="gh-last-updated">
+                {listLoading ? "更新中…" : `最終更新 ${lastUpdatedAt}`}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="gh-issues-list-scroll" tabIndex={0} onKeyDown={handleListKeyDown}>
           {listLoading && prs.length === 0 ? (
-            <div className="gh-issues-list-empty">読み込み中...</div>
+            <div className="gh-issues-list-empty" data-testid="gh-prs-list-loading">
+              PR 一覧を読み込み中...
+            </div>
           ) : listError ? (
-            <div className="gh-issues-list-empty">{listError}</div>
+            <div className="gh-issues-list-empty" data-testid="gh-prs-list-error">
+              <p>{listError}</p>
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                data-testid="gh-prs-list-retry"
+                style={{ outline: "none", marginTop: 8 }}
+                onClick={() => void fetchPrs()}
+              >
+                再試行
+              </button>
+            </div>
           ) : !ghAvailable ? (
-            <div className="gh-issues-list-empty">
+            <div className="gh-issues-list-empty" data-testid="gh-prs-list-unauth">
               <IconBranch />
               <p>gh CLI が利用できないか、GitHub に未認証です</p>
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                data-testid="gh-prs-list-retry"
+                style={{ outline: "none", marginTop: 8 }}
+                onClick={() => void fetchPrs()}
+              >
+                再試行
+              </button>
             </div>
           ) : prs.length === 0 ? (
-            <div className="gh-issues-list-empty">該当する PR はありません</div>
+            <div className="gh-issues-list-empty" data-testid="gh-prs-list-empty">
+              該当する PR はありません
+            </div>
           ) : (
             prs.map((pr) => (
               <PrListRow
@@ -313,7 +379,11 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
           detail={detail}
           loading={detailLoading}
           error={detailError}
-          ghAvailable={detailGhAvailable}
+          ghAvailable={ghAvailable && detailGhAvailable}
+          listLoading={listLoading}
+          listError={listError}
+          listEmpty={!listLoading && !listError && ghAvailable && prs.length === 0}
+          onRetryList={() => void fetchPrs()}
           repoPath={props.repoPath}
           metadata={props.metadata}
           onRefreshDetail={refreshPrDetail}
