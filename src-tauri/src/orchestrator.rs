@@ -5154,7 +5154,7 @@ emit({"type": "item.completed", "item": {"id": "o1", "type": "agent_message", "t
     }
 
     fn pump(state: &DesktopAppState, pred: impl Fn(&OrchestratorRun) -> bool) -> OrchestratorRun {
-        for _ in 0..300 {
+        for _ in 0..1000 {
             state.orchestrator.tick(state);
             let run = lock_or_recover(&state.orchestrator.inner).records[0].clone();
             if pred(&run) {
@@ -8549,12 +8549,78 @@ elif "verify a and b" in prompt:
         let _ = fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn benchmark_orchestrator_speedup_scenarios() {
-        let (root, state) = fixture();
-        let peer = root.join("orch_peer.py");
+    fn bench_pump_via_wakeup(
+        state: &DesktopAppState,
+        run_id: &str,
+        timeout: Duration,
+    ) -> (OrchestratorRun, usize, u128) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut fallback_polls = 0usize;
+        let mut max_wakeup_wait_ms = 0u128;
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "benchmark run {run_id} timed out"
+            );
+            state.orchestrator.tick(state);
+            let snapshot = lock_or_recover(&state.orchestrator.inner)
+                .records
+                .iter()
+                .find(|r| r.id == run_id)
+                .cloned()
+                .expect("run must exist");
+            if matches!(snapshot.status.as_str(), "complete" | "needs_input" | "error") {
+                return (snapshot, fallback_polls, max_wakeup_wait_ms);
+            }
+            let wait_start = std::time::Instant::now();
+            let (lock, cvar) = &*state.tick_wakeup;
+            let mut pending = lock_or_recover(lock);
+            if !*pending {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let slice = remaining.min(Duration::from_millis(3000));
+                let (guard, res) = cvar.wait_timeout(pending, slice).unwrap();
+                pending = guard;
+                if res.timed_out() {
+                    fallback_polls += 1;
+                }
+            }
+            *pending = false;
+            max_wakeup_wait_ms = max_wakeup_wait_ms.max(wait_start.elapsed().as_millis());
+        }
+    }
+
+    fn bench_run_and_measure(
+        state: &DesktopAppState,
+        session_id: &str,
+        prompt: &str,
+        approval_mode: &str,
+    ) -> (OrchestratorRun, u128, usize, u128) {
+        let t0 = std::time::Instant::now();
+        let created = state
+            .orchestrator
+            .create(
+                state,
+                &obj(vec![
+                    ("session_id", s(session_id)),
+                    ("title", s(session_id)),
+                    ("prompt", s(prompt)),
+                    ("orchestrator_agent", s("codex")),
+                    ("orchestrator_model", s("gpt-6-astra@xhigh")),
+                    ("worker_agent", s("codex")),
+                    ("approval_mode", s(approval_mode)),
+                    ("base_branch", s("main")),
+                ]),
+            )
+            .unwrap();
+        let id = text(&created, "id").to_string();
+        let (done, fallbacks, max_wait_ms) =
+            bench_pump_via_wakeup(state, &id, Duration::from_secs(30));
+        (done, t0.elapsed().as_millis(), fallbacks, max_wait_ms)
+    }
+
+    fn bench_write_mock_cli(peer: &Path) {
         fs::write(
-            &peer,
+            peer,
             r##"#!/usr/bin/env python3
 import json, sys, pathlib, time
 args = sys.argv[1:]
@@ -8589,6 +8655,11 @@ def emit_msg(text):
 if "質問のみ" in prompt and "サブタスクへ分解" in prompt:
     time.sleep(0.05)
     emit_msg(json.dumps({"mode": "direct", "summary": "回答のみ", "subtasks": []}))
+elif "関連実装" in prompt and "サブタスクへ分解" in prompt:
+    time.sleep(0.05)
+    emit_msg(json.dumps({"mode": "delegate", "summary": "single", "subtasks": [
+        {"title": "Impl Combined", "role": "implementer", "prompt": "create rel.txt", "after": [], "writes": ["rel.txt"]}
+    ]}))
 elif "サブタスクへ分解" in prompt:
     time.sleep(0.05)
     if "直列比較" in prompt:
@@ -8606,7 +8677,20 @@ elif "サブタスクへ分解" in prompt:
     emit_msg(json.dumps({"mode": "delegate", "summary": "bench", "subtasks": subtasks}))
 elif "最終判定をJSONのみで返してください" in prompt:
     time.sleep(0.05)
-    emit_msg(json.dumps({"verdict": "complete", "summary": "done", "follow_up_subtasks": []}))
+    if "ユーザー補足:" in prompt and "追加で c.txt" in prompt and "c done" not in prompt:
+        emit_msg(json.dumps({"verdict": "continue", "summary": "add c", "follow_up_subtasks": [
+            {"title": "Impl C", "role": "implementer", "prompt": "create c.txt", "after": [], "writes": ["c.txt"]}
+        ]}))
+    else:
+        emit_msg(json.dumps({"verdict": "complete", "summary": "done", "follow_up_subtasks": []}))
+elif "create rel.txt" in prompt:
+    time.sleep(0.3)
+    pathlib.Path("rel.txt").write_text("rel\n")
+    emit_msg("rel done")
+elif "create c.txt" in prompt:
+    time.sleep(0.2)
+    pathlib.Path("c.txt").write_text("c\n")
+    emit_msg("c done")
 elif "create a.txt" in prompt:
     time.sleep(1.5)
     pathlib.Path("a.txt").write_text("a\n")
@@ -8624,73 +8708,66 @@ else:
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&peer).unwrap().permissions();
+            let mut perms = fs::metadata(peer).unwrap().permissions();
             perms.set_mode(0o755);
-            fs::set_permissions(&peer, perms).unwrap();
+            fs::set_permissions(peer, perms).unwrap();
         }
+    }
 
-        let t_q = std::time::Instant::now();
-        let q_created = state
-            .orchestrator
-            .create(
-                &state,
-                &obj(vec![
-                    ("session_id", s("bench-q")),
-                    ("title", s("q")),
-                    ("prompt", s("質問のみ: この構成はどうなっていますか？")),
-                    ("orchestrator_agent", s("codex")),
-                    ("orchestrator_model", s("gpt-6-astra@xhigh")),
-                    ("worker_agent", s("codex")),
-                    ("base_branch", s("main")),
-                ]),
-            )
-            .unwrap();
-        let q_done = pump(&state, |r| r.id == text(&q_created, "id") && r.status == "complete");
-        let q_ms = t_q.elapsed().as_millis();
+    #[test]
+    fn benchmark_orchestrator_speedup_scenarios() {
+        let (root, state) = fixture();
+        bench_write_mock_cli(&root.join("orch_peer.py"));
+
+        // 1. Question only (direct mode) via tick_wakeup
+        let (q_done, q_ms, q_fb, q_wait) = bench_run_and_measure(
+            &state,
+            "bench-q",
+            "質問のみ: この構成はどうなっていますか？",
+            "ask_permission",
+        );
         assert_eq!(q_done.activity.len(), 1);
         assert_eq!(q_done.activity[0].model, "gpt-6-astra@low");
 
-        let t_ser = std::time::Instant::now();
-        let ser_created = state
-            .orchestrator
-            .create(
-                &state,
-                &obj(vec![
-                    ("session_id", s("bench-ser")),
-                    ("title", s("ser")),
-                    ("prompt", s("直列比較: AとBを実装して検証")),
-                    ("orchestrator_agent", s("codex")),
-                    ("orchestrator_model", s("gpt-6-astra@xhigh")),
-                    ("worker_agent", s("codex")),
-                    ("base_branch", s("main")),
-                ]),
-            )
-            .unwrap();
-        let ser_id = text(&ser_created, "id").to_string();
-        let _ser_done = loop {
-            state.orchestrator.tick(&state);
-            let r = lock_or_recover(&state.orchestrator.inner)
-                .records
-                .iter()
-                .find(|r| r.id == ser_id)
-                .unwrap()
-                .clone();
-            if r.status == "complete" {
-                break r;
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-        let ser_ms = t_ser.elapsed().as_millis();
+        // 2. Related implementation merged into 1 task
+        let (rel_done, rel_ms, rel_fb, _) = bench_run_and_measure(
+            &state,
+            "bench-rel",
+            "関連実装: rel.txtを作成して確認",
+            "auto_approve",
+        );
+        assert_eq!(rel_done.subtasks.len(), 1);
 
-        let t_par = std::time::Instant::now();
-        let par_created = state
+        // 3. Serial comparison (overlapping writes) vs Parallel independent + dependent chain
+        let (ser_done, ser_ms, ser_fb, _) = bench_run_and_measure(
+            &state,
+            "bench-ser",
+            "直列比較: AとBを実装して検証",
+            "ask_permission",
+        );
+        assert_eq!(ser_done.subtasks.len(), 3);
+
+        let (par_done, par_ms, par_fb, par_wait) = bench_run_and_measure(
+            &state,
+            "bench-par",
+            "並列比較: AとBを実装して検証",
+            "auto_approve",
+        );
+        let par_parent = par_done.activity.iter().filter(|a| matches!(a.phase.as_str(), "plan" | "review")).count();
+        let par_workers = par_done.activity.iter().filter(|a| a.is_worker()).count();
+        assert_eq!(par_parent, 2);
+        assert_eq!(par_workers, 3);
+        assert_eq!(par_fb, 0, "wakeup path must not rely on 3s fallback polling");
+
+        // 4. Supplement (additional instruction)
+        let sup_created = state
             .orchestrator
             .create(
                 &state,
                 &obj(vec![
-                    ("session_id", s("bench-par")),
-                    ("title", s("par")),
-                    ("prompt", s("並列比較: AとBを実装して検証")),
+                    ("session_id", s("bench-sup")),
+                    ("title", s("sup")),
+                    ("prompt", s("関連実装: rel.txtを作成")),
                     ("orchestrator_agent", s("codex")),
                     ("orchestrator_model", s("gpt-6-astra@xhigh")),
                     ("worker_agent", s("codex")),
@@ -8699,37 +8776,28 @@ else:
                 ]),
             )
             .unwrap();
-        let par_id = text(&par_created, "id").to_string();
-        let par_done = loop {
-            state.orchestrator.tick(&state);
-            let r = lock_or_recover(&state.orchestrator.inner)
-                .records
-                .iter()
-                .find(|r| r.id == par_id)
-                .unwrap()
-                .clone();
-            if r.status == "complete" {
-                break r;
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-        let par_ms = t_par.elapsed().as_millis();
+        let sup_id = text(&sup_created, "id").to_string();
+        state
+            .orchestrator
+            .action(&state, &obj(vec![("id", s(&sup_id)), ("action", s("resume")), ("answer", s("追加で c.txt も作成"))]))
+            .unwrap();
+        let (sup_done, sup_fb, _) = bench_pump_via_wakeup(&state, &sup_id, Duration::from_secs(30));
+        assert_eq!(sup_done.status, "complete");
+        assert_eq!(sup_done.subtasks.len(), 2);
 
-        let par_parent_calls = par_done
-            .activity
-            .iter()
-            .filter(|a| matches!(a.phase.as_str(), "plan" | "review"))
-            .count();
-        let par_worker_calls = par_done.activity.iter().filter(|a| a.is_worker()).count();
-        assert_eq!(par_parent_calls, 2);
-        assert_eq!(par_worker_calls, 3);
-        assert_eq!(
-            par_done.subtasks.iter().filter(|t| t.status == "completed").count(),
-            3
-        );
+        // 5. Concurrent runs (Run A + Run B) via tick_wakeup
+        let t_multi = std::time::Instant::now();
+        let m1 = state.orchestrator.create(&state, &obj(vec![("session_id", s("bench-m1")), ("title", s("m1")), ("prompt", s("質問のみ: m1")), ("orchestrator_agent", s("codex")), ("orchestrator_model", s("gpt-6-astra@xhigh")), ("worker_agent", s("codex")), ("base_branch", s("main"))])).unwrap();
+        let m2 = state.orchestrator.create(&state, &obj(vec![("session_id", s("bench-m2")), ("title", s("m2")), ("prompt", s("質問のみ: m2")), ("orchestrator_agent", s("codex")), ("orchestrator_model", s("gpt-6-astra@xhigh")), ("worker_agent", s("codex")), ("base_branch", s("main"))])).unwrap();
+        let (_, m1_fb, _) = bench_pump_via_wakeup(&state, text(&m1, "id"), Duration::from_secs(15));
+        let (_, m2_fb, _) = bench_pump_via_wakeup(&state, text(&m2, "id"), Duration::from_secs(15));
+        let multi_ms = t_multi.elapsed().as_millis();
+
         println!(
-            "[BENCH] question_ms={q_ms} question_model={} serial_ms={ser_ms} parallel_ms={par_ms} parent_calls={par_parent_calls} worker_calls={par_worker_calls} plan_prompt_bytes={} review_prompt_bytes={}",
+            "[BENCH] question_ms={q_ms} q_fb={q_fb} q_wait_ms={q_wait} q_model={} related_ms={rel_ms} rel_fb={rel_fb} serial_ms={ser_ms} ser_fb={ser_fb} parallel_ms={par_ms} par_fb={par_fb} par_wait_ms={par_wait} par_parent={par_parent} par_workers={par_workers} sup_tasks={} sup_fb={sup_fb} multi_ms={multi_ms} multi_fb={} plan_bytes={} review_bytes={}",
             q_done.activity[0].model,
+            sup_done.subtasks.len(),
+            m1_fb + m2_fb,
             plan_prompt(&par_done, None).len(),
             review_prompt(&par_done, None).len(),
         );

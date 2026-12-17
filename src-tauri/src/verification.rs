@@ -586,15 +586,20 @@ mod tests {
         let r2 = repo_str.clone();
         let p1 = profile.clone();
         let p2 = profile.clone();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_h1 = Arc::clone(&entered);
         let h1 = std::thread::spawn(move || {
             c1.run_deduped(&r1, &r1, "full", &p1, "s1", "main", || {
                 e1.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(60));
+                entered_h1.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(80));
                 dummy_result(true, "cargo test")
             })
         });
         let h2 = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
+            while !entered.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             c2.run_deduped(&r2, &r2, "full", &p2, "s2", "feat/x", || {
                 e2.fetch_add(1, Ordering::SeqCst);
                 dummy_result(true, "cargo test")
