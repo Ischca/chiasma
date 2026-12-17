@@ -117,6 +117,15 @@ describe("verify-release-tag.sh", () => {
       ).status
     ).toBe(0);
 
+    // 2b. Remote tag signed by another key that conflicts with an existing local tag
+    expect(
+      runCmd(
+        "git",
+        ["-C", workDir, "-c", "gpg.format=ssh", "-c", `user.signingkey=${otherKeyPath}`, "tag", "-s", "v0.1.0-conflict", "-m", "remote evil conflict"],
+        isolatedEnv
+      ).status
+    ).toBe(0);
+
     // 3. Unsigned annotated tag and lightweight tag
     expect(runCmd("git", ["-C", workDir, "tag", "-a", "v0.1.0-unsigned-ann", "-m", "unsigned"], isolatedEnv).status).toBe(0);
     expect(runCmd("git", ["-C", workDir, "tag", "v0.1.0-lightweight"], isolatedEnv).status).toBe(0);
@@ -152,6 +161,8 @@ describe("verify-release-tag.sh", () => {
     expect(res.stdout).toContain(`VERIFIED_COMMIT=${releaseCommitSha}`);
     expect(res.stdout).toContain(`VERIFIED_FINGERPRINT=${maintFp}`);
     expect(res.stdout).toContain(`checkout ${releaseCommitSha}`);
+    const leftoverRefs = runCmd("git", ["-C", clientDir, "for-each-ref", "refs/chiasma-verify/"], isolatedEnv).stdout.trim();
+    expect(leftoverRefs).toBe("");
   });
 
   it("verifies a valid SSH-signed tag via --allowed-signers with matching fingerprint", () => {
@@ -358,5 +369,30 @@ describe("verify-release-tag.sh", () => {
     );
     expect(res.status).not.toBe(0);
     expect(res.stderr).toContain("does not exist on remote");
+  });
+
+  it("does not overwrite existing local tag or HEAD when remote tag verification fails, and cleans up temp refs", () => {
+    // Point local refs/tags/v0.1.0-conflict to the valid maintainer tag object
+    expect(runCmd("git", ["-C", clientDir, "update-ref", "refs/tags/v0.1.0-conflict", validTagOid], isolatedEnv).status).toBe(0);
+    const originalHead = runCmd("git", ["-C", clientDir, "rev-parse", "HEAD"], isolatedEnv).stdout.trim();
+
+    const res = runCmd(
+      SCRIPT_PATH,
+      [
+        "--repo",
+        clientDir,
+        "--tag",
+        "v0.1.0-conflict",
+        "--public-key",
+        maintPubPath,
+        "--expected-fingerprint",
+        maintFp,
+      ],
+      isolatedEnv
+    );
+    expect(res.status).not.toBe(0);
+    expect(runCmd("git", ["-C", clientDir, "rev-parse", "refs/tags/v0.1.0-conflict"], isolatedEnv).stdout.trim()).toBe(validTagOid);
+    expect(runCmd("git", ["-C", clientDir, "rev-parse", "HEAD"], isolatedEnv).stdout.trim()).toBe(originalHead);
+    expect(runCmd("git", ["-C", clientDir, "for-each-ref", "refs/chiasma-verify/"], isolatedEnv).stdout.trim()).toBe("");
   });
 });

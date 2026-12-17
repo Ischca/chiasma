@@ -123,7 +123,11 @@ fi
 [[ -d "$REPO_DIR" ]] || die "Repository directory not found: $REPO_DIR"
 
 TMP_DIR=""
+TEMP_REF=""
 cleanup() {
+  if [[ -n "$TEMP_REF" ]]; then
+    git -C "$REPO_DIR" update-ref -d "$TEMP_REF" >/dev/null 2>&1 || true
+  fi
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
   fi
@@ -160,23 +164,30 @@ else
   SIGNERS_FILE="$ALLOWED_SIGNERS_FILE"
 fi
 
+TARGET_REF="refs/tags/${TAG}"
 if [[ "$NO_FETCH" -eq 0 ]]; then
   REMOTE_LINE="$(git -C "$REPO_DIR" ls-remote --tags --exit-code "$REMOTE" "refs/tags/$TAG" 2>/dev/null)" \
     || die "Tag '$TAG' does not exist on remote '$REMOTE' or fetch failed"
   REMOTE_TAG_OID="$(printf '%s\n' "$REMOTE_LINE" | awk 'NR==1 {print $1}')"
   [[ -n "$REMOTE_TAG_OID" ]] || die "Failed to resolve remote tag object for '$TAG'"
 
-  git -C "$REPO_DIR" fetch --force --no-tags "$REMOTE" "refs/tags/$TAG:refs/tags/$TAG" >/dev/null 2>&1 \
+  TEMP_REF="refs/chiasma-verify/tmp-$$-${RANDOM}"
+  git -C "$REPO_DIR" fetch --force --no-tags "$REMOTE" "refs/tags/$TAG:$TEMP_REF" >/dev/null 2>&1 \
     || die "Failed to fetch tag '$TAG' from remote '$REMOTE'"
 
-  LOCAL_REF_OID="$(git -C "$REPO_DIR" rev-parse -q --verify "refs/tags/$TAG" 2>/dev/null)" \
-    || die "Failed to resolve fetched ref 'refs/tags/$TAG'"
-  [[ "$LOCAL_REF_OID" == "$REMOTE_TAG_OID" ]] \
-    || die "Fetched ref OID mismatch for '$TAG': expected $REMOTE_TAG_OID, got $LOCAL_REF_OID"
+  FETCHED_OID="$(git -C "$REPO_DIR" rev-parse -q --verify "$TEMP_REF" 2>/dev/null)" \
+    || die "Failed to resolve fetched ref '$TEMP_REF'"
+  [[ "$FETCHED_OID" == "$REMOTE_TAG_OID" ]] \
+    || die "Fetched ref OID mismatch for '$TAG': expected $REMOTE_TAG_OID, got $FETCHED_OID"
+  TARGET_REF="$TEMP_REF"
 fi
 
-TAG_OID="$(git -C "$REPO_DIR" rev-parse -q --verify "refs/tags/${TAG}^{tag}" 2>/dev/null)" \
+TAG_OID="$(git -C "$REPO_DIR" rev-parse -q --verify "${TARGET_REF}^{tag}" 2>/dev/null)" \
   || die "Tag '$TAG' is missing or is an unsigned lightweight tag"
+if [[ "$NO_FETCH" -eq 0 ]]; then
+  [[ "$TAG_OID" == "$REMOTE_TAG_OID" ]] \
+    || die "Tag object OID mismatch for '$TAG': expected $REMOTE_TAG_OID, got $TAG_OID"
+fi
 
 SIGNED_TAG_NAME="$(git -C "$REPO_DIR" cat-file tag "$TAG_OID" 2>/dev/null | awk '/^$/ {exit} /^tag / {print substr($0, 5); exit}')" \
   || die "Failed to read tag object '$TAG_OID'"

@@ -41,28 +41,38 @@
 
 ## 3. 適用前後の確認・適用・復旧コマンド
 
-### 3.1 適用前の差分確認と現状バックアップ（読み取り専用）
+### 3.1 適用前の差分確認と実行単位バックアップ領域の準備（読み取り専用）
+実行ごとに一意の安全な一時ディレクトリを確保し、変更前の Actions 設定と今回新規作成した Ruleset ID の記録先を定義します。
+
 ```bash
 set -euo pipefail
 
+RUN_BACKUP_DIR="$(mktemp -d)"
+chmod 700 "${RUN_BACKUP_DIR}"
+ACTIONS_BACKUP="${RUN_BACKUP_DIR}/actions-permissions.json"
+CREATED_RULESETS_FILE="${RUN_BACKUP_DIR}/created-tag-rulesets.tsv"
+: > "${CREATED_RULESETS_FILE}"
+
+echo "RUN_BACKUP_DIR=${RUN_BACKUP_DIR}"
+
 # 現在の Rulesets と Actions 権限を確認
 gh api repos/Ischca/chiasma/rulesets --jq '.[] | {id, name, target, enforcement}'
-gh api repos/Ischca/chiasma/actions/permissions
-
-# 復旧用に現在の Actions 設定をローカル一時ファイルへ退避
-ACTIONS_BACKUP="/tmp/chiasma-actions-permissions.backup.json"
-gh api repos/Ischca/chiasma/actions/permissions > "${ACTIONS_BACKUP}"
+gh api repos/Ischca/chiasma/actions/permissions | tee "${ACTIONS_BACKUP}"
 
 # 適用予定の JSON 内容を確認
 cat "docs/github-rulesets/release-tag-creation.json"
 cat "docs/github-rulesets/release-tag-immutability.json"
 ```
 
-### 3.2 Tag Rulesets の適用（重複作成を防止して実行）
-既存の `target == "tag"` Ruleset を名前で確認し、未作成のものだけを `POST` します。
+### 3.2 Tag Rulesets の適用（重複作成を防止し、今回作成した ID のみ記録）
+既存の `target == "tag"` Ruleset を名前で確認して重複作成を防ぎ、**今回 `POST` に成功した Ruleset の ID・名前・`target` だけ** を `${CREATED_RULESETS_FILE}` に記録します。
 
 ```bash
 set -euo pipefail
+
+[[ -n "${RUN_BACKUP_DIR:-}" && -d "${RUN_BACKUP_DIR}" ]] || { echo "Error: RUN_BACKUP_DIR is not set" >&2; exit 1; }
+CREATED_RULESETS_FILE="${RUN_BACKUP_DIR}/created-tag-rulesets.tsv"
+[[ -f "${CREATED_RULESETS_FILE}" ]] || : > "${CREATED_RULESETS_FILE}"
 
 EXISTING_RULESETS="$(gh api repos/Ischca/chiasma/rulesets)"
 
@@ -70,6 +80,8 @@ apply_tag_ruleset_if_missing() {
   local ruleset_name="$1"
   local input_file="$2"
   local existing_id=""
+  local created_resp=""
+  local created_id=""
 
   existing_id="$(printf '%s\n' "${EXISTING_RULESETS}" | jq -r --arg name "${ruleset_name}" '.[] | select(.target == "tag" and .name == $name) | .id')"
   if [[ -n "${existing_id}" ]]; then
@@ -77,7 +89,12 @@ apply_tag_ruleset_if_missing() {
     return 0
   fi
 
-  gh api --method POST repos/Ischca/chiasma/rulesets --input "${input_file}"
+  created_resp="$(gh api --method POST repos/Ischca/chiasma/rulesets --input "${input_file}")"
+  created_id="$(printf '%s\n' "${created_resp}" | jq -r '.id')"
+  [[ "${created_id}" =~ ^[0-9]+$ ]] || { echo "Error: unexpected created ruleset id '${created_id}'" >&2; exit 1; }
+
+  printf '%s\t%s\t%s\n' "${created_id}" "${ruleset_name}" "tag" >> "${CREATED_RULESETS_FILE}"
+  echo "Created '${ruleset_name}' (id=${created_id})"
 }
 
 apply_tag_ruleset_if_missing "release-tag-creation" "docs/github-rulesets/release-tag-creation.json"
@@ -90,6 +107,10 @@ apply_tag_ruleset_if_missing "release-tag-immutability" "docs/github-rulesets/re
 
 ```bash
 set -euo pipefail
+
+[[ -n "${RUN_BACKUP_DIR:-}" && -d "${RUN_BACKUP_DIR}" ]] || { echo "Error: RUN_BACKUP_DIR is not set" >&2; exit 1; }
+ACTIONS_BACKUP="${RUN_BACKUP_DIR}/actions-permissions.json"
+[[ -s "${ACTIONS_BACKUP}" ]] || { echo "Error: valid pre-change backup missing at ${ACTIONS_BACKUP}" >&2; exit 1; }
 
 CURRENT_ACTIONS="$(gh api repos/Ischca/chiasma/actions/permissions)"
 printf '%s\n' "${CURRENT_ACTIONS}" \
@@ -105,7 +126,7 @@ set -euo pipefail
 ALL_RULESETS="$(gh api repos/Ischca/chiasma/rulesets)"
 printf '%s\n' "${ALL_RULESETS}" | jq '.[] | {id, name, target, enforcement}'
 
-# 今回作成した Tag Rulesets の ID を名前と target == "tag" で特定し、詳細を確認
+# Tag Rulesets の ID を名前と target == "tag" で特定し、詳細を確認
 CREATION_RULESET_ID="$(printf '%s\n' "${ALL_RULESETS}" | jq -r '.[] | select(.target == "tag" and .name == "release-tag-creation") | .id')"
 IMMUTABILITY_RULESET_ID="$(printf '%s\n' "${ALL_RULESETS}" | jq -r '.[] | select(.target == "tag" and .name == "release-tag-immutability") | .id')"
 
@@ -119,41 +140,43 @@ gh api "repos/Ischca/chiasma/rulesets/${IMMUTABILITY_RULESET_ID}" --jq '{id, nam
 gh api repos/Ischca/chiasma/actions/permissions
 ```
 
-### 3.5 復旧・ロールバック方法（今回作成したタグ保護のみを対象・既存設定を保持）
-誤設定や運用支障が発生した場合は、**既存の `main-branch-protection`（`target: "branch"`）には触れず**、今回作成した `target == "tag"` の 2 件のみを対象として削除し、Actions 設定も変更前の値を保持して復元します。
+### 3.5 復旧・ロールバック方法（今回作成したものだけを削除・有効なバックアップがある場合のみ復元）
+誤設定や運用支障が発生した場合は、**既存の `main-branch-protection` や適用前から存在していた同名 Tag Ruleset には触れず**、`${CREATED_RULESETS_FILE}` に記録された ID と現在の名前・`target` を照合して今回作成したものだけを削除します。また、Actions 設定は有効な変更前バックアップがない場合は復元を停止し、無条件に `sha_pinning_required` を `false` に戻しません。
 
 ```bash
 set -euo pipefail
 
-# 1. 今回作成した Tag Rulesets のみを名前・種類・ID で検証して削除
-ALL_RULESETS="$(gh api repos/Ischca/chiasma/rulesets)"
+[[ -n "${RUN_BACKUP_DIR:-}" && -d "${RUN_BACKUP_DIR}" ]] || { echo "Error: RUN_BACKUP_DIR is not set" >&2; exit 1; }
+CREATED_RULESETS_FILE="${RUN_BACKUP_DIR}/created-tag-rulesets.tsv"
+ACTIONS_BACKUP="${RUN_BACKUP_DIR}/actions-permissions.json"
 
-delete_tag_ruleset_by_name() {
-  local ruleset_name="$1"
-  local target_id=""
+# 1. 有効な Actions 変更前バックアップの存在を先に検証（欠落時は無条件復元せず停止）
+[[ -s "${ACTIONS_BACKUP}" ]] || { echo "Error: Actions backup file not found: ${ACTIONS_BACKUP}" >&2; exit 1; }
+jq -e '(.enabled | type == "boolean") and (.allowed_actions | type == "string") and (.sha_pinning_required | type == "boolean")' "${ACTIONS_BACKUP}" >/dev/null \
+  || { echo "Error: Invalid Actions backup JSON: ${ACTIONS_BACKUP}" >&2; exit 1; }
 
-  target_id="$(printf '%s\n' "${ALL_RULESETS}" | jq -r --arg name "${ruleset_name}" '.[] | select(.target == "tag" and .name == $name) | .id')"
-  if [[ -z "${target_id}" ]]; then
-    echo "Skip '${ruleset_name}': not found"
-    return 0
-  fi
-  [[ "${target_id}" =~ ^[0-9]+$ ]] || { echo "Error: unexpected ID '${target_id}' for '${ruleset_name}'" >&2; exit 1; }
+# 2. 今回 POST に成功して記録された Ruleset のみを、現在の ID・名前・target と照合して削除
+if [[ -f "${CREATED_RULESETS_FILE}" && -s "${CREATED_RULESETS_FILE}" ]]; then
+  ALL_RULESETS="$(gh api repos/Ischca/chiasma/rulesets)"
+  while IFS=$'\t' read -r rec_id rec_name rec_target; do
+    [[ -n "${rec_id}" ]] || continue
+    [[ "${rec_id}" =~ ^[0-9]+$ ]] || { echo "Error: invalid recorded id '${rec_id}'" >&2; exit 1; }
 
-  echo "Deleting tag ruleset '${ruleset_name}' (id=${target_id})..."
-  gh api --method DELETE "repos/Ischca/chiasma/rulesets/${target_id}"
-}
+    matched_id="$(printf '%s\n' "${ALL_RULESETS}" | jq -r --argjson id "${rec_id}" --arg name "${rec_name}" --arg target "${rec_target}" \
+      '.[] | select(.id == $id and .name == $name and .target == $target) | .id')"
+    if [[ -z "${matched_id}" ]]; then
+      echo "Skip id=${rec_id} (${rec_name}): no longer matches current ruleset state"
+      continue
+    fi
 
-delete_tag_ruleset_by_name "release-tag-creation"
-delete_tag_ruleset_by_name "release-tag-immutability"
-
-# 2. Actions 設定の復元（退避ファイルがあればそのまま復元、なければ既存設定を保持して sha_pinning_required のみ false へ戻す）
-ACTIONS_BACKUP="/tmp/chiasma-actions-permissions.backup.json"
-if [[ -f "${ACTIONS_BACKUP}" ]]; then
-  jq '{enabled, allowed_actions, sha_pinning_required}' "${ACTIONS_BACKUP}" \
-    | gh api --method PUT repos/Ischca/chiasma/actions/permissions --input -
+    echo "Deleting created tag ruleset '${rec_name}' (id=${matched_id}, target=${rec_target})..."
+    gh api --method DELETE "repos/Ischca/chiasma/rulesets/${matched_id}"
+  done < "${CREATED_RULESETS_FILE}"
 else
-  gh api repos/Ischca/chiasma/actions/permissions \
-    | jq '{enabled, allowed_actions, sha_pinning_required: false}' \
-    | gh api --method PUT repos/Ischca/chiasma/actions/permissions --input -
+  echo "No newly created tag rulesets recorded; skipping ruleset deletion."
 fi
+
+# 3. 検証済みの変更前バックアップから Actions 設定をそのまま復元
+jq '{enabled, allowed_actions, sha_pinning_required}' "${ACTIONS_BACKUP}" \
+  | gh api --method PUT repos/Ischca/chiasma/actions/permissions --input -
 ```

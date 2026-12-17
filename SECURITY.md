@@ -54,7 +54,7 @@ Please include:
        --expected-fingerprint "SHA256:<OUT_OF_BAND_FINGERPRINT>" \
        --public-key "/path/to/verified_key.pub"
      ```
-     *(Pass `--revocation-file "/path/to/revoked_keys"` if maintaining a local SSH revocation list. On success, check out the exact `VERIFIED_COMMIT` printed by the script.)*
+     *(Pass `--revocation-file "/path/to/revoked_keys"` if maintaining a local SSH revocation list. On success, the script outputs `VERIFIED_COMMIT=<sha>` and a ready-to-run `Next: git -C ... checkout <sha>` command without altering your local tags.)*
    - **Manual SSH verification** (using an `allowed_signers` file containing only keys verified out-of-band):
      ```bash
      git fetch --tags origin && \
@@ -80,11 +80,12 @@ Please include:
    - Before checking out any code, inspect the `verify-release-tag.sh` / `git verify-tag` output and confirm that it reports a good/valid, non-revoked signature matching the maintainer identity and public key fingerprint verified via the independent channel outside GitHub. If anything fails or does not match, **stop immediately and do not check out any commit**.
    - チェックアウトする前に `verify-release-tag.sh` / `git verify-tag` の出力を確認し、GitHub 外の独立経路で照合したメンテナー ID・公開鍵フィンガープリントと一致する有効（未失効）な署名であることを確認してください。一致しない場合やエラーが出た場合は**直ちに中止し、チェックアウトしないでください**。
 4. **Check out only the verified commit SHA / 確認済みコミット SHA のみをチェックアウト**:
-   - Only after the signature and fingerprint match are confirmed, check out the exact commit SHA resolved from the verified tag object (`VERIFIED_COMMIT`):
+   - Only after the signature and fingerprint match are confirmed, run the `Next:` checkout command printed by `verify-release-tag.sh` (substituting the printed commit SHA directly), or if using the manual commands above where `VERIFIED_COMMIT` was set in your shell:
      ```bash
-     git checkout "${VERIFIED_COMMIT}"
+     git checkout "<VERIFIED_COMMIT_SHA>"
      ```
-   - Build or inspect only the source checked out at `"${VERIFIED_COMMIT}"`. / 署名とフィンガープリントの一致を確認したあとにのみ、`git checkout "${VERIFIED_COMMIT}"` で検証済みコミットへ直接切り替えて利用してください。
+     *(If using the manual steps above in the same shell, you may run `git checkout "${VERIFIED_COMMIT}"`.)*
+   - Build or inspect only the source checked out at that verified commit SHA. / 署名とフィンガープリントの一致を確認したあとにのみ、`verify-release-tag.sh` が出力した `Next:` の `git checkout <確定済みSHA>`（または同一シェルで手動設定した `VERIFIED_COMMIT`）で検証済みコミットへ直接切り替えて利用してください。
 
 ### 3. Key Rotation & Revocation / 鍵の更新・失効手順
 > **Important**: Removing a signing key from a GitHub account does **not** automatically invalidate local `git verify-tag` checks against previously cached `allowed_signers` files or local GPG keyrings.
