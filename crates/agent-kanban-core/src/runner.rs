@@ -3338,7 +3338,7 @@ pub fn resolve_orchestrator_turn_model_spec(
             .filter(|eff| eff.as_str() != "persistent")
             .min_by_key(|eff| effort_rank(eff))
             .map(String::as_str),
-        None => effort_opt.map(|_| "low"),
+        None => None,
     };
     let Some(target) = lightest_supported else {
         return bounded;
@@ -3627,6 +3627,10 @@ mod tests {
         assert_eq!(
             resolve_orchestrator_turn_model_spec("custom-unlisted", "codex", &catalog, true),
             "custom-unlisted"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("custom-unlisted@high", "codex", &catalog, true),
+            "custom-unlisted@high"
         );
         assert_eq!(resolve_orchestrator_turn_model_spec("", "codex", &catalog, true), "");
         assert!(same_base_model("claude-opus-5-5@low", "claude-opus-5-5@high"));

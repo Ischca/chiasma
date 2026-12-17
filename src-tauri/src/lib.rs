@@ -2663,6 +2663,8 @@ impl DesktopAppState {
             worktree_path,
             scope,
             &profile_snapshot,
+            session_id,
+            branch,
             || {
                 Harness2Engine::verify_worktree_with_scope(
                     &mut updated_profile,

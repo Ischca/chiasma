@@ -21,6 +21,15 @@ pub(crate) struct VerificationInputKey {
     pub scope: String,
 }
 
+impl VerificationInputKey {
+    pub(crate) fn fingerprint_string(&self) -> String {
+        format!(
+            "{}:{:016x}:{:016x}:{}",
+            self.head_oid, self.working_tree_hash, self.scripts_hash, self.scope
+        )
+    }
+}
+
 #[derive(Clone)]
 enum GateJobState {
     Running {
@@ -146,7 +155,7 @@ fn hash_working_tree(wt: &Path) -> Option<(String, u64)> {
     }
 
     let diff_out = Command::new("git")
-        .args(["-C", &wt.to_string_lossy(), "diff", "HEAD"])
+        .args(["-C", &wt.to_string_lossy(), "diff", "--binary", "HEAD"])
         .output()
         .ok()?;
     if !diff_out.status.success() {
@@ -244,12 +253,34 @@ impl VerificationCoordinator {
         cache.push_back((key, result));
     }
 
+    fn adapt_shared_result(
+        mut res: HarnessWorktreeVerificationResult,
+        caller_session_id: &str,
+        caller_branch: &str,
+        caller_worktree_path: &str,
+    ) -> HarnessWorktreeVerificationResult {
+        if !caller_session_id.is_empty() && res.session_id != caller_session_id {
+            res.session_id = caller_session_id.to_string();
+            res.lesson_recorded.id = format!("shared-{}", caller_session_id);
+        }
+        if !caller_branch.is_empty() {
+            res.branch = caller_branch.to_string();
+        }
+        if !caller_worktree_path.is_empty() {
+            res.worktree_path = caller_worktree_path.to_string();
+        }
+        res
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "呼び出し元セッション識別とキャッシュ共有のため")]
     pub(crate) fn run_deduped(
         &self,
         repo_root: &str,
         worktree_path: &str,
         scope: &str,
         profile: &HarnessProfile,
+        caller_session_id: &str,
+        caller_branch: &str,
         exec: impl FnOnce() -> HarnessWorktreeVerificationResult,
     ) -> HarnessWorktreeVerificationResult {
         let Some(key) = compute_input_key(repo_root, worktree_path, profile, scope) else {
@@ -258,7 +289,12 @@ impl VerificationCoordinator {
         };
 
         if let Some(cached) = self.cached_result(&key) {
-            return cached;
+            return Self::adapt_shared_result(
+                cached,
+                caller_session_id,
+                caller_branch,
+                worktree_path,
+            );
         }
 
         let existing_slot = {
@@ -288,7 +324,12 @@ impl VerificationCoordinator {
                     guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
                 if let Some(res) = guard.clone() {
-                    return res;
+                    return Self::adapt_shared_result(
+                        res,
+                        caller_session_id,
+                        caller_branch,
+                        worktree_path,
+                    );
                 }
                 drop(guard);
                 let _permit = self.acquire_permit();
@@ -305,13 +346,16 @@ impl VerificationCoordinator {
                     let _permit = self.acquire_permit();
                     exec()
                 };
-                self.insert_cache(key.clone(), result.clone());
-                {
+                let after_key = compute_input_key(repo_root, worktree_path, profile, scope);
+                if after_key.as_ref() == Some(&key) {
+                    if result.passed {
+                        self.insert_cache(key.clone(), result.clone());
+                    }
                     let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(result.clone());
                     slot.1.notify_all();
+                    cleanup.completed = true;
                 }
-                cleanup.completed = true;
                 result
             }
         }
@@ -350,63 +394,67 @@ impl VerificationCoordinator {
         )
     }
 
-    pub(crate) fn take_finished_gate(
+    pub(crate) fn peek_finished_gates(
         &self,
         repo_root: &str,
-        run_id: &str,
-        expected_gen: u64,
-        profile: &HarnessProfile,
-        worktree_path: &str,
-    ) -> Option<HarnessWorktreeVerificationResult> {
-        let k = (repo_root.to_string(), run_id.to_string());
-        let finished = {
-            let mut jobs = self.gate_jobs.lock().unwrap_or_else(|e| e.into_inner());
-            match jobs.get(&k) {
-                Some(GateJobState::Finished { generation, .. }) if *generation == expected_gen => {
-                    jobs.remove(&k)
-                }
+    ) -> Vec<(
+        String,
+        u64,
+        Option<VerificationInputKey>,
+        HarnessWorktreeVerificationResult,
+    )> {
+        let jobs = self.gate_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.iter()
+            .filter_map(|((r, run_id), state)| match state {
+                GateJobState::Finished {
+                    generation,
+                    key,
+                    result,
+                } if r == repo_root => Some((
+                    run_id.clone(),
+                    *generation,
+                    key.clone(),
+                    (**result).clone(),
+                )),
                 _ => None,
-            }
-        }?;
-        let GateJobState::Finished { key, result, .. } = finished else {
-            return None;
-        };
-        if let Some(gate_key) = key {
-            let current_key = compute_input_key(repo_root, worktree_path, profile, "full");
-            if current_key.as_ref() != Some(&gate_key) {
-                return None;
-            }
+            })
+            .collect()
+    }
+
+    pub(crate) fn consume_finished_gate(&self, repo_root: &str, run_id: &str, expected_gen: u64) {
+        let k = (repo_root.to_string(), run_id.to_string());
+        let mut jobs = self.gate_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            jobs.get(&k),
+            Some(GateJobState::Finished { generation, .. }) if *generation == expected_gen
+        ) {
+            jobs.remove(&k);
         }
-        Some(*result)
     }
 
     #[expect(clippy::too_many_arguments, reason = "バックグラウンド検証のコンテキスト引き渡し")]
-    pub(crate) fn try_schedule_gate(
+    pub(crate) fn schedule_gate_async(
         self: &Arc<Self>,
         repo_root: &str,
         run_id: &str,
         expected_gen: u64,
         profile: &HarnessProfile,
         worktree_path: &str,
+        caller_session_id: &str,
+        caller_branch: &str,
         wakeup: Arc<(Mutex<bool>, Condvar)>,
         runner: impl FnOnce() -> HarnessWorktreeVerificationResult + Send + 'static,
-    ) -> Option<HarnessWorktreeVerificationResult> {
-        let key = compute_input_key(repo_root, worktree_path, profile, "full");
-        if let Some(ref k) = key {
-            if let Some(cached) = self.cached_result(k) {
-                return Some(cached);
-            }
-        }
+    ) {
         let job_key = (repo_root.to_string(), run_id.to_string());
         {
             let mut jobs = self.gate_jobs.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = jobs.get(&job_key) {
                 match existing {
-                    GateJobState::Running { generation } if *generation == expected_gen => {
-                        return None;
-                    }
-                    GateJobState::Finished { generation, .. } if *generation == expected_gen => {
-                        return None;
+                    GateJobState::Running { generation }
+                    | GateJobState::Finished { generation, .. }
+                        if *generation == expected_gen =>
+                    {
+                        return;
                     }
                     _ => {}
                 }
@@ -423,8 +471,19 @@ impl VerificationCoordinator {
         let repo_owned = repo_root.to_string();
         let wt_owned = worktree_path.to_string();
         let profile_owned = profile.clone();
+        let sid_owned = caller_session_id.to_string();
+        let branch_owned = caller_branch.to_string();
         std::thread::spawn(move || {
-            let result = coord.run_deduped(&repo_owned, &wt_owned, "full", &profile_owned, runner);
+            let result = coord.run_deduped(
+                &repo_owned,
+                &wt_owned,
+                "full",
+                &profile_owned,
+                &sid_owned,
+                &branch_owned,
+                runner,
+            );
+            let after_key = compute_input_key(&repo_owned, &wt_owned, &profile_owned, "full");
             {
                 let current_gen = coord.gate_generation(&repo_owned, &job_key.1);
                 if current_gen == expected_gen {
@@ -437,7 +496,7 @@ impl VerificationCoordinator {
                             job_key,
                             GateJobState::Finished {
                                 generation: expected_gen,
-                                key,
+                                key: after_key,
                                 result: Box::new(result),
                             },
                         );
@@ -449,7 +508,6 @@ impl VerificationCoordinator {
             *pending = true;
             cvar.notify_one();
         });
-        None
     }
 }
 
@@ -529,7 +587,7 @@ mod tests {
         let p1 = profile.clone();
         let p2 = profile.clone();
         let h1 = std::thread::spawn(move || {
-            c1.run_deduped(&r1, &r1, "full", &p1, || {
+            c1.run_deduped(&r1, &r1, "full", &p1, "s1", "main", || {
                 e1.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(60));
                 dummy_result(true, "cargo test")
@@ -537,41 +595,64 @@ mod tests {
         });
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            c2.run_deduped(&r2, &r2, "full", &p2, || {
+            c2.run_deduped(&r2, &r2, "full", &p2, "s2", "feat/x", || {
                 e2.fetch_add(1, Ordering::SeqCst);
                 dummy_result(true, "cargo test")
             })
         });
-        assert!(h1.join().unwrap().passed);
-        assert!(h2.join().unwrap().passed);
+        let res1 = h1.join().unwrap();
+        let res2 = h2.join().unwrap();
+        assert!(res1.passed);
+        assert!(res2.passed);
+        assert_eq!(res2.session_id, "s2");
+        assert_eq!(res2.branch, "feat/x");
+        assert_eq!(res2.lesson_recorded.id, "shared-s2");
         assert_eq!(exec_count.load(Ordering::SeqCst), 1);
 
-        // 2. Subsequent identical call hits cache.
-        let cached = coord.run_deduped(&repo_str, &repo_str, "full", &profile, || {
+        // 2. Subsequent identical call hits cache and adapts caller session_id/branch/lesson.
+        let cached = coord.run_deduped(&repo_str, &repo_str, "full", &profile, "s3", "feat/y", || {
             exec_count.fetch_add(1, Ordering::SeqCst);
             dummy_result(true, "cargo test")
         });
         assert!(cached.passed);
+        assert_eq!(cached.session_id, "s3");
+        assert_eq!(cached.branch, "feat/y");
+        assert_eq!(cached.lesson_recorded.id, "shared-s3");
         assert_eq!(exec_count.load(Ordering::SeqCst), 1);
 
         // 3. Different scope ("fast" vs "full") does NOT share results.
-        let fast = coord.run_deduped(&repo_str, &repo_str, "fast", &profile, || {
+        let fast = coord.run_deduped(&repo_str, &repo_str, "fast", &profile, "s1", "main", || {
             exec_count.fetch_add(1, Ordering::SeqCst);
             dummy_result(true, "cargo check")
         });
         assert_eq!(fast.script_checked, "cargo check");
         assert_eq!(exec_count.load(Ordering::SeqCst), 2);
 
-        // 4. Untracked file invalidates fingerprint and triggers re-verification.
-        fs::write(repo.join("untracked.txt"), "v1").unwrap();
-        let after_untracked = coord.run_deduped(&repo_str, &repo_str, "full", &profile, || {
-            exec_count.fetch_add(1, Ordering::SeqCst);
-            dummy_result(false, "cargo test")
-        });
-        assert!(!after_untracked.passed);
-        assert_eq!(exec_count.load(Ordering::SeqCst), 3);
+        let _ = fs::remove_dir_all(repo);
+    }
 
-        // 5. Staging the file changes git status/diff representation and triggers re-verification.
+    #[test]
+    fn untracked_and_staged_changes_invalidate_verification_cache() {
+        let repo = temp_git_repo("untracked-staged");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let profile = HarnessProfile::auto_profile_repo(&repo, "untracked-staged");
+        let coord = VerificationCoordinator::new();
+        let exec_count = AtomicUsize::new(0);
+
+        let initial = coord.run_deduped(&repo_str, &repo_str, "full", &profile, "s1", "main", || {
+            exec_count.fetch_add(1, Ordering::SeqCst);
+            dummy_result(true, "cargo test")
+        });
+        assert!(initial.passed);
+
+        fs::write(repo.join("untracked.txt"), "v1").unwrap();
+        let after_untracked = coord.run_deduped(&repo_str, &repo_str, "full", &profile, "s1", "main", || {
+            exec_count.fetch_add(1, Ordering::SeqCst);
+            dummy_result(true, "cargo test")
+        });
+        assert!(after_untracked.passed);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+
         let add_out = Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -580,12 +661,91 @@ mod tests {
             .output()
             .unwrap();
         assert!(add_out.status.success());
-        let after_stage = coord.run_deduped(&repo_str, &repo_str, "full", &profile, || {
+        let after_stage = coord.run_deduped(&repo_str, &repo_str, "full", &profile, "s1", "main", || {
             exec_count.fetch_add(1, Ordering::SeqCst);
             dummy_result(true, "cargo test")
         });
         assert!(after_stage.passed);
-        assert_eq!(exec_count.load(Ordering::SeqCst), 4);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 3);
+
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn failed_verification_is_not_cached_and_retries() {
+        let repo = temp_git_repo("fail-retry");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let profile = HarnessProfile::auto_profile_repo(&repo, "fail-retry");
+        let coord = VerificationCoordinator::new();
+        let exec_count = AtomicUsize::new(0);
+
+        let first = coord.run_deduped(&repo_str, &repo_str, "full", &profile, "s1", "main", || {
+            exec_count.fetch_add(1, Ordering::SeqCst);
+            dummy_result(false, "cargo test")
+        });
+        assert!(!first.passed);
+        let retry = coord.run_deduped(&repo_str, &repo_str, "full", &profile, "s1", "main", || {
+            exec_count.fetch_add(1, Ordering::SeqCst);
+            dummy_result(false, "cargo test")
+        });
+        assert!(!retry.passed);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn mid_execution_edit_and_binary_diff_prevent_stale_cache_reuse() {
+        let repo = temp_git_repo("mid-edit");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let bin_path = repo.join("data.bin");
+        fs::write(&bin_path, [0_u8, 1, 2, 3]).unwrap();
+        for args in [
+            vec!["add", "data.bin"],
+            vec![
+                "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+                "commit", "-m", "add binary",
+            ],
+        ] {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let profile = HarnessProfile::auto_profile_repo(&repo, "mid-edit");
+        let coord = Arc::new(VerificationCoordinator::new());
+        let exec_count = Arc::new(AtomicUsize::new(0));
+
+        // Modify file mid-execution so after_key != before_key; result must NOT be cached.
+        let res = coord.run_deduped(&repo_str, &repo_str, "full", &profile, "s1", "main", || {
+            exec_count.fetch_add(1, Ordering::SeqCst);
+            fs::write(&bin_path, [0_u8, 1, 2, 99]).unwrap();
+            dummy_result(true, "cargo test")
+        });
+        assert!(res.passed);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+
+        // Next call for the new binary state must execute again (not hit stale cache).
+        let res2 = coord.run_deduped(&repo_str, &repo_str, "full", &profile, "s1", "main", || {
+            exec_count.fetch_add(1, Ordering::SeqCst);
+            dummy_result(true, "cargo test")
+        });
+        assert!(res2.passed);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+
+        // Another binary byte change invalidates the cached result via `git diff --binary HEAD`.
+        fs::write(&bin_path, [0_u8, 1, 2, 100]).unwrap();
+        let res3 = coord.run_deduped(&repo_str, &repo_str, "full", &profile, "s1", "main", || {
+            exec_count.fetch_add(1, Ordering::SeqCst);
+            dummy_result(true, "cargo test")
+        });
+        assert!(res3.passed);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 3);
 
         let _ = fs::remove_dir_all(repo);
     }

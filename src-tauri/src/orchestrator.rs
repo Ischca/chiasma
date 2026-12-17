@@ -432,6 +432,7 @@ pub struct OrchestratorRun {
     pub verifier_agent: String,
     pub verifier_model: String,
     pub verification_gate_summary: String,
+    pub verification_gate_fingerprint: String,
     pub image_paths: Vec<String>,
     activity: Vec<Activity>,
     submissions: Vec<J>,
@@ -495,6 +496,7 @@ impl OrchestratorRun {
             ("verifier_agent", s(&self.verifier_agent)),
             ("verifier_model", s(&self.verifier_model)),
             ("verification_gate_summary", s(&self.verification_gate_summary)),
+            ("verification_gate_fingerprint", s(&self.verification_gate_fingerprint)),
             ("planner_session_id", s(&self.planner_sid())),
             ("image_paths", J::Array(images)),
             ("submissions", J::Array(self.submissions.clone())),
@@ -601,6 +603,7 @@ impl OrchestratorRun {
             verifier_agent: text(v, "verifier_agent").into(),
             verifier_model: text(v, "verifier_model").into(),
             verification_gate_summary: text(v, "verification_gate_summary").into(),
+            verification_gate_fingerprint: text(v, "verification_gate_fingerprint").into(),
             image_paths: parse_image_paths(v),
             submissions: v
                 .get("submissions")
@@ -1981,6 +1984,7 @@ impl OrchestratorStore {
             },
             verifier_model: bound_planner_model(text(body, "verifier_model")),
             verification_gate_summary: String::new(),
+            verification_gate_fingerprint: String::new(),
             image_paths: if discussion_only { Vec::new() } else { image_paths },
             activity: Vec::new(),
             submissions,
@@ -2240,13 +2244,125 @@ impl OrchestratorStore {
             .get_component(&agent_kanban_core::harness2::HarnessComponentKind::Scripts)
             .is_some_and(|c| !c.content.trim().is_empty());
 
+        // Validate finished background gates and saved gate fingerprints OUTSIDE self.inner lock
+        // so heavy git fingerprint checks never block other runs, GoalStore, or UI requests.
+        let mut ready_gate_checks: Vec<(String, String, String)> = Vec::new();
+        let mut run_cwds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        {
+            let inner = lock_or_recover(&self.inner);
+            if inner.repo != repo_snapshot {
+                return;
+            }
+            for run in &inner.records {
+                run_cwds.insert(run.id.clone(), run.cwd.clone());
+                if has_scripts
+                    && run.status == "ready_review"
+                    && !run.verification_gate_summary.is_empty()
+                    && !run.verification_gate_fingerprint.is_empty()
+                {
+                    ready_gate_checks.push((
+                        run.id.clone(),
+                        run.cwd.clone(),
+                        run.verification_gate_fingerprint.clone(),
+                    ));
+                }
+            }
+        }
+        let mut invalidated_saved_gates: Vec<String> = Vec::new();
+        for (run_id, cwd, saved_fp) in ready_gate_checks {
+            let current_fp = crate::verification::compute_input_key(
+                &repo_snapshot,
+                &cwd,
+                &profile_snapshot,
+                "full",
+            )
+            .map(|k| k.fingerprint_string());
+            if current_fp.as_deref() != Some(saved_fp.as_str()) {
+                invalidated_saved_gates.push(run_id);
+            }
+        }
+        let finished_gates = state.verification_coordinator.peek_finished_gates(&repo_snapshot);
+        let mut validated_gates: Vec<(String, u64, String, String)> = Vec::new();
+        let mut stale_finished_gates: Vec<(String, u64)> = Vec::new();
+        for (run_id, gen, gate_key, res) in finished_gates {
+            let current_gen = state.verification_coordinator.gate_generation(&repo_snapshot, &run_id);
+            if gen != current_gen {
+                stale_finished_gates.push((run_id, gen));
+                continue;
+            }
+            let Some(cwd) = run_cwds.get(&run_id) else {
+                stale_finished_gates.push((run_id, gen));
+                continue;
+            };
+            let current_key = crate::verification::compute_input_key(
+                &repo_snapshot,
+                cwd,
+                &profile_snapshot,
+                "full",
+            );
+            let valid = match (gate_key, current_key) {
+                (Some(gk), Some(ck)) => gk == ck,
+                (None, None) => true,
+                _ => false,
+            };
+            if valid {
+                let fp = crate::verification::compute_input_key(
+                    &repo_snapshot,
+                    cwd,
+                    &profile_snapshot,
+                    "full",
+                )
+                .map(|k| k.fingerprint_string())
+                .unwrap_or_default();
+                validated_gates.push((
+                    run_id,
+                    gen,
+                    format_verification_gate_summary(&res),
+                    fp,
+                ));
+            } else {
+                stale_finished_gates.push((run_id, gen));
+            }
+        }
+
         let (question_launches, run_launches, separate_proposals, wake_next_tick) = {
             let mut inner = lock_or_recover(&self.inner);
             if inner.repo != repo_snapshot {
                 return;
             }
+            for run_id in invalidated_saved_gates {
+                if let Some(run) = inner.records.iter_mut().find(|r| r.id == run_id) {
+                    if run.status == "ready_review" {
+                        run.verification_gate_summary.clear();
+                        run.verification_gate_fingerprint.clear();
+                        state.verification_coordinator.invalidate_gate(&repo_snapshot, &run.id);
+                        changed = true;
+                    }
+                }
+            }
+            for (run_id, gen) in stale_finished_gates {
+                state.verification_coordinator.consume_finished_gate(&repo_snapshot, &run_id, gen);
+            }
+            for (run_id, gen, summary, fp) in validated_gates {
+                state.verification_coordinator.consume_finished_gate(&repo_snapshot, &run_id, gen);
+                if let Some(run) = inner.records.iter_mut().find(|r| r.id == run_id) {
+                    let current_gen = state.verification_coordinator.gate_generation(&repo_snapshot, &run.id);
+                    let no_running_workers = !run.subtasks.iter().any(|t| t.status == "running")
+                        && run.parallel_workers.is_empty();
+                    if gen == current_gen
+                        && !matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
+                        && run.verification_gate_summary.is_empty()
+                        && no_running_workers
+                    {
+                        run.verification_gate_summary = summary;
+                        run.verification_gate_fingerprint = fp;
+                        run.updated_at = next_rev();
+                        changed = true;
+                    }
+                }
+            }
             if has_scripts {
-                for run in inner.records.iter_mut() {
+                for run in inner.records.iter() {
                     if matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
                         || !needs_verification_gate(state, run)
                     {
@@ -2260,18 +2376,6 @@ impl OrchestratorStore {
                         continue;
                     }
                     let gen = state.verification_coordinator.gate_generation(&repo_snapshot, &run.id);
-                    if let Some(res) = state.verification_coordinator.take_finished_gate(
-                        &repo_snapshot,
-                        &run.id,
-                        gen,
-                        &profile_snapshot,
-                        &run.cwd,
-                    ) {
-                        run.verification_gate_summary = format_verification_gate_summary(&res);
-                        run.updated_at = next_rev();
-                        changed = true;
-                        continue;
-                    }
                     if state.verification_coordinator.has_running_gate(&repo_snapshot, &run.id, gen) {
                         continue;
                     }
@@ -2281,12 +2385,14 @@ impl OrchestratorStore {
                     let title = run.title.clone();
                     let branch = run.branch.clone();
                     let cwd = run.cwd.clone();
-                    if let Some(cached_res) = state.verification_coordinator.try_schedule_gate(
+                    state.verification_coordinator.schedule_gate_async(
                         &repo_snapshot,
                         &run.id,
                         gen,
                         &profile_snapshot,
                         &run.cwd,
+                        &run.session_id,
+                        &run.branch,
                         std::sync::Arc::clone(&state.tick_wakeup),
                         move || {
                             let ts = agent_kanban_core::now_iso8601_utc();
@@ -2300,11 +2406,7 @@ impl OrchestratorStore {
                                 &ts,
                             )
                         },
-                    ) {
-                        run.verification_gate_summary = format_verification_gate_summary(&cached_res);
-                        run.updated_at = next_rev();
-                        changed = true;
-                    }
+                    );
                 }
             }
             let mut q_launches = Vec::new();
@@ -2517,6 +2619,7 @@ impl OrchestratorStore {
                         let task_id = run.subtasks[task_idx].id.clone();
                         if run.subtasks[task_idx].role == "implementer" {
                             run.verification_gate_summary.clear();
+                            run.verification_gate_fingerprint.clear();
                             state.verification_coordinator.invalidate_gate(&repo_snapshot, &run.id);
                         }
                         run.start_activity("worker", task_id, pid, Vec::new());
@@ -2531,6 +2634,7 @@ impl OrchestratorStore {
                         let task_id = run.subtasks[task_idx].id.clone();
                         if run.subtasks[task_idx].role == "implementer" {
                             run.verification_gate_summary.clear();
+                            run.verification_gate_fingerprint.clear();
                             state.verification_coordinator.invalidate_gate(&repo_snapshot, &run.id);
                         }
                         if let Some(info) = isolated_wt {
@@ -2907,6 +3011,7 @@ impl OrchestratorStore {
             verifier_agent: String::new(),
             verifier_model: String::new(),
             verification_gate_summary: String::new(),
+            verification_gate_fingerprint: String::new(),
             image_paths: Vec::new(),
             activity: Vec::new(),
             submissions: Vec::new(),
@@ -3350,12 +3455,11 @@ fn bound_planner_model(spec: &str) -> String {
 }
 
 fn verification_gate_failed(summary: &str) -> bool {
-    let trimmed = summary.trim();
-    !trimmed.is_empty()
-        && (trimmed.contains("失敗")
-            || trimmed.contains("failed")
-            || trimmed.contains("error")
-            || trimmed.contains("NG"))
+    summary
+        .trim()
+        .lines()
+        .next()
+        .is_some_and(|first| first.starts_with("status=FAIL"))
 }
 
 fn should_escalate_planner(run: &OrchestratorRun) -> bool {
@@ -7720,6 +7824,7 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             last_failure_prefix: String::new(),
             limit_policy: "stop".into(),
             verification_gate_summary: String::new(),
+            verification_gate_fingerprint: String::new(),
             recorded_spine_status: String::new(),
             verifier_agent: String::new(),
             verifier_model: String::new(),
@@ -8637,6 +8742,59 @@ else:
                 .respond_session_approval_with_policy("sess-par-appr", "req-missing", true, false)
                 .is_err()
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verification_gate_failed_uses_structured_status_and_invalidates_stale_saved_gate_on_edit() {
+        assert!(!verification_gate_failed(
+            "status=PASS cmd=cargo test\n0 failed, error-handling ok"
+        ));
+        assert!(verification_gate_failed(
+            "status=FAIL cmd=cargo test\n1 failed"
+        ));
+        assert!(!verification_gate_failed(""));
+
+        let root = std::env::temp_dir().join(format!(
+            "chiasma-orch-gate-fp-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&root).unwrap();
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec![
+                "-c",
+                "user.name=QA",
+                "-c",
+                "user.email=qa@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(&args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        let repo_str = root.to_string_lossy().into_owned();
+        let profile =
+            agent_kanban_core::harness2::HarnessProfile::auto_profile_repo(&root, "gate-fp");
+        let fp1 = crate::verification::compute_input_key(&repo_str, &repo_str, &profile, "full")
+            .map(|k| k.fingerprint_string())
+            .expect("initial fingerprint");
+        fs::write(root.join("changed.txt"), "edited").unwrap();
+        let fp2 = crate::verification::compute_input_key(&repo_str, &repo_str, &profile, "full")
+            .map(|k| k.fingerprint_string())
+            .expect("updated fingerprint");
+        assert_ne!(fp1, fp2);
         let _ = fs::remove_dir_all(root);
     }
 }
