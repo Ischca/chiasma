@@ -3,13 +3,14 @@ use agent_kanban_core::harness2::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 
 const MAX_CONCURRENT_VERIFICATIONS: usize = 2;
 const MAX_CACHED_RESULTS: usize = 32;
-const MAX_UNTRACKED_HASH_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_UNTRACKED_HASH_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct VerificationInputKey {
@@ -30,6 +31,13 @@ impl VerificationInputKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GateKeyOutcome {
+    Verified(VerificationInputKey),
+    ChangedDuringRun,
+    FingerprintUnavailable,
+}
+
 #[derive(Clone)]
 enum GateJobState {
     Running {
@@ -37,12 +45,18 @@ enum GateJobState {
     },
     Finished {
         generation: u64,
-        key: Option<VerificationInputKey>,
+        outcome: GateKeyOutcome,
         result: Box<HarnessWorktreeVerificationResult>,
     },
 }
 
-type InFlightSlot = Arc<(Mutex<Option<HarnessWorktreeVerificationResult>>, Condvar)>;
+enum InFlightState {
+    Pending,
+    Ready(Box<HarnessWorktreeVerificationResult>),
+    Aborted,
+}
+
+type InFlightSlot = Arc<(Mutex<InFlightState>, Condvar)>;
 
 pub(crate) struct VerificationCoordinator {
     concurrency: Arc<(Mutex<usize>, Condvar)>,
@@ -50,6 +64,7 @@ pub(crate) struct VerificationCoordinator {
     cache: Arc<Mutex<VecDeque<(VerificationInputKey, HarnessWorktreeVerificationResult)>>>,
     gate_jobs: Arc<Mutex<HashMap<(String, String), GateJobState>>>,
     gate_generations: Arc<Mutex<HashMap<(String, String), u64>>>,
+    unavailable_attempts: Arc<Mutex<HashMap<(String, String), u32>>>,
 }
 
 impl Default for VerificationCoordinator {
@@ -80,9 +95,17 @@ struct InFlightCleanup<'a> {
 
 impl Drop for InFlightCleanup<'_> {
     fn drop(&mut self) {
-        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(self.key);
+        {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.get(self.key).is_some_and(|s| Arc::ptr_eq(s, self.slot)) {
+                guard.remove(self.key);
+            }
+        }
         if !self.completed {
+            let mut slot_guard = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*slot_guard, InFlightState::Pending) {
+                *slot_guard = InFlightState::Aborted;
+            }
             self.slot.1.notify_all();
         }
     }
@@ -191,14 +214,29 @@ fn hash_working_tree(wt: &Path) -> Option<(String, u64)> {
         let rel = std::str::from_utf8(&entry[3..]).ok()?;
         let full = wt.join(rel);
         let meta = fs::symlink_metadata(&full).ok()?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&full).ok()?;
+            hash = fnv1a_update(hash, b"\0SYMLINK\0");
+            hash = fnv1a_update(hash, rel.as_bytes());
+            hash = fnv1a_update(hash, b"\0");
+            hash = fnv1a_update(hash, target.to_string_lossy().as_bytes());
+            continue;
+        }
         if !meta.is_file() || meta.len() > MAX_UNTRACKED_HASH_BYTES {
             return None;
         }
-        let bytes = fs::read(&full).ok()?;
+        let mut file = fs::File::open(&full).ok()?;
         hash = fnv1a_update(hash, b"\0UNTRACKED\0");
         hash = fnv1a_update(hash, rel.as_bytes());
         hash = fnv1a_update(hash, b"\0");
-        hash = fnv1a_update(hash, &bytes);
+        let mut buf = [0_u8; 16 * 1024];
+        loop {
+            let read_n = file.read(&mut buf).ok()?;
+            if read_n == 0 {
+                break;
+            }
+            hash = fnv1a_update(hash, &buf[..read_n]);
+        }
     }
 
     Some((head_oid, hash))
@@ -234,6 +272,7 @@ impl VerificationCoordinator {
             cache: Arc::new(Mutex::new(VecDeque::new())),
             gate_jobs: Arc::new(Mutex::new(HashMap::new())),
             gate_generations: Arc::new(Mutex::new(HashMap::new())),
+            unavailable_attempts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -322,10 +361,10 @@ impl VerificationCoordinator {
         caller_session_id: &str,
         caller_branch: &str,
         exec: impl FnOnce() -> HarnessWorktreeVerificationResult,
-    ) -> (HarnessWorktreeVerificationResult, Option<VerificationInputKey>) {
+    ) -> (HarnessWorktreeVerificationResult, GateKeyOutcome) {
         let Some(key) = compute_input_key(repo_root, worktree_path, profile, scope) else {
             let _permit = self.acquire_permit();
-            return (exec(), None);
+            return (exec(), GateKeyOutcome::FingerprintUnavailable);
         };
 
         if let Some(cached) = self.cached_result(&key) {
@@ -336,7 +375,7 @@ impl VerificationCoordinator {
                     caller_branch,
                     worktree_path,
                 ),
-                Some(key),
+                GateKeyOutcome::Verified(key),
             );
         }
 
@@ -345,7 +384,7 @@ impl VerificationCoordinator {
             if let Some(slot) = in_flight.get(&key) {
                 Ok(Arc::clone(slot))
             } else {
-                let slot = Arc::new((Mutex::new(None), Condvar::new()));
+                let slot = Arc::new((Mutex::new(InFlightState::Pending), Condvar::new()));
                 in_flight.insert(key.clone(), Arc::clone(&slot));
                 Err(slot)
             }
@@ -355,47 +394,22 @@ impl VerificationCoordinator {
             Ok(slot) => {
                 let (lock, cvar) = &*slot;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while guard.is_none() {
-                    let still_listed = self
-                        .in_flight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains_key(&key);
-                    if !still_listed {
-                        break;
-                    }
+                while matches!(*guard, InFlightState::Pending) {
                     guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
-                if let Some(res) = guard.clone() {
+                if let InFlightState::Ready(res) = &*guard {
                     return (
                         Self::adapt_shared_result(
-                            res,
+                            (**res).clone(),
                             caller_session_id,
                             caller_branch,
                             worktree_path,
                         ),
-                        Some(key),
+                        GateKeyOutcome::Verified(key),
                     );
                 }
                 drop(guard);
-                let Some(retry_key) = compute_input_key(repo_root, worktree_path, profile, scope)
-                else {
-                    let _permit = self.acquire_permit();
-                    return (exec(), None);
-                };
-                let result = {
-                    let _permit = self.acquire_permit();
-                    exec()
-                };
-                let after_key = compute_input_key(repo_root, worktree_path, profile, scope);
-                if after_key.as_ref() == Some(&retry_key) {
-                    if result.passed {
-                        self.insert_cache(retry_key.clone(), result.clone());
-                    }
-                    (result, Some(retry_key))
-                } else {
-                    (result, None)
-                }
+                self.exec_and_verify_key(repo_root, worktree_path, scope, profile, exec)
             }
             Err(slot) => {
                 let mut cleanup = InFlightCleanup {
@@ -408,21 +422,59 @@ impl VerificationCoordinator {
                     let _permit = self.acquire_permit();
                     exec()
                 };
-                let after_key = compute_input_key(repo_root, worktree_path, profile, scope);
-                if after_key.as_ref() == Some(&key) {
-                    if result.passed {
-                        self.insert_cache(key.clone(), result.clone());
+                let outcome = match compute_input_key(repo_root, worktree_path, profile, scope) {
+                    None => GateKeyOutcome::FingerprintUnavailable,
+                    Some(after) if after != key => GateKeyOutcome::ChangedDuringRun,
+                    Some(after) => {
+                        if result.passed {
+                            self.insert_cache(after.clone(), result.clone());
+                        }
+                        {
+                            let mut in_flight =
+                                self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                            if in_flight.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                                in_flight.remove(&key);
+                            }
+                        }
+                        let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = InFlightState::Ready(Box::new(result.clone()));
+                        slot.1.notify_all();
+                        cleanup.completed = true;
+                        GateKeyOutcome::Verified(after)
                     }
-                    let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(result.clone());
-                    slot.1.notify_all();
-                    cleanup.completed = true;
-                    (result, Some(key.clone()))
-                } else {
-                    (result, None)
-                }
+                };
+                (result, outcome)
             }
         }
+    }
+
+    fn exec_and_verify_key(
+        &self,
+        repo_root: &str,
+        worktree_path: &str,
+        scope: &str,
+        profile: &HarnessProfile,
+        exec: impl FnOnce() -> HarnessWorktreeVerificationResult,
+    ) -> (HarnessWorktreeVerificationResult, GateKeyOutcome) {
+        let Some(before_key) = compute_input_key(repo_root, worktree_path, profile, scope) else {
+            let _permit = self.acquire_permit();
+            return (exec(), GateKeyOutcome::FingerprintUnavailable);
+        };
+        let result = {
+            let _permit = self.acquire_permit();
+            exec()
+        };
+        let outcome = match compute_input_key(repo_root, worktree_path, profile, scope) {
+            None => GateKeyOutcome::FingerprintUnavailable,
+            Some(after) if after != before_key => GateKeyOutcome::ChangedDuringRun,
+            Some(after) => {
+                if result.passed {
+                    self.insert_cache(after.clone(), result.clone());
+                }
+                GateKeyOutcome::Verified(after)
+            }
+        };
+        (result, outcome)
     }
 
     pub(crate) fn gate_generation(&self, repo_root: &str, run_id: &str) -> u64 {
@@ -445,8 +497,31 @@ impl VerificationCoordinator {
             let next = gens.get(&k).copied().unwrap_or(0).saturating_add(1);
             gens.insert(k.clone(), next);
         }
+        self.unavailable_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&k);
         let mut jobs = self.gate_jobs.lock().unwrap_or_else(|e| e.into_inner());
         jobs.remove(&k);
+    }
+
+    pub(crate) fn record_unavailable_attempt(&self, repo_root: &str, run_id: &str) -> u32 {
+        let k = (repo_root.to_string(), run_id.to_string());
+        let mut map = self
+            .unavailable_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = map.get(&k).copied().unwrap_or(0).saturating_add(1);
+        map.insert(k, next);
+        next
+    }
+
+    pub(crate) fn reset_unavailable_attempts(&self, repo_root: &str, run_id: &str) {
+        let k = (repo_root.to_string(), run_id.to_string());
+        self.unavailable_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&k);
     }
 
     pub(crate) fn has_running_gate(&self, repo_root: &str, run_id: &str, expected_gen: u64) -> bool {
@@ -464,7 +539,7 @@ impl VerificationCoordinator {
     ) -> Vec<(
         String,
         u64,
-        Option<VerificationInputKey>,
+        GateKeyOutcome,
         HarnessWorktreeVerificationResult,
     )> {
         let jobs = self.gate_jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -472,12 +547,12 @@ impl VerificationCoordinator {
             .filter_map(|((r, run_id), state)| match state {
                 GateJobState::Finished {
                     generation,
-                    key,
+                    outcome,
                     result,
                 } if r == repo_root => Some((
                     run_id.clone(),
                     *generation,
-                    key.clone(),
+                    outcome.clone(),
                     (**result).clone(),
                 )),
                 _ => None,
@@ -559,7 +634,7 @@ impl VerificationCoordinator {
                             job_key,
                             GateJobState::Finished {
                                 generation: expected_gen,
-                                key: verified_key,
+                                outcome: verified_key,
                                 result: Box::new(result),
                             },
                         );
@@ -872,7 +947,99 @@ mod tests {
         }
         let finished = coord.peek_finished_gates(&repo_str);
         assert_eq!(finished.len(), 1);
-        assert!(finished[0].2.is_none(), "mid-edit async gate must not attach a verified key");
+        assert_eq!(
+            finished[0].2,
+            GateKeyOutcome::ChangedDuringRun,
+            "mid-edit async gate must report ChangedDuringRun"
+        );
+
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn symlink_large_file_hash_and_inflight_abort_wakes_all_waiters_without_hang() {
+        let repo = temp_git_repo("symlink-wakeup");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let tracked = repo.join("base.txt");
+        fs::write(&tracked, "v1\n").unwrap();
+        for args in [
+            vec!["add", "base.txt"],
+            vec![
+                "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+                "commit", "-m", "add base",
+            ],
+        ] {
+            assert!(Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").args(&args).current_dir(&repo).output().unwrap().status.success());
+        }
+
+        // 1. >4 MiB untracked file (5 MiB) + symlink are safely hashed.
+        let large = repo.join("large.bin");
+        fs::write(&large, vec![7_u8; 5 * 1024 * 1024]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("base.txt", repo.join("link.txt")).unwrap();
+
+        let profile = HarnessProfile::auto_profile_repo(&repo, "symlink-wakeup");
+        let k1 = compute_input_key(&repo_str, &repo_str, &profile, "full").unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(repo.join("link.txt")).unwrap();
+            std::os::unix::fs::symlink("other.txt", repo.join("link.txt")).unwrap();
+            let k2 = compute_input_key(&repo_str, &repo_str, &profile, "full").unwrap();
+            assert_ne!(k1, k2, "symlink target change must change key");
+        }
+
+        // 2. Multiple waiters wake up cleanly if leader aborts due to mid-run edit, and re-verify new input.
+        let coord = Arc::new(VerificationCoordinator::new());
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&coord);
+        let c2 = Arc::clone(&coord);
+        let c3 = Arc::clone(&coord);
+        let e1 = Arc::clone(&entered);
+        let ec1 = Arc::clone(&exec_calls);
+        let ec2 = Arc::clone(&exec_calls);
+        let ec3 = Arc::clone(&exec_calls);
+        let r1 = repo_str.clone();
+        let r2 = repo_str.clone();
+        let r3 = repo_str.clone();
+        let p1 = profile.clone();
+        let p2 = profile.clone();
+        let p3 = profile.clone();
+        let tracked_bg = tracked.clone();
+
+        let h1 = std::thread::spawn(move || {
+            c1.run_deduped_with_key(&r1, &r1, "full", &p1, "s1", "main", || {
+                ec1.fetch_add(1, Ordering::SeqCst);
+                e1.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(150));
+                fs::write(&tracked_bg, "v2\n").unwrap();
+                dummy_result(true, "cargo test")
+            })
+        });
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let h2 = std::thread::spawn(move || {
+            c2.run_deduped_with_key(&r2, &r2, "full", &p2, "s2", "main", || {
+                ec2.fetch_add(1, Ordering::SeqCst);
+                dummy_result(true, "cargo test")
+            })
+        });
+        let h3 = std::thread::spawn(move || {
+            c3.run_deduped_with_key(&r3, &r3, "full", &p3, "s3", "main", || {
+                ec3.fetch_add(1, Ordering::SeqCst);
+                dummy_result(true, "cargo test")
+            })
+        });
+
+        let (res1, out1) = h1.join().unwrap();
+        let (res2, out2) = h2.join().unwrap();
+        let (res3, out3) = h3.join().unwrap();
+        assert!(res1.passed && res2.passed && res3.passed);
+        assert_eq!(out1, GateKeyOutcome::ChangedDuringRun);
+        assert!(matches!(out2, GateKeyOutcome::Verified(_)));
+        assert!(matches!(out3, GateKeyOutcome::Verified(_)));
+        assert!(exec_calls.load(Ordering::SeqCst) >= 2);
 
         let _ = fs::remove_dir_all(repo);
     }

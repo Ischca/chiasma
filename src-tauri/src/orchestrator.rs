@@ -2369,7 +2369,8 @@ impl OrchestratorStore {
         let finished_gates = state.verification_coordinator.peek_finished_gates(&repo_snapshot);
         let mut validated_gates: Vec<(String, u64, String, String)> = Vec::new();
         let mut stale_finished_gates: Vec<(String, u64)> = Vec::new();
-        for (run_id, gen, gate_key, res) in finished_gates {
+        let mut unavailable_stops: Vec<String> = Vec::new();
+        for (run_id, gen, outcome, res) in finished_gates {
             let current_gen = state.verification_coordinator.gate_generation(&repo_snapshot, &run_id);
             if gen != current_gen {
                 stale_finished_gates.push((run_id, gen));
@@ -2379,24 +2380,40 @@ impl OrchestratorStore {
                 stale_finished_gates.push((run_id, gen));
                 continue;
             };
-            let current_key = crate::verification::compute_input_key(
-                &repo_snapshot,
-                cwd,
-                &profile_snapshot,
-                "full",
-            );
-            if let (Some(gk), Some(ck)) = (gate_key, current_key) {
-                if gk == ck {
-                    validated_gates.push((
-                        run_id,
-                        gen,
-                        format_verification_gate_summary(&res),
-                        ck.fingerprint_string(),
-                    ));
-                    continue;
+            match outcome {
+                crate::verification::GateKeyOutcome::Verified(gk) => {
+                    state.verification_coordinator.reset_unavailable_attempts(&repo_snapshot, &run_id);
+                    let current_key = crate::verification::compute_input_key(
+                        &repo_snapshot,
+                        cwd,
+                        &profile_snapshot,
+                        "full",
+                    );
+                    if current_key.as_ref() == Some(&gk) {
+                        validated_gates.push((
+                            run_id,
+                            gen,
+                            format_verification_gate_summary(&res),
+                            gk.fingerprint_string(),
+                        ));
+                    } else {
+                        stale_finished_gates.push((run_id, gen));
+                    }
+                }
+                crate::verification::GateKeyOutcome::ChangedDuringRun => {
+                    state.verification_coordinator.reset_unavailable_attempts(&repo_snapshot, &run_id);
+                    stale_finished_gates.push((run_id, gen));
+                }
+                crate::verification::GateKeyOutcome::FingerprintUnavailable => {
+                    let attempts = state
+                        .verification_coordinator
+                        .record_unavailable_attempt(&repo_snapshot, &run_id);
+                    if attempts >= 2 {
+                        unavailable_stops.push(run_id.clone());
+                    }
+                    stale_finished_gates.push((run_id, gen));
                 }
             }
-            stale_finished_gates.push((run_id, gen));
         }
 
         let (question_launches, run_launches, separate_proposals, wake_next_tick) = {
@@ -2416,6 +2433,20 @@ impl OrchestratorStore {
             }
             for (run_id, gen) in stale_finished_gates {
                 state.verification_coordinator.consume_finished_gate(&repo_snapshot, &run_id, gen);
+            }
+            for run_id in unavailable_stops {
+                if let Some(run) = inner.records.iter_mut().find(|r| r.id == run_id) {
+                    if !matches!(run.status.as_str(), "paused" | "complete" | "needs_input") {
+                        let msg = "検証対象の入力指紋を継続的に取得できないため検証を確定できません（巨大ファイルやアクセス不能なファイルを確認してください）。".to_string();
+                        run.last_error = msg.clone();
+                        run.question = msg;
+                        run.requires_user_decision = true;
+                        run.status = "needs_input".into();
+                        run.updated_at = next_rev();
+                        state.verification_coordinator.invalidate_gate(&repo_snapshot, &run.id);
+                        changed = true;
+                    }
+                }
             }
             for (run_id, gen, summary, fp) in validated_gates {
                 state.verification_coordinator.consume_finished_gate(&repo_snapshot, &run_id, gen);
@@ -9660,6 +9691,153 @@ for line in sys.stdin:
             assert!(std::time::Instant::now() < deadline2);
             thread::sleep(Duration::from_millis(20));
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn async_gate_stops_boundedly_when_fingerprint_stays_unavailable_and_recovers_after_mid_edit() {
+        let (root, state) = fixture();
+        let wt = root.join("wt-unavail");
+        fs::create_dir_all(&wt).unwrap();
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec![
+                "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+                "commit", "--allow-empty", "-m", "init",
+            ],
+        ] {
+            assert!(Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").args(&args).current_dir(&wt).output().unwrap().status.success());
+        }
+        {
+            let mut profile = lock_or_recover(&state.harness_profile);
+            profile.update_component(
+                agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                "echo ok",
+                "test",
+            );
+        }
+        let repo_str = lock_or_recover(&state.orchestrator.inner).repo.clone();
+        let wt_str = wt.to_string_lossy().into_owned();
+        let run_id = "orch-unavail".to_string();
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let mut run = dummy_dep_test_run();
+            run.id = run_id.clone();
+            run.repo = repo_str.clone();
+            run.cwd = wt_str.clone();
+            run.status = "ready_subtask".into();
+            run.subtasks = vec![OrchestratorSubtask {
+                id: "subtask-1".into(),
+                title: "impl".into(),
+                role: "implementer".into(),
+                prompt: "do".into(),
+                status: "completed".into(),
+                summary: "ok".into(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+                writes: vec!["a.txt".into()],
+                reads: vec!["a.txt".into()],
+                shared_resources: Vec::new(),
+                has_side_effects: false,
+            }];
+            inner.records.push(run);
+        }
+
+        // 1. Over-limit untracked file (65 MiB sparse) makes fingerprint unavailable -> stops cleanly at needs_input after bounded retries.
+        let huge = fs::File::create(wt.join("huge.bin")).unwrap();
+        huge.set_len(65 * 1024 * 1024).unwrap();
+        drop(huge);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let stopped = loop {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for unavailable fingerprint stop");
+            state.orchestrator.tick(&state);
+            let run = lock_or_recover(&state.orchestrator.inner)
+                .records
+                .iter()
+                .find(|r| r.id == run_id)
+                .unwrap()
+                .clone();
+            if run.status == "needs_input" {
+                break run;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(stopped.last_error.contains("入力指紋"), "unexpected err: {}", stopped.last_error);
+
+        // 2. Remove huge file, resume, and verify mid-edit -> automatic re-verification completes with new input.
+        fs::remove_file(wt.join("huge.bin")).unwrap();
+        let profile_snap = lock_or_recover(&state.harness_profile).clone();
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = inner.records.iter_mut().find(|r| r.id == run_id).unwrap();
+            run.status = "ready_subtask".into();
+            run.last_error.clear();
+            run.question.clear();
+            run.requires_user_decision = false;
+            run.verification_gate_summary.clear();
+        }
+        state.verification_coordinator.invalidate_gate(&repo_str, &run_id);
+        let gen = state.verification_coordinator.gate_generation(&repo_str, &run_id);
+        let wt_bg = wt.clone();
+        state.verification_coordinator.schedule_gate_async(
+            &repo_str,
+            &run_id,
+            gen,
+            &profile_snap,
+            &wt_str,
+            "sess-dep",
+            "main",
+            std::sync::Arc::clone(&state.tick_wakeup),
+            move || {
+                fs::write(wt_bg.join("new_input.txt"), "v2\n").unwrap();
+                agent_kanban_core::harness2::HarnessWorktreeVerificationResult {
+                    session_id: "sess-dep".into(),
+                    branch: "main".into(),
+                    worktree_path: wt_bg.to_string_lossy().into_owned(),
+                    scope: "full".into(),
+                    script_checked: "stale-mid-edit".into(),
+                    passed: true,
+                    additions: 0,
+                    deletions: 0,
+                    has_conflicts: false,
+                    modified_files: Vec::new(),
+                    findings: Vec::new(),
+                    output_tail: "stale".into(),
+                    diagnostics: Vec::new(),
+                    lesson_recorded: agent_kanban_core::harness2::HarnessLesson {
+                        id: "l1".into(),
+                        target_component: agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                        trigger_source: "test".into(),
+                        summary: "test".into(),
+                        applied_patch: String::new(),
+                        created_at: "2026-01-01T00:00:00Z".into(),
+                    },
+                }
+            },
+        );
+        while state.verification_coordinator.peek_finished_gates(&repo_str).is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // First tick rejects stale mid-edit PASS and schedules fresh verification; wait until summary populates.
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
+        let verified_run = loop {
+            assert!(std::time::Instant::now() < deadline2, "timed out waiting for fresh gate");
+            state.orchestrator.tick(&state);
+            let run = lock_or_recover(&state.orchestrator.inner)
+                .records
+                .iter()
+                .find(|r| r.id == run_id)
+                .unwrap()
+                .clone();
+            if !run.verification_gate_summary.is_empty() {
+                break run;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!verified_run.verification_gate_summary.contains("stale-mid-edit"));
+        assert!(!verified_run.verification_gate_fingerprint.is_empty());
+
         let _ = fs::remove_dir_all(root);
     }
 }
