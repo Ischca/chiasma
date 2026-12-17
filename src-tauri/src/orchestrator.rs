@@ -8742,6 +8742,7 @@ elif "verify a and b" in prompt:
         let id = text(&created, "id").to_string();
         let (done, fallbacks, max_wait_ms) =
             bench_pump_via_wakeup(state, &id, Duration::from_secs(30));
+        assert_eq!(done.status, "complete");
         (done, t0.elapsed().as_millis(), fallbacks, max_wait_ms)
     }
 
@@ -8916,8 +8917,10 @@ else:
         let t_multi = std::time::Instant::now();
         let m1 = state.orchestrator.create(&state, &obj(vec![("session_id", s("bench-m1")), ("title", s("m1")), ("prompt", s("質問のみ: m1")), ("orchestrator_agent", s("codex")), ("orchestrator_model", s("gpt-6-astra@xhigh")), ("worker_agent", s("codex")), ("base_branch", s("main"))])).unwrap();
         let m2 = state.orchestrator.create(&state, &obj(vec![("session_id", s("bench-m2")), ("title", s("m2")), ("prompt", s("質問のみ: m2")), ("orchestrator_agent", s("codex")), ("orchestrator_model", s("gpt-6-astra@xhigh")), ("worker_agent", s("codex")), ("base_branch", s("main"))])).unwrap();
-        let (_, m1_fb, _) = bench_pump_via_wakeup(&state, text(&m1, "id"), Duration::from_secs(15));
-        let (_, m2_fb, _) = bench_pump_via_wakeup(&state, text(&m2, "id"), Duration::from_secs(15));
+        let (m1_done, m1_fb, _) = bench_pump_via_wakeup(&state, text(&m1, "id"), Duration::from_secs(15));
+        let (m2_done, m2_fb, _) = bench_pump_via_wakeup(&state, text(&m2, "id"), Duration::from_secs(15));
+        assert_eq!(m1_done.status, "complete");
+        assert_eq!(m2_done.status, "complete");
         let multi_ms = t_multi.elapsed().as_millis();
 
         println!(
