@@ -149,6 +149,92 @@ fn hash_scripts(profile: &HarnessProfile, scope: &str) -> u64 {
     hash
 }
 
+fn hash_metadata_fingerprint(mut hash: u64, rel: &str, kind_tag: &[u8], meta: &fs::Metadata) -> u64 {
+    hash = fnv1a_update(hash, kind_tag);
+    hash = fnv1a_update(hash, rel.as_bytes());
+    hash = fnv1a_update(hash, b"\0");
+    hash = fnv1a_update(hash, &meta.len().to_le_bytes());
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0_u128, |d| d.as_nanos());
+    hash = fnv1a_update(hash, &mtime_nanos.to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hash = fnv1a_update(hash, &meta.ino().to_le_bytes());
+        hash = fnv1a_update(hash, &meta.mode().to_le_bytes());
+    }
+    hash
+}
+
+fn hash_nested_git_dir(mut hash: u64, dir: &Path, rel: &str, meta: &fs::Metadata, depth: u8) -> u64 {
+    if depth >= 1 {
+        return hash_metadata_fingerprint(hash, rel, b"\0DIR\0", meta);
+    }
+    let dir_str = dir.to_string_lossy();
+    let head_out = Command::new("git").args(["-C", &dir_str, "rev-parse", "HEAD"]).output();
+    let status_out = Command::new("git")
+        .args(["-C", &dir_str, "status", "--porcelain=v1", "-z", "-uall"])
+        .output();
+    match (head_out, status_out) {
+        (Ok(h), Ok(s)) if h.status.success() && s.status.success() => {
+            hash = fnv1a_update(hash, b"\0NESTED_GIT\0");
+            hash = fnv1a_update(hash, rel.as_bytes());
+            hash = fnv1a_update(hash, b"\0");
+            hash = fnv1a_update(hash, &h.stdout);
+            hash = fnv1a_update(hash, b"\0");
+            hash = fnv1a_update(hash, &s.stdout);
+            for entry in s.stdout.split(|&b| b == 0) {
+                if entry.len() >= 4 && entry.starts_with(b"?? ") {
+                    if let Ok(sub_rel) = std::str::from_utf8(&entry[3..]) {
+                        if let Some(next_hash) = hash_untracked_entry(hash, dir, sub_rel, depth + 1) {
+                            hash = next_hash;
+                        }
+                    }
+                }
+            }
+            hash
+        }
+        _ => hash_metadata_fingerprint(hash, rel, b"\0DIR\0", meta),
+    }
+}
+
+fn hash_untracked_entry(mut hash: u64, wt: &Path, rel: &str, depth: u8) -> Option<u64> {
+    let full = wt.join(rel);
+    let meta = fs::symlink_metadata(&full).ok()?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(&full).ok()?;
+        hash = fnv1a_update(hash, b"\0SYMLINK\0");
+        hash = fnv1a_update(hash, rel.as_bytes());
+        hash = fnv1a_update(hash, b"\0");
+        return Some(fnv1a_update(hash, target.to_string_lossy().as_bytes()));
+    }
+    if meta.is_dir() {
+        return Some(hash_nested_git_dir(hash, &full, rel, &meta, depth));
+    }
+    if !meta.is_file() {
+        return Some(hash_metadata_fingerprint(hash, rel, b"\0SPECIAL\0", &meta));
+    }
+    if meta.len() > MAX_UNTRACKED_HASH_BYTES {
+        return Some(hash_metadata_fingerprint(hash, rel, b"\0LARGE\0", &meta));
+    }
+    let mut file = fs::File::open(&full).ok()?;
+    hash = fnv1a_update(hash, b"\0UNTRACKED\0");
+    hash = fnv1a_update(hash, rel.as_bytes());
+    hash = fnv1a_update(hash, b"\0");
+    let mut buf = [0_u8; 16 * 1024];
+    loop {
+        let read_n = file.read(&mut buf).ok()?;
+        if read_n == 0 {
+            break;
+        }
+        hash = fnv1a_update(hash, &buf[..read_n]);
+    }
+    Some(hash)
+}
+
 fn hash_working_tree(wt: &Path) -> Option<(String, u64)> {
     let head_out = Command::new("git")
         .args(["-C", &wt.to_string_lossy(), "rev-parse", "HEAD"])
@@ -212,31 +298,7 @@ fn hash_working_tree(wt: &Path) -> Option<(String, u64)> {
             continue;
         }
         let rel = std::str::from_utf8(&entry[3..]).ok()?;
-        let full = wt.join(rel);
-        let meta = fs::symlink_metadata(&full).ok()?;
-        if meta.file_type().is_symlink() {
-            let target = fs::read_link(&full).ok()?;
-            hash = fnv1a_update(hash, b"\0SYMLINK\0");
-            hash = fnv1a_update(hash, rel.as_bytes());
-            hash = fnv1a_update(hash, b"\0");
-            hash = fnv1a_update(hash, target.to_string_lossy().as_bytes());
-            continue;
-        }
-        if !meta.is_file() || meta.len() > MAX_UNTRACKED_HASH_BYTES {
-            return None;
-        }
-        let mut file = fs::File::open(&full).ok()?;
-        hash = fnv1a_update(hash, b"\0UNTRACKED\0");
-        hash = fnv1a_update(hash, rel.as_bytes());
-        hash = fnv1a_update(hash, b"\0");
-        let mut buf = [0_u8; 16 * 1024];
-        loop {
-            let read_n = file.read(&mut buf).ok()?;
-            if read_n == 0 {
-                break;
-            }
-            hash = fnv1a_update(hash, &buf[..read_n]);
-        }
+        hash = hash_untracked_entry(hash, wt, rel, 0)?;
     }
 
     Some((head_oid, hash))
@@ -1040,6 +1102,51 @@ mod tests {
         assert!(matches!(out2, GateKeyOutcome::Verified(_)));
         assert!(matches!(out3, GateKeyOutcome::Verified(_)));
         assert!(exec_calls.load(Ordering::SeqCst) >= 2);
+
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn nested_git_repo_and_65mib_sparse_file_produce_valid_and_sensitive_keys() {
+        let repo = temp_git_repo("nested-large");
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        // Create an untracked nested git repository.
+        let nested = repo.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec![
+                "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+                "commit", "--allow-empty", "-m", "nested init",
+            ],
+        ] {
+            assert!(Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").args(&args).current_dir(&nested).output().unwrap().status.success());
+        }
+
+        // Create an untracked 65 MiB sparse file (> MAX_UNTRACKED_HASH_BYTES).
+        let huge_path = repo.join("huge.bin");
+        let huge = fs::File::create(&huge_path).unwrap();
+        huge.set_len(65 * 1024 * 1024).unwrap();
+        drop(huge);
+
+        let profile = HarnessProfile::auto_profile_repo(&repo, "nested-large");
+        let k1 = compute_input_key(&repo_str, &repo_str, &profile, "full")
+            .expect("nested git repo and 65 MiB file must still produce a key");
+
+        // Changing a file inside the nested git repo changes the key.
+        fs::write(nested.join("inner.txt"), "changed\n").unwrap();
+        let k2 = compute_input_key(&repo_str, &repo_str, &profile, "full")
+            .expect("key after nested edit");
+        assert_ne!(k1, k2, "nested git repo change must invalidate key");
+
+        // Changing the >64 MiB file's size changes the key.
+        let huge_edit = fs::OpenOptions::new().write(true).open(&huge_path).unwrap();
+        huge_edit.set_len(66 * 1024 * 1024).unwrap();
+        drop(huge_edit);
+        let k3 = compute_input_key(&repo_str, &repo_str, &profile, "full")
+            .expect("key after large file resize");
+        assert_ne!(k2, k3, "65 MiB -> 66 MiB resize must invalidate key");
 
         let _ = fs::remove_dir_all(repo);
     }

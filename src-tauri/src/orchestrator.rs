@@ -9819,10 +9819,16 @@ for line in sys.stdin:
             inner.records.push(run);
         }
 
-        // 1. Over-limit untracked file (65 MiB sparse) makes fingerprint unavailable -> stops cleanly at needs_input after bounded retries.
-        let huge = fs::File::create(wt.join("huge.bin")).unwrap();
-        huge.set_len(65 * 1024 * 1024).unwrap();
-        drop(huge);
+        // 1. Truly unreadable untracked file (mode 0o000) makes fingerprint unavailable -> stops cleanly at needs_input after bounded retries.
+        let unreadable = wt.join("unreadable.bin");
+        fs::write(&unreadable, "secret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&unreadable).unwrap().permissions();
+            perms.set_mode(0o000);
+            fs::set_permissions(&unreadable, perms).unwrap();
+        }
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let stopped = loop {
@@ -9841,8 +9847,15 @@ for line in sys.stdin:
         };
         assert!(stopped.last_error.contains("入力指紋"), "unexpected err: {}", stopped.last_error);
 
-        // 2. Remove huge file, resume, and verify mid-edit -> automatic re-verification completes with new input.
-        fs::remove_file(wt.join("huge.bin")).unwrap();
+        // 2. Restore permissions & remove unreadable file, resume, and verify mid-edit -> automatic re-verification completes with new input.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&unreadable).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&unreadable, perms).unwrap();
+        }
+        fs::remove_file(&unreadable).unwrap();
         let profile_snap = lock_or_recover(&state.harness_profile).clone();
         {
             let mut inner = lock_or_recover(&state.orchestrator.inner);
@@ -10048,6 +10061,68 @@ for line in sys.stdin:
         assert!(run.subtasks[1].summary.contains("プロセス終了を確認できない"));
         cleanup_parallel_worktree(&state, &info_rst);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unignored_nested_worktree_in_cwd_completes_verification_gate_without_stopping() {
+        let (root, state) = fixture();
+        {
+            let mut profile = lock_or_recover(&state.harness_profile);
+            profile.update_component(
+                agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                "echo ok",
+                "test",
+            );
+        }
+        let repo_str = lock_or_recover(&state.orchestrator.inner).repo.clone();
+        let wt_str = root.to_string_lossy().into_owned();
+        let run_id = "orch-nested-wt".to_string();
+        let mut run = dummy_dep_test_run();
+        run.id = run_id.clone();
+        run.repo = repo_str.clone();
+        run.cwd = wt_str.clone();
+        run.status = "ready_subtask".into();
+        run.subtasks = vec![OrchestratorSubtask {
+            id: "subtask-1".into(),
+            title: "impl".into(),
+            role: "implementer".into(),
+            prompt: "do".into(),
+            status: "completed".into(),
+            summary: "ok".into(),
+            source: Some(SubtaskSource::Plan),
+            context_from: None,
+            writes: vec!["a.txt".into()],
+            reads: vec!["a.txt".into()],
+            shared_resources: Vec::new(),
+            has_side_effects: false,
+        }];
+        // Create an isolated worktree under <repo>/.worktrees without ignoring `.worktrees/` in .gitignore.
+        let preserved = create_parallel_implementer_worktree(&state, &run, "pw-preserved", "preserved").unwrap();
+        fs::write(Path::new(&preserved.path).join("wip.txt"), "wip\n").unwrap();
+        run.parallel_worktrees.insert("pw-preserved".into(), preserved.clone());
+        lock_or_recover(&state.orchestrator.inner).records.push(run);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let verified_run = loop {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for gate with unignored .worktrees");
+            state.orchestrator.tick(&state);
+            let snapshot = lock_or_recover(&state.orchestrator.inner)
+                .records
+                .iter()
+                .find(|r| r.id == run_id)
+                .unwrap()
+                .clone();
+            assert_ne!(snapshot.status, "needs_input", "must not stop at needs_input: {}", snapshot.last_error);
+            if !snapshot.verification_gate_summary.is_empty() {
+                break snapshot;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(verified_run.verification_gate_summary.starts_with("status=PASS"));
+        assert!(!verified_run.verification_gate_fingerprint.is_empty());
+
+        cleanup_parallel_worktree(&state, &preserved);
         let _ = fs::remove_dir_all(root);
     }
 }
