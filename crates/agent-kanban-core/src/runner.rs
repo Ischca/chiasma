@@ -1167,6 +1167,16 @@ struct AcpRuntimeState {
     pending_sync_rpc: HashMap<u64, mpsc::Sender<Result<JsonValue, String>>>,
 }
 
+#[derive(Clone, Debug)]
+struct CodexResidentState {
+    thread_id: String,
+    next_rpc_id: i64,
+    cwd: String,
+    approval_mode: String,
+    chiasma_mcp_only: bool,
+    keep_alive: bool,
+}
+
 struct ManagedProcess {
     pid: u32,
     agent: AgentKind,
@@ -1186,6 +1196,7 @@ struct ManagedProcess {
     turn_seq: u64,
     acp: Option<AcpRuntimeState>,
     codex_children: Option<Arc<Mutex<CodexSubagentRollouts>>>,
+    codex_resident: Option<CodexResidentState>,
     pending_codex_rpc_ids: HashMap<String, CodexApprovalRpcInfo>,
     change_notifier: Arc<(Mutex<u64>, Condvar)>,
     finish_wakeup: Option<Arc<(Mutex<bool>, Condvar)>>,
@@ -1200,6 +1211,7 @@ enum CodexHandshakeStage {
 struct CodexAppServerHandshake {
     stage: CodexHandshakeStage,
     launch: CodexAppServerLaunch,
+    thread_id: Option<String>,
 }
 
 impl CodexAppServerHandshake {
@@ -1207,6 +1219,7 @@ impl CodexAppServerHandshake {
         Self {
             stage: CodexHandshakeStage::AwaitingInitialize,
             launch,
+            thread_id: None,
         }
     }
 
@@ -1242,6 +1255,7 @@ impl CodexAppServerHandshake {
                     return Vec::new();
                 };
                 self.stage = CodexHandshakeStage::ActiveTurn;
+                self.thread_id = Some(tid.to_string());
                 let turn_req = self.launch.turn_request_template.replace(
                     CODEX_THREAD_ID_PLACEHOLDER,
                     &crate::json::escape_json_str(tid),
@@ -1506,8 +1520,16 @@ impl LiveProcessRunner {
                 && !g.group_terminated
                 && g.child.is_some()
                 && lock_or_recover(&g.stdin).is_some();
+            let is_live_resident_codex = g
+                .codex_resident
+                .as_ref()
+                .is_some_and(|r| r.keep_alive && !r.thread_id.is_empty())
+                && !g.group_terminated
+                && g.child.is_some()
+                && lock_or_recover(&g.stdin).is_some();
             if matches!(g.status, SessionStatus::Completed | SessionStatus::Failed)
                 && !is_live_resident_acp
+                && !is_live_resident_codex
             {
                 finished.push((k, g.finished_seq));
             }
@@ -1696,9 +1718,177 @@ impl LiveProcessRunner {
                 true,
                 origin,
                 extra_env,
-                Some(launch.clone()),
+                Some((launch.clone(), None)),
             ),
         }
+    }
+
+    /// Returns the PID of an idle resident `codex app-server` process if it can accept another turn.
+    pub fn can_reuse_codex_resident(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        approval_mode: &str,
+        chiasma_mcp_only: bool,
+    ) -> Option<u32> {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id).cloned()
+        }?;
+        let mut guard = lock_or_recover(&proc_arc);
+        let stdin_open = lock_or_recover(&guard.stdin).is_some();
+        let alive = guard
+            .child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        let res_ok = guard.codex_resident.as_ref().is_some_and(|r| {
+            r.keep_alive
+                && !r.thread_id.is_empty()
+                && r.cwd == cwd
+                && r.approval_mode == approval_mode
+                && r.chiasma_mcp_only == chiasma_mcp_only
+        });
+        if !matches!(
+            guard.status,
+            SessionStatus::Running | SessionStatus::AwaitingApproval
+        ) && stdin_open
+            && alive
+            && res_ok
+        {
+            Some(guard.pid)
+        } else {
+            None
+        }
+    }
+
+    /// Runs a Codex turn on a resident `codex app-server --stdio` process, reusing an existing
+    /// idle process when `resident_prompt` matches or falling back to a fresh spawn on failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resident_prompt による既存プロセス再利用とフォールバック起動を統一するため"
+    )]
+    pub fn run_codex_resident_turn_with_prompt(
+        &self,
+        session_id: &str,
+        binary: &str,
+        cwd: &str,
+        full_prompt: &str,
+        opts: &crate::adapters::SessionLaunchOptions,
+        origin: SessionOrigin,
+        resident_prompt: Option<(u32, &str)>,
+        extra_env: &[(String, String)],
+    ) -> Result<u32, String> {
+        let approval_mode = opts
+            .approval_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ask_permission");
+
+        if let Some((expected_pid, delta_prompt)) = resident_prompt {
+            let launch_guard = lock_or_recover(&self.inner.launch_lock);
+            if self.session_busy(session_id) {
+                return Err(SESSION_BUSY.into());
+            }
+            let existing = {
+                let map = lock_or_recover(&self.inner.processes);
+                map.get(session_id).cloned()
+            };
+            if let Some(proc_arc) = existing {
+                let reuse_write = {
+                    let mut guard = lock_or_recover(&proc_arc);
+                    let stdin_open = lock_or_recover(&guard.stdin).is_some();
+                    let alive = guard
+                        .child
+                        .as_mut()
+                        .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+                    let compatible = !matches!(
+                        guard.status,
+                        SessionStatus::Running | SessionStatus::AwaitingApproval
+                    ) && guard.pid == expected_pid
+                        && guard.origin == origin
+                        && stdin_open
+                        && alive
+                        && guard.codex_resident.as_ref().is_some_and(|r| {
+                            r.keep_alive
+                                && !r.thread_id.is_empty()
+                                && r.cwd == cwd
+                                && r.approval_mode == approval_mode
+                                && r.chiasma_mcp_only == opts.chiasma_mcp_only
+                        });
+                    if compatible {
+                        let (rpc_id, tid) = {
+                            let res = guard
+                                .codex_resident
+                                .as_mut()
+                                .ok_or_else(|| "missing codex resident state".to_string())?;
+                            let id = res.next_rpc_id;
+                            res.next_rpc_id += 1;
+                            (id, res.thread_id.clone())
+                        };
+                        let req = CodexAdapter::build_app_server_turn_request_with_options(
+                            rpc_id,
+                            &tid,
+                            cwd,
+                            delta_prompt,
+                            opts,
+                        );
+                        guard.events.clear();
+                        guard.base_event_seq = 0;
+                        guard.seen_tool_call_ids.clear();
+                        guard.pending_codex_rpc_ids.clear();
+                        guard.status = SessionStatus::Running;
+                        guard.turn_seq = self
+                            .inner
+                            .seq_counter
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        guard.push_event(StructuredSessionEvent::SystemInit {
+                            session_id: tid,
+                            model: opts.model_variant.unwrap_or("codex").to_string(),
+                            cwd: cwd.to_string(),
+                        });
+                        guard.push_raw_line(format!(
+                            "-> {}",
+                            crate::truncate_utf8_bytes(&req, 400)
+                        ));
+                        Some((Arc::clone(&guard.stdin), req))
+                    } else {
+                        None
+                    }
+                };
+                drop(launch_guard);
+                if let Some((stdin_arc, req)) = reuse_write {
+                    if write_stdin_line(&stdin_arc, &req).is_ok() {
+                        return Ok(expected_pid);
+                    }
+                    Self::terminate_managed_process(&proc_arc);
+                }
+            } else {
+                drop(launch_guard);
+            }
+        }
+
+        let mut launch = CodexAdapter::build_resident_app_server_launch(cwd, full_prompt, opts);
+        launch.command.program = binary.to_string();
+        let resident_state = CodexResidentState {
+            thread_id: String::new(),
+            next_rpc_id: 4,
+            cwd: cwd.to_string(),
+            approval_mode: approval_mode.to_string(),
+            chiasma_mcp_only: opts.chiasma_mcp_only,
+            keep_alive: true,
+        };
+        let cmd = launch.command.clone();
+        let init_req = launch.initialize_request.clone();
+        self.spawn_session_process_internal(
+            session_id,
+            AgentKind::Codex,
+            &cmd,
+            std::slice::from_ref(&init_req),
+            true,
+            origin,
+            extra_env,
+            Some((launch, Some(resident_state))),
+        )
     }
 
     #[expect(
@@ -1741,7 +1931,7 @@ impl LiveProcessRunner {
         keep_stdin_open: bool,
         origin: SessionOrigin,
         extra_env: &[(String, String)],
-        codex_app_server_launch: Option<CodexAppServerLaunch>,
+        codex_app_server_launch: Option<(CodexAppServerLaunch, Option<CodexResidentState>)>,
     ) -> Result<u32, String> {
         let cwd_path = Path::new(&launch_cmd.cwd);
         if !cwd_path.exists() || !cwd_path.is_dir() {
@@ -1769,6 +1959,10 @@ impl LiveProcessRunner {
             CodexSubagentRollouts::for_launch_env(extra_env).map(|r| Arc::new(Mutex::new(r)))
         } else {
             None
+        };
+        let (codex_app_server_launch, codex_resident_state) = match codex_app_server_launch {
+            Some((launch_cfg, resident_cfg)) => (Some(launch_cfg), resident_cfg),
+            None => (None, None),
         };
         let mut child = Self::spawn_piped_child(launch_cmd, cwd_path, extra_env)?;
 
@@ -1805,6 +1999,7 @@ impl LiveProcessRunner {
             turn_seq,
             acp: None,
             codex_children,
+            codex_resident: codex_resident_state,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
             finish_wakeup: lock_or_recover(&self.inner.wakeup_notifier).clone(),
@@ -1864,6 +2059,18 @@ impl LiveProcessRunner {
                             {
                                 let mut guard = lock_or_recover(&proc_ref);
                                 guard.push_raw_line(trimmed.to_string());
+                                if let Some(tid) =
+                                    codex_handshake.as_ref().and_then(|hs| hs.thread_id.as_deref())
+                                {
+                                    if let Some(ref mut res) = guard.codex_resident {
+                                        if res.thread_id.is_empty() {
+                                            res.thread_id = tid.to_string();
+                                        }
+                                    }
+                                    if guard.external_session_id.is_none() {
+                                        guard.external_session_id = Some(tid.to_string());
+                                    }
+                                }
                                 if let Some(info) = codex_rpc_info {
                                     guard.pending_codex_rpc_ids.insert(info.request_id.clone(), info);
                                 }
@@ -1906,7 +2113,12 @@ impl LiveProcessRunner {
                                                     guard.status = SessionStatus::Completed;
                                                     guard.finished_seq =
                                                         seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                    if has_codex_handshake {
+                                                    if has_codex_handshake
+                                                        && !guard
+                                                            .codex_resident
+                                                            .as_ref()
+                                                            .is_some_and(|r| r.keep_alive)
+                                                    {
                                                         close_app_server_stdin = true;
                                                     }
                                                 }
@@ -2944,6 +3156,7 @@ impl LiveProcessRunner {
                 .seq_counter
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             codex_children: None,
+            codex_resident: None,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
             finish_wakeup: lock_or_recover(&self.inner.wakeup_notifier).clone(),
@@ -4333,6 +4546,7 @@ while True:
                 pending_sync_rpc: HashMap::new(),
             }),
             codex_children: None,
+            codex_resident: None,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
             finish_wakeup: None,
@@ -4390,6 +4604,7 @@ while True:
                     turn_seq: 1,
                     acp: None,
                     codex_children: None,
+                    codex_resident: None,
                     pending_codex_rpc_ids: HashMap::new(),
                     change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
                     finish_wakeup: None,
@@ -4428,6 +4643,7 @@ while True:
             turn_seq: 1,
             acp: None,
             codex_children: None,
+            codex_resident: None,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
             finish_wakeup: None,

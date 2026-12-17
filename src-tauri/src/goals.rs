@@ -1401,6 +1401,7 @@ pub(crate) fn launch_agent_turn(
         resident_prompt,
         HarnessMode::NativeFirst,
         false,
+        false,
     )
 }
 
@@ -1429,6 +1430,7 @@ pub(crate) fn launch_agent_turn_with_harness(
     resident_prompt: Option<(u32, &str)>,
     harness_mode: HarnessMode,
     chiasma_mcp_only: bool,
+    resident_codex: bool,
 ) -> Result<u32, String> {
     let LaunchApproval { mode: approval, unattended } = approval;
     let kind = agent(agent_id);
@@ -1516,11 +1518,24 @@ pub(crate) fn launch_agent_turn_with_harness(
 
     let spawn_res = match kind {
         AgentKind::Codex => {
-            let mut plan = CodexAdapter::build_launch_plan_with_options(cwd, prompt, &opts);
-            plan.set_program(binary);
-            state
-                .runner
-                .spawn_codex_launch_plan(sid, &plan, origin, &extra_env)
+            if resident_codex && origin == SessionOrigin::Managed && approval == "plan_only" && chiasma_mcp_only {
+                state.runner.run_codex_resident_turn_with_prompt(
+                    sid,
+                    &binary,
+                    cwd,
+                    prompt,
+                    &opts,
+                    origin,
+                    resident_prompt,
+                    &extra_env,
+                )
+            } else {
+                let mut plan = CodexAdapter::build_launch_plan_with_options(cwd, prompt, &opts);
+                plan.set_program(binary);
+                state
+                    .runner
+                    .spawn_codex_launch_plan(sid, &plan, origin, &extra_env)
+            }
         }
         AgentKind::ClaudeCode => {
             let mut command = ClaudeCodeAdapter.build_launch_command_with_launch_options(
@@ -1656,6 +1671,7 @@ fn launch(
         None,
         goal.harness_mode,
         review,
+        false,
     )
 }
 
@@ -3261,6 +3277,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"s
             SessionOrigin::Managed,
             None,
             HarnessMode::NativeFirst,
+            false,
             false,
         )
         .unwrap();

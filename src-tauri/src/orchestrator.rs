@@ -834,6 +834,9 @@ impl OrchestratorRun {
                 activity.mark_interrupted();
             }
         }
+        if !sids_to_kill.iter().any(|sid| sid == &self.planner_sid()) {
+            sids_to_kill.push(self.planner_sid());
+        }
         stopped_pw
     }
 
@@ -2729,6 +2732,10 @@ impl OrchestratorStore {
             } else {
                 None
             };
+            let resident_codex = matches!(
+                plan.kind,
+                OrchLaunchKind::Planner | OrchLaunchKind::Reviewer { .. }
+            );
             let res = launch_agent_turn_with_harness(
                 state,
                 &plan.agent,
@@ -2744,6 +2751,7 @@ impl OrchestratorStore {
                 plan.resident_prompt.as_ref().map(|(pid, p)| (*pid, p.as_str())),
                 plan.harness_mode,
                 plan.chiasma_mcp_only,
+                resident_codex,
             );
             if res.is_ok() {
                 if let Some((sess_id, agent_slug, spine_seq, spine_rev)) = spine_sync {
@@ -2916,9 +2924,11 @@ impl OrchestratorStore {
                 }
             }
             let mut pending_spine_digests = Vec::new();
+            let mut finished_planner_sids = Vec::new();
             for run in inner.records.iter_mut() {
                 if matches!(run.status.as_str(), "complete" | "needs_input" | "failed") {
                     if run.recorded_spine_status != run.status {
+                        finished_planner_sids.push(run.planner_sid());
                         run.recorded_spine_status = run.status.clone();
                         let outcome = if !run.review_summary.trim().is_empty() {
                             run.review_summary.clone()
@@ -2952,9 +2962,12 @@ impl OrchestratorStore {
             } else {
                 None
             };
-            (save_payload, pending_spine_digests)
+            (save_payload, pending_spine_digests, finished_planner_sids)
         };
 
+        for planner_sid in save_target.2 {
+            let _ = state.runner.kill_session(&planner_sid);
+        }
         for (session_id, agent_slug, model_id, intent, outcome, open_state) in save_target.1 {
             state.record_managed_turn_digest(
                 &session_id,
@@ -3887,6 +3900,29 @@ fn resolve_planner_session_reuse(
         return (full_prompt, None, None);
     };
     let delta_prompt = build_prompt(run, Some(activity));
+    if target_agent == "codex" {
+        let ext_id = activity
+            .external_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(resident_pid) = state
+            .runner
+            .can_reuse_codex_resident(&run.planner_sid(), &run.cwd, "plan_only", true)
+            .filter(|pid| *pid == activity.pid)
+        {
+            let turn_prompt = if delta_prompt.len() < full_prompt.len() {
+                delta_prompt
+            } else {
+                full_prompt.clone()
+            };
+            return (
+                full_prompt,
+                ext_id.map(str::to_string),
+                Some((resident_pid, turn_prompt)),
+            );
+        }
+    }
     if delta_prompt.len() >= full_prompt.len() {
         return (full_prompt, None, None);
     }
@@ -5544,15 +5580,20 @@ if app_server:
         elif method in ("thread/start", "thread/resume"):
             resumed = (method == "thread/resume")
             params = msg.get("params", {})
+            if params.get("sandbox") == "read-only":
+                readonly = True
             model = params.get("model") or model
             tid = params.get("threadId") or "sub-thread"
             print(json.dumps({"id": msg["id"], "result": {"thread": {"id": tid}}}), flush=True)
         elif method == "turn/start":
             params = msg.get("params", {})
+            if params.get("sandboxPolicy", {}).get("type") == "readOnly":
+                readonly = True
             model = params.get("model") or model
             inp = params.get("input", [])
             if inp and isinstance(inp[0], dict):
                 prompt = inp[0].get("text", "")
+            images = [item.get("path", "") for item in inp if isinstance(item, dict) and item.get("type") == "localImage"]
             break
 else:
     if "-m" in args:
@@ -5564,7 +5605,7 @@ else:
 log_path = pathlib.Path(".orch-calls.jsonl")
 def record(reply):
     with log_path.open("a") as f:
-        f.write(json.dumps({"readonly": readonly, "model": model, "args": args if app_server else args[:-1], "cwd": str(pathlib.Path.cwd()), "prompt": prompt, "reply": reply, "resumed": resumed}) + "\n")
+        f.write(json.dumps({"readonly": readonly, "model": model, "args": args if app_server else args[:-1], "images": images if app_server else [], "cwd": str(pathlib.Path.cwd()), "prompt": prompt, "reply": reply, "resumed": resumed}) + "\n")
 
 emit = lambda v: print(json.dumps(v, ensure_ascii=False), flush=True)
 def emit_msg(item_id, text):
@@ -5622,7 +5663,7 @@ elif "最終判定をJSONのみで返してください" in prompt:
         }
     if pathlib.Path(".orch-follow-up").exists() and n == 3:
         assert "その修正にもう一件追加して" in prompt
-        assert ("全サブタスクおよび検証が完了しました" in prompt) or ("resume" in args[:-1])
+        assert ("全サブタスクおよび検証が完了しました" in prompt) or resumed
         answer = {
             "verdict": "continue",
             "summary": "追加の検証を行います",
@@ -7000,7 +7041,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
             assert!(text(call, "prompt").contains("既存APIとの互換性を保つためです。"));
         }
         assert!(calls[2].get("args").unwrap().to_json_string().contains(&image));
-        assert!(calls[3].get("args").unwrap().to_json_string().contains(&image));
+        assert!(calls[3].to_json_string().contains(&image));
         assert!(calls.iter().all(|call| !text(call, "prompt").contains("どうなってる？")));
 
         let restored = OrchestratorStore::new(root.to_str().unwrap());
@@ -9195,6 +9236,68 @@ import json, sys, pathlib, time
 args = sys.argv[1:]
 app_server = len(args) >= 2 and args[0] == "app-server" and args[1] == "--stdio"
 prompt = ""
+def emit_msg(text):
+    if app_server:
+        print(json.dumps({"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": text}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
+    else:
+        print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": text}}), flush=True)
+
+seen_prompts = []
+def handle_turn(prompt):
+    seen_prompts.append(prompt)
+    combined = "\n".join(seen_prompts)
+    if "質問のみ" in prompt and "サブタスクへ分解" in prompt:
+        time.sleep(0.05)
+        emit_msg(json.dumps({"mode": "direct", "summary": "回答のみ", "subtasks": []}))
+    elif "関連実装" in prompt and "サブタスクへ分解" in prompt:
+        time.sleep(0.05)
+        emit_msg(json.dumps({"mode": "delegate", "summary": "single", "subtasks": [
+            {"title": "Impl Combined", "role": "implementer", "prompt": "create rel.txt", "after": [], "writes": ["rel.txt"]}
+        ]}))
+    elif "サブタスクへ分解" in prompt:
+        time.sleep(0.05)
+        if "直列比較" in prompt:
+            subtasks = [
+                {"title": "Impl A", "role": "implementer", "prompt": "create a.txt", "after": [], "writes": ["shared/"]},
+                {"title": "Impl B", "role": "implementer", "prompt": "create b.txt", "after": [], "writes": ["shared/"]},
+                {"title": "Verify", "role": "verifier", "prompt": "verify", "after": [1, 2]},
+            ]
+        else:
+            subtasks = [
+                {"title": "Impl A", "role": "implementer", "prompt": "create a.txt", "after": [], "reads": ["a.txt"], "writes": ["a.txt"], "has_side_effects": False},
+                {"title": "Impl B", "role": "implementer", "prompt": "create b.txt", "after": [], "reads": ["b.txt"], "writes": ["b.txt"], "has_side_effects": False},
+                {"title": "Verify", "role": "verifier", "prompt": "verify", "after": [1, 2]},
+            ]
+        emit_msg(json.dumps({"mode": "delegate", "summary": "bench", "subtasks": subtasks}))
+    elif "最終判定をJSONのみで返してください" in prompt:
+        time.sleep(0.05)
+        if "追加で c.txt" in combined and "c done" not in prompt:
+            emit_msg(json.dumps({"verdict": "continue", "summary": "add c", "follow_up_subtasks": [
+                {"title": "Impl C", "role": "implementer", "prompt": "create c.txt", "after": [], "writes": ["c.txt"]}
+            ]}))
+        else:
+            emit_msg(json.dumps({"verdict": "complete", "summary": "done", "follow_up_subtasks": []}))
+    elif "create rel.txt" in prompt:
+        time.sleep(0.3)
+        pathlib.Path("rel.txt").write_text("rel\n")
+        emit_msg("rel done")
+    elif "create c.txt" in prompt:
+        time.sleep(0.2)
+        pathlib.Path("c.txt").write_text("c\n")
+        emit_msg("c done")
+    elif "create a.txt" in prompt:
+        time.sleep(1.5)
+        pathlib.Path("a.txt").write_text("a\n")
+        emit_msg("a done")
+    elif "create b.txt" in prompt:
+        time.sleep(1.5)
+        pathlib.Path("b.txt").write_text("b\n")
+        emit_msg("b done")
+    else:
+        time.sleep(1.5)
+        emit_msg("v done")
+
 if app_server:
     for line in sys.stdin:
         line = line.strip()
@@ -9210,67 +9313,10 @@ if app_server:
             inp = msg.get("params", {}).get("input", [])
             if inp and isinstance(inp[0], dict):
                 prompt = inp[0].get("text", "")
-            break
+            handle_turn(prompt)
 else:
     prompt = args[-1] if args else ""
-
-def emit_msg(text):
-    if app_server:
-        print(json.dumps({"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": text}}}), flush=True)
-        print(json.dumps({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
-    else:
-        print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": text}}), flush=True)
-
-if "質問のみ" in prompt and "サブタスクへ分解" in prompt:
-    time.sleep(0.05)
-    emit_msg(json.dumps({"mode": "direct", "summary": "回答のみ", "subtasks": []}))
-elif "関連実装" in prompt and "サブタスクへ分解" in prompt:
-    time.sleep(0.05)
-    emit_msg(json.dumps({"mode": "delegate", "summary": "single", "subtasks": [
-        {"title": "Impl Combined", "role": "implementer", "prompt": "create rel.txt", "after": [], "writes": ["rel.txt"]}
-    ]}))
-elif "サブタスクへ分解" in prompt:
-    time.sleep(0.05)
-    if "直列比較" in prompt:
-        subtasks = [
-            {"title": "Impl A", "role": "implementer", "prompt": "create a.txt", "after": [], "writes": ["shared/"]},
-            {"title": "Impl B", "role": "implementer", "prompt": "create b.txt", "after": [], "writes": ["shared/"]},
-            {"title": "Verify", "role": "verifier", "prompt": "verify", "after": [1, 2]},
-        ]
-    else:
-        subtasks = [
-            {"title": "Impl A", "role": "implementer", "prompt": "create a.txt", "after": [], "reads": ["a.txt"], "writes": ["a.txt"], "has_side_effects": False},
-            {"title": "Impl B", "role": "implementer", "prompt": "create b.txt", "after": [], "reads": ["b.txt"], "writes": ["b.txt"], "has_side_effects": False},
-            {"title": "Verify", "role": "verifier", "prompt": "verify", "after": [1, 2]},
-        ]
-    emit_msg(json.dumps({"mode": "delegate", "summary": "bench", "subtasks": subtasks}))
-elif "最終判定をJSONのみで返してください" in prompt:
-    time.sleep(0.05)
-    if "ユーザー補足:" in prompt and "追加で c.txt" in prompt and "c done" not in prompt:
-        emit_msg(json.dumps({"verdict": "continue", "summary": "add c", "follow_up_subtasks": [
-            {"title": "Impl C", "role": "implementer", "prompt": "create c.txt", "after": [], "writes": ["c.txt"]}
-        ]}))
-    else:
-        emit_msg(json.dumps({"verdict": "complete", "summary": "done", "follow_up_subtasks": []}))
-elif "create rel.txt" in prompt:
-    time.sleep(0.3)
-    pathlib.Path("rel.txt").write_text("rel\n")
-    emit_msg("rel done")
-elif "create c.txt" in prompt:
-    time.sleep(0.2)
-    pathlib.Path("c.txt").write_text("c\n")
-    emit_msg("c done")
-elif "create a.txt" in prompt:
-    time.sleep(1.5)
-    pathlib.Path("a.txt").write_text("a\n")
-    emit_msg("a done")
-elif "create b.txt" in prompt:
-    time.sleep(1.5)
-    pathlib.Path("b.txt").write_text("b\n")
-    emit_msg("b done")
-else:
-    time.sleep(1.5)
-    emit_msg("v done")
+    handle_turn(prompt)
 "##,
         )
         .unwrap();
@@ -10063,6 +10109,7 @@ for line in sys.stdin:
                 SessionOrigin::OrchestratorWorker,
                 None,
                 HarnessMode::NativeFirst,
+                false,
                 false,
             )
             .unwrap();
@@ -11082,6 +11129,356 @@ elif "impl 1" in prompt:
 
         eprintln!(
             "REVIEW_SKIP_BENCH rel_base_ms={base_rel_ms} rel_base_parent={base_rel_parent} rel_skip_ms={skip_rel_ms} rel_skip_parent={skip_rel_parent} par_base_ms={base_par_ms} par_base_parent={base_par_parent} par_skip_ms={skip_par_ms} par_skip_parent={skip_par_parent}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn write_resident_codex_mock(peer: &Path, spawn_log: &Path, turn_log: &Path, cold_start_secs: f64) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            peer,
+            format!(
+                r##"#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+app_server = len(args) >= 2 and args[0] == "app-server" and args[1] == "--stdio"
+spawn_log = {spawn_log:?}
+turn_log = {turn_log:?}
+pid = os.getpid()
+if app_server:
+    time.sleep({cold_start_secs})
+    with open(spawn_log, "a") as f:
+        f.write(json.dumps({{"pid": pid, "args": args}}) + "\n")
+    sandbox = ""
+    approval_policy = ""
+    reviews = 0
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        m = msg.get("method", "")
+        if m == "initialize":
+            print(json.dumps({{"id": msg["id"], "result": {{"userAgent": "codex-resident-mock"}}}}), flush=True)
+        elif m in ("thread/start", "thread/resume"):
+            p = msg.get("params", {{}})
+            sandbox = p.get("sandbox", "")
+            approval_policy = p.get("approvalPolicy", "")
+            tid = p.get("threadId") or "resident-thread-1"
+            print(json.dumps({{"id": msg["id"], "result": {{"thread": {{"id": tid}}}}}}), flush=True)
+        elif m == "turn/start":
+            p = msg.get("params", {{}})
+            prompt = p.get("input", [{{}}])[0].get("text", "")
+            sp = p.get("sandboxPolicy", {{}}).get("type", "")
+            ap = p.get("approvalPolicy", "")
+            with open(turn_log, "a") as f:
+                f.write(json.dumps({{
+                    "pid": pid,
+                    "rpc_id": msg["id"],
+                    "sandbox": sandbox,
+                    "sandboxPolicy": sp,
+                    "approvalPolicy": ap,
+                    "has_chiasma_only_mcp": ("mcp_servers={{}}" in args),
+                }}) + "\n")
+            time.sleep(0.03)
+            if "サブタスクへ分解" in prompt:
+                reply = json.dumps({{"mode": "delegate", "summary": "resident-plan", "subtasks": [
+                    {{"title": "Impl 1", "role": "implementer", "prompt": "do work 1"}}
+                ]}})
+            elif "最終判定をJSONのみで返してください" in prompt:
+                reviews += 1
+                if reviews == 1 and "follow-up-round" in prompt:
+                    reply = json.dumps({{"verdict": "continue", "summary": "need 2nd", "follow_up_subtasks": [
+                        {{"title": "Impl 2", "role": "implementer", "prompt": "do work 2"}}
+                    ]}})
+                else:
+                    reply = json.dumps({{"verdict": "complete", "summary": "all done", "follow_up_subtasks": []}})
+            else:
+                reply = "worker ok"
+            print(json.dumps({{"method": "item/completed", "params": {{"item": {{"id": "m1", "type": "agentMessage", "text": reply}}}}}}), flush=True)
+            print(json.dumps({{"method": "turn/completed", "params": {{"threadId": "resident-thread-1", "turn": {{"id": "turn-1", "status": "completed"}}}}}}), flush=True)
+else:
+    time.sleep({cold_start_secs})
+    with open(spawn_log, "a") as f:
+        f.write(json.dumps({{"pid": pid, "args": args}}) + "\n")
+    prompt = args[-1] if args else ""
+    time.sleep(0.03)
+    print(json.dumps({{"type": "thread.started", "thread_id": "exec-thread-1"}}), flush=True)
+    print(json.dumps({{"type": "item.completed", "item": {{"id": "w1", "type": "agent_message", "text": "worker done"}}}}), flush=True)
+"##,
+                spawn_log = spawn_log.to_string_lossy().as_ref(),
+                turn_log = turn_log.to_string_lossy().as_ref(),
+                cold_start_secs = cold_start_secs,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(peer, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn codex_resident_planner_reuses_process_across_rounds_and_cleans_up() {
+        let (root, state) = fixture();
+        let peer = root.join("resident_codex.py");
+        let spawn_log = root.join("spawns.jsonl");
+        let turn_log = root.join("turns.jsonl");
+        write_resident_codex_mock(&peer, &spawn_log, &turn_log, 0.0);
+        for tc in lock_or_recover(&state.toolchains).iter_mut() {
+            if tc.id == "codex" {
+                tc.binary_path = Some(peer.to_string_lossy().into_owned());
+            }
+        }
+
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-codex-resident")),
+                    ("title", s("codex-resident")),
+                    ("prompt", s("follow-up-round を実装して")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("approval_mode", s("auto_approve")),
+                    ("worktree_mode", s("current_branch")),
+                ]),
+            )
+            .unwrap();
+        let run_id = text(&created, "id").to_string();
+        let (done, _, _) = bench_pump_via_wakeup(&state, &run_id, Duration::from_secs(20));
+        assert_eq!(done.status, "complete");
+
+        let parent_activities: Vec<_> = done
+            .activity
+            .iter()
+            .filter(|a| matches!(a.phase.as_str(), "plan" | "review"))
+            .collect();
+        assert_eq!(parent_activities.len(), 3, "expected plan + review1 + review2");
+        let first_pid = parent_activities[0].pid;
+        assert!(
+            parent_activities.iter().all(|a| a.pid == first_pid),
+            "all parent turns must reuse the same resident PID: {parent_activities:?}"
+        );
+
+        let spawns: Vec<J> = fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(|l| J::parse(l).unwrap())
+            .collect();
+        let parent_spawns: Vec<_> = spawns
+            .iter()
+            .filter(|s| s.get("args").and_then(J::as_array).is_some_and(|a| a.iter().any(|x| x.as_str() == Some("app-server"))))
+            .collect();
+        assert_eq!(parent_spawns.len(), 1, "app-server must spawn only once across 3 rounds");
+
+        let turns: Vec<J> = fs::read_to_string(&turn_log)
+            .unwrap()
+            .lines()
+            .map(|l| J::parse(l).unwrap())
+            .collect();
+        assert_eq!(turns.len(), 3);
+        for (idx, t) in turns.iter().enumerate() {
+            assert_eq!(text(t, "sandbox"), "read-only");
+            assert_eq!(text(t, "sandboxPolicy"), "readOnly");
+            assert_eq!(text(t, "approvalPolicy"), "never");
+            assert_eq!(t.get("has_chiasma_only_mcp").and_then(J::as_bool), Some(true));
+            assert_eq!(number(t, "rpc_id"), (idx as u64) + 3);
+        }
+
+        // Resident process must be terminated on completion (no orphan process).
+        assert!(
+            state
+                .runner
+                .can_reuse_codex_resident(&done.planner_sid(), &done.cwd, "plan_only", true)
+                .is_none(),
+            "resident planner process must be cleaned up when run completes"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn codex_resident_planner_cleans_up_on_stop_and_falls_back_on_process_failure() {
+        let (root, state) = fixture();
+        let peer = root.join("resident_codex_fb.py");
+        let spawn_log = root.join("spawns_fb.jsonl");
+        let turn_log = root.join("turns_fb.jsonl");
+        write_resident_codex_mock(&peer, &spawn_log, &turn_log, 0.0);
+        for tc in lock_or_recover(&state.toolchains).iter_mut() {
+            if tc.id == "codex" {
+                tc.binary_path = Some(peer.to_string_lossy().into_owned());
+            }
+        }
+
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-codex-fb")),
+                    ("title", s("codex-fb")),
+                    ("prompt", s("follow-up-round を実装して")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("approval_mode", s("auto_approve")),
+                    ("worktree_mode", s("current_branch")),
+                ]),
+            )
+            .unwrap();
+        let run_id = text(&created, "id").to_string();
+
+        // Wait until plan completes and worker starts, then kill the resident planner process.
+        let planned = pump(&state, |r| r.id == run_id && r.status == "executing_subtask");
+        let planner_pid_1 = planned.activity[0].pid;
+        assert!(
+            state
+                .runner
+                .can_reuse_codex_resident(&planned.planner_sid(), &planned.cwd, "plan_only", true)
+                == Some(planner_pid_1)
+        );
+        state.runner.kill_session(&planned.planner_sid()).unwrap();
+        assert!(
+            state
+                .runner
+                .can_reuse_codex_resident(&planned.planner_sid(), &planned.cwd, "plan_only", true)
+                .is_none()
+        );
+
+        // Run must fall back cleanly to spawning a fresh planner process (via thread/resume) and complete.
+        let (done, _, _) = bench_pump_via_wakeup(&state, &run_id, Duration::from_secs(20));
+        assert_eq!(done.status, "complete");
+        let review1 = done
+            .activity
+            .iter()
+            .find(|a| a.phase == "review")
+            .expect("review activity must exist");
+        assert_ne!(review1.pid, planner_pid_1, "must respawn after resident crash/kill");
+
+        // Also verify stop_session cleans up any resident planner process.
+        let created2 = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-codex-stop")),
+                    ("title", s("codex-stop")),
+                    ("prompt", s("停止テスト")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("approval_mode", s("auto_approve")),
+                    ("worktree_mode", s("current_branch")),
+                ]),
+            )
+            .unwrap();
+        let id2 = text(&created2, "id").to_string();
+        let _ = wait_until(Duration::from_secs(10), "run 2 activity", || {
+            state.orchestrator.tick(&state);
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            inner
+                .records
+                .iter()
+                .find(|r| r.id == id2 && !r.activity.is_empty())
+                .cloned()
+        });
+        state.orchestrator.stop_session(&state, "sess-codex-stop");
+        let stopped = state.orchestrator.get_json(&id2).unwrap();
+        let planner_sid2 = text(&stopped, "planner_session_id").to_string();
+        assert!(
+            state
+                .runner
+                .can_reuse_codex_resident(&planner_sid2, &root.to_string_lossy(), "plan_only", true)
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_codex_resident_planner_vs_oneshot() {
+        let (root, state) = fixture();
+        let peer = root.join("bench_resident_codex.py");
+        let spawn_log = root.join("bench_spawns.jsonl");
+        let turn_log = root.join("bench_turns.jsonl");
+        write_resident_codex_mock(&peer, &spawn_log, &turn_log, 0.35);
+
+        let opts = agent_kanban_core::adapters::SessionLaunchOptions {
+            approval_mode: Some("plan_only"),
+            chiasma_mcp_only: true,
+            ..Default::default()
+        };
+        let cwd_str = root.to_string_lossy().to_string();
+        let peer_str = peer.to_string_lossy().to_string();
+
+        // Helper to wait for a session to reach Completed.
+        let wait_done = |sid: &str| {
+            wait_until(Duration::from_secs(10), "turn completed", || {
+                state
+                    .runner
+                    .snapshot(sid)
+                    .filter(|s| s.status == SessionStatus::Completed)
+            })
+        };
+
+        // 1. Resident mode (this PR): 3 parent turns on 1 app-server process.
+        let t0 = std::time::Instant::now();
+        let res_sid = "bench-codex-res";
+        let pid0 = state
+            .runner
+            .run_codex_resident_turn_with_prompt(
+                res_sid,
+                &peer_str,
+                &cwd_str,
+                "サブタスクへ分解: round 1",
+                &opts,
+                SessionOrigin::Managed,
+                None,
+                &[],
+            )
+            .unwrap();
+        wait_done(res_sid);
+        for round in 2..=3 {
+            let pid = state
+                .runner
+                .run_codex_resident_turn_with_prompt(
+                    res_sid,
+                    &peer_str,
+                    &cwd_str,
+                    &format!("最終判定をJSONのみで返してください: round {round}"),
+                    &opts,
+                    SessionOrigin::Managed,
+                    Some((pid0, &format!("最終判定をJSONのみで返してください: round {round}"))),
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(pid, pid0);
+            wait_done(res_sid);
+        }
+        let resident_ms = t0.elapsed().as_millis();
+        let resident_spawns = fs::read_to_string(&spawn_log).unwrap().lines().count();
+        let _ = state.runner.kill_session(res_sid);
+        assert_eq!(resident_spawns, 1);
+
+        // 2. Non-resident mode (origin/main): 3 parent turns spawning 3 processes.
+        let _ = fs::remove_file(&spawn_log);
+        let t1 = std::time::Instant::now();
+        for round in 1..=3 {
+            let sid = "bench-codex-oneshot";
+            let mut plan = agent_kanban_core::adapters::codex::CodexAdapter::build_launch_plan_with_options(
+                &cwd_str,
+                &format!("round {round}"),
+                &opts,
+            );
+            plan.set_program(peer_str.clone());
+            state
+                .runner
+                .spawn_codex_launch_plan(sid, &plan, SessionOrigin::Managed, &[])
+                .unwrap();
+            wait_done(sid);
+        }
+        let oneshot_ms = t1.elapsed().as_millis();
+        let oneshot_spawns = fs::read_to_string(&spawn_log).unwrap().lines().count();
+        assert_eq!(oneshot_spawns, 3);
+
+        eprintln!(
+            "CODEX_RESIDENT_BENCH resident_spawns={resident_spawns} resident_3_turns_ms={resident_ms} oneshot_spawns={oneshot_spawns} oneshot_3_turns_ms={oneshot_ms}"
         );
         let _ = fs::remove_dir_all(root);
     }
