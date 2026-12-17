@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import { formatHierarchicalStatus } from "../lib/statusHierarchy";
 import {
   formatLlmErrorTargetLabel,
   type ChiaActiveBotSummary,
@@ -264,7 +265,35 @@ function ChiaPopoverContent(props: {
           </button>
         </div>
       </div>
-      <div className="chia-popover-rationale">{rationale}</div>
+      <div className="chia-popover-rationale">
+        {(() => {
+          const targetLabel = formatChiaTargetLabel(chiaActivity);
+          const firstBot: ChiaActiveBotSummary | undefined = chiaActivity.activeBots[0];
+          const hierarchy = formatHierarchicalStatus({
+            sessionName: targetLabel || "全体監視",
+            sessionStatusLabel: chiaActivity.label,
+            stepName: firstBot ? firstBot.role : undefined,
+            stepStatusLabel: firstBot ? firstBot.status : undefined,
+            reason: rationale,
+            nextAction:
+              chiaActivity.phase === "paused"
+                ? "「再開」で巡回を再開します"
+                : chiaActivity.approvalWait
+                  ? "承認待ちの項目を確認してください"
+                  : undefined,
+          });
+          return (
+            <div className="status-hierarchy-block" data-testid="chia-status-hierarchy">
+              <div className="status-hierarchy-session">{hierarchy.sessionLine}</div>
+              {hierarchy.stepLine && <div className="status-hierarchy-step">{hierarchy.stepLine}</div>}
+              {hierarchy.reasonLine && <div className="status-hierarchy-reason">{hierarchy.reasonLine}</div>}
+              {hierarchy.nextActionLine && (
+                <div className="status-hierarchy-next">{hierarchy.nextActionLine}</div>
+              )}
+            </div>
+          );
+        })()}
+      </div>
       <ChiaPopoverLlmError
         chiaActivity={chiaActivity}
         chiaStatus={chiaStatus}
@@ -331,16 +360,17 @@ function ChiaDockCard(props: {
 }) {
   const { appearance, chiaActivity, open, onToggleOpen } = props;
   const mood = chiaActivityPhaseToMood(chiaActivity.phase);
+  const targetLabel = formatChiaTargetLabel(chiaActivity);
   return (
     <button
       type="button"
-      className={`chia-resident-dock chia-resident-dock--${chiaActivity.phase}`}
+      className={`chia-resident-dock chia-resident-dock--${chiaActivity.phase} is-compact`}
       data-testid="chia-resident-dock"
       aria-expanded={open}
       onClick={onToggleOpen}
     >
-      <div className="chia-resident-hero">
-        <ChiaAvatar config={appearance} mood={mood} size={76} testId="chia-dock-avatar" />
+      <div className="chia-resident-hero is-compact">
+        <ChiaAvatar config={appearance} mood={mood} size={28} testId="chia-dock-avatar" />
       </div>
       <div className="chia-resident-meta">
         <div className="chia-resident-head">
@@ -352,49 +382,9 @@ function ChiaDockCard(props: {
             {chiaActivity.label}
           </span>
         </div>
-        {formatChiaTargetLabel(chiaActivity) && (
-          <div
-            className="chia-resident-target"
-            data-testid="chia-dock-target"
-            title={formatChiaTargetLabel(chiaActivity)}
-          >
-            {formatChiaTargetLabel(chiaActivity)}
-          </div>
-        )}
-        <div className="chia-resident-work" data-testid="chia-dock-work" title={chiaActivity.workSummary}>
-          {chiaActivity.workSummary}
+        <div className="chia-resident-work" data-testid="chia-dock-work" title={targetLabel ? `${targetLabel}: ${chiaActivity.workSummary}` : chiaActivity.workSummary}>
+          {targetLabel ? `${targetLabel} · ${chiaActivity.workSummary}` : chiaActivity.workSummary}
         </div>
-        {chiaActivity.activeBots.length > 0 && (
-          <div className="chia-resident-bots" data-testid="chia-dock-bots">
-            {chiaActivity.activeBots.slice(0, 4).map((bot) => (
-              <span
-                key={bot.id}
-                className="chia-resident-bot-chip"
-                title={`${ROLE_LABELS[bot.role] ?? bot.role}: ${bot.objective}`}
-              >
-                <ChiaAvatar
-                  config={deriveBotAvatarConfig(toBotRoleSafe(bot.role))}
-                  mood={botTaskStatusToMood(bot.status)}
-                  size={18}
-                />
-              </span>
-            ))}
-            {chiaActivity.activeBots.length > 4 && (
-              <span className="chia-resident-bot-more">
-                +{chiaActivity.activeBots.length - 4}
-              </span>
-            )}
-          </div>
-        )}
-        {chiaActivity.latestOutcome && (
-          <div
-            className="chia-resident-outcome"
-            data-testid="chia-dock-outcome"
-            title={chiaActivity.latestOutcome.summary}
-          >
-            直近: {chiaActivity.latestOutcome.summary}
-          </div>
-        )}
       </div>
     </button>
   );

@@ -122,6 +122,24 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                     );
                     const totalLaneCount = laneEpics.length + laneQuicks.length;
 
+                    if (totalLaneCount === 0) {
+                      return (
+                        <section
+                          key={group.id}
+                          className={`phase-group-section group-${group.id} is-empty-compact`}
+                        >
+                          <header className="phase-group-header is-empty-compact">
+                            <div className="phase-group-title-left">
+                              <span className={`lane-stage-dot dot-${group.id}`} />
+                              <h4>{group.title}</h4>
+                              <span className="phase-group-count">0件</span>
+                            </div>
+                            <span className="phase-group-empty-inline">該当なし</span>
+                          </header>
+                        </section>
+                      );
+                    }
+
                     return (
                       <section
                         key={group.id}
@@ -140,12 +158,7 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                           </div>
                         </header>
 
-                        {totalLaneCount === 0 ? (
-                          <div className="phase-group-empty">
-                            該当するEpic・単発セッションはありません
-                          </div>
-                        ) : (
-                          <div className="phase-group-rows">
+                        <div className="phase-group-rows">
                             {/* eslint-disable-next-line complexity -- グループ行内の状態集計とドロップターゲット判定のため許容 */}
                             {laneEpics.map((ep) => {
                               const {
@@ -500,7 +513,6 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                               </div>
                             ))}
                           </div>
-                        )}
                       </section>
                     );
                   })}

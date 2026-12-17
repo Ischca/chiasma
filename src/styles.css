@@ -1,3 +1,4 @@
+@import "./styles/00-tokens.css";
 @import "./styles/01-base-sidebar-center.css";
 @import "./styles/02-chat-and-composer.css";
 @import "./styles/03-boards-and-navigation.css";

@@ -1724,60 +1724,7 @@ a:focus {
   border-color: rgba(255, 255, 255, 0.18);
 }
 
-/* ================= SHARED SMALL BUTTONS & CONFIRM DIALOG ================= */
-.btn-secondary-sm,
-.btn-primary-sm,
-.btn-danger-sm {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 11px;
-  border-radius: 7px;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  outline: none;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-}
-
-.btn-secondary-sm {
-  background: rgba(255, 255, 255, 0.05);
-  color: #d4d4dc;
-}
-
-.btn-secondary-sm:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
-}
-
-.btn-primary-sm {
-  background: rgba(59, 130, 246, 0.24);
-  border-color: rgba(96, 165, 250, 0.45);
-  color: #dbeafe;
-}
-
-.btn-primary-sm:hover:not(:disabled) {
-  background: rgba(59, 130, 246, 0.36);
-}
-
-.btn-danger-sm {
-  background: rgba(239, 68, 68, 0.22);
-  border-color: rgba(248, 113, 113, 0.45);
-  color: #fecaca;
-}
-
-.btn-danger-sm:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.34);
-}
-
-.btn-secondary-sm:disabled,
-.btn-primary-sm:disabled,
-.btn-danger-sm:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
+/* ================= CONFIRM DIALOG ================= */
 .chiasma-confirm-backdrop {
   position: fixed;
   inset: 0;
@@ -1791,30 +1738,31 @@ a:focus {
 
 .chiasma-confirm-dialog {
   width: min(420px, 92vw);
-  background: #1a1a20;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 12px;
-  padding: 18px 20px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  background: var(--surface-float);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4) var(--space-6);
+  box-shadow: var(--shadow-float);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--space-3);
 }
 
 .chiasma-confirm-header {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 14px;
+  gap: var(--space-2);
+  font-size: var(--text-section);
+  line-height: var(--leading-section);
   font-weight: 600;
-  color: #f4f4f6;
+  color: var(--text-main);
 }
 
 .chiasma-confirm-body {
   margin: 0;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: #b4b4bd;
+  font-size: var(--text-caption);
+  line-height: var(--leading-body);
+  color: var(--text-muted);
 }
 
 .chiasma-confirm-actions {

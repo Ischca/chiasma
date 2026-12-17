@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { describeExecutionError } from "../lib/executionError";
+import { buildAttentionControlsMeta, type AttentionControlActionId, type AttentionControlMeta } from "../lib/attentionControls";
 import { isImeComposingEvent } from "../lib/ime";
 import {
   formatLlmErrorTargetLabel,
@@ -140,7 +141,9 @@ function ChiaBotsStrip({ chiaBots }: { chiaBots: ChiaBotsResponse | null | undef
       <span className="chia-bots-strip-label">派生Bot ({chiaBots.tasks.length}件):</span>
       <div className="chia-bot-task-list">
         {visibleTasks.map((t) => {
-          const detail = t.errorMessage || t.resultSummary || t.objective;
+          const detail = t.errorMessage
+            ? describeExecutionError(t.errorMessage).message
+            : t.resultSummary || t.objective;
           return (
             <div
               key={t.id}
@@ -359,6 +362,29 @@ function ChiaFailureHeadline(props: {
   );
 }
 
+function ChiaLlmTechDetails(props: {
+  providerLabel?: string | undefined;
+  modelSuffix: string;
+  code?: string | undefined;
+  reason?: string | undefined;
+}) {
+  return (
+    <details className="chia-tech-details" data-testid="chia-llm-tech-details">
+      <summary>モデル情報・技術詳細</summary>
+      <div className="chia-tech-details-body">
+        {props.providerLabel && (
+          <div data-testid="chia-attention-error-provider">
+            使用プロバイダー: {props.providerLabel}
+            {props.modelSuffix}
+          </div>
+        )}
+        {props.code && <div>コード: {props.code}</div>}
+        {props.reason && <div>詳細: {props.reason}</div>}
+      </div>
+    </details>
+  );
+}
+
 function ChiaSummaryLlmError(props: {
   chiaActivity: ChiaActivityState | undefined;
   chiaStatus: ChiaStatusResponse | null | undefined;
@@ -369,59 +395,60 @@ function ChiaSummaryLlmError(props: {
   if (!err) return null;
   const modelSuffix = err.modelId ? ` (${err.modelId})` : "";
   const errorTargetLabel = formatLlmErrorTargetLabel(err, props.chiaStatus);
+  const desc = describeExecutionError(err.reason || err.kindLabel || err.code);
+  const leadSummary = err.kindLabel
+    ? `${err.kindLabel}: ${desc.message}`
+    : desc.message;
 
   return (
     <div className="chia-llm-error-box" data-testid="chia-attention-llm-error">
-      <div className="chia-llm-error-head">
-        <span className="chia-llm-error-kind">原因: {err.kindLabel || err.code}</span>
-        {err.providerLabel && (
-          <span className="chia-llm-error-provider" data-testid="chia-attention-error-provider">
-            使用プロバイダー: {err.providerLabel}
-            {modelSuffix}
-          </span>
+      <div className="chia-failure-lead" data-testid="chia-attention-error-reason">
+        {leadSummary}
+      </div>
+      <div className="chia-failure-supplement">
+        {errorTargetLabel && (
+          <div
+            className="chia-llm-error-target"
+            data-testid="chia-attention-error-target"
+            title={errorTargetLabel}
+          >
+            対象: {errorTargetLabel}
+          </div>
         )}
-      </div>
-      {errorTargetLabel && (
-        <div
-          className="chia-llm-error-target"
-          data-testid="chia-attention-error-target"
-          title={errorTargetLabel}
-        >
-          対象: {errorTargetLabel}
-        </div>
-      )}
-      <div className="chia-llm-error-reason" data-testid="chia-attention-error-reason">
-        {err.reason}
-      </div>
-      {err.recoveryAction && (
         <div className="chia-llm-error-recovery" data-testid="chia-attention-error-recovery">
-          復旧手段: {err.recoveryAction}
+          補足・推奨操作: {err.recoveryAction || desc.nextAction}
         </div>
-      )}
-      <div className="chia-llm-error-actions">
-        {err.authRequired && props.onOpenProviderLogin && (
-          <button
-            type="button"
-            className="attention-option-btn recommended"
-            style={{ outline: "none" }}
-            data-testid="attention-open-provider-login"
-            onClick={() => props.onOpenProviderLogin?.()}
-          >
-            アカウント別ログイン画面へ
-          </button>
-        )}
-        {props.onRetryChiaEvaluate && (
-          <button
-            type="button"
-            className="attention-option-btn"
-            style={{ outline: "none" }}
-            data-testid="attention-retry-chia-eval"
-            onClick={() => props.onRetryChiaEvaluate?.()}
-          >
-            再試行
-          </button>
-        )}
+        <div className="chia-llm-error-actions">
+          {err.authRequired && props.onOpenProviderLogin && (
+            <button
+              type="button"
+              className="btn-primary-sm"
+              style={{ outline: "none" }}
+              data-testid="attention-open-provider-login"
+              onClick={() => props.onOpenProviderLogin?.()}
+            >
+              アカウント別ログイン画面へ
+            </button>
+          )}
+          {props.onRetryChiaEvaluate && (
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              style={{ outline: "none" }}
+              data-testid="attention-retry-chia-eval"
+              onClick={() => props.onRetryChiaEvaluate?.()}
+            >
+              再試行
+            </button>
+          )}
+        </div>
       </div>
+      <ChiaLlmTechDetails
+        providerLabel={err.providerLabel}
+        modelSuffix={modelSuffix}
+        code={err.code}
+        reason={err.reason}
+      />
     </div>
   );
 }
@@ -644,8 +671,36 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
     onSelectDecisionOption,
   } = props;
   const [sortMode, setSortMode] = useState<AttentionSortMode>("priority");
+  const [pendingControl, setPendingControl] = useState<AttentionControlMeta | null>(null);
   const auth = useProviderAuthActions();
   const sortedItems = useMemo(() => sortAttentionItems(items, sortMode), [items, sortMode]);
+  const controlsMeta = useMemo(
+    () =>
+      buildAttentionControlsMeta({
+        queueCount: items.length,
+        activeBotCount: chiaActivity?.activeBots.length ?? 0,
+        residentActive: Boolean(residentActive && onToggleResidentPause),
+        residentPaused: Boolean(residentPaused),
+        autoResumeEnabled,
+        autoResumePaused,
+      }),
+    [items.length, chiaActivity?.activeBots.length, residentActive, onToggleResidentPause, residentPaused, autoResumeEnabled, autoResumePaused]
+  );
+
+  const executeControlAction = (id: AttentionControlActionId) => {
+    if (id === "resident_pause") onToggleResidentPause?.();
+    else if (id === "auto_resume_toggle") onToggleAutoResume();
+    else onTogglePauseAutoResume();
+    setPendingControl(null);
+  };
+
+  const handleControlClick = (ctrl: AttentionControlMeta) => {
+    if (ctrl.requiresConfirm) {
+      setPendingControl((prev) => (prev?.id === ctrl.id ? null : ctrl));
+      return;
+    }
+    executeControlAction(ctrl.id);
+  };
 
   return (
     <div className="attention-queue-panel">
@@ -680,37 +735,74 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
               </button>
             ))}
           </div>
-          {residentActive && onToggleResidentPause && (
-            <button
-              type="button"
-              data-testid="attention-resident-pause-btn"
-              className={`board-sliders-btn ${residentPaused ? "is-paused" : "active"}`}
-              style={{ outline: "none" }}
-              onClick={onToggleResidentPause}
-            >
-              <span>{residentPaused ? "常駐Botを再開" : "常駐Botを停止"}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className={`board-sliders-btn ${autoResumeEnabled ? "active" : ""}`}
-            style={{ outline: "none" }}
-            onClick={onToggleAutoResume}
-          >
-            <span>自動再開: {autoResumeEnabled ? "ON" : "OFF"}</span>
-          </button>
-          {autoResumeEnabled && (
-            <button
-              type="button"
-              className={`board-sliders-btn ${autoResumePaused ? "is-paused" : ""}`}
-              style={{ outline: "none" }}
-              onClick={onTogglePauseAutoResume}
-            >
-              <span>{autoResumePaused ? "自動再開を再開" : "全自動再開を停止"}</span>
-            </button>
-          )}
+          <div className="attention-controls-meta-strip" data-testid="attention-controls-meta">
+            {controlsMeta.map((ctrl) => (
+              <div key={ctrl.id} className="attention-control-card">
+                <button
+                  type="button"
+                  data-testid={
+                    ctrl.id === "resident_pause"
+                      ? "attention-resident-pause-btn"
+                      : `attention-${ctrl.id}-btn`
+                  }
+                  className={`board-sliders-btn ${
+                    ctrl.id === "resident_pause"
+                      ? residentPaused
+                        ? "is-paused"
+                        : "active"
+                      : ctrl.id === "auto_resume_toggle"
+                        ? autoResumeEnabled
+                          ? "active"
+                          : ""
+                        : autoResumePaused
+                          ? "is-paused"
+                          : ""
+                  }`}
+                  style={{ outline: "none" }}
+                  onClick={() => handleControlClick(ctrl)}
+                >
+                  <span>{ctrl.buttonLabel}</span>
+                </button>
+                <div className="attention-control-detail">
+                  <span className="attention-control-state">状態: {ctrl.currentState}</span>
+                  <span className="attention-control-target">対象: {ctrl.target}</span>
+                  <span className="attention-control-impact">影響: {ctrl.impact}</span>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       </header>
+      {pendingControl && (
+        <div
+          className="attention-confirm-bar"
+          role="alert"
+          data-testid="attention-control-confirm-bar"
+        >
+          <div className="attention-confirm-text">
+            <strong>切り替え確認（対象 {pendingControl.targetCount}件）:</strong>{" "}
+            <span>{pendingControl.confirmPrompt}</span>
+          </div>
+          <div className="attention-confirm-actions">
+            <button
+              type="button"
+              className="btn-danger-sm"
+              data-testid="attention-control-confirm-yes"
+              onClick={() => executeControlAction(pendingControl.id)}
+            >
+              確定して切り替える
+            </button>
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              data-testid="attention-control-confirm-cancel"
+              onClick={() => setPendingControl(null)}
+            >
+              キャンセル
+            </button>
+          </div>
+        </div>
+      )}
 
       <ChiaSummaryBanner
         chiaActivity={chiaActivity}

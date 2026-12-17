@@ -104,14 +104,14 @@ function OverviewFilterEmptyState(props: {
         <button
           type="button"
           data-testid="overview-empty-clear-btn"
-          className="board-add-action-btn"
+          className="btn-primary-sm"
           onClick={props.onClearAll}
         >
-          <span>条件をクリア</span>
+          <span>フィルターを解除</span>
         </button>
         <button
           type="button"
-          className="board-sliders-btn"
+          className="btn-secondary-sm"
           onClick={props.onCreateNewEpic}
         >
           <IconPlus />
@@ -386,7 +386,18 @@ export const EpicsOverviewBoard = React.memo<EpicsOverviewBoardProps>((props) =>
                       onClick={() => setOverviewMenuOpen((v) => !v)}
                     >
                       <IconSliders />
-                      <span>並び替え・表示</span>
+                      <span>
+                        並び順:{" "}
+                        {overviewSortBy === "manual"
+                          ? "カスタム順"
+                          : overviewSortBy === "attention_first"
+                            ? "要対応優先"
+                            : overviewSortBy === "updated"
+                              ? "最終更新"
+                              : overviewSortBy === "created"
+                                ? "作成日"
+                                : "名前"}
+                      </span>
                     </button>
 
                     {overviewMenuOpen && (

@@ -52,6 +52,16 @@ function resolveFailureBannerMeta(
   };
 }
 
+function FailureTechnicalDetails({ source, message }: { source: string; message: string }) {
+  if (!source || source === message) return null;
+  return (
+    <details className="chat-error-details">
+      <summary>技術詳細（原文）</summary>
+      <pre className="chat-error-body">{source}</pre>
+    </details>
+  );
+}
+
 export const SessionFailureBanner: React.FC<SessionFailureBannerProps> = ({
   sessionId,
   errorEntry,
@@ -81,7 +91,7 @@ export const SessionFailureBanner: React.FC<SessionFailureBannerProps> = ({
       <div className="session-failure-banner-head">
         <span className="session-failure-banner-title">
           {isAuthError ? <IconKey /> : <IconAlertTriangle />}
-          <span>最新の失敗: {desc.title}</span>
+          <span>処理終了（回答失敗）: {desc.title}</span>
         </span>
         <span className="session-failure-banner-time" data-testid="session-failure-time">
           更新: {updatedAtLabel}
@@ -91,8 +101,12 @@ export const SessionFailureBanner: React.FC<SessionFailureBannerProps> = ({
         原因: {desc.message}
       </p>
       <p className="session-failure-banner-impact" data-testid="session-failure-impact">
-        影響: {agentName} の処理が停止しています（完了扱いではありません）
+        影響: {agentName} — {desc.impact}
       </p>
+      <p className="session-failure-banner-next" data-testid="session-failure-next">
+        次の操作: {desc.nextAction}
+      </p>
+      <FailureTechnicalDetails source={desc.source} message={desc.message} />
       <div className="session-failure-banner-actions">
         {isAuthError && auth && (
           <button

@@ -181,10 +181,20 @@ export function ExecutionError({
           </span>
         )}
       </div>
-      <p className="chat-error-message">{description.message}</p>
+      <div className="chat-error-summary-grid">
+        <p className="chat-error-message">
+          <span className="chat-error-field-label">原因:</span> {description.message}
+        </p>
+        <p className="chat-error-impact">
+          <span className="chat-error-field-label">影響:</span> {description.impact}
+        </p>
+        <p className="chat-error-next">
+          <span className="chat-error-field-label">対応先:</span> {description.nextAction}
+        </p>
+      </div>
       {hasDetails && (
         <details className="chat-error-details">
-          <summary>エラーの詳細</summary>
+          <summary>技術詳細（原文）</summary>
           <pre className="chat-error-body">{description.source}</pre>
         </details>
       )}
