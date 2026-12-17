@@ -7700,6 +7700,37 @@ emit({"type": "result", "subtype": "success", "is_error": False})
     }
 
     #[test]
+    fn needs_input_verdict_keeps_multiline_markdown_question_for_the_answer_form() {
+        let (root, state, run_id) = proposal_fixture("quick-question");
+        let question = "**公開範囲**をどちらにしますか？\n\n- 社内のみ: `docs/internal.md:12` に追記する\n- 全体公開: README も更新する";
+        let verdict = obj(vec![
+            ("verdict", s("needs_input")),
+            ("summary", s("公開範囲を決める必要があります。下の質問に回答してください。")),
+            ("question", s(question)),
+            ("follow_up_subtasks", J::Array(vec![])),
+        ]);
+        let reply = format!("確認しました。\n\n```json\n{}\n```", verdict.to_json_string());
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let run = inner.records.iter_mut().find(|r| r.id == run_id).unwrap();
+            // A stale stop reason must not turn the question into a plain retry.
+            run.last_error = "検証に失敗しました".into();
+        }
+        review_round(&state, &run_id, &reply);
+
+        let progress = state.orchestrator.get_json(&run_id).unwrap();
+        assert_eq!(text(&progress, "status"), "needs_input");
+        assert_eq!(text(&progress, "question"), question);
+        assert_eq!(text(&progress, "review_summary"), "公開範囲を決める必要があります。下の質問に回答してください。");
+        assert_eq!(progress.get("resume_requires_answer"), Some(&J::Bool(true)));
+
+        let restored = OrchestratorRun::read(&progress).unwrap();
+        assert_eq!(restored.question, question);
+        assert!(restored.requires_answer(), "the answer form must survive a store round-trip");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn rephrased_prompt_with_same_title_adds_no_proposal() {
         let (root, state, run_id) = proposal_fixture("quick-dup");
         review_round(&state, &run_id, r#"{"verdict":"needs_input","question":"q","separate_sessions":[{"title":"別のバグ","prompt":"Xを直す"}]}"#);
