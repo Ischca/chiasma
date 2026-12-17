@@ -691,30 +691,11 @@ impl OrchestratorRun {
         }
     }
 
-    fn interrupt_parallel_workers(&mut self, state: &DesktopAppState, sids_to_kill: &mut Vec<String>) {
+    fn interrupt_parallel_workers(&mut self, _state: &DesktopAppState, sids_to_kill: &mut Vec<String>) {
         for (task_idx, pw_sid, _pw_pid) in std::mem::take(&mut self.parallel_workers) {
-            let mut preserved_notice = None;
-            if let Some(info) = self.parallel_worktrees.get(&pw_sid).cloned() {
-                if worktree_has_unintegrated_changes(&self.cwd, &info) {
-                    preserved_notice = Some(format!(
-                        "未統合の並列作業を保全しました（ブランチ: {}, パス: {}）",
-                        info.branch, info.path
-                    ));
-                } else {
-                    self.parallel_worktrees.remove(&pw_sid);
-                    cleanup_parallel_worktree(state, &info);
-                }
-            }
             if let Some(task) = self.subtasks.get_mut(task_idx) {
                 if task.status == "running" {
                     task.status = "pending".into();
-                }
-                if let Some(notice) = preserved_notice {
-                    if task.summary.is_empty() {
-                        task.summary = notice;
-                    } else if !task.summary.contains(&notice) {
-                        task.summary = format!("{notice}\n{}", task.summary);
-                    }
                 }
                 let task_id = task.id.clone();
                 if let Some(activity) = self.activity.iter_mut().rev().find(|a| a.task_id == task_id && a.is_live()) {
@@ -723,6 +704,45 @@ impl OrchestratorRun {
             }
             sids_to_kill.push(pw_sid);
         }
+    }
+
+    fn reconcile_parallel_worktrees_for_stopped(&mut self, state: &DesktopAppState, stopped_sids: &[String]) -> bool {
+        let mut changed = false;
+        let candidates: Vec<(String, ParallelWorktreeInfo)> = self
+            .parallel_worktrees
+            .iter()
+            .filter(|(pw_sid, _)| {
+                stopped_sids.contains(pw_sid)
+                    && self.parallel_workers.iter().all(|(_, active_sid, _)| active_sid != *pw_sid)
+            })
+            .map(|(pw_sid, info)| (pw_sid.clone(), info.clone()))
+            .collect();
+        for (pw_sid, info) in candidates {
+            let still_live = state.runner.snapshot(&pw_sid).is_some_and(|s| live(&s));
+            if still_live || worktree_has_unintegrated_changes(&self.cwd, &info) {
+                let notice = format!(
+                    "未統合の並列作業を保全しました（ブランチ: {}, パス: {}）",
+                    info.branch, info.path
+                );
+                if let Some(task) = self.subtasks.iter_mut().find(|t| {
+                    pw_sid.contains(&format!("-w-{}", t.id))
+                        || self.activity.iter().any(|a| a.task_id == t.id && a.status == "interrupted")
+                }) {
+                    if task.summary.is_empty() {
+                        task.summary = notice;
+                        changed = true;
+                    } else if !task.summary.contains(&notice) {
+                        task.summary = format!("{notice}\n{}", task.summary);
+                        changed = true;
+                    }
+                }
+            } else {
+                self.parallel_worktrees.remove(&pw_sid);
+                cleanup_parallel_worktree(state, &info);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn clear_paused_needs_input(&mut self) -> bool {
@@ -1196,9 +1216,14 @@ impl OrchestratorRun {
         if snapshot.status == SessionStatus::AwaitingApproval {
             return false;
         }
-        let last_progress = self.activity.last()
-            .filter(|activity| Some(activity.pid) == snapshot.pid)
-            .map_or(self.started_at, |activity| self.started_at.max(activity.last_progress_at));
+        let last_progress = self
+            .activity
+            .iter()
+            .rev()
+            .find(|activity| Some(activity.pid) == snapshot.pid)
+            .map(|activity| activity.last_progress_at)
+            .filter(|&ts| ts > 0)
+            .unwrap_or(self.started_at);
         last_progress > 0 && now().saturating_sub(last_progress) >= limit
     }
 
@@ -2161,8 +2186,18 @@ impl OrchestratorStore {
             inner.dirty_save = false;
             json
         };
-        for kill_sid in sids_to_kill {
-            let _ = state.stop_session(&kill_sid);
+        if !sids_to_kill.is_empty() {
+            for kill_sid in &sids_to_kill {
+                let _ = state.stop_session(kill_sid);
+            }
+            let mut inner = lock_or_recover(&self.inner);
+            let mut updated = false;
+            for run in inner.records.iter_mut() {
+                updated |= run.reconcile_parallel_worktrees_for_stopped(state, &sids_to_kill);
+            }
+            if updated && self.save_inner(&inner).is_ok() {
+                inner.dirty_save = false;
+            }
         }
         state.notify_tick();
         Ok(json)
@@ -2191,10 +2226,20 @@ impl OrchestratorStore {
                 inner.dirty_save = false;
             }
         }
-        for kill_sid in sids_to_kill {
-            let _ = state.stop_session(&kill_sid);
+        for kill_sid in &sids_to_kill {
+            let _ = state.stop_session(kill_sid);
         }
         let _ = state.stop_session(sid);
+        if !sids_to_kill.is_empty() {
+            let mut inner = lock_or_recover(&self.inner);
+            let mut updated = false;
+            for run in inner.records.iter_mut().filter(|run| run.session_id == sid) {
+                updated |= run.reconcile_parallel_worktrees_for_stopped(state, &sids_to_kill);
+            }
+            if updated && self.save_inner(&inner).is_ok() {
+                inner.dirty_save = false;
+            }
+        }
     }
 
     #[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
@@ -2622,15 +2667,22 @@ impl OrchestratorStore {
             }
             for (plan, res) in r_outcomes {
                 let Some(run) = inner.records.iter_mut().find(|r| r.id == plan.run_id) else {
+                    if let OrchLaunchKind::ParallelWorker { isolated_wt: Some(info), .. } = plan.kind {
+                        if !worktree_has_unintegrated_changes(&info.repo, &info) {
+                            cleanup_parallel_worktree(state, &info);
+                        }
+                    }
                     if res.is_ok() {
                         stale_sids.push(plan.sid);
                     }
                     continue;
                 };
                 if run.status != plan.expected_status || run.answer.len() != plan.answer_len {
-                    if res.is_ok() {
-                        stale_sids.push(plan.sid);
+                    if let OrchLaunchKind::ParallelWorker { isolated_wt: Some(info), .. } = plan.kind {
+                        run.parallel_worktrees.insert(plan.sid.clone(), info);
+                        changed = true;
                     }
+                    stale_sids.push(plan.sid);
                     continue;
                 }
                 match (plan.kind, res) {
@@ -2713,10 +2765,13 @@ impl OrchestratorStore {
             }
             if !stale_sids.is_empty() {
                 drop(inner);
-                for sid in stale_sids {
-                    let _ = state.stop_session(&sid);
+                for sid in &stale_sids {
+                    let _ = state.stop_session(sid);
                 }
                 inner = lock_or_recover(&self.inner);
+                for run in inner.records.iter_mut() {
+                    changed |= run.reconcile_parallel_worktrees_for_stopped(state, &stale_sids);
+                }
             }
             let mut pending_spine_digests = Vec::new();
             for run in inner.records.iter_mut() {
@@ -3371,6 +3426,10 @@ fn parse_plan(
         if role == "researcher" && !writes.is_empty() {
             return Err("researcher には writes を指定できません".into());
         }
+        let has_side_effects = match item.get("has_side_effects") {
+            Some(J::Bool(v)) => *v,
+            _ => !writes.is_empty(),
+        };
         let context_from = match read_context_from(item)? {
             Some(indices) => {
                 let self_idx = (base_idx + i + 1) as u64;
@@ -3393,7 +3452,7 @@ fn parse_plan(
             writes,
             reads: OrchestratorSubtask::read_str_list(item, "reads"),
             shared_resources: OrchestratorSubtask::read_str_list(item, "shared_resources"),
-            has_side_effects: item.get("has_side_effects") == Some(&J::Bool(true)),
+            has_side_effects,
         });
     }
     let has_cycle = match source {
@@ -3928,10 +3987,6 @@ fn has_clear_scope(paths: &[String]) -> bool {
     !paths.is_empty() && paths.iter().all(|p| !is_ambiguous_scope_path(p))
 }
 
-fn has_ambiguous_optional_reads(reads: &[String]) -> bool {
-    reads.iter().any(|p| is_ambiguous_scope_path(p))
-}
-
 fn paths_overlap(a: &str, b: &str) -> bool {
     let a = norm_scope_path(a);
     let b = norm_scope_path(b);
@@ -3978,22 +4033,22 @@ fn tasks_compatible(
             can_isolate_writes
                 && has_clear_scope(&b.writes)
                 && has_clear_scope(&a.reads)
-                && !has_ambiguous_optional_reads(&b.reads)
+                && has_clear_scope(&b.reads)
                 && !any_paths_overlap(&a.reads, &b.writes)
         }
         (false, true) => {
             can_isolate_writes
                 && has_clear_scope(&a.writes)
                 && has_clear_scope(&b.reads)
-                && !has_ambiguous_optional_reads(&a.reads)
+                && has_clear_scope(&a.reads)
                 && !any_paths_overlap(&b.reads, &a.writes)
         }
         (false, false) => {
             can_isolate_writes
                 && has_clear_scope(&a.writes)
                 && has_clear_scope(&b.writes)
-                && !has_ambiguous_optional_reads(&a.reads)
-                && !has_ambiguous_optional_reads(&b.reads)
+                && has_clear_scope(&a.reads)
+                && has_clear_scope(&b.reads)
                 && !any_paths_overlap(&a.writes, &b.writes)
                 && !any_paths_overlap(&a.writes, &b.reads)
                 && !any_paths_overlap(&b.writes, &a.reads)
@@ -4105,6 +4160,30 @@ fn worktree_has_unintegrated_changes(parent_cwd: &str, info: &ParallelWorktreeIn
     ahead.is_none_or(|count| count > 0)
 }
 
+fn parse_diff_name_status_z(stdout: &[u8]) -> Result<Vec<String>, String> {
+    let parts: Vec<&[u8]> = stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+    let mut files = Vec::new();
+    let mut idx = 0;
+    while idx < parts.len() {
+        let status = std::str::from_utf8(parts[idx])
+            .map_err(|_| "並列変更範囲のステータス解析に失敗しました。".to_string())?;
+        idx += 1;
+        let path1 = parts
+            .get(idx)
+            .ok_or_else(|| "並列変更範囲のパス解析に失敗しました。".to_string())?;
+        files.push(String::from_utf8_lossy(path1).into_owned());
+        idx += 1;
+        if status.starts_with('R') || status.starts_with('C') {
+            let path2 = parts
+                .get(idx)
+                .ok_or_else(|| "並列変更範囲の移動先パス解析に失敗しました。".to_string())?;
+            files.push(String::from_utf8_lossy(path2).into_owned());
+            idx += 1;
+        }
+    }
+    Ok(files)
+}
+
 fn integrate_parallel_worktree(
     state: &DesktopAppState,
     parent_cwd: &str,
@@ -4187,15 +4266,21 @@ fn integrate_parallel_worktree(
     if !expected_writes.is_empty() {
         let diff_out = run_git(
             parent_cwd,
-            &["diff", "--name-only", &format!("HEAD...{}", info.branch)],
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--name-status",
+                "-z",
+                &format!("HEAD...{}", info.branch),
+            ],
         )
         .map_err(|e| format!("並列変更範囲の確認に失敗しました: {e}"))?;
         if !diff_out.status.success() {
             return Err("並列変更範囲の確認に失敗しました。".into());
         }
-        let changed_files = String::from_utf8_lossy(&diff_out.stdout);
-        for file in changed_files.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if !expected_writes.iter().any(|w| path_within_scope(file, w)) {
+        for file in parse_diff_name_status_z(&diff_out.stdout)? {
+            if !expected_writes.iter().any(|w| path_within_scope(&file, w)) {
                 return Err(format!(
                     "許可された変更範囲外のファイルが変更されたため統合を中止しました: {file}（ブランチ: {}, パス: {}）",
                     info.branch, info.path
@@ -4655,10 +4740,19 @@ fn advance_or_plan(
                 && mgr.branch_exists(&run.branch)
                 && parent_matches_run_branch(&run.cwd, &run.branch).is_ok()
                 && is_git_worktree_clean(&run.cwd);
-            let batch = select_parallel_batch(run, &ready_indices, can_isolate_writes);
+            let batch = {
+                let selected = select_parallel_batch(run, &ready_indices, can_isolate_writes);
+                if !approval_allows_parallel_writes
+                    && selected.iter().any(|&i| run.subtasks[i].role != "researcher")
+                {
+                    selected.into_iter().take(1).collect()
+                } else {
+                    selected
+                }
+            };
 
             if !run.parallel_workers.is_empty() || batch.len() > 1 {
-                let mut launches = Vec::new();
+                let mut launches: Vec<PendingOrchLaunch> = Vec::new();
                 for idx in batch {
                     let sub = &run.subtasks[idx];
                     let pw_sid = if run.activity.iter().any(|a| a.task_id == sub.id) {
@@ -4667,17 +4761,36 @@ fn advance_or_plan(
                         format!("{}-w-{}", run.id, sub.id)
                     };
                     let read_only = is_read_only_task(sub) || sub.role == "researcher";
-                    let (cwd, approval, isolated_wt) = if read_only {
-                        (run.cwd.clone(), "plan_only".to_string(), None)
+                    let appr = if sub.role == "researcher" {
+                        "plan_only".to_string()
+                    } else if run.approval.trim().is_empty() {
+                        "ask_permission".to_string()
                     } else {
-                        let info = create_parallel_implementer_worktree(state, run, &pw_sid, &sub.title)?;
-                        let wt_path = info.path.clone();
-                        let appr = if run.approval.trim().is_empty() {
-                            "ask_permission".to_string()
-                        } else {
-                            run.approval.clone()
+                        run.approval.clone()
+                    };
+                    let (cwd, approval, isolated_wt) = if read_only {
+                        (run.cwd.clone(), appr, None)
+                    } else {
+                        let info = match create_parallel_implementer_worktree(state, run, &pw_sid, &sub.title) {
+                            Ok(info) => info,
+                            Err(err) => {
+                                for prev in launches {
+                                    if let OrchLaunchKind::ParallelWorker {
+                                        isolated_wt: Some(prev_info),
+                                        ..
+                                    } = prev.kind
+                                    {
+                                        if worktree_has_unintegrated_changes(&run.cwd, &prev_info) {
+                                            run.parallel_worktrees.insert(prev.sid, prev_info);
+                                        } else {
+                                            cleanup_parallel_worktree(state, &prev_info);
+                                        }
+                                    }
+                                }
+                                return Err(err);
+                            }
                         };
-                        (wt_path, appr, Some(info))
+                        (info.path.clone(), appr, Some(info))
                     };
                     let prompt = worker_prompt(run, sub);
                     launches.push(PendingOrchLaunch {
@@ -8297,8 +8410,8 @@ if "サブタスクへ分解" in prompt:
         "mode": "delegate",
         "summary": "並列実装",
         "subtasks": [
-            {{"title": "Impl A", "role": "implementer", "prompt": "create a.txt", "after": [], "writes": ["a.txt"]}},
-            {{"title": "Impl B", "role": "implementer", "prompt": "create b.txt", "after": [], "writes": ["b.txt"]}},
+            {{"title": "Impl A", "role": "implementer", "prompt": "create a.txt", "after": [], "reads": ["a.txt"], "writes": ["a.txt"], "has_side_effects": False}},
+            {{"title": "Impl B", "role": "implementer", "prompt": "create b.txt", "after": [], "reads": ["b.txt"], "writes": ["b.txt"], "has_side_effects": False}},
             {{"title": "Verify Both", "role": "verifier", "prompt": "verify a and b", "after": [1, 2]}}
         ]
     }})
@@ -8407,7 +8520,7 @@ elif "verify a and b" in prompt:
                     source: Some(SubtaskSource::Plan),
                     context_from: None,
                     writes: vec!["a.txt".into()],
-                    reads: Vec::new(),
+                    reads: vec!["a.txt".into()],
                     shared_resources: Vec::new(),
                     has_side_effects: false,
                 },
@@ -8421,7 +8534,7 @@ elif "verify a and b" in prompt:
                     source: Some(SubtaskSource::Plan),
                     context_from: None,
                     writes: vec!["b.txt".into()],
-                    reads: Vec::new(),
+                    reads: vec!["b.txt".into()],
                     shared_resources: Vec::new(),
                     has_side_effects: false,
                 },
@@ -8684,8 +8797,8 @@ elif "サブタスクへ分解" in prompt:
         ]
     else:
         subtasks = [
-            {"title": "Impl A", "role": "implementer", "prompt": "create a.txt", "after": [], "writes": ["a.txt"]},
-            {"title": "Impl B", "role": "implementer", "prompt": "create b.txt", "after": [], "writes": ["b.txt"]},
+            {"title": "Impl A", "role": "implementer", "prompt": "create a.txt", "after": [], "reads": ["a.txt"], "writes": ["a.txt"], "has_side_effects": False},
+            {"title": "Impl B", "role": "implementer", "prompt": "create b.txt", "after": [], "reads": ["b.txt"], "writes": ["b.txt"], "has_side_effects": False},
             {"title": "Verify", "role": "verifier", "prompt": "verify", "after": [1, 2]},
         ]
     emit_msg(json.dumps({"mode": "delegate", "summary": "bench", "subtasks": subtasks}))
@@ -8855,7 +8968,7 @@ else:
                     source: Some(SubtaskSource::Plan),
                     context_from: None,
                     writes: vec!["a.txt".into()],
-                    reads: Vec::new(),
+                    reads: vec!["a.txt".into()],
                     shared_resources: Vec::new(),
                     has_side_effects: false,
                 },
@@ -8869,7 +8982,7 @@ else:
                     source: Some(SubtaskSource::Plan),
                     context_from: None,
                     writes: vec!["b.txt".into()],
-                    reads: Vec::new(),
+                    reads: vec!["b.txt".into()],
                     shared_resources: Vec::new(),
                     has_side_effects: false,
                 },
@@ -8976,7 +9089,7 @@ else:
                     source: Some(SubtaskSource::Plan),
                     context_from: None,
                     writes: vec!["a.txt".into()],
-                    reads: Vec::new(),
+                    reads: vec!["a.txt".into()],
                     shared_resources: Vec::new(),
                     has_side_effects: false,
                 },
@@ -8990,7 +9103,7 @@ else:
                     source: Some(SubtaskSource::Plan),
                     context_from: None,
                     writes: vec!["b.txt".into()],
-                    reads: Vec::new(),
+                    reads: vec!["b.txt".into()],
                     shared_resources: Vec::new(),
                     has_side_effects: false,
                 },
@@ -9110,7 +9223,7 @@ else:
         assert!(legacy_task.writes.is_empty());
 
         // 3. Plan with 2 tasks: #1 completed, #2 pending depending on #1.
-        let plan_json = J::parse(r#"{"mode":"delegate","summary":"p","subtasks":[{"title":"調査","role":"researcher","prompt":"確認","reads":["src/a.rs"]},{"title":"残実装","role":"implementer","prompt":"実装B","after":[1],"writes":["src/b.rs"]}]}"#).unwrap();
+        let plan_json = J::parse(r#"{"mode":"delegate","summary":"p","subtasks":[{"title":"調査","role":"researcher","prompt":"確認","reads":["src/a.rs"]},{"title":"残実装","role":"implementer","prompt":"実装B","after":[1],"reads":["src/b.rs"],"writes":["src/b.rs"],"has_side_effects":false}]}"#).unwrap();
         run.subtasks = parse_plan(&mut run, &plan_json, SubtaskSource::Plan).unwrap();
         run.subtasks[0].status = "completed".into();
 
@@ -9118,7 +9231,7 @@ else:
         // - duplicate of #1 ("確認") -> dropped & remapped to #1
         // - same title "残実装" but different prompt/writes -> NOT dropped
         // - follow-up depending on the dropped task (#3 -> remapped to #1) and the new fix (#4)
-        let review_json = J::parse(r#"{"verdict":"continue","follow_up_subtasks":[{"title":"再調査","role":"researcher","prompt":"確認","reads":["src/a.rs"]},{"title":"残実装","role":"implementer","prompt":"別ファイルCを直す","after":[],"writes":["src/c.rs"]},{"title":"仕上げ確認","role":"verifier","prompt":"Cを確認","after":[3,4],"reads":["src/c.rs"]}]}"#).unwrap();
+        let review_json = J::parse(r#"{"verdict":"continue","follow_up_subtasks":[{"title":"再調査","role":"researcher","prompt":"確認","reads":["src/a.rs"]},{"title":"残実装","role":"implementer","prompt":"別ファイルCを直す","after":[],"reads":["src/c.rs"],"writes":["src/c.rs"],"has_side_effects":false},{"title":"仕上げ確認","role":"verifier","prompt":"Cを確認","after":[3,4],"reads":["src/c.rs"]}]}"#).unwrap();
         run.add_review_tasks(&review_json).unwrap();
         // Order after splice before pending #2: [#1 調査(completed), #2 新:残実装(C), #3 新:仕上げ確認, #4 旧:残実装(B)]
         assert_eq!(run.subtasks.len(), 4);
@@ -9134,7 +9247,7 @@ else:
     #[test]
     fn tasks_compatible_serializes_ambiguous_or_conflicting_or_unisolated_tasks() {
         let mut run = dummy_dep_test_run();
-        let plan_json = J::parse(r#"{"mode":"delegate","summary":"p","subtasks":[{"title":"実装B","role":"implementer","prompt":"B","after":[],"writes":["src/b.rs"]},{"title":"実装C","role":"implementer","prompt":"C","after":[],"writes":["src/c.rs"]}]}"#).unwrap();
+        let plan_json = J::parse(r#"{"mode":"delegate","summary":"p","subtasks":[{"title":"実装B","role":"implementer","prompt":"B","after":[],"reads":["src/b.rs"],"writes":["src/b.rs"],"has_side_effects":false},{"title":"実装C","role":"implementer","prompt":"C","after":[],"reads":["src/c.rs"],"writes":["src/c.rs"],"has_side_effects":false}]}"#).unwrap();
         run.subtasks = parse_plan(&mut run, &plan_json, SubtaskSource::Plan).unwrap();
 
         assert_eq!(select_parallel_batch(&run, &[0, 1], true), vec![0, 1]);
@@ -9279,6 +9392,271 @@ else:
             );
         }
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parallel_phase_idle_timeout_tracks_each_pid_and_stop_reconciles_late_edits_and_renames() {
+        let (root, state) = fixture();
+        let outside_dir = root.join("outside");
+        let allowed_dir = root.join("allowed");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::create_dir_all(&allowed_dir).unwrap();
+        fs::write(root.join(".gitignore"), ".worktrees/\n").unwrap();
+        fs::write(outside_dir.join("secret.txt"), "init\n").unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec![
+                "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+                "commit", "-m", "add outside and fixture",
+            ],
+        ] {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(&args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        let wt = root.clone();
+        let wt_str = wt.to_string_lossy().into_owned();
+        let repo_str = lock_or_recover(&state.orchestrator.inner).repo.clone();
+
+        // 1. Two parallel workers with different progress timestamps & newer run.started_at.
+        let mut run = dummy_dep_test_run();
+        run.id = "orch-pid-prog".into();
+        run.repo = repo_str.clone();
+        run.cwd = wt_str.clone();
+        run.started_at = now();
+        let mut act1 = Activity::new("worker", "subtask-1".into(), 101);
+        act1.last_progress_at = now().saturating_sub(1300);
+        let mut act2 = Activity::new("worker", "subtask-2".into(), 102);
+        act2.last_progress_at = now();
+        run.activity = vec![act1, act2];
+
+        let mut snap1 = SessionStreamSnapshot {
+            session_id: "pw-1".into(),
+            agent: agent_kanban_core::models::AgentKind::Codex,
+            origin: SessionOrigin::OrchestratorWorker,
+            pid: Some(101),
+            external_session_id: None,
+            system_model: None,
+            status: SessionStatus::Running,
+            events: Vec::new(),
+            raw_lines: Vec::new(),
+            turn_seq: 0,
+        };
+        assert!(run.phase_idle_timeout(&snap1, 1200));
+        snap1.pid = Some(102);
+        assert!(!run.phase_idle_timeout(&snap1, 1200));
+
+        // 2. Late edit before reconciliation keeps worktree preserved; rename from outside -> allowed is rejected.
+        run.subtasks.push(OrchestratorSubtask {
+            id: "subtask-late".into(),
+            title: "late".into(),
+            role: "implementer".into(),
+            prompt: "late".into(),
+            status: "pending".into(),
+            summary: String::new(),
+            source: Some(SubtaskSource::Plan),
+            context_from: None,
+            writes: vec!["allowed/".into()],
+            reads: vec!["allowed/".into()],
+            shared_resources: Vec::new(),
+            has_side_effects: false,
+        });
+        let info = create_parallel_implementer_worktree(&state, &run, "pw-w-subtask-late", "late").unwrap();
+        let info_path = PathBuf::from(&info.path);
+        fs::write(info_path.join("late.txt"), "late-edit\n").unwrap();
+        run.parallel_worktrees.insert("pw-w-subtask-late".into(), info.clone());
+        assert!(run.reconcile_parallel_worktrees_for_stopped(&state, &["pw-w-subtask-late".to_string()]));
+        assert!(run.parallel_worktrees.contains_key("pw-w-subtask-late"));
+        assert!(run.subtasks[0].summary.contains("未統合の並列作業を保全しました"));
+        assert!(info_path.exists());
+
+        // Rename outside/secret.txt -> allowed/移動.txt must be caught by source path check!
+        fs::remove_file(info_path.join("late.txt")).unwrap();
+        fs::create_dir_all(info_path.join("allowed")).unwrap();
+        fs::rename(
+            info_path.join("outside/secret.txt"),
+            info_path.join("allowed/移動.txt"),
+        )
+        .unwrap();
+        let err = integrate_parallel_worktree(
+            &state,
+            &wt_str,
+            "main",
+            &info,
+            "rename",
+            &["allowed/".to_string()],
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("outside/secret.txt"), "unexpected err: {err}");
+        cleanup_parallel_worktree(&state, &info);
+
+        // Japanese filename inside allowed/ succeeds.
+        let info_jp = create_parallel_implementer_worktree(&state, &run, "pw-jp", "jp").unwrap();
+        fs::create_dir_all(Path::new(&info_jp.path).join("allowed")).unwrap();
+        fs::write(Path::new(&info_jp.path).join("allowed/日本語.txt"), "ok\n").unwrap();
+        integrate_parallel_worktree(
+            &state,
+            &wt_str,
+            "main",
+            &info_jp,
+            "jp",
+            &["allowed/".to_string()],
+            true,
+        )
+        .unwrap();
+        assert!(wt.join("allowed/日本語.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parallel_approval_routing_distinguishes_same_request_id_and_serializes_interactive_verifier() {
+        let (root, state) = fixture();
+        let peer = root.join("appr_peer.py");
+        fs::write(
+            &peer,
+            r##"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    if m == "initialize":
+        print(json.dumps({"id": msg["id"], "result": {"userAgent": "codex-fixture"}}), flush=True)
+    elif m in ("thread/start", "thread/resume"):
+        print(json.dumps({"id": msg["id"], "result": {"thread": {"id": "t1"}}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({"id": 99, "method": "item/commandExecution/requestApproval", "params": {"itemId": "req-1", "command": "ls"}}), flush=True)
+    elif msg.get("id") == 99:
+        decision = msg.get("result", {}).get("decision", "decline")
+        print(json.dumps({"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": f"decision={decision}"}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
+        break
+"##,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&peer).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&peer, perms).unwrap();
+        }
+        for tc in lock_or_recover(&state.toolchains).iter_mut() {
+            if tc.id == "codex" {
+                tc.binary_path = Some(peer.to_string_lossy().into_owned());
+            }
+        }
+
+        // Interactive verifier tasks under ask_permission must serialize (len 1).
+        let mut run = dummy_dep_test_run();
+        run.id = "orch-par-req".into();
+        run.session_id = "sess-par-req".into();
+        run.approval = "ask_permission".into();
+        run.status = "ready_subtask".into();
+        run.subtasks = vec![
+            OrchestratorSubtask {
+                id: "subtask-1".into(),
+                title: "V1".into(),
+                role: "verifier".into(),
+                prompt: "v1".into(),
+                status: "pending".into(),
+                summary: String::new(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+                writes: Vec::new(),
+                reads: vec!["a.txt".into()],
+                shared_resources: Vec::new(),
+                has_side_effects: false,
+            },
+            OrchestratorSubtask {
+                id: "subtask-2".into(),
+                title: "V2".into(),
+                role: "verifier".into(),
+                prompt: "v2".into(),
+                status: "pending".into(),
+                summary: String::new(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+                writes: Vec::new(),
+                reads: vec!["b.txt".into()],
+                shared_resources: Vec::new(),
+                has_side_effects: false,
+            },
+        ];
+        let launches = advance_or_plan(&state, &mut run, false).unwrap();
+        assert_eq!(launches.len(), 1);
+
+        // When two parallel workers both await approval on the same request_id ("99"),
+        // parent session_id routing must reject ambiguity, while explicit pw_sid approve/decline succeeds.
+        run.parallel_workers = vec![
+            (0, "pw-appr-1".into(), 1),
+            (1, "pw-appr-2".into(), 2),
+        ];
+        lock_or_recover(&state.orchestrator.inner).records.push(run);
+        for pw_sid in ["pw-appr-1", "pw-appr-2"] {
+            launch_agent_turn_with_harness(
+                &state,
+                "codex",
+                "",
+                root.to_str().unwrap(),
+                pw_sid,
+                "test",
+                LaunchApproval { mode: "ask_permission", unattended: false },
+                None,
+                &[],
+                None,
+                SessionOrigin::OrchestratorWorker,
+                None,
+                HarnessMode::NativeFirst,
+                false,
+            )
+            .unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ready = ["pw-appr-1", "pw-appr-2"].iter().all(|sid| {
+                state
+                    .runner
+                    .snapshot(sid)
+                    .is_some_and(|s| s.status == SessionStatus::AwaitingApproval)
+            });
+            if ready {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let ambig = state
+            .respond_session_approval_with_policy("sess-par-req", "99", true, false)
+            .unwrap_err();
+        assert!(ambig.contains("複数の並列ワーカー"), "unexpected err: {ambig}");
+
+        state
+            .respond_session_approval_with_policy("pw-appr-1", "99", true, false)
+            .unwrap();
+        state
+            .respond_session_approval_with_policy("pw-appr-2", "99", false, false)
+            .unwrap();
+
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let s1 = state.runner.snapshot("pw-appr-1").unwrap();
+            let s2 = state.runner.snapshot("pw-appr-2").unwrap();
+            if s1.status == SessionStatus::Completed && s2.status == SessionStatus::Completed {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline2);
+            thread::sleep(Duration::from_millis(20));
+        }
         let _ = fs::remove_dir_all(root);
     }
 }

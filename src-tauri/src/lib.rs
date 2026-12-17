@@ -1390,7 +1390,39 @@ impl DesktopAppState {
         {
             Ok(()) => Ok(()),
             Err(primary_err) => {
-                for pw_sid in self.orchestrator.parallel_worker_sids_for_session(session_id) {
+                let pw_sids = self.orchestrator.parallel_worker_sids_for_session(session_id);
+                let matching_sids: Vec<String> = pw_sids
+                    .iter()
+                    .filter(|pw_sid| {
+                        self.runner.snapshot(pw_sid).is_some_and(|snap| {
+                            snap.events.iter().any(|ev| {
+                                matches!(
+                                    ev,
+                                    agent_kanban_core::models::StructuredSessionEvent::ApprovalRequest {
+                                        request_id: rid,
+                                        resolved: false,
+                                        ..
+                                    } if rid == request_id
+                                )
+                            })
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if matching_sids.len() > 1 {
+                    return Err(format!(
+                        "複数の並列ワーカーが同じ承認リクエストID '{request_id}' で待機しているため、対象ワーカーSIDを指定してください"
+                    ));
+                }
+                if let Some(target_sid) = matching_sids.first() {
+                    return self.runner.respond_approval(
+                        target_sid,
+                        request_id,
+                        approved,
+                        allow_always,
+                    );
+                }
+                for pw_sid in pw_sids {
                     if self
                         .runner
                         .respond_approval(&pw_sid, request_id, approved, allow_always)
