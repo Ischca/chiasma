@@ -3893,7 +3893,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_repo = std::env::temp_dir().join(format!("chiasma-test-harness-mode-{}", nanos));
+        let tmp_repo = std::env::temp_dir().join(format!(
+            "chiasma-test-harness-mode-{}-{}",
+            std::process::id(),
+            nanos
+        ));
         fs::create_dir_all(tmp_repo.join(".agents/rules")).unwrap();
         fs::write(tmp_repo.join("CLAUDE.md"), "# Native rules").unwrap();
         fs::write(
@@ -3989,23 +3993,26 @@ mod tests {
         {
             let rejected = run_followup("recovery", "stale-claude-id", prior_history, "");
             assert!(!rejected.contains("初回指示"));
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let stale_error = "No conversation found with session id stale-claude-id";
+            // stderr is drained with a 250ms cap, so wait for the error line as well as the Failed status.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut seen_gen = 0;
             let failed = loop {
-                if let Some(snapshot) = state
-                    .runner
-                    .snapshot("recovery")
-                    .filter(|snapshot| snapshot.status == SessionStatus::Failed)
-                {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                seen_gen = state.runner.wait_for_session_change(
+                    "recovery",
+                    seen_gen,
+                    remaining.min(Duration::from_millis(100)),
+                );
+                let snapshot = state.runner.snapshot("recovery").unwrap();
+                let reported = snapshot.status == SessionStatus::Failed
+                    && snapshot.raw_lines.iter().any(|line| line.contains(stale_error));
+                if reported || remaining.is_zero() {
                     break snapshot;
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out after 10s waiting for recovery mock session to reach Failed: {:?}",
-                    state.runner.snapshot("recovery").map(|s| s.status)
-                );
-                std::thread::sleep(Duration::from_millis(20));
             };
-            assert!(failed.raw_lines.iter().any(|line| line.contains("No conversation found with session id stale-claude-id")));
+            assert_eq!(failed.status, SessionStatus::Failed);
+            assert!(failed.raw_lines.iter().any(|line| line.contains(stale_error)));
         }
         let restored = run_followup("recovery", "", prior_history, "管理実行での訂正\n\n");
         assert!(restored.contains(&format!("{prior_history}続けて")));
