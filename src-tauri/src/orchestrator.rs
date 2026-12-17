@@ -2287,9 +2287,14 @@ impl OrchestratorStore {
             for run in &inner.records {
                 run_cwds.insert(run.id.clone(), run.cwd.clone());
                 if has_scripts
+                    && !run.is_direct_managed()
                     && run.status == "ready_review"
                     && !run.verification_gate_summary.is_empty()
-                    && !run.verification_gate_fingerprint.is_empty()
+                    && run
+                        .subtasks
+                        .iter()
+                        .any(|t| t.role == "implementer" && t.status == "completed")
+                    && Path::new(&run.cwd).join(".git").exists()
                 {
                     ready_gate_checks.push((
                         run.id.clone(),
@@ -2301,6 +2306,10 @@ impl OrchestratorStore {
         }
         let mut invalidated_saved_gates: Vec<String> = Vec::new();
         for (run_id, cwd, saved_fp) in ready_gate_checks {
+            if saved_fp.is_empty() {
+                invalidated_saved_gates.push(run_id);
+                continue;
+            }
             let current_fp = crate::verification::compute_input_key(
                 &repo_snapshot,
                 &cwd,
@@ -2331,29 +2340,18 @@ impl OrchestratorStore {
                 &profile_snapshot,
                 "full",
             );
-            let valid = match (gate_key, current_key) {
-                (Some(gk), Some(ck)) => gk == ck,
-                (None, None) => true,
-                _ => false,
-            };
-            if valid {
-                let fp = crate::verification::compute_input_key(
-                    &repo_snapshot,
-                    cwd,
-                    &profile_snapshot,
-                    "full",
-                )
-                .map(|k| k.fingerprint_string())
-                .unwrap_or_default();
-                validated_gates.push((
-                    run_id,
-                    gen,
-                    format_verification_gate_summary(&res),
-                    fp,
-                ));
-            } else {
-                stale_finished_gates.push((run_id, gen));
+            if let (Some(gk), Some(ck)) = (gate_key, current_key) {
+                if gk == ck {
+                    validated_gates.push((
+                        run_id,
+                        gen,
+                        format_verification_gate_summary(&res),
+                        ck.fingerprint_string(),
+                    ));
+                    continue;
+                }
             }
+            stale_finished_gates.push((run_id, gen));
         }
 
         let (question_launches, run_launches, separate_proposals, wake_next_tick) = {
@@ -9149,5 +9147,138 @@ else:
         run.subtasks[0].shared_resources = vec!["db".into()];
         run.subtasks[1].shared_resources = vec!["db".into()];
         assert_eq!(select_parallel_batch(&run, &[0, 1], true), vec![0]);
+    }
+
+    #[test]
+    fn async_gate_rejects_mid_verification_edits_for_pass_and_fail_and_invalidates_empty_fp() {
+        let (root, state) = fixture();
+        let wt = root.join("wt-async-gate");
+        fs::create_dir_all(&wt).unwrap();
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec![
+                "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+                "commit", "--allow-empty", "-m", "init",
+            ],
+        ] {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(&args)
+                .current_dir(&wt)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        // Configure repo verification script so `needs_verification_gate` triggers.
+        let scripts_path = wt.join(".chiasma");
+        fs::create_dir_all(&scripts_path).unwrap();
+        {
+            let mut profile = lock_or_recover(&state.harness_profile);
+            profile.update_component(
+                agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                "echo ok",
+                "test",
+            );
+        }
+        let repo_str = lock_or_recover(&state.orchestrator.inner).repo.clone();
+        let wt_str = wt.to_string_lossy().into_owned();
+        let run_id = "orch-async-gate".to_string();
+        {
+            let mut inner = lock_or_recover(&state.orchestrator.inner);
+            let mut run = dummy_dep_test_run();
+            run.id = run_id.clone();
+            run.repo = repo_str.clone();
+            run.cwd = wt_str.clone();
+            run.status = "ready_review".into();
+            run.subtasks = vec![OrchestratorSubtask {
+                id: "subtask-1".into(),
+                title: "impl".into(),
+                role: "implementer".into(),
+                prompt: "do".into(),
+                status: "completed".into(),
+                summary: "ok".into(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+                writes: vec!["a.txt".into()],
+                reads: Vec::new(),
+                shared_resources: Vec::new(),
+                has_side_effects: false,
+            }];
+            // 1. Saved summary WITHOUT fingerprint must be invalidated in ready_review.
+            run.verification_gate_summary = "status=PASS cmd=stale".into();
+            run.verification_gate_fingerprint.clear();
+            inner.records.push(run);
+        }
+
+        // First tick invalidates empty-fingerprint summary and schedules async gate (which we pre-populate as mid-edit FAIL).
+        let profile_snap = lock_or_recover(&state.harness_profile).clone();
+        let gen0 = state.verification_coordinator.gate_generation(&repo_str, &run_id);
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_bg = std::sync::Arc::clone(&entered);
+        let wt_for_bg = wt.clone();
+        state.verification_coordinator.schedule_gate_async(
+            &repo_str,
+            &run_id,
+            gen0,
+            &profile_snap,
+            &wt_str,
+            "sess-dep",
+            "main",
+            std::sync::Arc::clone(&state.tick_wakeup),
+            move || {
+                entered_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                fs::write(wt_for_bg.join("live.txt"), "edited-during-fail\n").unwrap();
+                agent_kanban_core::harness2::HarnessWorktreeVerificationResult {
+                    session_id: "sess-dep".into(),
+                    branch: "main".into(),
+                    worktree_path: wt_for_bg.to_string_lossy().into_owned(),
+                    scope: "full".into(),
+                    script_checked: "stale-fail".into(),
+                    passed: false,
+                    additions: 0,
+                    deletions: 0,
+                    has_conflicts: false,
+                    modified_files: Vec::new(),
+                    findings: Vec::new(),
+                    output_tail: "stale fail".into(),
+                    diagnostics: Vec::new(),
+                    lesson_recorded: agent_kanban_core::harness2::HarnessLesson {
+                        id: "l1".into(),
+                        target_component: agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                        trigger_source: "test".into(),
+                        summary: "test".into(),
+                        applied_patch: String::new(),
+                        created_at: "2026-01-01T00:00:00Z".into(),
+                    },
+                }
+            },
+        );
+        // Wait for background job to finish.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !entered.load(std::sync::atomic::Ordering::SeqCst)
+            || state.verification_coordinator.peek_finished_gates(&repo_str).is_empty()
+        {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Tick must reject the stale mid-edit FAIL and NOT adopt it into verification_gate_summary.
+        state.orchestrator.tick(&state);
+        {
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            let run = inner.records.iter().find(|r| r.id == run_id).unwrap();
+            assert!(
+                !run.verification_gate_summary.contains("stale-fail"),
+                "mid-edit FAIL must not be adopted: {}",
+                run.verification_gate_summary
+            );
+            assert!(
+                !run.verification_gate_summary.contains("status=PASS cmd=stale"),
+                "empty-fingerprint PASS must be invalidated"
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
     }
 }

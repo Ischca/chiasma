@@ -162,10 +162,27 @@ fn hash_working_tree(wt: &Path) -> Option<(String, u64)> {
         return None;
     }
 
+    let cached_diff_out = Command::new("git")
+        .args([
+            "-C",
+            &wt.to_string_lossy(),
+            "diff",
+            "--binary",
+            "--cached",
+            "HEAD",
+        ])
+        .output()
+        .ok()?;
+    if !cached_diff_out.status.success() {
+        return None;
+    }
+
     let mut hash = 0xcbf29ce484222325_u64;
     hash = fnv1a_update(hash, &status_out.stdout);
     hash = fnv1a_update(hash, b"\0DIFF\0");
     hash = fnv1a_update(hash, &diff_out.stdout);
+    hash = fnv1a_update(hash, b"\0CACHED\0");
+    hash = fnv1a_update(hash, &cached_diff_out.stdout);
 
     for entry in status_out.stdout.split(|&b| b == 0) {
         if entry.len() < 4 || !entry.starts_with(b"?? ") {
@@ -283,17 +300,43 @@ impl VerificationCoordinator {
         caller_branch: &str,
         exec: impl FnOnce() -> HarnessWorktreeVerificationResult,
     ) -> HarnessWorktreeVerificationResult {
+        self.run_deduped_with_key(
+            repo_root,
+            worktree_path,
+            scope,
+            profile,
+            caller_session_id,
+            caller_branch,
+            exec,
+        )
+        .0
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "呼び出し元セッション識別と検証キー返却のため")]
+    pub(crate) fn run_deduped_with_key(
+        &self,
+        repo_root: &str,
+        worktree_path: &str,
+        scope: &str,
+        profile: &HarnessProfile,
+        caller_session_id: &str,
+        caller_branch: &str,
+        exec: impl FnOnce() -> HarnessWorktreeVerificationResult,
+    ) -> (HarnessWorktreeVerificationResult, Option<VerificationInputKey>) {
         let Some(key) = compute_input_key(repo_root, worktree_path, profile, scope) else {
             let _permit = self.acquire_permit();
-            return exec();
+            return (exec(), None);
         };
 
         if let Some(cached) = self.cached_result(&key) {
-            return Self::adapt_shared_result(
-                cached,
-                caller_session_id,
-                caller_branch,
-                worktree_path,
+            return (
+                Self::adapt_shared_result(
+                    cached,
+                    caller_session_id,
+                    caller_branch,
+                    worktree_path,
+                ),
+                Some(key),
             );
         }
 
@@ -324,16 +367,35 @@ impl VerificationCoordinator {
                     guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
                 if let Some(res) = guard.clone() {
-                    return Self::adapt_shared_result(
-                        res,
-                        caller_session_id,
-                        caller_branch,
-                        worktree_path,
+                    return (
+                        Self::adapt_shared_result(
+                            res,
+                            caller_session_id,
+                            caller_branch,
+                            worktree_path,
+                        ),
+                        Some(key),
                     );
                 }
                 drop(guard);
-                let _permit = self.acquire_permit();
-                exec()
+                let Some(retry_key) = compute_input_key(repo_root, worktree_path, profile, scope)
+                else {
+                    let _permit = self.acquire_permit();
+                    return (exec(), None);
+                };
+                let result = {
+                    let _permit = self.acquire_permit();
+                    exec()
+                };
+                let after_key = compute_input_key(repo_root, worktree_path, profile, scope);
+                if after_key.as_ref() == Some(&retry_key) {
+                    if result.passed {
+                        self.insert_cache(retry_key.clone(), result.clone());
+                    }
+                    (result, Some(retry_key))
+                } else {
+                    (result, None)
+                }
             }
             Err(slot) => {
                 let mut cleanup = InFlightCleanup {
@@ -355,8 +417,10 @@ impl VerificationCoordinator {
                     *guard = Some(result.clone());
                     slot.1.notify_all();
                     cleanup.completed = true;
+                    (result, Some(key.clone()))
+                } else {
+                    (result, None)
                 }
-                result
             }
         }
     }
@@ -474,7 +538,7 @@ impl VerificationCoordinator {
         let sid_owned = caller_session_id.to_string();
         let branch_owned = caller_branch.to_string();
         std::thread::spawn(move || {
-            let result = coord.run_deduped(
+            let (result, verified_key) = coord.run_deduped_with_key(
                 &repo_owned,
                 &wt_owned,
                 "full",
@@ -483,7 +547,6 @@ impl VerificationCoordinator {
                 &branch_owned,
                 runner,
             );
-            let after_key = compute_input_key(&repo_owned, &wt_owned, &profile_owned, "full");
             {
                 let current_gen = coord.gate_generation(&repo_owned, &job_key.1);
                 if current_gen == expected_gen {
@@ -496,7 +559,7 @@ impl VerificationCoordinator {
                             job_key,
                             GateJobState::Finished {
                                 generation: expected_gen,
-                                key: after_key,
+                                key: verified_key,
                                 result: Box::new(result),
                             },
                         );
@@ -751,6 +814,65 @@ mod tests {
         });
         assert!(res3.passed);
         assert_eq!(exec_count.load(Ordering::SeqCst), 3);
+
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn staged_index_only_change_and_async_gate_mid_edit_invalidate_verification() {
+        let repo = temp_git_repo("staged-idx");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let tracked = repo.join("tracked.txt");
+        fs::write(&tracked, "base\n").unwrap();
+        for args in [
+            vec!["add", "tracked.txt"],
+            vec![
+                "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+                "commit", "-m", "add tracked",
+            ],
+        ] {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        // Stage "staged-v1", keep worktree "wt-final" -> MM state.
+        fs::write(&tracked, "staged-v1\n").unwrap();
+        assert!(Command::new("git").args(["add", "tracked.txt"]).current_dir(&repo).output().unwrap().status.success());
+        fs::write(&tracked, "wt-final\n").unwrap();
+
+        let profile = HarnessProfile::auto_profile_repo(&repo, "staged-idx");
+        let k1 = compute_input_key(&repo_str, &repo_str, &profile, "full").unwrap();
+
+        // Change ONLY staged index to "staged-v2", restore worktree to the exact same "wt-final".
+        fs::write(&tracked, "staged-v2\n").unwrap();
+        assert!(Command::new("git").args(["add", "tracked.txt"]).current_dir(&repo).output().unwrap().status.success());
+        fs::write(&tracked, "wt-final\n").unwrap();
+
+        let k2 = compute_input_key(&repo_str, &repo_str, &profile, "full").unwrap();
+        assert_ne!(k1, k2, "staged-only index change must produce a distinct input key");
+
+        // Async gate: modifying file mid-run and even reverting later must NOT attach a verified key to the stale result.
+        let coord = Arc::new(VerificationCoordinator::new());
+        let wakeup = Arc::new((Mutex::new(false), Condvar::new()));
+        let tracked_clone = tracked.clone();
+        coord.schedule_gate_async(&repo_str, "r1", 0, &profile, &repo_str, "s1", "main", Arc::clone(&wakeup), move || {
+            fs::write(&tracked_clone, "mid-change\n").unwrap();
+            dummy_result(true, "cargo test")
+        });
+        let (lock, cvar) = &*wakeup;
+        let mut pending = lock.lock().unwrap();
+        while !*pending {
+            pending = cvar.wait(pending).unwrap();
+        }
+        let finished = coord.peek_finished_gates(&repo_str);
+        assert_eq!(finished.len(), 1);
+        assert!(finished[0].2.is_none(), "mid-edit async gate must not attach a verified key");
 
         let _ = fs::remove_dir_all(repo);
     }
