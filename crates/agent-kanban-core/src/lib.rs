@@ -185,7 +185,7 @@ pub fn run_command_bounded_checked_with_stdin(
         }
     };
 
-    let drain_wait = std::time::Duration::from_millis(250);
+    let drain_wait = std::time::Duration::from_secs(2);
     let (stdout, stdout_truncated) = stdout_rx.recv_timeout(drain_wait).unwrap_or_default();
     let (stderr, stderr_truncated) = stderr_rx.recv_timeout(drain_wait).unwrap_or_default();
     let status = status?;
@@ -202,7 +202,7 @@ pub fn run_command_bounded_checked_with_stdin(
 ///
 /// Detaches stdin (`Stdio::null()`), places the child in its own Unix process group so the
 /// entire process tree can be terminated on timeout, drains stdout/stderr concurrently to avoid
-/// pipe deadlocks, and waits up to 250ms for pipe readers to finish after process exit.
+/// pipe deadlocks, and waits up to 2s for pipe readers to finish after process exit.
 pub fn run_command_bounded(
     cmd: std::process::Command,
     timeout: std::time::Duration,

@@ -523,6 +523,124 @@ struct ActivityTargetResolved {
     work_summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChiaLlmErrorInfo {
+    pub code: String,
+    pub kind_label: String,
+    pub provider: String,
+    pub provider_label: String,
+    pub account_id: String,
+    pub model_id: String,
+    pub reason: String,
+    pub recovery_action: String,
+    pub auth_required: bool,
+    pub occurred_at_epoch: u64,
+    pub source: String,
+    pub target_project_id: Option<String>,
+    pub target_project_name: Option<String>,
+    pub target_session_id: Option<String>,
+    pub target_title: Option<String>,
+}
+
+impl ChiaLlmErrorInfo {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut b = JsonObjectBuilder::new()
+            .str("code", &self.code)
+            .str("kindLabel", &self.kind_label)
+            .str("provider", &self.provider)
+            .str("providerLabel", &self.provider_label)
+            .str("accountId", &self.account_id)
+            .str("modelId", &self.model_id)
+            .str("reason", &self.reason)
+            .str("recoveryAction", &self.recovery_action)
+            .bool_val("authRequired", self.auth_required)
+            .num_u64("occurredAtEpoch", self.occurred_at_epoch);
+        if !self.source.is_empty() {
+            b = b.str("source", &self.source);
+        }
+        for (k, val) in [
+            ("targetProjectId", self.target_project_id.as_deref()),
+            ("targetProjectName", self.target_project_name.as_deref()),
+            ("targetSessionId", self.target_session_id.as_deref()),
+            ("targetTitle", self.target_title.as_deref()),
+        ] {
+            if let Some(s) = val.filter(|v| !v.is_empty()) {
+                b = b.str(k, s);
+            }
+        }
+        b.build()
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Option<Self> {
+        let code = v.get("code").and_then(JsonValue::as_str)?.trim().to_string();
+        if code.is_empty() {
+            return None;
+        }
+        let opt_str = |key: &str| {
+            v.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        Some(Self {
+            code,
+            kind_label: v
+                .get("kindLabel")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            provider: v
+                .get("provider")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            provider_label: v
+                .get("providerLabel")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            account_id: v
+                .get("accountId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            model_id: v
+                .get("modelId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            reason: v
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            recovery_action: v
+                .get("recoveryAction")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            auth_required: v
+                .get("authRequired")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            occurred_at_epoch: v
+                .get("occurredAtEpoch")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            source: v
+                .get("source")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("evaluation")
+                .to_string(),
+            target_project_id: opt_str("targetProjectId"),
+            target_project_name: opt_str("targetProjectName"),
+            target_session_id: opt_str("targetSessionId"),
+            target_title: opt_str("targetTitle"),
+        })
+    }
+}
+
 struct LatestOutcomeInfo {
     summary: String,
     reason: String,
@@ -545,6 +663,7 @@ pub struct ChiaCoordinator {
     pub next_seq: u64,
     pub last_recorded_signature: Option<String>,
     pub last_llm_fingerprint: Option<String>,
+    pub last_llm_error: Option<ChiaLlmErrorInfo>,
     pub integrated_session_keys: HashSet<String>,
     pub active_prompt_episodes: BTreeMap<String, u64>,
     pub next_prompt_episode_seq: u64,
@@ -608,6 +727,9 @@ impl ChiaCoordinator {
             .get("lastRecordedSignature")
             .and_then(JsonValue::as_str)
             .map(ToString::to_string);
+        let last_llm_error = v
+            .get("lastLlmError")
+            .and_then(ChiaLlmErrorInfo::from_json_value);
         let integrated_session_keys = v
             .get("integratedPlanKeys")
             .and_then(JsonValue::as_array)
@@ -652,6 +774,7 @@ impl ChiaCoordinator {
             next_seq,
             last_recorded_signature,
             last_llm_fingerprint: None,
+            last_llm_error,
             integrated_session_keys,
             active_prompt_episodes,
             next_prompt_episode_seq,
@@ -701,6 +824,9 @@ impl ChiaCoordinator {
             .val("recordedHistoryKeys", JsonValue::Array(recorded_history_arr));
         if let Some(ref sig) = self.last_recorded_signature {
             b = b.str("lastRecordedSignature", sig);
+        }
+        if let Some(ref err) = self.last_llm_error {
+            b = b.val("lastLlmError", err.to_json_value());
         }
         atomic_write_string(&Self::file_path(chiasma_home), &b.build_string())
             .map_err(|e| format!("chia-state.json 保存エラー: {e}"))
@@ -915,7 +1041,7 @@ impl ChiaCoordinator {
             .map(str::trim)
             .ok_or_else(|| "Chia 評価に actionKind が含まれていません".to_string())?;
         let action_kind = parse_action_kind(action_str)
-            .ok_or_else(|| format!("不正な actionKind です: {action_str}"))?;
+            .ok_or_else(|| "Chia 評価に不正な actionKind が指定されました".to_string())?;
         let reason = json
             .get("reason")
             .and_then(JsonValue::as_str)
@@ -976,6 +1102,7 @@ impl ChiaCoordinator {
         };
         self.candidates = candidates;
         self.last_llm_fingerprint = Some(fp);
+        self.last_llm_error = None;
 
         let sig = format!(
             "{}:{}:{}:{}",
@@ -1011,8 +1138,166 @@ impl ChiaCoordinator {
     pub fn apply_llm_evaluation_failure(
         &mut self,
         projects: &[ProjectRecord],
-        mut candidates: Vec<ChiaCandidate>,
+        candidates: Vec<ChiaCandidate>,
         err: &str,
+        global_paused: bool,
+        now_epoch: u64,
+    ) {
+        let info = ChiaLlmErrorInfo {
+            code: "exit_failure".to_string(),
+            kind_label: "CLI 推論エラー".to_string(),
+            provider: String::new(),
+            provider_label: String::new(),
+            account_id: String::new(),
+            model_id: String::new(),
+            reason: err.to_string(),
+            recovery_action: "プロバイダー状態または Chia 設定を確認して「再試行」してください"
+                .to_string(),
+            auth_required: false,
+            occurred_at_epoch: now_epoch,
+            source: "evaluation".to_string(),
+            target_project_id: None,
+            target_project_name: None,
+            target_session_id: None,
+            target_title: None,
+        };
+        self.apply_llm_evaluation_failure_with_info(
+            projects,
+            candidates,
+            info,
+            global_paused,
+            now_epoch,
+        );
+    }
+
+    pub fn format_llm_error_summary(info: &ChiaLlmErrorInfo) -> String {
+        if info.auth_required && !info.provider_label.is_empty() {
+            format!(
+                "{} の{}のため認証待ち ({})",
+                info.provider_label, info.kind_label, info.code
+            )
+        } else if !info.provider_label.is_empty() {
+            format!(
+                "{} の{}のため自動判断を保留中 ({})",
+                info.provider_label, info.kind_label, info.code
+            )
+        } else {
+            format!("LLM 推論失敗のため自動判断を保留中 ({})", info.reason)
+        }
+    }
+
+    pub fn format_llm_error_reason(info: &ChiaLlmErrorInfo) -> String {
+        if info.recovery_action.is_empty() {
+            format!(
+                "Chia の LLM 推論に失敗したためルール判定での自動実行を保留しました: {}",
+                info.reason
+            )
+        } else {
+            format!("{}（復旧: {}）", info.reason, info.recovery_action)
+        }
+    }
+
+    fn is_duplicate_llm_error(&self, info: &ChiaLlmErrorInfo, event_type: &str) -> bool {
+        self.last_llm_error.as_ref().is_some_and(|prev| {
+            prev.code == info.code
+                && prev.provider == info.provider
+                && prev.account_id == info.account_id
+                && prev.model_id == info.model_id
+        }) && self
+            .history
+            .first()
+            .is_some_and(|h| h.event_type == event_type)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "共通のLLM失敗記録・重複抑止・状態遷移を行うため")]
+    pub fn record_llm_error_transition(
+        &mut self,
+        mut info: ChiaLlmErrorInfo,
+        event_type: &str,
+        project_id: Option<&str>,
+        project_name: Option<&str>,
+        session_id: Option<&str>,
+        action_kind: &str,
+        global_paused: bool,
+        now_epoch: u64,
+    ) {
+        for c in &mut self.candidates {
+            c.executable_autonomously = false;
+            c.action_kind = ChiaActionKind::EscalateAttention;
+        }
+        if let Some(ref mut top) = self.decision.top_candidate {
+            top.executable_autonomously = false;
+            top.action_kind = ChiaActionKind::EscalateAttention;
+        }
+        if info.source.is_empty() {
+            info.source = match event_type {
+                "delegation_failed" => "delegation",
+                "synthesis_failed" => "synthesis",
+                _ => "evaluation",
+            }
+            .to_string();
+        }
+        if info.target_project_id.is_none() {
+            info.target_project_id = project_id.filter(|s| !s.is_empty()).map(ToString::to_string);
+        }
+        if info.target_project_name.is_none() {
+            info.target_project_name = project_name
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    info.target_project_id
+                        .as_deref()
+                        .and_then(|id| self.resolve_project_name_for_id(id))
+                });
+        }
+        if info.target_session_id.is_none() {
+            info.target_session_id = session_id.filter(|s| !s.is_empty()).map(ToString::to_string);
+        }
+        if info.target_title.is_none() {
+            if let (Some(pid), Some(sid)) = (
+                info.target_project_id.as_deref(),
+                info.target_session_id.as_deref(),
+            ) {
+                info.target_title = self
+                    .candidates
+                    .iter()
+                    .find(|c| c.project_id == pid && c.session_id == sid)
+                    .map(|c| c.title.clone());
+            }
+        }
+        let summary = Self::format_llm_error_summary(&info);
+        let reason = Self::format_llm_error_reason(&info);
+        let is_dup = self.is_duplicate_llm_error(&info, event_type);
+        self.decision.evaluated_at_epoch = now_epoch;
+        self.decision.state = if global_paused {
+            ChiaLifecycleState::Paused
+        } else {
+            ChiaLifecycleState::WaitingHuman
+        };
+        self.decision.summary = summary.clone();
+        self.last_llm_fingerprint = None;
+        self.last_recorded_signature = None;
+        self.last_llm_error = Some(info);
+        if !is_dup {
+            self.push_history(
+                now_epoch,
+                event_type,
+                project_id,
+                project_name,
+                session_id,
+                action_kind,
+                &summary,
+                &reason,
+                "failed",
+            );
+        }
+    }
+
+    pub fn apply_llm_evaluation_failure_with_info(
+        &mut self,
+        projects: &[ProjectRecord],
+        mut candidates: Vec<ChiaCandidate>,
+        info: ChiaLlmErrorInfo,
         global_paused: bool,
         now_epoch: u64,
     ) {
@@ -1027,35 +1312,29 @@ impl ChiaCoordinator {
         if !global_paused {
             self.record_human_prompt_episodes(&candidates);
         }
-        let reason = format!("Chia の LLM 推論に失敗したためルール判定での自動実行を保留しました: {err}");
-        if let Some(top) = candidates.first_mut() {
-            top.reason = reason.clone();
-        }
-        let top = candidates.first().cloned();
-        self.decision = ChiaDecision {
-            evaluated_at_epoch: now_epoch,
-            state: if global_paused {
-                ChiaLifecycleState::Paused
-            } else {
-                ChiaLifecycleState::WaitingHuman
-            },
-            summary: format!("LLM 推論失敗のため自動判断を保留中 ({err})"),
-            top_candidate: top.clone(),
-            candidate_count: candidates.len(),
-            permitted_project_count: permitted_count,
+        let reason = Self::format_llm_error_reason(&info);
+        // 候補が1件だけのときのみ対象を特定でき、複数候補の評価失敗時は未選択の先頭候補へ帰属させない。
+        let single_target = if candidates.len() == 1 {
+            if let Some(only) = candidates.first_mut() {
+                only.reason = reason;
+            }
+            candidates.first().cloned()
+        } else {
+            None
         };
+        self.decision.top_candidate = single_target.clone();
+        self.decision.candidate_count = candidates.len();
+        self.decision.permitted_project_count = permitted_count;
         self.candidates = candidates;
-        self.last_llm_fingerprint = None;
-        self.push_history(
-            now_epoch,
+        self.record_llm_error_transition(
+            info,
             "evaluation_failed",
-            top.as_ref().map(|c| c.project_id.as_str()),
-            top.as_ref().map(|c| c.project_name.as_str()),
-            top.as_ref().map(|c| c.session_id.as_str()),
+            single_target.as_ref().map(|c| c.project_id.as_str()),
+            single_target.as_ref().map(|c| c.project_name.as_str()),
+            single_target.as_ref().map(|c| c.session_id.as_str()),
             "escalate_attention",
-            &self.decision.summary.clone(),
-            &reason,
-            "failed",
+            global_paused,
+            now_epoch,
         );
     }
 
@@ -1077,6 +1356,44 @@ impl ChiaCoordinator {
             global_paused,
             now_epoch,
         );
+    }
+
+    fn preserve_llm_error_candidates(
+        &mut self,
+        mut candidates: Vec<ChiaCandidate>,
+        permitted_count: usize,
+        global_paused: bool,
+    ) {
+        for c in &mut candidates {
+            c.executable_autonomously = false;
+            c.action_kind = ChiaActionKind::EscalateAttention;
+        }
+        self.decision.state = if global_paused {
+            ChiaLifecycleState::Paused
+        } else {
+            ChiaLifecycleState::WaitingHuman
+        };
+        self.decision.candidate_count = candidates.len();
+        self.decision.permitted_project_count = permitted_count;
+        // 失敗元が特定済みのときのみ一致候補を top_candidate に残し、未特定時は None を維持する。
+        self.decision.top_candidate = self.last_llm_error.as_ref().and_then(|err| {
+            if err.target_project_id.is_none() && err.target_session_id.is_none() {
+                return None;
+            }
+            candidates
+                .iter()
+                .find(|c| {
+                    err.target_project_id
+                        .as_deref()
+                        .is_none_or(|pid| c.project_id == pid)
+                        && err
+                            .target_session_id
+                            .as_deref()
+                            .is_none_or(|sid| c.session_id == sid)
+                })
+                .cloned()
+        });
+        self.candidates = candidates;
     }
 
     #[expect(clippy::too_many_arguments, reason = "プロジェクト横断評価と実Harness²教訓件数を明示的に受け取るため")]
@@ -1123,6 +1440,11 @@ impl ChiaCoordinator {
                     candidates.push(proj_candidate);
                 }
             }
+        }
+
+        if self.last_llm_error.is_some() {
+            self.preserve_llm_error_candidates(candidates, permitted.len(), global_paused);
+            return;
         }
 
         if self.last_llm_fingerprint.is_some()
@@ -1393,7 +1715,7 @@ impl ChiaCoordinator {
             .take(20)
             .map(ChiaHistoryEntry::to_json_value)
             .collect();
-        JsonObjectBuilder::new()
+        let mut ob = JsonObjectBuilder::new()
             .str("status", "ok")
             .str("name", "Chia")
             .bool_val("builtIn", true)
@@ -1401,8 +1723,11 @@ impl ChiaCoordinator {
             .val("appearance", self.appearance.to_json_value())
             .val("decision", self.decision.to_json_value())
             .val("candidates", JsonValue::Array(candidates_arr))
-            .val("history", JsonValue::Array(history_arr))
-            .build_string()
+            .val("history", JsonValue::Array(history_arr));
+        if let Some(ref err) = self.last_llm_error {
+            ob = ob.val("llmError", err.to_json_value());
+        }
+        ob.build_string()
     }
 
     fn is_completion_outcome_history(h: &ChiaHistoryEntry) -> bool {
@@ -1575,6 +1900,45 @@ impl ChiaCoordinator {
                 }
             }
             "waiting_human" => {
+                if let Some(ref err) = self.last_llm_error {
+                    let work_summary = if err.auth_required && !err.provider_label.is_empty() {
+                        format!("{} の認証待ち ({})", err.provider_label, err.kind_label)
+                    } else if !err.provider_label.is_empty() {
+                        format!("{} の{}のため停止中", err.provider_label, err.kind_label)
+                    } else {
+                        self.decision.summary.clone()
+                    };
+                    let rationale = if err.recovery_action.is_empty() {
+                        err.reason.clone()
+                    } else {
+                        format!("{} / 復旧: {}", err.reason, err.recovery_action)
+                    };
+                    let err_pid = err.target_project_id.clone();
+                    let err_pname = err.target_project_name.clone().or_else(|| {
+                        err_pid
+                            .as_deref()
+                            .and_then(|id| self.resolve_project_name_for_id(id))
+                    });
+                    let err_sid = err.target_session_id.clone();
+                    let err_title = err.target_title.clone().or_else(|| {
+                        match (err_pid.as_deref(), err_sid.as_deref()) {
+                            (Some(pid), Some(sid)) => self
+                                .candidates
+                                .iter()
+                                .find(|c| c.project_id == pid && c.session_id == sid)
+                                .map(|c| c.title.clone()),
+                            _ => None,
+                        }
+                    });
+                    return ActivityTargetResolved {
+                        project_id: err_pid,
+                        project_name: err_pname,
+                        session_id: err_sid,
+                        title: err_title,
+                        rationale: Some(rationale),
+                        work_summary,
+                    };
+                }
                 if let Some(b) = approval_bot {
                     let msg = format!("承認待ち: {} ({})", b.objective, b.role.as_str());
                     return ActivityTargetResolved {
@@ -1779,6 +2143,84 @@ impl ChiaCoordinator {
         )
     }
 
+    fn waiting_human_activity_label(&self) -> &'static str {
+        if self
+            .last_llm_error
+            .as_ref()
+            .is_some_and(|e| e.auth_required)
+        {
+            "認証待ち"
+        } else {
+            "判断待ち"
+        }
+    }
+
+    fn build_parallel_approval_wait_json(
+        &self,
+        approval_bot: Option<&crate::chia_bots::ChiaBotTask>,
+        active_runs: &[ChiaActiveRunSummary],
+    ) -> Option<JsonValue> {
+        if let Some(b) = approval_bot {
+            let summary = format!("承認待ち: {} ({})", b.objective, b.role.as_str());
+            let mut obj = JsonObjectBuilder::new()
+                .str("source", "bot")
+                .str("projectId", &b.project_id)
+                .str("sessionId", &b.session_id)
+                .str("title", &b.objective)
+                .str("summary", &summary);
+            if let Some(pname) = self.resolve_project_name_for_id(&b.project_id) {
+                obj = obj.str("projectName", &pname);
+            }
+            return Some(obj.build());
+        }
+        if let Some(r) = active_runs.iter().find(|r| r.status == "awaiting_approval") {
+            let exact_cand = self
+                .candidates
+                .iter()
+                .find(|c| c.project_id == r.project_id && c.session_id == r.session_id);
+            let pname = (!r.project_name.is_empty())
+                .then(|| r.project_name.clone())
+                .or_else(|| self.resolve_project_name_for_id(&r.project_id));
+            let title = exact_cand
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| r.summary.clone());
+            let summary = format!("承認待ち: {}", r.summary);
+            let mut obj = JsonObjectBuilder::new()
+                .str("source", "run")
+                .str("projectId", &r.project_id)
+                .str("sessionId", &r.session_id)
+                .str("title", &title)
+                .str("summary", &summary);
+            if let Some(name) = pname {
+                obj = obj.str("projectName", &name);
+            }
+            return Some(obj.build());
+        }
+        None
+    }
+
+    fn append_activity_error_and_approval(
+        &self,
+        mut b: JsonObjectBuilder,
+        paused: bool,
+        disabled: bool,
+        approval_bot: Option<&crate::chia_bots::ChiaBotTask>,
+        effective_runs: &[ChiaActiveRunSummary],
+    ) -> JsonObjectBuilder {
+        if paused || disabled {
+            return b;
+        }
+        if let Some(ref err) = self.last_llm_error {
+            b = b.val("llmError", err.to_json_value());
+        }
+        if let Some(approval_json) =
+            self.build_parallel_approval_wait_json(approval_bot, effective_runs)
+        {
+            b = b.val("approvalWait", approval_json);
+        }
+        b
+    }
+
     #[expect(clippy::too_many_arguments, reason = "活動スナップショット構築に必要な状態と委任対象コンテキストを受け取るため")]
     pub fn build_activity_json_value_with_runs_and_delegation(
         &self,
@@ -1846,12 +2288,13 @@ impl ChiaCoordinator {
         } else if !in_flight_projects.is_empty() || running_bot.is_some() || has_running_run {
             ("executing", "実行中", true)
         } else if self.decision.state == ChiaLifecycleState::WaitingHuman
+            || self.last_llm_error.is_some()
             || approval_bot.is_some()
             || has_approval_run
             || waiting_candidate
             || latest_is_failure
         {
-            ("waiting_human", "判断待ち", false)
+            ("waiting_human", self.waiting_human_activity_label(), false)
         } else if latest_is_recent {
             ("completed", "完了", false)
         } else {
@@ -1910,6 +2353,13 @@ impl ChiaCoordinator {
         if let Some(ref lo) = latest_outcome {
             b = b.val("latestOutcome", Self::build_latest_outcome_json(lo, latest_is_recent));
         }
+        b = self.append_activity_error_and_approval(
+            b,
+            paused,
+            disabled,
+            approval_bot,
+            effective_runs,
+        );
         b.build()
     }
 
@@ -2238,11 +2688,9 @@ fn resolve_candidate_index(
         let idx = candidates
             .iter()
             .position(|c| c.candidate_key() == k)
-            .ok_or_else(|| format!("実在しない候補キーが指定されました: {k}"))?;
+            .ok_or_else(|| "実在しない候補キーが指定されました".to_string())?;
         if candidates[idx].session_id != sid {
-            return Err(format!(
-                "候補キー '{k}' と selectedSessionId '{sid}' が矛盾しています"
-            ));
+            return Err("指定された候補キーと selectedSessionId が矛盾しています".to_string());
         }
         return Ok(idx);
     }
@@ -2252,12 +2700,10 @@ fn resolve_candidate_index(
         .filter(|(_, c)| c.session_id == sid)
         .map(|(i, _)| i);
     let Some(first) = matched.next() else {
-        return Err(format!("実在しない候補セッションが指定されました: {sid}"));
+        return Err("実在しない候補セッションが指定されました".to_string());
     };
     if matched.next().is_some() {
-        return Err(format!(
-            "セッション '{sid}' に複数候補があるため candidateKey の指定が必要です"
-        ));
+        return Err("複数候補が存在するため candidateKey の指定が必要です".to_string());
     }
     Ok(first)
 }
@@ -2353,7 +2799,7 @@ fn parse_explicit_actions(
             .map(str::trim)
             .ok_or_else(|| "actions 要素に actionKind が必要です".to_string())?;
         let action_kind = parse_action_kind(action_raw)
-            .ok_or_else(|| format!("不正な actionKind です: {action_raw}"))?;
+            .ok_or_else(|| "actions 要素に不正な actionKind が指定されました".to_string())?;
         let idx = resolve_candidate_index(candidates, key, sid)?;
         validate_action_for_candidate(&candidates[idx], action_kind)?;
         let ck = candidates[idx].candidate_key();

@@ -63,6 +63,7 @@ impl LocalBridgeServer {
             ("POST", "/api/providers/refresh") => {
                 state.refresh_toolchains();
                 let providers = state.get_provider_statuses(true);
+                state.notify_chia_provider_statuses_updated(&providers);
                 format!(
                     r#"{{"status":"ok","providers":{}}}"#,
                     crate::providers::providers_to_json_string(&providers)

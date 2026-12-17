@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chiaActivityPhaseToMood } from "../src/components/ChiaAvatar";
 import {
   deriveChiaActivityState,
+  formatLlmErrorTargetLabel,
   type ChiaBotsResponse,
   type ChiaStatusResponse,
 } from "../src/lib/chia";
@@ -811,5 +812,234 @@ describe("deriveChiaActivityState", () => {
     expect(getEffortShortLabel(configured, astra.id, astra.agent)).toBe("Persistent");
     expect(boundEffortForShortTurn("high", false)).toBe("high");
     expect(boundEffortForShortTurn("persistent", true)).toBe("low");
+  });
+
+  test("keeps auth failure target separate from parallel awaiting_approval and switches cleanly after recovery", () => {
+    const authErr = {
+      code: "oauth_expired",
+      kindLabel: "OAuth 期限切れ",
+      provider: "claude_code",
+      providerLabel: "Claude Code",
+      accountId: "default",
+      modelId: "claude-opus-5.5",
+      reason: "OAuth トークンが期限切れです",
+      recoveryAction: "再ログインしてください",
+      authRequired: true,
+      occurredAtEpoch: 2000,
+      source: "delegation" as const,
+      targetProjectId: "proj-b",
+      targetProjectName: "ProjB",
+      targetSessionId: "s-b1",
+      targetTitle: "Beta Auth Target",
+    };
+    const approvalRun = {
+      projectId: "proj-a",
+      projectName: "ProjA",
+      sessionId: "s-a1",
+      kind: "quick_session",
+      status: "awaiting_approval",
+      summary: "Alpha 承認待ち",
+    };
+    const statusDuringAuthWait = makeChiaStatus({
+      decision: {
+        state: "waiting_human",
+        permittedProjectCount: 2,
+        summary: "Claude Code の認証待ち",
+        evaluatedAtEpoch: 2000,
+        lastError: "",
+      },
+      llmError: authErr,
+      activity: {
+        phase: "waiting_human",
+        label: "認証待ち",
+        isActive: false,
+        targetProjectId: "proj-b",
+        targetProjectName: "ProjB",
+        targetSessionId: "s-b1",
+        targetTitle: "Beta Auth Target",
+        workSummary: "Claude Code の認証待ち (OAuth 期限切れ)",
+        activeBots: [],
+        activeBotCount: 0,
+        activeRuns: [approvalRun],
+        llmError: authErr,
+        approvalWait: {
+          source: "run",
+          projectId: "proj-a",
+          projectName: "ProjA",
+          sessionId: "s-a1",
+          title: "Alpha 承認待ち",
+          summary: "承認待ち: Alpha 承認待ち",
+        },
+        updatedAtEpoch: 2005,
+      },
+    });
+    const actDuringWait = deriveChiaActivityState({
+      chiaStatus: statusDuringAuthWait,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 2005,
+    });
+    expect(actDuringWait.phase).toBe("waiting_human");
+    expect(actDuringWait.label).toBe("認証待ち");
+    expect(actDuringWait.targetProjectId).toBe("proj-b");
+    expect(actDuringWait.targetSessionId).toBe("s-b1");
+    expect(actDuringWait.workSummary).toContain("認証待ち");
+    expect(actDuringWait.approvalWait?.sessionId).toBe("s-a1");
+
+    const statusAfterRecovery = makeChiaStatus({
+      decision: {
+        state: "waiting_human",
+        permittedProjectCount: 2,
+        summary: "承認待ち",
+        evaluatedAtEpoch: 2010,
+        lastError: "",
+      },
+      activity: {
+        phase: "waiting_human",
+        label: "判断待ち",
+        isActive: false,
+        targetProjectId: "proj-a",
+        targetProjectName: "ProjA",
+        targetSessionId: "s-a1",
+        targetTitle: "Alpha 承認待ち",
+        workSummary: "承認待ち: Alpha 承認待ち",
+        activeBots: [],
+        activeBotCount: 0,
+        activeRuns: [approvalRun],
+        approvalWait: {
+          source: "run",
+          projectId: "proj-a",
+          projectName: "ProjA",
+          sessionId: "s-a1",
+          title: "Alpha 承認待ち",
+          summary: "承認待ち: Alpha 承認待ち",
+        },
+        updatedAtEpoch: 2015,
+      },
+    });
+    const actAfterRecovery = deriveChiaActivityState({
+      chiaStatus: statusAfterRecovery,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: { status: "ok", bots: [], tasks: [] },
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 2015,
+    });
+    expect(actAfterRecovery.phase).toBe("waiting_human");
+    expect(actAfterRecovery.label).toBe("判断待ち");
+    expect(actAfterRecovery.targetProjectId).toBe("proj-a");
+    expect(actAfterRecovery.targetSessionId).toBe("s-a1");
+  });
+
+  test("separates running bot target A from auth failure B and hides error target when unknown", () => {
+    const runningBot = {
+      id: "bot-a1",
+      role: "developer",
+      objective: "Alpha 実行中タスク",
+      status: "running",
+      sessionId: "s-a1",
+      projectId: "proj-a",
+    };
+    const knownAuthErr = {
+      code: "oauth_expired",
+      kindLabel: "OAuth 期限切れ",
+      provider: "claude_code",
+      providerLabel: "Claude Code",
+      accountId: "default",
+      modelId: "claude-opus-5.5",
+      reason: "OAuth トークンが期限切れです",
+      recoveryAction: "再ログインしてください",
+      authRequired: true,
+      occurredAtEpoch: 3000,
+      source: "delegation" as const,
+      targetProjectId: "proj-b",
+      targetProjectName: "ProjB",
+      targetSessionId: "s-b1",
+      targetTitle: "Beta Auth Target",
+    };
+    const statusKnown = makeChiaStatus({
+      decision: {
+        state: "acting",
+        permittedProjectCount: 2,
+        summary: "実行中",
+        evaluatedAtEpoch: 3000,
+        lastError: "",
+      },
+      llmError: knownAuthErr,
+      activity: {
+        phase: "executing",
+        label: "実行中",
+        isActive: true,
+        targetProjectId: "proj-a",
+        targetProjectName: "ProjA",
+        targetSessionId: "s-a1",
+        targetTitle: "Alpha 実行中タスク",
+        workSummary: "Alpha 実行中タスク (developer)",
+        activeBots: [runningBot],
+        activeBotCount: 1,
+        activeRuns: [
+          {
+            projectId: "proj-a",
+            projectName: "ProjA",
+            sessionId: "s-a1",
+            status: "running",
+            summary: "Alpha 実行中タスク",
+          },
+        ],
+        llmError: knownAuthErr,
+        updatedAtEpoch: 3005,
+      },
+    });
+    const actKnown = deriveChiaActivityState({
+      chiaStatus: statusKnown,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: null,
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 3005,
+    });
+    expect(actKnown.phase).toBe("executing");
+    expect(actKnown.targetProjectId).toBe("proj-a");
+    expect(actKnown.targetSessionId).toBe("s-a1");
+    expect(formatLlmErrorTargetLabel(actKnown.llmError!, statusKnown)).toBe(
+      "ProjB / Beta Auth Target"
+    );
+
+    const unknownAuthErr = {
+      code: "oauth_expired",
+      kindLabel: "OAuth 期限切れ",
+      provider: "claude_code",
+      providerLabel: "Claude Code",
+      accountId: "default",
+      modelId: "claude-opus-5.5",
+      reason: "OAuth トークンが期限切れです",
+      recoveryAction: "再ログインしてください",
+      authRequired: true,
+      occurredAtEpoch: 3010,
+      source: "evaluation" as const,
+    };
+    const statusUnknown = makeChiaStatus({
+      ...statusKnown,
+      llmError: unknownAuthErr,
+      activity: {
+        ...statusKnown.activity!,
+        llmError: unknownAuthErr,
+        updatedAtEpoch: 3010,
+      },
+    });
+    const actUnknown = deriveChiaActivityState({
+      chiaStatus: statusUnknown,
+      residentStatus: makeResidentStatus(true, false, false),
+      chiaBots: null,
+      attentionItems: [],
+      connectionLost: false,
+      nowEpoch: 3010,
+    });
+    expect(actUnknown.phase).toBe("executing");
+    expect(actUnknown.targetProjectId).toBe("proj-a");
+    expect(actUnknown.targetSessionId).toBe("s-a1");
+    expect(formatLlmErrorTargetLabel(actUnknown.llmError!, statusUnknown)).toBe("");
   });
 });

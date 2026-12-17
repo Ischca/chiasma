@@ -1,11 +1,12 @@
 import React, { useState } from "react";
 import { isImeComposingEvent } from "../lib/ime";
-import type {
-  ChiaActivityState,
-  ChiaBotTask,
-  ChiaBotsResponse,
-  ChiaGrowthResponse,
-  ChiaStatusResponse,
+import {
+  formatLlmErrorTargetLabel,
+  type ChiaActivityState,
+  type ChiaBotTask,
+  type ChiaBotsResponse,
+  type ChiaGrowthResponse,
+  type ChiaStatusResponse,
 } from "../lib/chia";
 import { AGENT_LABELS } from "../lib/modelCatalog";
 import type { AttentionQueueItem } from "../lib/sessionSupervisor";
@@ -34,6 +35,8 @@ export interface AttentionQueuePanelProps {
   onToggleAutoResume: () => void;
   onTogglePauseAutoResume: () => void;
   onToggleResidentPause?: (() => void) | undefined;
+  onOpenProviderLogin?: (() => void) | undefined;
+  onRetryChiaEvaluate?: (() => void) | undefined;
   onOpenSession: (item: AttentionQueueItem) => void;
   onSelectDecisionOption: (item: AttentionQueueItem, option: DecisionOption) => void;
 }
@@ -182,19 +185,28 @@ function deriveBannerMood(
   return baseMood;
 }
 
+function formatBannerTargetTitle(
+  chiaActivity: ChiaActivityState,
+  top: ChiaStatusResponse["decision"]["topCandidate"] | undefined,
+  topMatchesTarget: boolean
+): string {
+  const projectName = chiaActivity.targetProjectName ?? "";
+  const fallbackTitle = topMatchesTarget ? top?.title : chiaActivity.targetSessionId;
+  const title = chiaActivity.targetTitle ?? fallbackTitle;
+  return title ? `${projectName} / ${title}` : projectName;
+}
+
 function resolveBannerTopTarget(
   chiaActivity: ChiaActivityState | undefined,
   top: ChiaStatusResponse["decision"]["topCandidate"] | undefined,
   topMatchesTarget: boolean
 ): string {
-  const phase = chiaActivity?.phase;
-  if (phase === "disconnected" || phase === "disabled") return "";
-  if (chiaActivity?.targetProjectName) {
-    const fallbackTitle = topMatchesTarget ? top?.title : undefined;
-    const title = chiaActivity.targetTitle ?? fallbackTitle;
-    return title ? `${chiaActivity.targetProjectName} / ${title}` : chiaActivity.targetProjectName;
+  if (!chiaActivity) return top ? `${top.projectName} / ${top.title}` : "";
+  if (chiaActivity.phase === "disconnected" || chiaActivity.phase === "disabled") return "";
+  if (chiaActivity.targetProjectName) {
+    return formatBannerTargetTitle(chiaActivity, top, topMatchesTarget);
   }
-  return top && !chiaActivity ? `${top.projectName} / ${top.title}` : "";
+  return "";
 }
 
 function isTopMatchingTarget(
@@ -242,6 +254,7 @@ function resolveBannerReason(
 ): string {
   if (!isActivityOnline(chiaActivity?.phase)) return "";
   if (chiaActivity?.rationale) return chiaActivity.rationale;
+  if (chiaActivity?.llmError) return chiaActivity.llmError.reason;
   return topMatches && top ? top.reason : "";
 }
 
@@ -291,6 +304,98 @@ function ChiaInsightsRow({ chiaGrowth }: { chiaGrowth: ChiaGrowthResponse | null
   );
 }
 
+function resolveSummaryLlmError(
+  chiaActivity: ChiaActivityState | undefined,
+  chiaStatus: ChiaStatusResponse | null | undefined
+) {
+  const phase = chiaActivity?.phase;
+  if (phase === "paused" || phase === "disabled") return undefined;
+  return chiaActivity?.llmError ?? chiaStatus?.llmError;
+}
+
+function ChiaSummaryLlmError(props: {
+  chiaActivity: ChiaActivityState | undefined;
+  chiaStatus: ChiaStatusResponse | null | undefined;
+  onOpenProviderLogin?: (() => void) | undefined;
+  onRetryChiaEvaluate?: (() => void) | undefined;
+}) {
+  const err = resolveSummaryLlmError(props.chiaActivity, props.chiaStatus);
+  if (!err) return null;
+  const modelSuffix = err.modelId ? ` (${err.modelId})` : "";
+  const errorTargetLabel = formatLlmErrorTargetLabel(err, props.chiaStatus);
+
+  return (
+    <div className="chia-llm-error-box" data-testid="chia-attention-llm-error">
+      <div className="chia-llm-error-head">
+        <span className="chia-llm-error-kind">原因: {err.kindLabel || err.code}</span>
+        {err.providerLabel && (
+          <span className="chia-llm-error-provider" data-testid="chia-attention-error-provider">
+            使用プロバイダー: {err.providerLabel}
+            {modelSuffix}
+          </span>
+        )}
+      </div>
+      {errorTargetLabel && (
+        <div
+          className="chia-llm-error-target"
+          data-testid="chia-attention-error-target"
+          title={errorTargetLabel}
+        >
+          対象: {errorTargetLabel}
+        </div>
+      )}
+      <div className="chia-llm-error-reason" data-testid="chia-attention-error-reason">
+        {err.reason}
+      </div>
+      {err.recoveryAction && (
+        <div className="chia-llm-error-recovery" data-testid="chia-attention-error-recovery">
+          復旧手段: {err.recoveryAction}
+        </div>
+      )}
+      <div className="chia-llm-error-actions">
+        {err.authRequired && props.onOpenProviderLogin && (
+          <button
+            type="button"
+            className="attention-option-btn recommended"
+            style={{ outline: "none" }}
+            data-testid="attention-open-provider-login"
+            onClick={() => props.onOpenProviderLogin?.()}
+          >
+            アカウント別ログイン画面へ
+          </button>
+        )}
+        {props.onRetryChiaEvaluate && (
+          <button
+            type="button"
+            className="attention-option-btn"
+            style={{ outline: "none" }}
+            data-testid="attention-retry-chia-eval"
+            onClick={() => props.onRetryChiaEvaluate?.()}
+          >
+            再試行
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ChiaParallelApprovalBanner(props: {
+  chiaActivity: ChiaActivityState | undefined;
+  chiaStatus: ChiaStatusResponse | null | undefined;
+}) {
+  const approvalWait = props.chiaActivity?.approvalWait;
+  const hasLlmError = Boolean(props.chiaActivity?.llmError || props.chiaStatus?.llmError);
+  if (!approvalWait || !hasLlmError) return null;
+  const targetProject = approvalWait.projectName ?? approvalWait.projectId;
+  const targetTitle = approvalWait.title || approvalWait.sessionId;
+  return (
+    <div className="chia-rationale-text" data-testid="chia-banner-approval-wait">
+      並行中の承認待ち: {targetProject} / {targetTitle}
+    </div>
+  );
+}
+
 function ChiaSummaryBanner(props: {
   chiaActivity: ChiaActivityState | undefined;
   chiaStatus: ChiaStatusResponse | null | undefined;
@@ -298,9 +403,19 @@ function ChiaSummaryBanner(props: {
   chiaGrowth: ChiaGrowthResponse | null | undefined;
   canDelegateToChia: boolean;
   onDelegateToChia: ((objective: string) => Promise<boolean>) | undefined;
+  onOpenProviderLogin?: (() => void) | undefined;
+  onRetryChiaEvaluate?: (() => void) | undefined;
 }) {
-  const { chiaActivity, chiaStatus, chiaBots, chiaGrowth, canDelegateToChia, onDelegateToChia } =
-    props;
+  const {
+    chiaActivity,
+    chiaStatus,
+    chiaBots,
+    chiaGrowth,
+    canDelegateToChia,
+    onDelegateToChia,
+    onOpenProviderLogin,
+    onRetryChiaEvaluate,
+  } = props;
   if (!chiaActivity && !chiaStatus && !canDelegateToChia) return null;
 
   const vm = readBannerViewModel(chiaActivity, chiaStatus, chiaBots);
@@ -342,6 +457,13 @@ function ChiaSummaryBanner(props: {
           直近結果: {vm.latestOutcome}
         </div>
       )}
+      <ChiaSummaryLlmError
+        chiaActivity={chiaActivity}
+        chiaStatus={chiaStatus}
+        onOpenProviderLogin={onOpenProviderLogin}
+        onRetryChiaEvaluate={onRetryChiaEvaluate}
+      />
+      <ChiaParallelApprovalBanner chiaActivity={chiaActivity} chiaStatus={chiaStatus} />
       <ChiaInsightsRow chiaGrowth={chiaGrowth} />
       {vm.showBotsStrip && <ChiaBotsStrip chiaBots={chiaBots} />}
       {canDelegateToChia && onDelegateToChia && (
@@ -367,6 +489,8 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
     onToggleAutoResume,
     onTogglePauseAutoResume,
     onToggleResidentPause,
+    onOpenProviderLogin,
+    onRetryChiaEvaluate,
     onOpenSession,
     onSelectDecisionOption,
   } = props;
@@ -418,6 +542,8 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
         chiaGrowth={chiaGrowth}
         canDelegateToChia={Boolean(canDelegateToChia)}
         onDelegateToChia={onDelegateToChia}
+        onOpenProviderLogin={onOpenProviderLogin}
+        onRetryChiaEvaluate={onRetryChiaEvaluate}
       />
 
       {items.length === 0 ? (

@@ -153,6 +153,8 @@ export interface LeftSidebarProps {
   onToggleResidentPause: () => void;
   onOpenAttentionQueue: () => void;
   onOpenChiaSettings?: (() => void) | undefined;
+  onOpenProviderLogin?: (() => void) | undefined;
+  onRetryChiaEvaluate?: (() => void) | undefined;
 }
 
 // eslint-disable-next-line complexity -- 大規模既存左サイドバーコンポーネントのため段階的に分割予定
@@ -346,6 +348,8 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
           onToggleResidentPause={props.onToggleResidentPause}
           onOpenAttentionQueue={props.onOpenAttentionQueue}
           onOpenChiaSettings={props.onOpenChiaSettings}
+          onOpenProviderLogin={props.onOpenProviderLogin}
+          onRetryChiaEvaluate={props.onRetryChiaEvaluate}
         />
 
         <div className="sidebar-space-header">

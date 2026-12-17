@@ -1168,14 +1168,20 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!("chiasma-res-pr-pre-{uniq}"));
+        let root = std::env::temp_dir().join(format!(
+            "chiasma-res-pr-pre-{}-{uniq}",
+            std::process::id()
+        ));
         let repo = root.join("repo");
         init_test_git_repo(&repo, "feat/test", "a.txt", "v1\n");
         let sha1 = git_stdout(&repo, &["rev-parse", "HEAD"]).expect("sha1");
+        assert!(!sha1.is_empty(), "sha1 must not be empty");
         std::fs::write(repo.join("a.txt"), "v2\n").expect("write v2");
         assert!(WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
         assert!(WorktreeManager::run_git(&repo, &["commit", "-m", "pre"]).expect("commit").status.success());
         let sha2 = git_stdout(&repo, &["rev-parse", "HEAD"]).expect("sha2");
+        assert!(!sha2.is_empty(), "sha2 must not be empty");
+        assert_ne!(sha1, sha2, "sha1 and sha2 must differ");
 
         let mut pa = PrAutopilotStateDoc::from_json(None, "2026-12-14");
         pa.last_action = Some(PrLastAction {
@@ -1187,12 +1193,33 @@ mod tests {
         });
 
         let preexisting = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, Some(&sha2), Some(&sha2), &pa);
-        assert!(preexisting.last_action.is_none());
-        assert!(preexisting.status.contains("新規コミットがありません"));
+        assert!(
+            preexisting.last_action.is_none(),
+            "preexisting.last_action should be None, status={:?}, sha1={sha1}, sha2={sha2}",
+            preexisting.status
+        );
+        assert!(
+            preexisting.status.contains("新規コミットがありません"),
+            "unexpected preexisting.status={:?} (sha1={sha1}, sha2={sha2}, head={:?}, branch={:?}, common_dir={:?})",
+            preexisting.status,
+            git_stdout(&repo, &["rev-parse", "HEAD"]),
+            git_stdout(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            canonical_git_common_dir(&repo)
+        );
 
         let moved_after_verify = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, Some(&sha1), Some("deadbeef"), &pa);
-        assert!(moved_after_verify.last_action.is_none());
-        assert!(moved_after_verify.status.contains("検証後に HEAD が変更"));
+        assert!(
+            moved_after_verify.last_action.is_none(),
+            "moved_after_verify.last_action should be None, status={:?}",
+            moved_after_verify.status
+        );
+        assert!(
+            moved_after_verify.status.contains("検証後に HEAD が変更"),
+            "unexpected moved_after_verify.status={:?} (sha1={sha1}, sha2={sha2}, head={:?}, branch={:?})",
+            moved_after_verify.status,
+            git_stdout(&repo, &["rev-parse", "HEAD"]),
+            git_stdout(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

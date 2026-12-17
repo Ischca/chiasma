@@ -406,7 +406,7 @@ pub fn parse_and_validate_delegation_plan(
             .and_then(JsonValue::as_str)
             .ok_or_else(|| format!("tasks[{idx}] に role がありません"))?;
         let role = ChiaBotRole::parse(role_str)
-            .ok_or_else(|| format!("tasks[{idx}] の role が不正です: {role_str}"))?;
+            .ok_or_else(|| format!("tasks[{idx}] の role が不正です"))?;
         if !perm.allows_auto_fix() && role == ChiaBotRole::Developer {
             return Err(format!(
                 "現在の権限 '{}' では developer ロールを計画できません",
