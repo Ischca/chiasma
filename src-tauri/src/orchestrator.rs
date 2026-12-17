@@ -435,6 +435,7 @@ pub struct OrchestratorRun {
     pub verifier_model: String,
     pub verification_gate_summary: String,
     pub verification_gate_fingerprint: String,
+    pub review_baseline_head: String,
     pub skip_review_on_pass: bool,
     manual_review_requested: bool,
     pub image_paths: Vec<String>,
@@ -501,6 +502,7 @@ impl OrchestratorRun {
             ("verifier_model", s(&self.verifier_model)),
             ("verification_gate_summary", s(&self.verification_gate_summary)),
             ("verification_gate_fingerprint", s(&self.verification_gate_fingerprint)),
+            ("review_baseline_head", s(&self.review_baseline_head)),
             ("skip_review_on_pass", J::Bool(self.skip_review_on_pass)),
             ("manual_review_requested", J::Bool(self.manual_review_requested)),
             ("planner_session_id", s(&self.planner_sid())),
@@ -610,6 +612,7 @@ impl OrchestratorRun {
             verifier_model: text(v, "verifier_model").into(),
             verification_gate_summary: text(v, "verification_gate_summary").into(),
             verification_gate_fingerprint: text(v, "verification_gate_fingerprint").into(),
+            review_baseline_head: text(v, "review_baseline_head").into(),
             skip_review_on_pass: v.get("skip_review_on_pass").and_then(J::as_bool).unwrap_or(true),
             manual_review_requested: v.get("manual_review_requested") == Some(&J::Bool(true)),
             image_paths: parse_image_paths(v),
@@ -2077,6 +2080,7 @@ impl OrchestratorStore {
             verifier_model: bound_planner_model(text(body, "verifier_model")),
             verification_gate_summary: String::new(),
             verification_gate_fingerprint: String::new(),
+            review_baseline_head: String::new(),
             skip_review_on_pass: body.get("skip_review_on_pass").and_then(J::as_bool).unwrap_or(true),
             manual_review_requested: false,
             image_paths: if discussion_only { Vec::new() } else { image_paths },
@@ -2365,9 +2369,12 @@ impl OrchestratorStore {
             .get_component(&agent_kanban_core::harness2::HarnessComponentKind::Scripts)
             .is_some_and(|c| !c.content.trim().is_empty());
 
-        // Validate finished background gates and saved gate fingerprints OUTSIDE self.inner lock
-        // so heavy git fingerprint checks never block other runs, GoalStore, or UI requests.
+        // Validate finished background gates, saved gate fingerprints, baseline HEADs, and review
+        // diff sizes OUTSIDE self.inner lock so heavy git/hashing checks never block other runs,
+        // GoalStore, or UI requests.
         let mut ready_gate_checks: Vec<(String, String, String)> = Vec::new();
+        let mut baseline_checks: Vec<(String, String)> = Vec::new();
+        let mut review_diff_checks: Vec<(String, String, String)> = Vec::new();
         let mut run_cwds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         {
             let inner = lock_or_recover(&self.inner);
@@ -2376,6 +2383,14 @@ impl OrchestratorStore {
             }
             for run in &inner.records {
                 run_cwds.insert(run.id.clone(), run.cwd.clone());
+                if !run.is_direct_managed()
+                    && !matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
+                    && run.review_baseline_head.is_empty()
+                    && !run.activity.iter().any(|a| a.is_worker())
+                    && Path::new(&run.cwd).join(".git").exists()
+                {
+                    baseline_checks.push((run.id.clone(), run.cwd.clone()));
+                }
                 if has_scripts
                     && !run.is_direct_managed()
                     && matches!(
@@ -2395,9 +2410,30 @@ impl OrchestratorStore {
                         run.verification_gate_fingerprint.clone(),
                     ));
                 }
+                if has_scripts
+                    && !run.is_direct_managed()
+                    && run.status == "ready_review"
+                    && run.skip_review_on_pass
+                    && !run.manual_review_requested
+                    && !run.review_baseline_head.is_empty()
+                {
+                    review_diff_checks.push((
+                        run.id.clone(),
+                        run.cwd.clone(),
+                        run.review_baseline_head.clone(),
+                    ));
+                }
+            }
+        }
+        let mut baseline_heads: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (run_id, cwd) in baseline_checks {
+            if let Some(head) = resolve_git_head(&cwd) {
+                baseline_heads.insert(run_id, head);
             }
         }
         let mut invalidated_saved_gates: Vec<String> = Vec::new();
+        let mut fp_verified_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (run_id, cwd, saved_fp) in ready_gate_checks {
             if saved_fp.is_empty() {
                 invalidated_saved_gates.push(run_id);
@@ -2410,7 +2446,9 @@ impl OrchestratorStore {
                 "full",
             )
             .map(|k| k.fingerprint_string());
-            if current_fp.as_deref() != Some(saved_fp.as_str()) {
+            if current_fp.as_deref() == Some(saved_fp.as_str()) {
+                fp_verified_ids.insert(run_id);
+            } else {
                 invalidated_saved_gates.push(run_id);
             }
         }
@@ -2438,6 +2476,7 @@ impl OrchestratorStore {
                         "full",
                     );
                     if current_key.as_ref() == Some(&gk) {
+                        fp_verified_ids.insert(run_id.clone());
                         validated_gates.push((
                             run_id,
                             gen,
@@ -2463,11 +2502,32 @@ impl OrchestratorStore {
                 }
             }
         }
+        let mut review_diff_stats: std::collections::HashMap<String, (usize, u32)> =
+            std::collections::HashMap::new();
+        for (run_id, cwd, baseline_head) in review_diff_checks {
+            if !fp_verified_ids.contains(&run_id) {
+                continue;
+            }
+            if let Some(stats) = measure_run_diff_against_baseline(&cwd, &baseline_head) {
+                review_diff_stats.insert(run_id, stats);
+            }
+        }
+        let review_skip_precheck = ReviewSkipPrecheck {
+            fp_verified_ids,
+            diff_stats: review_diff_stats,
+        };
 
         let (question_launches, run_launches, separate_proposals, wake_next_tick) = {
             let mut inner = lock_or_recover(&self.inner);
             if inner.repo != repo_snapshot {
                 return;
+            }
+            for (run_id, head) in baseline_heads {
+                if let Some(run) = inner.records.iter_mut().find(|r| r.id == run_id) {
+                    if run.review_baseline_head.is_empty() && !run.activity.iter().any(|a| a.is_worker()) {
+                        run.review_baseline_head = head;
+                    }
+                }
             }
             for run_id in invalidated_saved_gates {
                 if let Some(run) = inner.records.iter_mut().find(|r| r.id == run_id) {
@@ -2531,7 +2591,7 @@ impl OrchestratorStore {
                 }
                 let orphan_alive = orphan_results.get(&run.id).copied().unwrap_or(false);
                 let before = run.status.clone();
-                match advance_or_plan(state, run, orphan_alive) {
+                match advance_or_plan_with_precheck(state, run, orphan_alive, Some(&review_skip_precheck)) {
                     Ok(plans) => {
                         let launched_now = !plans.is_empty();
                         r_launches.extend(plans);
@@ -3181,6 +3241,7 @@ impl OrchestratorStore {
             verifier_model: String::new(),
             verification_gate_summary: String::new(),
             verification_gate_fingerprint: String::new(),
+            review_baseline_head: String::new(),
             skip_review_on_pass: body.get("skip_review_on_pass").and_then(J::as_bool).unwrap_or(true),
             manual_review_requested: false,
             image_paths: Vec::new(),
@@ -4603,9 +4664,119 @@ fn format_review_skip_summary(
     lines.join("\n")
 }
 
+struct ReviewSkipPrecheck {
+    fp_verified_ids: std::collections::HashSet<String>,
+    diff_stats: std::collections::HashMap<String, (usize, u32)>,
+}
+
+const REVIEW_SKIP_MAX_UNTRACKED_BYTES: u64 = 512 * 1024;
+
+fn resolve_git_head(cwd: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-C", cwd, "rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!head.is_empty()).then_some(head)
+}
+
+fn is_ephemeral_diff_path(rel: &str) -> bool {
+    rel.is_empty()
+        || rel == ".chiasma"
+        || rel.starts_with(".chiasma/")
+        || rel == ".worktrees"
+        || rel.starts_with(".worktrees/")
+}
+
+fn count_untracked_file_lines(path: &Path) -> Option<u32> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > REVIEW_SKIP_MAX_UNTRACKED_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count() as u32;
+    Some(if bytes.last() == Some(&b'\n') { newlines } else { newlines.saturating_add(1) })
+}
+
+fn measure_run_diff_against_baseline(cwd: &str, baseline_head: &str) -> Option<(usize, u32)> {
+    let baseline = baseline_head.trim();
+    if baseline.is_empty() {
+        return None;
+    }
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-C", cwd, "-c", "core.quotePath=false"])
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let diff_out = run_git(&["diff", "--numstat", "-z", baseline])?;
+    let mut files = std::collections::HashSet::new();
+    let mut total_lines: u32 = 0;
+    let mut tokens = diff_out.stdout.split(|&b| b == 0);
+    while let Some(raw) = tokens.next() {
+        if raw.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(raw);
+        let mut parts = line.splitn(3, '\t');
+        let add_s = parts.next()?;
+        let del_s = parts.next()?;
+        let path_part = parts.next()?;
+        let rel_path = if path_part.is_empty() {
+            let _old = tokens.next()?;
+            String::from_utf8_lossy(tokens.next()?).into_owned()
+        } else {
+            path_part.to_string()
+        };
+        if is_ephemeral_diff_path(&rel_path) {
+            continue;
+        }
+        let add = add_s.parse::<u32>().ok()?;
+        let del = del_s.parse::<u32>().ok()?;
+        total_lines = total_lines.saturating_add(add).saturating_add(del);
+        files.insert(rel_path);
+    }
+
+    let status_out = run_git(&["status", "--porcelain", "-z", "--untracked-files=all"])?;
+    for entry in status_out.stdout.split(|&b| b == 0) {
+        if entry.len() < 4 || !entry.starts_with(b"?? ") {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(&entry[3..]).into_owned();
+        if is_ephemeral_diff_path(&rel) {
+            continue;
+        }
+        let line_count = count_untracked_file_lines(&Path::new(cwd).join(&rel))?;
+        total_lines = total_lines.saturating_add(line_count);
+        files.insert(rel);
+    }
+    Some((files.len(), total_lines))
+}
+
 /// Returns a synthesized `review_summary` when the deterministic verification gate passed on a
 /// small, single-round diff and no interactive decision or manual review is needed.
-fn compute_review_skip_summary(state: &DesktopAppState, run: &OrchestratorRun) -> Option<String> {
+/// Runs strictly in-memory using precomputed fingerprint and diff stats from `tick()`.
+fn compute_review_skip_summary(
+    state: &DesktopAppState,
+    run: &OrchestratorRun,
+    precheck: Option<&ReviewSkipPrecheck>,
+) -> Option<String> {
+    let precheck = precheck?;
     if !run.skip_review_on_pass
         || run.manual_review_requested
         || run.is_direct_managed()
@@ -4617,6 +4788,7 @@ fn compute_review_skip_summary(state: &DesktopAppState, run: &OrchestratorRun) -
         || !run.question.trim().is_empty()
         || run.submissions.iter().any(pending_question)
         || run.activity.iter().any(|a| a.phase == "review")
+        || run.review_baseline_head.trim().is_empty()
     {
         return None;
     }
@@ -4633,47 +4805,32 @@ fn compute_review_skip_summary(state: &DesktopAppState, run: &OrchestratorRun) -
         || !gate_header.starts_with("status=PASS")
         || gate_header.contains("cmd=git diff --check")
         || run.verification_gate_fingerprint.is_empty()
+        || !precheck.fp_verified_ids.contains(&run.id)
     {
         return None;
     }
-    let profile_snapshot = lock_or_recover(&state.harness_profile).clone();
-    let current_fp = crate::verification::compute_input_key(
-        &run.repo,
-        &run.cwd,
-        &profile_snapshot,
-        "full",
-    )
-    .map(|k| k.fingerprint_string())?;
-    if current_fp != run.verification_gate_fingerprint {
-        return None;
-    }
-    let mgr = state.worktree_mgr_for_repo(Some(&run.repo));
-    let mut wt = agent_kanban_core::models::WorktreeInfo {
-        branch: run.branch.clone(),
-        base_branch: String::new(),
-        path: run.cwd.clone(),
-        additions: 0,
-        deletions: 0,
-        modified_files: Vec::new(),
-        file_stats: Vec::new(),
-        is_clean: true,
-    };
-    if mgr.inspect_live_worktree(&mut wt).is_err() {
-        return None;
-    }
-    let changed_files = wt.modified_files.len();
-    let changed_lines = wt.additions.saturating_add(wt.deletions);
+    let &(changed_files, changed_lines) = precheck.diff_stats.get(&run.id)?;
     if changed_files > REVIEW_SKIP_MAX_CHANGED_FILES || changed_lines > REVIEW_SKIP_MAX_CHANGED_LINES {
         return None;
     }
     Some(format_review_skip_summary(run, changed_files, changed_lines))
 }
 
-#[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
+#[cfg(test)]
 fn advance_or_plan(
     state: &DesktopAppState,
     run: &mut OrchestratorRun,
     orphan_alive: bool,
+) -> Result<Vec<PendingOrchLaunch>, String> {
+    advance_or_plan_with_precheck(state, run, orphan_alive, None)
+}
+
+#[expect(clippy::cognitive_complexity, reason = "レガシー関数：段階的リファクタリング対象")]
+fn advance_or_plan_with_precheck(
+    state: &DesktopAppState,
+    run: &mut OrchestratorRun,
+    orphan_alive: bool,
+    review_precheck: Option<&ReviewSkipPrecheck>,
 ) -> Result<Vec<PendingOrchLaunch>, String> {
     match run.status.as_str() {
         "planning" => {
@@ -5207,7 +5364,7 @@ fn advance_or_plan(
             if needs_verification_gate(state, run) {
                 return Ok(Vec::new());
             }
-            if let Some(skip_summary) = compute_review_skip_summary(state, run) {
+            if let Some(skip_summary) = compute_review_skip_summary(state, run, review_precheck) {
                 run.review_summary = skip_summary;
                 run.manual_review_requested = false;
                 run.status = "complete".into();
@@ -5309,6 +5466,21 @@ mod tests {
     };
 
     static ORCH_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn wait_until<T>(timeout: Duration, label: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(val) = probe() {
+                return val;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out after {:?} waiting for {label}",
+                timeout
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     fn fixture() -> (PathBuf, DesktopAppState) {
         fixture_with_git(true)
@@ -5582,32 +5754,27 @@ emit({"type": "item.completed", "item": {"id": "o1", "type": "agent_message", "t
             let json = route(path, body);
             let cwd = PathBuf::from(text(&json, "worktree_path"));
             let sid = text(&json, "session_id");
-            for _ in 0..300 {
-                if let Some(snapshot) = state.runner.snapshot(sid) {
-                    if !live(&snapshot) {
-                        assert_eq!(snapshot.status, SessionStatus::Completed);
-                        let log = fs::read_to_string(cwd.join(".orch-calls.jsonl")).unwrap();
-                        let call = J::parse(log.lines().last().unwrap()).unwrap();
-                        assert_eq!(
-                            Path::new(text(&call, "cwd")).canonicalize().unwrap(),
-                            cwd.canonicalize().unwrap()
-                        );
-                        let execution_id = text(&json, "execution_id");
-                        if path != "/api/session/run" {
-                            assert!(!execution_id.is_empty());
-                            let record = J::parse(&state.read_subagent_execution(execution_id).unwrap()).unwrap();
-                            assert_eq!(text(&record, "status"), "completed");
-                            assert_eq!(text(&record, "external_session_id"), "sub-thread");
-                            assert_eq!(text(&record, "task_id"), sid);
-                            assert_eq!(number(&record, "pid"), number(&json, "pid"));
-                            assert!(!record.get("events").and_then(J::as_array).unwrap().is_empty());
-                        }
-                        return (cwd, call);
-                    }
-                }
-                thread::sleep(Duration::from_millis(10));
+            let snapshot = wait_until(Duration::from_secs(15), "session snapshot completion", || {
+                state.runner.snapshot(sid).filter(|s| !live(s))
+            });
+            assert_eq!(snapshot.status, SessionStatus::Completed);
+            let log = fs::read_to_string(cwd.join(".orch-calls.jsonl")).unwrap();
+            let call = J::parse(log.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                Path::new(text(&call, "cwd")).canonicalize().unwrap(),
+                cwd.canonicalize().unwrap()
+            );
+            let execution_id = text(&json, "execution_id");
+            if path != "/api/session/run" {
+                assert!(!execution_id.is_empty());
+                let record = J::parse(&state.read_subagent_execution(execution_id).unwrap()).unwrap();
+                assert_eq!(text(&record, "status"), "completed");
+                assert_eq!(text(&record, "external_session_id"), "sub-thread");
+                assert_eq!(text(&record, "task_id"), sid);
+                assert_eq!(number(&record, "pid"), number(&json, "pid"));
+                assert!(!record.get("events").and_then(J::as_array).unwrap().is_empty());
             }
-            panic!("missing launch record for {sid}");
+            (cwd, call)
         };
         let (parent_cwd, parent) = launch(
             "/api/session/run",
@@ -5790,21 +5957,17 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
                 &obj(request).to_json_string(),
             );
             assert!(response.contains(r#""status":"ok""#), "{response}");
-            let mut response = String::new();
-            for _ in 0..300 {
-                response = crate::server::LocalBridgeServer::route_request(
+            let response = wait_until(Duration::from_secs(15), "stream completion", || {
+                let r = crate::server::LocalBridgeServer::route_request(
                     &state,
                     "GET",
                     &format!("/api/session/stream/{session}?include_git=0"),
                     "",
                 );
-                if response.contains(r#""process_status":"completed""#)
-                    || response.contains(r#""process_status":"failed""#)
-                {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+                (r.contains(r#""process_status":"completed""#)
+                    || r.contains(r#""process_status":"failed""#))
+                    .then_some(r)
+            });
             assert!(
                 response.contains(r#""process_status":"completed""#),
                 "{response}"
@@ -6559,13 +6722,11 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         assert_eq!(text(&action("resume").unwrap(), "status"), "queued");
         // An explicit pause cancels the queued continuation.
         assert_eq!(text(&action("pause").unwrap(), "status"), "paused");
-        for _ in 0..300 {
+        wait_until(Duration::from_secs(15), "newer run complete", || {
             state.orchestrator.tick(&state);
-            if text(&state.orchestrator.get_json(newer_id).unwrap(), "status") == "complete" {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+            (text(&state.orchestrator.get_json(newer_id).unwrap(), "status") == "complete")
+                .then_some(())
+        });
         assert_eq!(
             text(&state.orchestrator.get_json(newer_id).unwrap(), "status"),
             "complete"
@@ -6618,14 +6779,11 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         ])).unwrap();
         let running = pump(&state, |run| run.status == "executing_subtask");
         // Store the activity before the same tick can advance the parent.
-        for _ in 0..300 {
-            if state.runner.snapshot(&running.session_id)
-                .is_some_and(|snapshot| snapshot.status == SessionStatus::Completed)
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(Duration::from_secs(15), "worker snapshot completed", || {
+            state.runner.snapshot(&running.session_id)
+                .filter(|snapshot| snapshot.status == SessionStatus::Completed)
+                .map(|_| ())
+        });
         {
             let mut inner = lock_or_recover(&state.orchestrator.inner);
             assert!(inner.records[0].capture_activity(&state));
@@ -6990,13 +7148,11 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         assert!(text(&calls[0], "prompt").contains("今回の質問:"));
         assert!(text(&calls[1], "prompt").contains("通常会話の依頼"));
         let queued_id = text(&queued, "id");
-        for _ in 0..300 {
+        wait_until(Duration::from_secs(15), "queued run complete", || {
             state.orchestrator.tick(&state);
-            if text(&state.orchestrator.get_json(queued_id).unwrap(), "status") == "complete" {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+            (text(&state.orchestrator.get_json(queued_id).unwrap(), "status") == "complete")
+                .then_some(())
+        });
         assert_eq!(
             text(&state.orchestrator.get_json(queued_id).unwrap(), "status"),
             "complete"
@@ -7236,20 +7392,15 @@ emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "t
                 ]),
             )
             .unwrap();
-        let waiting = {
-            let mut found = None;
-            for _ in 0..300 {
-                state.orchestrator.tick(&state);
-                let inner = lock_or_recover(&state.orchestrator.inner);
-                if let Some(r) = inner.records.iter().find(|r| r.id == text(&r2, "id") && r.status == "needs_input") {
-                    found = Some(r.clone());
-                    break;
-                }
-                drop(inner);
-                thread::sleep(Duration::from_millis(10));
-            }
-            found.expect("needs_input run timed out")
-        };
+        let waiting = wait_until(Duration::from_secs(15), "needs_input run", || {
+            state.orchestrator.tick(&state);
+            let inner = lock_or_recover(&state.orchestrator.inner);
+            inner
+                .records
+                .iter()
+                .find(|r| r.id == text(&r2, "id") && r.status == "needs_input")
+                .cloned()
+        });
         assert!(waiting.subtasks.is_empty());
         assert_eq!(waiting.question, "どちらにしますか？");
         assert!(waiting.requires_user_decision);
@@ -8411,6 +8562,7 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             limit_policy: "stop".into(),
             verification_gate_summary: String::new(),
             verification_gate_fingerprint: String::new(),
+            review_baseline_head: String::new(),
             skip_review_on_pass: true,
             manual_review_requested: false,
             recorded_spine_status: String::new(),
@@ -10734,6 +10886,33 @@ elif "impl 1" in prompt:
             );
         }
         let wt_str = wt_dir.to_string_lossy().into_owned();
+        // Simulate a large commit from an earlier run on the same branch BEFORE this run's baseline.
+        let prior_big: String = (0..600).map(|i| format!("prior line {i}\n")).collect();
+        fs::write(wt_dir.join("prior-big.txt"), prior_big).unwrap();
+        for args in [
+            vec!["add", "prior-big.txt"],
+            vec![
+                "-c",
+                "user.name=QA",
+                "-c",
+                "user.email=qa@example.invalid",
+                "commit",
+                "-m",
+                "prior run",
+            ],
+        ] {
+            assert!(Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(&args)
+                .current_dir(&wt_dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        let baseline_head = resolve_git_head(&wt_str).unwrap();
+
         let profile_snap = lock_or_recover(&state.harness_profile).clone();
         fs::write(wt_dir.join("small.txt"), "hello\n").unwrap();
         let valid_fp = crate::verification::compute_input_key(&wt_str, &wt_str, &profile_snap, "full")
@@ -10746,6 +10925,7 @@ elif "impl 1" in prompt:
             r.repo = wt_str.clone();
             r.cwd = wt_str.clone();
             r.status = "ready_review".into();
+            r.review_baseline_head = baseline_head.clone();
             r.verification_gate_summary = "status=PASS cmd=echo ok".into();
             r.verification_gate_fingerprint = valid_fp.clone();
             r.subtasks = vec![OrchestratorSubtask {
@@ -10765,56 +10945,80 @@ elif "impl 1" in prompt:
             r
         };
 
-        // Baseline: all conditions satisfied -> skips review.
+        let make_precheck = |id: &str| -> ReviewSkipPrecheck {
+            let mut fp_verified_ids = std::collections::HashSet::new();
+            fp_verified_ids.insert(id.to_string());
+            let mut diff_stats = std::collections::HashMap::new();
+            if let Some(stats) = measure_run_diff_against_baseline(&wt_str, &baseline_head) {
+                diff_stats.insert(id.to_string(), stats);
+            }
+            ReviewSkipPrecheck { fp_verified_ids, diff_stats }
+        };
+
+        let assert_falls_back = |id: &str, mutate: &dyn Fn(&mut OrchestratorRun), use_empty_pc: bool| {
+            let mut run = make_run(id);
+            mutate(&mut run);
+            let pc = if use_empty_pc {
+                ReviewSkipPrecheck {
+                    fp_verified_ids: std::collections::HashSet::new(),
+                    diff_stats: std::collections::HashMap::new(),
+                }
+            } else {
+                make_precheck(id)
+            };
+            assert_eq!(
+                advance_or_plan_with_precheck(&state, &mut run, false, Some(&pc))
+                    .unwrap()
+                    .len(),
+                1,
+                "expected Reviewer launch for {id}"
+            );
+        };
+
+        // Baseline: prior run's 600-line commit is ignored; current run has 1 untracked 1-line file -> skips review.
         let mut base = make_run("ok");
-        assert!(advance_or_plan(&state, &mut base, false).unwrap().is_empty());
+        let base_pc = make_precheck("ok");
+        assert!(advance_or_plan_with_precheck(&state, &mut base, false, Some(&base_pc)).unwrap().is_empty());
         assert_eq!(base.status, "complete");
 
-        // 1. Gate FAIL -> launches Reviewer
-        let mut gate_fail = make_run("gate-fail");
-        gate_fail.verification_gate_summary = "status=FAIL cmd=test".into();
-        assert_eq!(advance_or_plan(&state, &mut gate_fail, false).unwrap().len(), 1);
+        assert_falls_back("no-baseline", &|r| r.review_baseline_head.clear(), false);
+        assert_falls_back("gate-fail", &|r| r.verification_gate_summary = "status=FAIL cmd=test".into(), false);
+        assert_falls_back("task-fail", &|r| r.subtasks[0].status = "failed".into(), false);
+        assert_falls_back("round-2", &|r| r.rounds = 1, false);
+        assert_falls_back("answer", &|r| r.answer = "追加でこれも確認".into(), false);
+        assert_falls_back("bad-fp", &|r| r.verification_gate_fingerprint = "stale-fp".into(), true);
+        assert_falls_back("disabled", &|r| r.skip_review_on_pass = false, false);
+        assert_falls_back(
+            "fallback-gate",
+            &|r| r.verification_gate_summary = "status=PASS cmd=git diff --check".into(),
+            false,
+        );
 
-        // 2. Subtask failed -> launches Reviewer
-        let mut task_fail = make_run("task-fail");
-        task_fail.subtasks[0].status = "failed".into();
-        assert_eq!(advance_or_plan(&state, &mut task_fail, false).unwrap().len(), 1);
-
-        // 3. Round >= 1 (2nd+ review) -> launches Reviewer
-        let mut second_round = make_run("round-2");
-        second_round.rounds = 1;
-        assert_eq!(advance_or_plan(&state, &mut second_round, false).unwrap().len(), 1);
-
-        // 4. User supplement (answer) present -> launches Reviewer
-        let mut with_answer = make_run("answer");
-        with_answer.answer = "追加でこれも確認".into();
-        assert_eq!(advance_or_plan(&state, &mut with_answer, false).unwrap().len(), 1);
-
-        // 5. Fingerprint mismatch -> launches Reviewer
-        let mut bad_fp = make_run("bad-fp");
-        bad_fp.verification_gate_fingerprint = "stale-fp".into();
-        assert_eq!(advance_or_plan(&state, &mut bad_fp, false).unwrap().len(), 1);
-
-        // 6. Setting disabled (skip_review_on_pass = false) -> launches Reviewer
-        let mut disabled = make_run("disabled");
-        disabled.skip_review_on_pass = false;
-        assert_eq!(advance_or_plan(&state, &mut disabled, false).unwrap().len(), 1);
-
-        // 6b. Fallback `git diff --check` gate (no real test script) -> launches Reviewer
-        let mut fallback_gate = make_run("fallback-gate");
-        fallback_gate.verification_gate_summary = "status=PASS cmd=git diff --check".into();
-        assert_eq!(advance_or_plan(&state, &mut fallback_gate, false).unwrap().len(), 1);
-
-        // 7. Large diff (exceeds REVIEW_SKIP_MAX_CHANGED_FILES) -> launches Reviewer
-        for i in 0..=REVIEW_SKIP_MAX_CHANGED_FILES {
-            fs::write(wt_dir.join(format!("extra-{i}.txt")), "x\n").unwrap();
-        }
+        // 7. Large untracked new file (> REVIEW_SKIP_MAX_CHANGED_LINES) -> launches Reviewer
+        let big_untracked: String = (0..=REVIEW_SKIP_MAX_CHANGED_LINES).map(|i| format!("line {i}\n")).collect();
+        fs::write(wt_dir.join("big-untracked.txt"), big_untracked).unwrap();
         let refreshed_fp = crate::verification::compute_input_key(&wt_str, &wt_str, &profile_snap, "full")
             .unwrap()
             .fingerprint_string();
-        let mut large_diff = make_run("large-diff");
-        large_diff.verification_gate_fingerprint = refreshed_fp;
-        assert_eq!(advance_or_plan(&state, &mut large_diff, false).unwrap().len(), 1);
+        assert_falls_back(
+            "large-untracked",
+            &|r| r.verification_gate_fingerprint = refreshed_fp.clone(),
+            false,
+        );
+        let _ = fs::remove_file(wt_dir.join("big-untracked.txt"));
+
+        // 8. Large diff (exceeds REVIEW_SKIP_MAX_CHANGED_FILES) -> launches Reviewer
+        for i in 0..=REVIEW_SKIP_MAX_CHANGED_FILES {
+            fs::write(wt_dir.join(format!("extra-{i}.txt")), "x\n").unwrap();
+        }
+        let refreshed_fp2 = crate::verification::compute_input_key(&wt_str, &wt_str, &profile_snap, "full")
+            .unwrap()
+            .fingerprint_string();
+        assert_falls_back(
+            "large-diff",
+            &|r| r.verification_gate_fingerprint = refreshed_fp2.clone(),
+            false,
+        );
 
         let _ = fs::remove_dir_all(root);
     }
