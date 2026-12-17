@@ -138,7 +138,9 @@ fn body_field(body: &str, key: &str) -> String {
 
 fn refreshed_providers(state: &DesktopAppState) -> Vec<ProviderAuthQuotaStatus> {
     state.invalidate_provider_status_cache();
-    state.get_provider_statuses(false)
+    let providers = state.get_provider_statuses(false);
+    state.notify_chia_provider_statuses_updated(&providers);
+    providers
 }
 
 fn require_agent(agent: &str) -> Result<(), String> {
