@@ -2362,7 +2362,10 @@ impl OrchestratorStore {
                 run_cwds.insert(run.id.clone(), run.cwd.clone());
                 if has_scripts
                     && !run.is_direct_managed()
-                    && run.status == "ready_review"
+                    && matches!(
+                        run.status.as_str(),
+                        "ready_review" | "ready_subtask" | "executing_subtask"
+                    )
                     && !run.verification_gate_summary.is_empty()
                     && run
                         .subtasks
@@ -2452,7 +2455,10 @@ impl OrchestratorStore {
             }
             for run_id in invalidated_saved_gates {
                 if let Some(run) = inner.records.iter_mut().find(|r| r.id == run_id) {
-                    if run.status == "ready_review" {
+                    if matches!(
+                        run.status.as_str(),
+                        "ready_review" | "ready_subtask" | "executing_subtask"
+                    ) {
                         run.verification_gate_summary.clear();
                         run.verification_gate_fingerprint.clear();
                         state.verification_coordinator.invalidate_gate(&repo_snapshot, &run.id);
@@ -2481,66 +2487,16 @@ impl OrchestratorStore {
                 state.verification_coordinator.consume_finished_gate(&repo_snapshot, &run_id, gen);
                 if let Some(run) = inner.records.iter_mut().find(|r| r.id == run_id) {
                     let current_gen = state.verification_coordinator.gate_generation(&repo_snapshot, &run.id);
-                    let no_running_workers = !run.subtasks.iter().any(|t| t.status == "running")
-                        && run.parallel_workers.is_empty();
                     if gen == current_gen
                         && !matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
                         && run.verification_gate_summary.is_empty()
-                        && no_running_workers
+                        && no_running_write_tasks(run)
                     {
                         run.verification_gate_summary = summary;
                         run.verification_gate_fingerprint = fp;
                         run.updated_at = next_rev();
                         changed = true;
                     }
-                }
-            }
-            if has_scripts {
-                for run in inner.records.iter() {
-                    if matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
-                        || !needs_verification_gate(state, run)
-                    {
-                        continue;
-                    }
-                    let ready_for_gate = run.status == "ready_review"
-                        || (run.status == "ready_subtask"
-                            && run.parallel_workers.is_empty()
-                            && run.subtasks.iter().all(|t| t.status != "pending" && t.status != "running"));
-                    if !ready_for_gate {
-                        continue;
-                    }
-                    let gen = state.verification_coordinator.gate_generation(&repo_snapshot, &run.id);
-                    if state.verification_coordinator.has_running_gate(&repo_snapshot, &run.id, gen) {
-                        continue;
-                    }
-                    let mgr = state.worktree_mgr_for_repo(Some(&repo_snapshot));
-                    let mut bg_profile = profile_snapshot.clone();
-                    let sess_id = run.session_id.clone();
-                    let title = run.title.clone();
-                    let branch = run.branch.clone();
-                    let cwd = run.cwd.clone();
-                    state.verification_coordinator.schedule_gate_async(
-                        &repo_snapshot,
-                        &run.id,
-                        gen,
-                        &profile_snapshot,
-                        &run.cwd,
-                        &run.session_id,
-                        &run.branch,
-                        std::sync::Arc::clone(&state.tick_wakeup),
-                        move || {
-                            let ts = agent_kanban_core::now_iso8601_utc();
-                            agent_kanban_core::harness2::Harness2Engine::verify_worktree_with_harness(
-                                &mut bg_profile,
-                                &sess_id,
-                                &title,
-                                &branch,
-                                &cwd,
-                                &mgr,
-                                &ts,
-                            )
-                        },
-                    );
                 }
             }
             let mut q_launches = Vec::new();
@@ -2595,6 +2551,54 @@ impl OrchestratorStore {
                 if !run.pending_separate_sessions.is_empty() {
                     let entries = std::mem::take(&mut run.pending_separate_sessions);
                     separate.push((run.id.clone(), run.session_id.clone(), entries));
+                }
+            }
+            if has_scripts {
+                for run in inner.records.iter() {
+                    if matches!(run.status.as_str(), "paused" | "complete" | "needs_input")
+                        || !needs_verification_gate(state, run)
+                    {
+                        continue;
+                    }
+                    let ready_for_gate = matches!(
+                        run.status.as_str(),
+                        "ready_review" | "ready_subtask" | "executing_subtask"
+                    ) && no_active_write_tasks(run);
+                    if !ready_for_gate {
+                        continue;
+                    }
+                    let gen = state.verification_coordinator.gate_generation(&repo_snapshot, &run.id);
+                    if state.verification_coordinator.has_running_gate(&repo_snapshot, &run.id, gen) {
+                        continue;
+                    }
+                    let mgr = state.worktree_mgr_for_repo(Some(&repo_snapshot));
+                    let mut bg_profile = profile_snapshot.clone();
+                    let sess_id = run.session_id.clone();
+                    let title = run.title.clone();
+                    let branch = run.branch.clone();
+                    let cwd = run.cwd.clone();
+                    state.verification_coordinator.schedule_gate_async(
+                        &repo_snapshot,
+                        &run.id,
+                        gen,
+                        &profile_snapshot,
+                        &run.cwd,
+                        &run.session_id,
+                        &run.branch,
+                        std::sync::Arc::clone(&state.tick_wakeup),
+                        move || {
+                            let ts = agent_kanban_core::now_iso8601_utc();
+                            agent_kanban_core::harness2::Harness2Engine::verify_worktree_with_harness(
+                                &mut bg_profile,
+                                &sess_id,
+                                &title,
+                                &branch,
+                                &cwd,
+                                &mgr,
+                                &ts,
+                            )
+                        },
+                    );
                 }
             }
             (q_launches, r_launches, separate, wake_next)
@@ -2760,7 +2764,7 @@ impl OrchestratorStore {
                     (OrchLaunchKind::Worker { task_idx }, Ok(pid)) => {
                         changed = true;
                         let task_id = run.subtasks[task_idx].id.clone();
-                        if run.subtasks[task_idx].role == "implementer" {
+                        if is_write_task(&run.subtasks[task_idx]) {
                             run.verification_gate_summary.clear();
                             run.verification_gate_fingerprint.clear();
                             state.verification_coordinator.invalidate_gate(&repo_snapshot, &run.id);
@@ -2775,7 +2779,7 @@ impl OrchestratorStore {
                     (OrchLaunchKind::ParallelWorker { task_idx, isolated_wt }, Ok(pid)) => {
                         changed = true;
                         let task_id = run.subtasks[task_idx].id.clone();
-                        if run.subtasks[task_idx].role == "implementer" {
+                        if is_write_task(&run.subtasks[task_idx]) {
                             run.verification_gate_summary.clear();
                             run.verification_gate_fingerprint.clear();
                             state.verification_coordinator.invalidate_gate(&repo_snapshot, &run.id);
@@ -4071,6 +4075,30 @@ fn is_read_only_task(task: &OrchestratorSubtask) -> bool {
     matches!(task.role.as_str(), "researcher" | "verifier")
         && task.writes.is_empty()
         && !task.has_side_effects
+}
+
+fn is_write_task(task: &OrchestratorSubtask) -> bool {
+    !is_read_only_task(task) && task.role != "researcher"
+}
+
+fn no_running_write_tasks(run: &OrchestratorRun) -> bool {
+    !run.subtasks
+        .iter()
+        .any(|t| t.status == "running" && is_write_task(t))
+        && !run
+            .parallel_workers
+            .iter()
+            .any(|(idx, _, _)| run.subtasks.get(*idx).is_some_and(is_write_task))
+}
+
+fn no_active_write_tasks(run: &OrchestratorRun) -> bool {
+    !run.subtasks
+        .iter()
+        .any(|t| matches!(t.status.as_str(), "pending" | "running") && is_write_task(t))
+        && !run
+            .parallel_workers
+            .iter()
+            .any(|(idx, _, _)| run.subtasks.get(*idx).is_some_and(is_write_task))
 }
 
 fn tasks_compatible(
@@ -10123,6 +10151,349 @@ for line in sys.stdin:
         assert!(!verified_run.verification_gate_fingerprint.is_empty());
 
         cleanup_parallel_worktree(&state, &preserved);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn early_gate_starts_during_readonly_verifier_and_waits_for_write_tasks() {
+        let (root, state) = fixture();
+        let peer = root.join("early_gate_peer.py");
+        let gate_started = root.join("gate.started");
+        let gate_release = root.join("gate.release");
+        let verifier_started = root.join("verifier.started");
+        let verifier_release = root.join("verifier.release");
+        fs::write(
+            &peer,
+            format!(
+                r##"#!/usr/bin/env python3
+import json, sys, pathlib, time
+args = sys.argv[1:]
+app_server = len(args) >= 2 and args[0] == "app-server" and args[1] == "--stdio"
+prompt = ""
+if app_server:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line: continue
+        msg = json.loads(line)
+        m = msg.get("method", "")
+        if m == "initialize":
+            print(json.dumps({{"id": msg["id"], "result": {{"userAgent": "codex-fixture"}}}}), flush=True)
+        elif m in ("thread/start", "thread/resume"):
+            print(json.dumps({{"id": msg["id"], "result": {{"thread": {{"id": "t1"}}}}}}), flush=True)
+        elif m == "turn/start":
+            inp = msg.get("params", {{}}).get("input", [])
+            if inp and isinstance(inp[0], dict):
+                prompt = inp[0].get("text", "")
+            break
+else:
+    prompt = args[-1] if args else ""
+
+def emit_msg(text):
+    if app_server:
+        print(json.dumps({{"method": "item/completed", "params": {{"item": {{"id": "m1", "type": "agentMessage", "text": text}}}}}}), flush=True)
+        print(json.dumps({{"method": "turn/completed", "params": {{"threadId": "t1", "turn": {{"id": "turn-1", "status": "completed"}}}}}}), flush=True)
+    else:
+        print(json.dumps({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": text}}}}), flush=True)
+
+if "サブタスクへ分解" in prompt:
+    emit_msg(json.dumps({{"mode": "delegate", "summary": "early-gate", "subtasks": [
+        {{"title": "Impl 1", "role": "implementer", "prompt": "impl 1", "after": [], "reads": ["a.txt"], "writes": ["a.txt"], "has_side_effects": False}},
+        {{"title": "Verify 2", "role": "verifier", "prompt": "verify 2", "after": [1], "reads": ["a.txt"]}}
+    ]}}))
+elif "最終判定をJSONのみで返してください" in prompt:
+    emit_msg(json.dumps({{"verdict": "complete", "summary": "ok", "follow_up_subtasks": []}}))
+elif "verify 2" in prompt:
+    pathlib.Path({vs:?}).write_text("1")
+    for _ in range(500):
+        if pathlib.Path({vr:?}).exists(): break
+        time.sleep(0.01)
+    emit_msg("verify 2 done")
+elif "impl 1" in prompt:
+    pathlib.Path("a.txt").write_text("done\n")
+    emit_msg("impl 1 done")
+"##,
+                vs = verifier_started.to_string_lossy().as_ref(),
+                vr = verifier_release.to_string_lossy().as_ref(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&peer).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&peer, perms).unwrap();
+        }
+        for tc in lock_or_recover(&state.toolchains).iter_mut() {
+            if tc.id == "codex" {
+                tc.binary_path = Some(peer.to_string_lossy().into_owned());
+            }
+        }
+        {
+            let mut profile = lock_or_recover(&state.harness_profile);
+            profile.update_component(
+                agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                &format!(
+                    "echo gate >> {} && while [ ! -f {} ]; do sleep 0.01; done",
+                    gate_started.display(),
+                    gate_release.display()
+                ),
+                "test",
+            );
+        }
+
+        let created = state
+            .orchestrator
+            .create(
+                &state,
+                &obj(vec![
+                    ("session_id", s("sess-early-gate")),
+                    ("title", s("early-gate")),
+                    ("prompt", s("実装して検証")),
+                    ("orchestrator_agent", s("codex")),
+                    ("worker_agent", s("codex")),
+                    ("approval_mode", s("auto_approve")),
+                    ("base_branch", s("main")),
+                ]),
+            )
+            .unwrap();
+        let run_id = text(&created, "id").to_string();
+
+        // Wait until verifier starts; gate must NOT have started while impl 1 was running,
+        // and MUST start while verifier 2 is running.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !verifier_started.exists() || !gate_started.exists() {
+            if std::time::Instant::now() >= deadline {
+                let r = lock_or_recover(&state.orchestrator.inner)
+                    .records
+                    .iter()
+                    .find(|r| r.id == run_id)
+                    .cloned();
+                panic!(
+                    "gate did not overlap with running verifier: vs={} gs={} run={:?}",
+                    verifier_started.exists(),
+                    gate_started.exists(),
+                    r.map(|x| (x.status, x.last_error, x.verification_gate_summary, x.subtasks.into_iter().map(|s| (s.id, s.status, s.summary)).collect::<Vec<_>>()))
+                );
+            }
+            state.orchestrator.tick(&state);
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Release gate first while verifier is still running -> gate result must be adopted!
+        fs::write(&gate_release, "").unwrap();
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(std::time::Instant::now() < deadline2);
+            state.orchestrator.tick(&state);
+            let run = lock_or_recover(&state.orchestrator.inner)
+                .records
+                .iter()
+                .find(|r| r.id == run_id)
+                .unwrap()
+                .clone();
+            if !run.verification_gate_summary.is_empty() {
+                assert_eq!(run.subtasks[1].status, "running");
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Now release verifier -> review starts immediately and run completes!
+        fs::write(&verifier_release, "").unwrap();
+        let done = pump(&state, |r| r.id == run_id && r.status == "complete");
+        assert_eq!(done.subtasks.iter().filter(|t| t.status == "completed").count(), 2);
+        assert!(done.verification_gate_summary.starts_with("status=PASS"));
+
+        // Verify write-task guard: if another pending write task exists, gate must NOT start.
+        let mut guard_run = dummy_dep_test_run();
+        guard_run.id = "orch-write-guard".into();
+        guard_run.subtasks = vec![
+            OrchestratorSubtask {
+                id: "subtask-1".into(),
+                title: "impl1".into(),
+                role: "implementer".into(),
+                prompt: "p1".into(),
+                status: "completed".into(),
+                summary: String::new(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+                writes: vec!["a.txt".into()],
+                reads: vec!["a.txt".into()],
+                shared_resources: Vec::new(),
+                has_side_effects: false,
+            },
+            OrchestratorSubtask {
+                id: "subtask-2".into(),
+                title: "impl2".into(),
+                role: "implementer".into(),
+                prompt: "p2".into(),
+                status: "pending".into(),
+                summary: String::new(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+                writes: vec!["b.txt".into()],
+                reads: vec!["b.txt".into()],
+                shared_resources: Vec::new(),
+                has_side_effects: false,
+            },
+        ];
+        assert!(!no_active_write_tasks(&guard_run));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn early_gate_adopted_during_readonly_task_is_invalidated_if_worktree_changes() {
+        let (root, state) = fixture();
+        {
+            let mut profile = lock_or_recover(&state.harness_profile);
+            profile.update_component(
+                agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                "echo ok",
+                "test",
+            );
+        }
+        let repo_str = lock_or_recover(&state.orchestrator.inner).repo.clone();
+        let wt_str = root.to_string_lossy().into_owned();
+        let run_id = "orch-ro-mutate".to_string();
+        let mut run = dummy_dep_test_run();
+        run.id = run_id.clone();
+        run.repo = repo_str.clone();
+        run.cwd = wt_str.clone();
+        run.status = "ready_subtask".into();
+        run.subtasks = vec![
+            OrchestratorSubtask {
+                id: "subtask-1".into(),
+                title: "impl".into(),
+                role: "implementer".into(),
+                prompt: "p1".into(),
+                status: "completed".into(),
+                summary: String::new(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+                writes: vec!["a.txt".into()],
+                reads: vec!["a.txt".into()],
+                shared_resources: Vec::new(),
+                has_side_effects: false,
+            },
+            OrchestratorSubtask {
+                id: "subtask-2".into(),
+                title: "ro".into(),
+                role: "verifier".into(),
+                prompt: "p2".into(),
+                status: "pending".into(),
+                summary: String::new(),
+                source: Some(SubtaskSource::Plan),
+                context_from: None,
+                writes: Vec::new(),
+                reads: vec!["a.txt".into()],
+                shared_resources: Vec::new(),
+                has_side_effects: false,
+            },
+        ];
+        let profile_snap = lock_or_recover(&state.harness_profile).clone();
+        let old_fp = crate::verification::compute_input_key(&repo_str, &wt_str, &profile_snap, "full")
+            .unwrap()
+            .fingerprint_string();
+        run.verification_gate_summary = "status=PASS cmd=old".into();
+        run.verification_gate_fingerprint = old_fp;
+        lock_or_recover(&state.orchestrator.inner).records.push(run);
+
+        // Mutate worktree while read-only verifier is running -> tick must invalidate stale gate & re-verify!
+        fs::write(root.join("mutated_by_ro.txt"), "dirty\n").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let refreshed = loop {
+            if std::time::Instant::now() >= deadline {
+                let r = lock_or_recover(&state.orchestrator.inner)
+                    .records
+                    .iter()
+                    .find(|r| r.id == run_id)
+                    .cloned();
+                panic!(
+                    "timed out waiting for refreshed gate: {:?}",
+                    r.map(|x| (x.status, x.last_error, x.verification_gate_summary, x.verification_gate_fingerprint, x.subtasks.into_iter().map(|s| (s.id, s.status)).collect::<Vec<_>>()))
+                );
+            }
+            state.orchestrator.tick(&state);
+            let r = lock_or_recover(&state.orchestrator.inner)
+                .records
+                .iter()
+                .find(|r| r.id == run_id)
+                .unwrap()
+                .clone();
+            if !r.verification_gate_summary.is_empty() && !r.verification_gate_summary.contains("cmd=old") {
+                break r;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(refreshed.verification_gate_summary.starts_with("status=PASS"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn benchmark_early_verification_gate_with_3s_script() {
+        let (root, state) = fixture();
+        let peer = root.join("orch_peer.py");
+        bench_write_mock_cli(&peer);
+        let v_start = root.join("v.start");
+        let v_end = root.join("v.end");
+        let peer_src = fs::read_to_string(&peer).unwrap().replace(
+            "else:\n    time.sleep(1.5)\n    emit_msg(\"v done\")",
+            &format!(
+                "else:\n    pathlib.Path({vs:?}).write_text(str(time.time()))\n    time.sleep(1.5)\n    pathlib.Path({ve:?}).write_text(str(time.time()))\n    emit_msg(\"v done\")",
+                vs = v_start.to_string_lossy(),
+                ve = v_end.to_string_lossy(),
+            ),
+        );
+        fs::write(&peer, peer_src).unwrap();
+        let gate_start = root.join("gate.start");
+        let gate_end = root.join("gate.end");
+        {
+            let mut profile = lock_or_recover(&state.harness_profile);
+            profile.update_component(
+                agent_kanban_core::harness2::HarnessComponentKind::Scripts,
+                &format!(
+                    "python3 -c 'import time, pathlib; pathlib.Path({gs:?}).write_text(str(time.time())); time.sleep(3); pathlib.Path({ge:?}).write_text(str(time.time()))'",
+                    gs = gate_start.to_string_lossy(),
+                    ge = gate_end.to_string_lossy(),
+                ),
+                "bench",
+            );
+        }
+
+        // Scenario A: 2 independent implementers (1.5s) + 1 dependent verifier (1.5s) + 3s gate
+        let (par_done, par_ms, par_fb, _) = bench_run_and_measure(
+            &state,
+            "bench-early-par",
+            "並列比較: AとBを実装して検証",
+            "auto_approve",
+        );
+        assert!(par_done.verification_gate_summary.starts_with("status=PASS"));
+        let gs: f64 = fs::read_to_string(&gate_start).unwrap().trim().parse().unwrap();
+        let ge: f64 = fs::read_to_string(&gate_end).unwrap().trim().parse().unwrap();
+        let vs: f64 = fs::read_to_string(&v_start).unwrap().trim().parse().unwrap();
+        let ve: f64 = fs::read_to_string(&v_end).unwrap().trim().parse().unwrap();
+        let overlap_ms = ((ge.min(ve) - gs.max(vs)).max(0.0) * 1000.0).round() as u128;
+        assert!(
+            overlap_ms >= 1000,
+            "expected >= 1000ms gate/verifier overlap, got {overlap_ms}ms (vs={vs:.3}, ve={ve:.3}, gs={gs:.3}, ge={ge:.3}, par_ms={par_ms})"
+        );
+
+        // Scenario B: 1 related implementer (0.3s) + 3s gate
+        let _ = fs::remove_file(&gate_start);
+        let _ = fs::remove_file(&gate_end);
+        let (rel_done, rel_ms, rel_fb, _) = bench_run_and_measure(
+            &state,
+            "bench-early-rel",
+            "関連実装: rel.txtを作成して確認",
+            "auto_approve",
+        );
+        assert!(rel_done.verification_gate_summary.starts_with("status=PASS"));
+        eprintln!(
+            "EARLY_GATE_BENCH par_ms={par_ms} par_fb={par_fb} overlap_ms={overlap_ms} rel_ms={rel_ms} rel_fb={rel_fb} gate_dur_ms={}",
+            ((ge - gs) * 1000.0).round() as u128
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

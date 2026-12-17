@@ -10700,13 +10700,7 @@ mod tests {
 
         // Helper closure to run a synchronized in-flight pause step
         let wait_started = || {
-            for _ in 0..200 {
-                if started_flag.exists() {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(15));
-            }
-            panic!("mock claude did not start in time");
+            crate::tests::wait_for_file(&started_flag, std::time::Duration::from_secs(10));
         };
 
         // 1. Delegation in-flight pause on OAuth failure -> discarded, no error/history/manual resend
@@ -10832,13 +10826,7 @@ mod tests {
         let h = std::thread::spawn(move || {
             s.try_synthesize_completed_chia_plan("proj-p", "s-1", "plan-sync-1");
         });
-        for _ in 0..200 {
-            if started_flag.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        assert!(started_flag.exists(), "mock claude did not start in time");
+        crate::tests::wait_for_file(started_flag, std::time::Duration::from_secs(10));
         lock_or_recover(&state.resident_agent).runtime.global_paused = true;
         fs::write(release_flag, "go").expect("release");
         h.join().expect("join synthesis");
@@ -11048,12 +11036,6 @@ mod tests {
     }
 
     fn wait_flag_exists(flag: &Path) {
-        for _ in 0..200 {
-            if flag.exists() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        panic!("mock claude did not start in time");
+        crate::tests::wait_for_file(flag, std::time::Duration::from_secs(10));
     }
 }

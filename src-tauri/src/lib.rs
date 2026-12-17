@@ -2978,6 +2978,37 @@ mod tests {
     use super::*;
     use agent_kanban_core::context_spine::build_token_safe_delta_capsule;
 
+    fn wait_for_path_with<T>(
+        path: &Path,
+        timeout: std::time::Duration,
+        label: &str,
+        mut ready: impl FnMut(&Path) -> Option<T>,
+    ) -> T {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(value) = ready(path) {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out after {:?} waiting for {label} {}",
+                timeout,
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    pub(crate) fn wait_for_file(path: &Path, timeout: std::time::Duration) {
+        wait_for_path_with(path, timeout, "file", |p| p.exists().then_some(()));
+    }
+
+    pub(crate) fn wait_for_non_empty_file(path: &Path, timeout: std::time::Duration) -> String {
+        wait_for_path_with(path, timeout, "non-empty file", |p| {
+            fs::read_to_string(p).ok().filter(|s| !s.is_empty())
+        })
+    }
+
     fn workspace_test_dir() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "agent-kanban-bridge-test-{}",
@@ -3958,14 +3989,22 @@ mod tests {
         {
             let rejected = run_followup("recovery", "stale-claude-id", prior_history, "");
             assert!(!rejected.contains("初回指示"));
-            for _ in 0..100 {
-                if state.runner.snapshot("recovery").is_some_and(|snapshot| snapshot.status == SessionStatus::Failed) {
-                    break;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let failed = loop {
+                if let Some(snapshot) = state
+                    .runner
+                    .snapshot("recovery")
+                    .filter(|snapshot| snapshot.status == SessionStatus::Failed)
+                {
+                    break snapshot;
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let failed = state.runner.snapshot("recovery").unwrap();
-            assert_eq!(failed.status, SessionStatus::Failed);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out after 10s waiting for recovery mock session to reach Failed: {:?}",
+                    state.runner.snapshot("recovery").map(|s| s.status)
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
             assert!(failed.raw_lines.iter().any(|line| line.contains("No conversation found with session id stale-claude-id")));
         }
         let restored = run_followup("recovery", "", prior_history, "管理実行での訂正\n\n");

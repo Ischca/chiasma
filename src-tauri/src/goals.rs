@@ -2502,19 +2502,21 @@ emit({"type": "item.completed", "item": {"id": "answer", "type": "agent_message"
     }
 
     fn pump(state: &DesktopAppState, predicate: impl Fn(&Goal) -> bool) -> Goal {
-        for _ in 0..300 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
             state.goals.tick(state);
             let goal = lock_or_recover(&state.goals.inner).records[0].clone();
             if predicate(&goal) {
                 return goal;
             }
             assert_ne!(goal.status, "needs_input", "{}", goal.question);
-            thread::sleep(Duration::from_millis(10));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "goal did not reach expected state within 10s: {:?}",
+                goal
+            );
+            thread::sleep(Duration::from_millis(15));
         }
-        panic!(
-            "goal did not reach expected state: {:?}",
-            lock_or_recover(&state.goals.inner).records[0]
-        );
     }
 
     fn recorded_calls(goal: &Goal) -> Vec<J> {
@@ -3264,13 +3266,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"s
         .unwrap();
         assert!(pid > 0);
 
-        for _ in 0..50 {
-            if captured.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        let prompt_sent = fs::read_to_string(&captured).unwrap();
+        let prompt_sent = crate::tests::wait_for_non_empty_file(
+            &captured,
+            std::time::Duration::from_secs(10),
+        );
         assert!(prompt_sent.contains("[Chiasma Response Format]"), "{prompt_sent}");
         assert!(prompt_sent.contains("[Chiasma A2UI Protocol]"), "{prompt_sent}");
         assert!(!prompt_sent.contains("Instruction bridge:"), "{prompt_sent}");

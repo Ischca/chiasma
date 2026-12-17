@@ -174,31 +174,42 @@ fn hash_nested_git_dir(mut hash: u64, dir: &Path, rel: &str, meta: &fs::Metadata
         return hash_metadata_fingerprint(hash, rel, b"\0DIR\0", meta);
     }
     let dir_str = dir.to_string_lossy();
-    let head_out = Command::new("git").args(["-C", &dir_str, "rev-parse", "HEAD"]).output();
-    let status_out = Command::new("git")
-        .args(["-C", &dir_str, "status", "--porcelain=v1", "-z", "-uall"])
-        .output();
-    match (head_out, status_out) {
-        (Ok(h), Ok(s)) if h.status.success() && s.status.success() => {
-            hash = fnv1a_update(hash, b"\0NESTED_GIT\0");
-            hash = fnv1a_update(hash, rel.as_bytes());
-            hash = fnv1a_update(hash, b"\0");
-            hash = fnv1a_update(hash, &h.stdout);
-            hash = fnv1a_update(hash, b"\0");
-            hash = fnv1a_update(hash, &s.stdout);
-            for entry in s.stdout.split(|&b| b == 0) {
-                if entry.len() >= 4 && entry.starts_with(b"?? ") {
-                    if let Ok(sub_rel) = std::str::from_utf8(&entry[3..]) {
-                        if let Some(next_hash) = hash_untracked_entry(hash, dir, sub_rel, depth + 1) {
-                            hash = next_hash;
-                        }
-                    }
+    let run_git = |args: &[&str]| {
+        Command::new("git")
+            .args(["-C", &dir_str])
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let (Some(h), Some(s), Some(d), Some(cd)) = (
+        run_git(&["rev-parse", "HEAD"]),
+        run_git(&["status", "--porcelain=v1", "-z", "-uall"]),
+        run_git(&["diff", "--binary", "HEAD"]),
+        run_git(&["diff", "--binary", "--cached", "HEAD"]),
+    ) else {
+        return hash_metadata_fingerprint(hash, rel, b"\0DIR\0", meta);
+    };
+    hash = fnv1a_update(hash, b"\0NESTED_GIT\0");
+    hash = fnv1a_update(hash, rel.as_bytes());
+    hash = fnv1a_update(hash, b"\0");
+    hash = fnv1a_update(hash, &h.stdout);
+    hash = fnv1a_update(hash, b"\0");
+    hash = fnv1a_update(hash, &s.stdout);
+    hash = fnv1a_update(hash, b"\0DIFF\0");
+    hash = fnv1a_update(hash, &d.stdout);
+    hash = fnv1a_update(hash, b"\0CACHED\0");
+    hash = fnv1a_update(hash, &cd.stdout);
+    for entry in s.stdout.split(|&b| b == 0) {
+        if entry.len() >= 4 && entry.starts_with(b"?? ") {
+            if let Ok(sub_rel) = std::str::from_utf8(&entry[3..]) {
+                if let Some(next_hash) = hash_untracked_entry(hash, dir, sub_rel, depth + 1) {
+                    hash = next_hash;
                 }
             }
-            hash
         }
-        _ => hash_metadata_fingerprint(hash, rel, b"\0DIR\0", meta),
     }
+    hash
 }
 
 fn hash_untracked_entry(mut hash: u64, wt: &Path, rel: &str, depth: u8) -> Option<u64> {
@@ -1147,6 +1158,39 @@ mod tests {
         let k3 = compute_input_key(&repo_str, &repo_str, &profile, "full")
             .expect("key after large file resize");
         assert_ne!(k2, k3, "65 MiB -> 66 MiB resize must invalidate key");
+
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn nested_git_repo_tracked_file_subsequent_edits_change_key() {
+        let repo = temp_git_repo("nested-tracked");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let nested = repo.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let nested_tracked = nested.join("tracked.txt");
+        fs::write(&nested_tracked, "base\n").unwrap();
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec!["add", "tracked.txt"],
+            vec![
+                "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+                "commit", "-m", "init nested tracked",
+            ],
+        ] {
+            assert!(Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").args(&args).current_dir(&nested).output().unwrap().status.success());
+        }
+
+        let profile = HarnessProfile::auto_profile_repo(&repo, "nested-tracked");
+
+        // First modification of tracked file (status is ` M tracked.txt`).
+        fs::write(&nested_tracked, "edit-1\n").unwrap();
+        let k1 = compute_input_key(&repo_str, &repo_str, &profile, "full").unwrap();
+
+        // Second modification of the same tracked file (status is still ` M tracked.txt`, only diff changes).
+        fs::write(&nested_tracked, "edit-2\n").unwrap();
+        let k2 = compute_input_key(&repo_str, &repo_str, &profile, "full").unwrap();
+        assert_ne!(k1, k2, "subsequent edit to already-modified nested tracked file must change key");
 
         let _ = fs::remove_dir_all(repo);
     }
