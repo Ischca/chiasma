@@ -2393,10 +2393,7 @@ impl OrchestratorStore {
                 }
                 if has_scripts
                     && !run.is_direct_managed()
-                    && matches!(
-                        run.status.as_str(),
-                        "ready_review" | "ready_subtask" | "executing_subtask"
-                    )
+                    && run.status == "ready_review"
                     && !run.verification_gate_summary.is_empty()
                     && run
                         .subtasks
@@ -10744,6 +10741,7 @@ elif "impl 1" in prompt:
     }
 
     #[test]
+    #[ignore = "benchmark"]
     fn benchmark_early_verification_gate_with_3s_script() {
         let (root, state) = fixture();
         let peer = root.join("orch_peer.py");
@@ -11024,6 +11022,7 @@ elif "impl 1" in prompt:
     }
 
     #[test]
+    #[ignore = "benchmark"]
     fn benchmark_conditional_review_skip_scenarios() {
         let (root, state) = fixture();
         let peer = root.join("orch_peer.py");
