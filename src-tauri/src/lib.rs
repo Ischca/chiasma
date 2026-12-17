@@ -22,9 +22,11 @@ pub mod server;
 pub mod session_links;
 pub mod session_proposals;
 mod subagents;
+mod verification;
 mod workspace_store;
 
 pub use context_spine_store::{ContextSpineStore, ModelCooldownEntry};
+use std::sync::Arc;
 use workspace_store::{CachedWorkspaceSnapshot, WorkspaceMetadataCache};
 
 use agent_kanban_core::{
@@ -312,7 +314,8 @@ pub struct DesktopAppState {
     pub toolchains: Mutex<Vec<ToolchainStatus>>,
     pub provider_statuses: Mutex<(Option<Instant>, Vec<providers::ProviderAuthQuotaStatus>)>,
     provider_probe_lock: Mutex<()>,
-    pub(crate) tick_wakeup: (Mutex<bool>, std::sync::Condvar),
+    pub(crate) tick_wakeup: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    pub(crate) verification_coordinator: Arc<verification::VerificationCoordinator>,
     pub(crate) subagent_executions: Mutex<std::collections::HashMap<String, SubagentExecutionEntry>>,
     pub goals: goals::GoalStore,
     pub orchestrator: orchestrator::OrchestratorStore,
@@ -653,7 +656,7 @@ impl DesktopAppState {
     }
 
     pub(crate) fn notify_tick(&self) {
-        let (lock, cvar) = &self.tick_wakeup;
+        let (lock, cvar) = &*self.tick_wakeup;
         let mut pending = lock_or_recover(lock);
         *pending = true;
         cvar.notify_one();
@@ -837,11 +840,13 @@ impl DesktopAppState {
             toolchains: Mutex::new(toolchains),
             provider_statuses: Mutex::new((None, Vec::new())),
             provider_probe_lock: Mutex::new(()),
-            tick_wakeup: (Mutex::new(false), std::sync::Condvar::new()),
+            tick_wakeup: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            verification_coordinator: Arc::new(verification::VerificationCoordinator::new()),
             subagent_executions: Mutex::new(std::collections::HashMap::new()),
             goals: goals::GoalStore::new(&effective_repo),
             orchestrator: orchestrator::OrchestratorStore::new(&effective_repo),
         };
+        state.runner.set_wakeup_notifier(Arc::clone(&state.tick_wakeup));
         let _ = state.load_workspace_state_json();
         state.load_repo_tiers_if_newer(&effective_repo);
         state
@@ -866,7 +871,7 @@ impl DesktopAppState {
         let chiasma_home = projects::resolve_chiasma_home_dir(repo_path, repo_path);
         let project_registry = projects::ProjectRegistryStore::load_or_bootstrap(&chiasma_home, repo_path);
 
-        Self {
+        let state = Self {
             boot_repo_path: repo_path.to_string(),
             active_repo_path: Mutex::new(repo_path.to_string()),
             repo_generation: AtomicU64::new(1),
@@ -918,11 +923,14 @@ impl DesktopAppState {
             toolchains: Mutex::new(toolchains),
             provider_statuses: Mutex::new((None, Vec::new())),
             provider_probe_lock: Mutex::new(()),
-            tick_wakeup: (Mutex::new(false), std::sync::Condvar::new()),
+            tick_wakeup: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            verification_coordinator: Arc::new(verification::VerificationCoordinator::new()),
             subagent_executions: Mutex::new(std::collections::HashMap::new()),
             goals: goals::GoalStore::new(repo_path),
             orchestrator: orchestrator::OrchestratorStore::new(repo_path),
-        }
+        };
+        state.runner.set_wakeup_notifier(Arc::clone(&state.tick_wakeup));
+        state
     }
 
     /// Publish discovery credentials once this process has bound the bridge port.
@@ -1376,8 +1384,56 @@ impl DesktopAppState {
         approved: bool,
         allow_always: bool,
     ) -> Result<(), String> {
-        self.runner
+        match self
+            .runner
             .respond_approval(session_id, request_id, approved, allow_always)
+        {
+            Ok(()) => Ok(()),
+            Err(primary_err) => {
+                let pw_sids = self.orchestrator.parallel_worker_sids_for_session(session_id);
+                let matching_sids: Vec<String> = pw_sids
+                    .iter()
+                    .filter(|pw_sid| {
+                        self.runner.snapshot(pw_sid).is_some_and(|snap| {
+                            snap.events.iter().any(|ev| {
+                                matches!(
+                                    ev,
+                                    agent_kanban_core::models::StructuredSessionEvent::ApprovalRequest {
+                                        request_id: rid,
+                                        resolved: false,
+                                        ..
+                                    } if rid == request_id
+                                )
+                            })
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if matching_sids.len() > 1 {
+                    return Err(format!(
+                        "複数の並列ワーカーが同じ承認リクエストID '{request_id}' で待機しているため、対象ワーカーSIDを指定してください"
+                    ));
+                }
+                if let Some(target_sid) = matching_sids.first() {
+                    return self.runner.respond_approval(
+                        target_sid,
+                        request_id,
+                        approved,
+                        allow_always,
+                    );
+                }
+                for pw_sid in pw_sids {
+                    if self
+                        .runner
+                        .respond_approval(&pw_sid, request_id, approved, allow_always)
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(primary_err)
+            }
+        }
     }
 
     /// Returns a live stream snapshot (structured events + raw stdout/stderr lines) for a session.
@@ -2631,22 +2687,36 @@ impl DesktopAppState {
         scope: &str,
     ) -> HarnessWorktreeVerificationResult {
         let mgr = self.worktree_mgr_for_repo(repo_root);
-        let mut profile_clone = lock_or_recover(&self.harness_profile).clone();
-        let res = Harness2Engine::verify_worktree_with_scope(
-            &mut profile_clone,
-            session_id,
-            title,
-            branch,
+        let repo_dir = mgr.repo_root().to_string_lossy().into_owned();
+        let profile_snapshot = lock_or_recover(&self.harness_profile).clone();
+        let mut updated_profile = profile_snapshot.clone();
+        let res = self.verification_coordinator.run_deduped(
+            &repo_dir,
             worktree_path,
             scope,
-            &mgr,
-            &now_iso8601_utc(),
+            &profile_snapshot,
+            session_id,
+            branch,
+            || {
+                Harness2Engine::verify_worktree_with_scope(
+                    &mut updated_profile,
+                    session_id,
+                    title,
+                    branch,
+                    worktree_path,
+                    scope,
+                    &mgr,
+                    &now_iso8601_utc(),
+                )
+            },
         );
-        {
+        // Only persist if this execution actually updated the profile (not a cache/in-flight hit).
+        if updated_profile.lessons != profile_snapshot.lessons {
             let mut profile = lock_or_recover(&self.harness_profile);
-            *profile = profile_clone;
+            *profile = updated_profile;
+            drop(profile);
+            self.persist_repo_tiers();
         }
-        self.persist_repo_tiers();
         res
     }
 

@@ -1188,6 +1188,7 @@ struct ManagedProcess {
     codex_children: Option<Arc<Mutex<CodexSubagentRollouts>>>,
     pending_codex_rpc_ids: HashMap<String, CodexApprovalRpcInfo>,
     change_notifier: Arc<(Mutex<u64>, Condvar)>,
+    finish_wakeup: Option<Arc<(Mutex<bool>, Condvar)>>,
 }
 
 enum CodexHandshakeStage {
@@ -1258,6 +1259,14 @@ impl ManagedProcess {
         let mut gen = lock_or_recover(lock);
         *gen = gen.saturating_add(1);
         cvar.notify_all();
+        if matches!(self.status, SessionStatus::Completed | SessionStatus::Failed) {
+            if let Some(ref wakeup) = self.finish_wakeup {
+                let (ref wlock, ref wcvar) = **wakeup;
+                let mut pending = lock_or_recover(wlock);
+                *pending = true;
+                wcvar.notify_one();
+            }
+        }
     }
 
     fn push_event(&mut self, ev: StructuredSessionEvent) {
@@ -1324,6 +1333,7 @@ struct LiveProcessRunnerInner {
     launch_accounts: Mutex<HashMap<(String, String), String>>,
     /// 別アカウントで再開 ID を付けて起動した `(session_id, agent)`。結果が出るまで残す。メモリ上のみ。
     switched_resumes: Mutex<HashSet<(String, String)>>,
+    wakeup_notifier: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
 }
 
 impl Default for LiveProcessRunnerInner {
@@ -1342,6 +1352,7 @@ impl Default for LiveProcessRunnerInner {
             seq_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             launch_accounts: Mutex::new(HashMap::new()),
             switched_resumes: Mutex::new(HashSet::new()),
+            wakeup_notifier: Mutex::new(None),
         }
     }
 }
@@ -1372,6 +1383,11 @@ impl LiveProcessRunner {
 
     pub fn instance_id(&self) -> &str {
         &self.inner.instance_id
+    }
+
+    pub fn set_wakeup_notifier(&self, wakeup: Arc<(Mutex<bool>, Condvar)>) {
+        let mut guard = lock_or_recover(&self.inner.wakeup_notifier);
+        *guard = Some(wakeup);
     }
 
     pub fn session_busy(&self, id: &str) -> bool {
@@ -1791,6 +1807,7 @@ impl LiveProcessRunner {
             codex_children,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+            finish_wakeup: lock_or_recover(&self.inner.wakeup_notifier).clone(),
         }));
 
         {
@@ -2929,6 +2946,7 @@ impl LiveProcessRunner {
             codex_children: None,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+            finish_wakeup: lock_or_recover(&self.inner.wakeup_notifier).clone(),
             acp: Some(AcpRuntimeState {
                 cwd: config.cwd.clone(),
                 harness_mode: config.harness_mode,
@@ -3271,6 +3289,75 @@ pub fn bound_model_spec_for_short_turn(spec: &str, lightweight: bool) -> String 
     }
 }
 
+fn effort_rank(effort: &str) -> u8 {
+    match effort.trim() {
+        "minimal" => 0,
+        "low" | "低" => 1,
+        "medium" | "中" => 2,
+        "high" | "高" => 3,
+        "xhigh" | "極高" => 4,
+        "max" | "最大" => 5,
+        "ultra" => 6,
+        "persistent" => 7,
+        _ => u8::MAX,
+    }
+}
+
+/// Resolves an orchestrator turn's `model[@effort]` spec.
+/// Lightweight turns (light questions, normal planning/reviews) use the lightest effort
+/// supported by the model without raising an already-lighter explicit effort.
+/// Escalated turns (`lightweight = false`) keep the configured effort (with `persistent` bounded).
+pub fn resolve_orchestrator_turn_model_spec(
+    spec: &str,
+    agent: &str,
+    catalog: &[MasterModelCatalogEntry],
+    lightweight: bool,
+) -> String {
+    let bounded = bound_model_spec_for_short_turn(spec.trim(), lightweight);
+    if !lightweight || bounded.is_empty() {
+        return bounded;
+    }
+    let (raw_model, effort_opt) = match bounded.split_once('@') {
+        Some((m, e)) => (m.trim(), Some(e.trim()).filter(|s| !s.is_empty())),
+        None => (bounded.as_str(), None),
+    };
+    if raw_model.is_empty() {
+        return String::new();
+    }
+    let entry = catalog.iter().find(|e| {
+        e.agent == agent
+            && (e.id.eq_ignore_ascii_case(raw_model)
+                || e.label.eq_ignore_ascii_case(raw_model)
+                || e.short_label.eq_ignore_ascii_case(raw_model)
+                || e.aliases.iter().any(|a| a.eq_ignore_ascii_case(raw_model)))
+    });
+    let lightest_supported = match entry {
+        Some(e) => e
+            .supported_efforts
+            .iter()
+            .filter(|eff| eff.as_str() != "persistent")
+            .min_by_key(|eff| effort_rank(eff))
+            .map(String::as_str),
+        None => None,
+    };
+    let Some(target) = lightest_supported else {
+        return bounded;
+    };
+    let chosen = match effort_opt {
+        Some(explicit) if effort_rank(explicit) <= effort_rank(target) => explicit,
+        _ => target,
+    };
+    format!("{raw_model}@{chosen}")
+}
+
+/// Returns `true` when two `model[@effort]` specs refer to the same base model ID.
+/// Effort-only changes keep the same base model so resident/external sessions can be reused.
+pub fn same_base_model(lhs: &str, rhs: &str) -> bool {
+    let l = lhs.split('@').next().unwrap_or("").trim();
+    let r = rhs.split('@').next().unwrap_or("").trim();
+    l == r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3512,6 +3599,42 @@ mod tests {
         );
         assert_eq!(bound_model_spec_for_short_turn("gpt-6.3-astra@high", false), "gpt-6.3-astra@high");
         assert_eq!(bound_model_spec_for_short_turn("gpt-6.3-astra", false), "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn orchestrator_turn_model_spec_lowers_lightweight_and_preserves_base_model() {
+        let catalog = AgentToolchainProbe::master_model_catalog();
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("gpt-6-astra@xhigh", "codex", &catalog, true),
+            "gpt-6-astra@low"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("gpt-6-astra@xhigh", "codex", &catalog, false),
+            "gpt-6-astra@xhigh"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("gpt-6-astra@minimal", "codex", &catalog, true),
+            "gpt-6-astra@minimal"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("claude-opus-5-5@high", "claude_code", &catalog, true),
+            "claude-opus-5-5@low"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("gemini-4-neon@high", "antigravity", &catalog, true),
+            "gemini-4-neon@low"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("custom-unlisted", "codex", &catalog, true),
+            "custom-unlisted"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("custom-unlisted@high", "codex", &catalog, true),
+            "custom-unlisted@high"
+        );
+        assert_eq!(resolve_orchestrator_turn_model_spec("", "codex", &catalog, true), "");
+        assert!(same_base_model("claude-opus-5-5@low", "claude-opus-5-5@high"));
+        assert!(!same_base_model("claude-opus-5-5@low", "claude-sonnet-5-5@medium"));
     }
 
     #[test]
@@ -4212,6 +4335,7 @@ while True:
             codex_children: None,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+            finish_wakeup: None,
         }));
         {
             let mut g = lock_or_recover(&proc_arc);
@@ -4268,6 +4392,7 @@ while True:
                     codex_children: None,
                     pending_codex_rpc_ids: HashMap::new(),
                     change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+                    finish_wakeup: None,
                 }));
                 map.insert(format!("done-{}", i), p);
             }
@@ -4305,6 +4430,7 @@ while True:
             codex_children: None,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+            finish_wakeup: None,
         }));
         {
             let mut map = lock_or_recover(&runner.inner.processes);
