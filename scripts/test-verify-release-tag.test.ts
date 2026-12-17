@@ -40,6 +40,7 @@ describe("verify-release-tag.sh", () => {
   let bothAllowedSignersPath = "";
   let revocationPath = "";
   let releaseCommitSha = "";
+  let validTagOid = "";
   let isolatedEnv: Record<string, string> = {};
 
   beforeAll(() => {
@@ -102,6 +103,10 @@ describe("verify-release-tag.sh", () => {
         isolatedEnv
       ).status
     ).toBe(0);
+    validTagOid = runCmd("git", ["-C", workDir, "rev-parse", "refs/tags/v0.1.0^{tag}"], isolatedEnv).stdout.trim();
+
+    // 1b. Renamed tag pointing to v0.1.0's signed tag object (tag name mismatch attack)
+    expect(runCmd("git", ["-C", workDir, "update-ref", "refs/tags/v0.2.0", validTagOid], isolatedEnv).status).toBe(0);
 
     // 2. Tag signed by another key
     expect(
@@ -143,8 +148,10 @@ describe("verify-release-tag.sh", () => {
     );
     expect(res.status).toBe(0);
     expect(res.stdout).toContain("VERIFIED_TAG=v0.1.0");
+    expect(res.stdout).toContain(`VERIFIED_TAG_OID=${validTagOid}`);
     expect(res.stdout).toContain(`VERIFIED_COMMIT=${releaseCommitSha}`);
     expect(res.stdout).toContain(`VERIFIED_FINGERPRINT=${maintFp}`);
+    expect(res.stdout).toContain(`checkout ${releaseCommitSha}`);
   });
 
   it("verifies a valid SSH-signed tag via --allowed-signers with matching fingerprint", () => {
@@ -288,6 +295,68 @@ describe("verify-release-tag.sh", () => {
       isolatedEnv
     );
     expect(res.status).not.toBe(0);
-    expect(res.stderr).toContain("Failed to fetch tags");
+    expect(res.stderr).toContain("does not exist on remote");
+  });
+
+  it("rejects invalid tag names with refs/ prefix or revision suffixes", () => {
+    for (const badTag of ["refs/tags/v0.1.0", "v0.1.0^{commit}", "v0.1.0..main", "-v0.1.0", "v0.1.0 bad"]) {
+      const res = runCmd(
+        SCRIPT_PATH,
+        [
+          "--repo",
+          clientDir,
+          "--no-fetch",
+          "--tag",
+          badTag,
+          "--public-key",
+          maintPubPath,
+          "--expected-fingerprint",
+          maintFp,
+        ],
+        isolatedEnv
+      );
+      expect(res.status).not.toBe(0);
+    }
+  });
+
+  it("rejects a tag whose signed tag object name does not match the requested --tag", () => {
+    const res = runCmd(
+      SCRIPT_PATH,
+      [
+        "--repo",
+        clientDir,
+        "--tag",
+        "v0.2.0",
+        "--public-key",
+        maintPubPath,
+        "--expected-fingerprint",
+        maintFp,
+      ],
+      isolatedEnv
+    );
+    expect(res.status).not.toBe(0);
+    expect(res.stderr).toContain("Signed tag name mismatch");
+  });
+
+  it("rejects a locally created signed tag that does not exist on the remote during normal fetch", () => {
+    expect(
+      runCmd("git", ["-C", clientDir, "update-ref", "refs/tags/v0.1.0-local-only", validTagOid], isolatedEnv).status
+    ).toBe(0);
+    const res = runCmd(
+      SCRIPT_PATH,
+      [
+        "--repo",
+        clientDir,
+        "--tag",
+        "v0.1.0-local-only",
+        "--public-key",
+        maintPubPath,
+        "--expected-fingerprint",
+        maintFp,
+      ],
+      isolatedEnv
+    );
+    expect(res.status).not.toBe(0);
+    expect(res.stderr).toContain("does not exist on remote");
   });
 });

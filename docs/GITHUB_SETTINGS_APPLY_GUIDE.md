@@ -41,60 +41,119 @@
 
 ## 3. 適用前後の確認・適用・復旧コマンド
 
-### 3.1 適用前の差分確認（読み取り専用）
+### 3.1 適用前の差分確認と現状バックアップ（読み取り専用）
 ```bash
+set -euo pipefail
+
 # 現在の Rulesets と Actions 権限を確認
-gh api repos/Ischca/chiasma/rulesets
+gh api repos/Ischca/chiasma/rulesets --jq '.[] | {id, name, target, enforcement}'
 gh api repos/Ischca/chiasma/actions/permissions
 
+# 復旧用に現在の Actions 設定をローカル一時ファイルへ退避
+ACTIONS_BACKUP="/tmp/chiasma-actions-permissions.backup.json"
+gh api repos/Ischca/chiasma/actions/permissions > "${ACTIONS_BACKUP}"
+
 # 適用予定の JSON 内容を確認
-cat docs/github-rulesets/release-tag-creation.json
-cat docs/github-rulesets/release-tag-immutability.json
+cat "docs/github-rulesets/release-tag-creation.json"
+cat "docs/github-rulesets/release-tag-immutability.json"
 ```
 
-### 3.2 Tag Rulesets の適用（オーナー権限で実行）
+### 3.2 Tag Rulesets の適用（重複作成を防止して実行）
+既存の `target == "tag"` Ruleset を名前で確認し、未作成のものだけを `POST` します。
+
 ```bash
-gh api --method POST repos/Ischca/chiasma/rulesets \
-  --input docs/github-rulesets/release-tag-creation.json
+set -euo pipefail
 
-gh api --method POST repos/Ischca/chiasma/rulesets \
-  --input docs/github-rulesets/release-tag-immutability.json
+EXISTING_RULESETS="$(gh api repos/Ischca/chiasma/rulesets)"
+
+apply_tag_ruleset_if_missing() {
+  local ruleset_name="$1"
+  local input_file="$2"
+  local existing_id=""
+
+  existing_id="$(printf '%s\n' "${EXISTING_RULESETS}" | jq -r --arg name "${ruleset_name}" '.[] | select(.target == "tag" and .name == $name) | .id')"
+  if [[ -n "${existing_id}" ]]; then
+    echo "Skip '${ruleset_name}': already exists (id=${existing_id})"
+    return 0
+  fi
+
+  gh api --method POST repos/Ischca/chiasma/rulesets --input "${input_file}"
+}
+
+apply_tag_ruleset_if_missing "release-tag-creation" "docs/github-rulesets/release-tag-creation.json"
+apply_tag_ruleset_if_missing "release-tag-immutability" "docs/github-rulesets/release-tag-immutability.json"
 ```
 
-### 3.3 Actions SHA ピン留め必須化（ワークフロー SHA ピン留め PR の `main` マージ後に実行）
+### 3.3 Actions SHA ピン留め必須化（既存の `allowed_actions` 等を保持して更新）
 > [!WARNING]
 > `main` 上の `.github/workflows/*.yml` が SHA ピン留めされる前に `sha_pinning_required: true` を有効化すると、既存の `@v4` 等を参照する CI が失敗します。必ず SHA ピン留め PR のマージ後に実行してください。
 
 ```bash
-gh api --method PUT repos/Ischca/chiasma/actions/permissions \
-  -F enabled=true \
-  -f allowed_actions=all \
-  -F sha_pinning_required=true
+set -euo pipefail
+
+CURRENT_ACTIONS="$(gh api repos/Ischca/chiasma/actions/permissions)"
+printf '%s\n' "${CURRENT_ACTIONS}" \
+  | jq '{enabled, allowed_actions, sha_pinning_required: true}' \
+  | gh api --method PUT repos/Ischca/chiasma/actions/permissions --input -
 ```
 
-### 3.4 適用後の確認
+### 3.4 適用後の確認（名前・種類・ID を明示確認）
 ```bash
-# Rulesets が 3 件（main-branch-protection + release-tag-creation + release-tag-immutability）すべて active であることを確認
-gh api repos/Ischca/chiasma/rulesets --jq '.[] | {id, name, target, enforcement}'
+set -euo pipefail
 
-# 各 Tag Ruleset のルールと bypass_actors を確認
-gh api repos/Ischca/chiasma/rulesets/<CREATION_RULESET_ID> --jq '{name, rules, bypass_actors}'
-gh api repos/Ischca/chiasma/rulesets/<IMMUTABILITY_RULESET_ID> --jq '{name, rules, bypass_actors}'
+# Rulesets の一覧（id, name, target, enforcement）を確認
+ALL_RULESETS="$(gh api repos/Ischca/chiasma/rulesets)"
+printf '%s\n' "${ALL_RULESETS}" | jq '.[] | {id, name, target, enforcement}'
+
+# 今回作成した Tag Rulesets の ID を名前と target == "tag" で特定し、詳細を確認
+CREATION_RULESET_ID="$(printf '%s\n' "${ALL_RULESETS}" | jq -r '.[] | select(.target == "tag" and .name == "release-tag-creation") | .id')"
+IMMUTABILITY_RULESET_ID="$(printf '%s\n' "${ALL_RULESETS}" | jq -r '.[] | select(.target == "tag" and .name == "release-tag-immutability") | .id')"
+
+[[ "${CREATION_RULESET_ID}" =~ ^[0-9]+$ ]] || { echo "Error: release-tag-creation not found" >&2; exit 1; }
+[[ "${IMMUTABILITY_RULESET_ID}" =~ ^[0-9]+$ ]] || { echo "Error: release-tag-immutability not found" >&2; exit 1; }
+
+gh api "repos/Ischca/chiasma/rulesets/${CREATION_RULESET_ID}" --jq '{id, name, target, rules, bypass_actors}'
+gh api "repos/Ischca/chiasma/rulesets/${IMMUTABILITY_RULESET_ID}" --jq '{id, name, target, rules, bypass_actors}'
 
 # Actions 権限を確認
 gh api repos/Ischca/chiasma/actions/permissions
 ```
 
-### 3.5 復旧・ロールバック方法
-誤設定や運用支障が発生した場合は、以下のコマンドで即座に無効化・削除または元の値へ戻せます。
+### 3.5 復旧・ロールバック方法（今回作成したタグ保護のみを対象・既存設定を保持）
+誤設定や運用支障が発生した場合は、**既存の `main-branch-protection`（`target: "branch"`）には触れず**、今回作成した `target == "tag"` の 2 件のみを対象として削除し、Actions 設定も変更前の値を保持して復元します。
 
 ```bash
-# Tag Ruleset を削除する場合（<RULESET_ID> は適用後確認で取得した ID）
-gh api --method DELETE repos/Ischca/chiasma/rulesets/<RULESET_ID>
+set -euo pipefail
 
-# Actions の SHA ピン留め必須化を元に戻す場合
-gh api --method PUT repos/Ischca/chiasma/actions/permissions \
-  -F enabled=true \
-  -f allowed_actions=all \
-  -F sha_pinning_required=false
+# 1. 今回作成した Tag Rulesets のみを名前・種類・ID で検証して削除
+ALL_RULESETS="$(gh api repos/Ischca/chiasma/rulesets)"
+
+delete_tag_ruleset_by_name() {
+  local ruleset_name="$1"
+  local target_id=""
+
+  target_id="$(printf '%s\n' "${ALL_RULESETS}" | jq -r --arg name "${ruleset_name}" '.[] | select(.target == "tag" and .name == $name) | .id')"
+  if [[ -z "${target_id}" ]]; then
+    echo "Skip '${ruleset_name}': not found"
+    return 0
+  fi
+  [[ "${target_id}" =~ ^[0-9]+$ ]] || { echo "Error: unexpected ID '${target_id}' for '${ruleset_name}'" >&2; exit 1; }
+
+  echo "Deleting tag ruleset '${ruleset_name}' (id=${target_id})..."
+  gh api --method DELETE "repos/Ischca/chiasma/rulesets/${target_id}"
+}
+
+delete_tag_ruleset_by_name "release-tag-creation"
+delete_tag_ruleset_by_name "release-tag-immutability"
+
+# 2. Actions 設定の復元（退避ファイルがあればそのまま復元、なければ既存設定を保持して sha_pinning_required のみ false へ戻す）
+ACTIONS_BACKUP="/tmp/chiasma-actions-permissions.backup.json"
+if [[ -f "${ACTIONS_BACKUP}" ]]; then
+  jq '{enabled, allowed_actions, sha_pinning_required}' "${ACTIONS_BACKUP}" \
+    | gh api --method PUT repos/Ischca/chiasma/actions/permissions --input -
+else
+  gh api repos/Ischca/chiasma/actions/permissions \
+    | jq '{enabled, allowed_actions, sha_pinning_required: false}' \
+    | gh api --method PUT repos/Ischca/chiasma/actions/permissions --input -
+fi
 ```

@@ -18,7 +18,7 @@ Options:
   --revocation-file <file>           Optional SSH revocation list (gpg.ssh.revocationFile)
   --signer <principal>               Principal used with --public-key (default: release-signer@chiasma)
   --remote <name>                    Git remote to fetch tags from (default: origin)
-  --no-fetch                         Skip git fetch --tags (verify already-fetched tag)
+  --no-fetch                         Skip remote lookup/fetch (verify already-fetched tag)
   --repo <path>                      Target Git repository path (default: .)
   -h, --help                         Show this help
 EOF
@@ -27,6 +27,17 @@ EOF
 die() {
   echo "Error: $*" >&2
   exit 1
+}
+
+validate_tag_name() {
+  local tag="$1"
+  [[ -n "$tag" ]] || die "--tag is required"
+  [[ "$tag" != -* ]] || die "Invalid tag name: $tag"
+  [[ "$tag" != refs/* ]] || die "Pass bare tag name without refs/ prefix: $tag"
+  if [[ "$tag" == *$'\n'* || "$tag" == *$'\r'* || "$tag" == *" "* || "$tag" == *$'\t'* ]]; then
+    die "Invalid whitespace in tag name: $tag"
+  fi
+  git check-ref-format "refs/tags/$tag" >/dev/null 2>&1 || die "Invalid Git tag name: $tag"
 }
 
 TAG=""
@@ -95,8 +106,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -n "$TAG" ]] || die "--tag is required"
-[[ "$TAG" != -* ]] || die "Invalid tag name: $TAG"
+validate_tag_name "$TAG"
 [[ -n "$EXPECTED_FP" ]] || die "--expected-fingerprint is required (must be verified out-of-band)"
 [[ "$EXPECTED_FP" == SHA256:* ]] || die "--expected-fingerprint must start with SHA256:"
 
@@ -151,33 +161,55 @@ else
 fi
 
 if [[ "$NO_FETCH" -eq 0 ]]; then
-  git -C "$REPO_DIR" fetch --tags "$REMOTE" >/dev/null 2>&1 || die "Failed to fetch tags from remote: $REMOTE"
+  REMOTE_LINE="$(git -C "$REPO_DIR" ls-remote --tags --exit-code "$REMOTE" "refs/tags/$TAG" 2>/dev/null)" \
+    || die "Tag '$TAG' does not exist on remote '$REMOTE' or fetch failed"
+  REMOTE_TAG_OID="$(printf '%s\n' "$REMOTE_LINE" | awk 'NR==1 {print $1}')"
+  [[ -n "$REMOTE_TAG_OID" ]] || die "Failed to resolve remote tag object for '$TAG'"
+
+  git -C "$REPO_DIR" fetch --force --no-tags "$REMOTE" "refs/tags/$TAG:refs/tags/$TAG" >/dev/null 2>&1 \
+    || die "Failed to fetch tag '$TAG' from remote '$REMOTE'"
+
+  LOCAL_REF_OID="$(git -C "$REPO_DIR" rev-parse -q --verify "refs/tags/$TAG" 2>/dev/null)" \
+    || die "Failed to resolve fetched ref 'refs/tags/$TAG'"
+  [[ "$LOCAL_REF_OID" == "$REMOTE_TAG_OID" ]] \
+    || die "Fetched ref OID mismatch for '$TAG': expected $REMOTE_TAG_OID, got $LOCAL_REF_OID"
 fi
 
-git -C "$REPO_DIR" rev-parse -q --verify "refs/tags/${TAG}^{tag}" >/dev/null 2>&1 \
+TAG_OID="$(git -C "$REPO_DIR" rev-parse -q --verify "refs/tags/${TAG}^{tag}" 2>/dev/null)" \
   || die "Tag '$TAG' is missing or is an unsigned lightweight tag"
+
+SIGNED_TAG_NAME="$(git -C "$REPO_DIR" cat-file tag "$TAG_OID" 2>/dev/null | awk '/^$/ {exit} /^tag / {print substr($0, 5); exit}')" \
+  || die "Failed to read tag object '$TAG_OID'"
+[[ "$SIGNED_TAG_NAME" == "$TAG" ]] \
+  || die "Signed tag name mismatch: expected '$TAG', tag object '$TAG_OID' is signed for '$SIGNED_TAG_NAME'"
 
 GIT_VERIFY_ARGS=(-C "$REPO_DIR" -c "gpg.ssh.allowedSignersFile=$SIGNERS_FILE")
 if [[ -n "$REVOCATION_FILE" ]]; then
   GIT_VERIFY_ARGS+=(-c "gpg.ssh.revocationFile=$REVOCATION_FILE")
 fi
-GIT_VERIFY_ARGS+=(verify-tag "$TAG")
+GIT_VERIFY_ARGS+=(verify-tag "$TAG_OID")
 
 VERIFY_OUT=""
 if ! VERIFY_OUT="$(git "${GIT_VERIFY_ARGS[@]}" 2>&1)"; then
   echo "$VERIFY_OUT" >&2
-  die "Signature verification failed for tag '$TAG'"
+  die "Signature verification failed for tag '$TAG' ($TAG_OID)"
 fi
 
-if [[ "$VERIFY_OUT" != *"$EXPECTED_FP"* ]]; then
+VERIFIED_SIG_FP="$(printf '%s\n' "$VERIFY_OUT" | awk '/^Good "git" signature for .* with .* key / {print $NF; exit}')"
+[[ -n "$VERIFIED_SIG_FP" ]] || {
   echo "$VERIFY_OUT" >&2
-  die "Verified signature fingerprint did not match expected $EXPECTED_FP"
-fi
+  die "Failed to parse signer fingerprint from verify-tag output"
+}
+[[ "$VERIFIED_SIG_FP" == "$EXPECTED_FP" ]] || {
+  echo "$VERIFY_OUT" >&2
+  die "Verified signature fingerprint mismatch: expected $EXPECTED_FP, got $VERIFIED_SIG_FP"
+}
 
-COMMIT_SHA="$(git -C "$REPO_DIR" rev-parse -q --verify "refs/tags/${TAG}^{commit}")" \
-  || die "Failed to resolve commit SHA for verified tag '$TAG'"
+COMMIT_SHA="$(git -C "$REPO_DIR" rev-parse -q --verify "${TAG_OID}^{commit}" 2>/dev/null)" \
+  || die "Failed to resolve commit SHA for verified tag '$TAG' ($TAG_OID)"
 
 printf 'VERIFIED_TAG=%s\n' "$TAG"
+printf 'VERIFIED_TAG_OID=%s\n' "$TAG_OID"
 printf 'VERIFIED_COMMIT=%s\n' "$COMMIT_SHA"
-printf 'VERIFIED_FINGERPRINT=%s\n' "$EXPECTED_FP"
-printf 'Next: git -C %q checkout %q\n' "$REPO_DIR" "tags/$TAG"
+printf 'VERIFIED_FINGERPRINT=%s\n' "$VERIFIED_SIG_FP"
+printf 'Next: git -C %q checkout %s\n' "$REPO_DIR" "$COMMIT_SHA"
