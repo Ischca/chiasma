@@ -2,6 +2,18 @@ name: Release
 
 # Builds Chiasma.app for a pushed v* tag and attaches it to a *draft* GitHub
 # Release. Publishing the draft is a manual maintainer decision.
+#
+# Apple Developer ID signing + notarization runs only when ALL of these
+# repository secrets are set; with none of them the app is ad-hoc signed.
+# Setting only some of them fails the run instead of silently downgrading.
+#   APPLE_CERTIFICATE_P12_BASE64  base64 of the "Developer ID Application" .p12
+#                                 exported with its certificate chain
+#                                 (base64 -i DeveloperID.p12 | pbcopy)
+#   APPLE_CERTIFICATE_PASSWORD    password chosen when exporting the .p12
+#   APPLE_TEAM_ID                 10-character Apple Developer Team ID
+#   APPLE_ID                      Apple ID email used for notarytool
+#   APPLE_APP_SPECIFIC_PASSWORD   app-specific password for that Apple ID
+#                                 (create at https://account.apple.com)
 on:
   push:
     tags: ["v*"]
@@ -113,7 +125,7 @@ jobs:
           identity="$(security find-identity -v -p codesigning "$keychain" \
             | awk -v team="($APPLE_TEAM_ID)\"" '/"Developer ID Application: / && index($0, team) {print $2; exit}')"
           if [[ -z "$identity" ]]; then
-            echo "::error::No valid 'Developer ID Application' identity for the configured Team ID was found in the certificate."
+            echo "::error::No valid 'Developer ID Application' identity for APPLE_TEAM_ID was found. Check that the .p12 is a Developer ID Application certificate for that team and was exported with its certificate chain."
             exit 1
           fi
           echo "keychain=$keychain" >> "$GITHUB_OUTPUT"
