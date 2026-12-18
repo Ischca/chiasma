@@ -51,7 +51,7 @@ pub fn read_records(dir: &Path, since_ms: u64) -> Vec<StoredRecord> {
                 .collect()
         })
         .unwrap_or_default();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     files
         .iter()
         .filter_map(|(_, path)| fs::read_to_string(path).ok())
