@@ -218,22 +218,29 @@ const ORDERED_LOG_ARRAYS = new WeakSet<SessionLogEntry[]>();
 const INITIAL_VISIBLE_TURNS = 24;
 const LOAD_MORE_TURNS_STEP = 24;
 
+function isAssistantAgentReply(entry: SessionLogEntry | undefined): entry is SessionLogEntry {
+  return Boolean(entry && entry.role === "assistant" && entry.eventKind === "agent_message");
+}
+
+function sameReplyScope(prev: SessionLogEntry, entry: SessionLogEntry): boolean {
+  const pidMatches =
+    prev.streamPid === undefined || entry.streamPid === undefined || prev.streamPid === entry.streamPid;
+  return (
+    prev.turnId === entry.turnId &&
+    prev.managedRun === entry.managedRun &&
+    prev.orchestratorWorker === entry.orchestratorWorker &&
+    pidMatches
+  );
+}
+
 function isOutOfOrderDeltaPair(
   prev: SessionLogEntry | undefined,
   entry: SessionLogEntry
 ): boolean {
-  if (!prev) return false;
-  return (
-    prev.role === "assistant" &&
-    prev.eventKind === "agent_message" &&
-    prev.id.includes("-delta-") &&
-    prev.turnId === entry.turnId &&
-    prev.managedRun === entry.managedRun &&
-    prev.orchestratorWorker === entry.orchestratorWorker &&
-    prev.streamPid === entry.streamPid &&
-    entry.role === "assistant" &&
-    entry.eventKind === "agent_message"
-  );
+  if (!isAssistantAgentReply(prev) || !isAssistantAgentReply(entry)) return false;
+  if (!sameReplyScope(prev, entry)) return false;
+  if (prev.id.includes("-delta-")) return true;
+  return !entry.id.includes("-delta-") && Boolean(entry.content.trim()) && prev.content.trim() === entry.content.trim();
 }
 
 function isStreamLogOrdered(logs: SessionLogEntry[]): boolean {
@@ -1365,7 +1372,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       }
       addReply(`${entry.id}-after`, after);
     }
-    if (item.status === "completed" && !hasSummary) {
+    if (item.status === "completed" && !hasSummary && savedSummary && !groups.some((g) => g.mergedAssistantText?.trim() === savedSummary)) {
       addReply(`${key}-summary`, savedSummary);
     }
 
