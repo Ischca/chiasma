@@ -61,6 +61,39 @@ Enforced by types in `crates/agent-kanban-core/src/metrics/record.rs`:
   the turn's first request (`total - last` of the first notification), which handles resumed threads.
 - Antigravity reports no usage, so token attributes are absent.
 
+## Viewing the data
+
+```sh
+bun run metrics report                 # all data: stage medians / p90, LLM turns, cache effect, bridge API
+bun run metrics report --since 24h     # last 24 hours (also 90m, 7d)
+bun run metrics report --json          # machine-readable summary (used by benchmark scripts)
+```
+
+The binary also accepts `agent-kanban-desktop --metrics report …` directly. It only reads files and does not start
+the bridge. The report groups `llm.turn` by `origin / agent / model / effort` (count, p50, p90, startup p50,
+reused-process count, cache hit ratio, token totals), `orchestrator.phase` by `phase / agent / effort`,
+`*.status` by status (wait times), and `verification.run` by cache outcome. It also shows phases per orchestrator
+run and approximate bridge API percentiles from the per-minute histogram buckets.
+
+## Opt-in telemetry foundation (nothing is sent)
+
+`crates/agent-kanban-core/src/metrics/telemetry.rs` prepares anonymous, aggregated telemetry for a future opt-in.
+The destination and consent wording are undecided, so `telemetry::send` is a stub that always returns an error.
+
+```sh
+bun run metrics consent              # show consent (default: off)
+bun run metrics consent on|off       # stored in <CHIASMA_HOME_DIR>/metrics/telemetry.json
+bun run metrics export-preview       # print exactly what would be sent for the last 7 days
+```
+
+- **Schema**: `telemetry::EXPORT_SCHEMA` is the full allow-list of span names and the dimensions kept for each.
+  Measures are only `count`, `p50_ms` and `p90_ms`, plus per-group cache ratio and reused-process counts.
+- **Anonymization**: session/run ids, pids, bridge routes and timestamps finer than a day are never exported.
+  Hashed label values (`h:…`) become `other`. Groups with fewer than `telemetry::MIN_GROUP_SIZE` (3) samples
+  are dropped so rare combinations cannot single out a user.
+- **Install id**: 128-bit random, created when consent is turned on and deleted when it is turned off. It is not
+  derived from the user, host or paths.
+
 ## Adding a metric
 
 1. Prefer extending an existing span with a `Key` over a new name.

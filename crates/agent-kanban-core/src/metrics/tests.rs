@@ -269,3 +269,97 @@ fn global_api_calls_never_panic_whether_or_not_a_sink_is_running() {
     guard.label(Key::Phase, "plan");
     drop(guard);
 }
+
+fn write_fixture(dir: &std::path::Path) {
+    fs::create_dir_all(dir).expect("dir");
+    let span = |name: &str, dur: u64, attrs: &str| {
+        format!(r#"{{"v":1,"ts_ms":1000,"kind":"span","name":"{name}","dur_ms":{dur},"attrs":{{{attrs}}}}}"#)
+    };
+    let mut older = Vec::new();
+    let mut newer = Vec::new();
+    for (i, dur) in [100_u64, 200, 300, 400, 500, 600, 700, 800, 900, 1000].iter().enumerate() {
+        let line = span(
+            "llm.turn",
+            *dur,
+            r#""origin":"managed","agent":"codex","model":"gpt-6.3-astra","effort":"low","session":"h:00000000000000aa","pid":42,"startup_ms":50,"input_tokens":1000,"cached_input_tokens":800,"output_tokens":10,"reused":true"#,
+        );
+        if i < 5 { older.push(line) } else { newer.push(line) }
+    }
+    for run in ["h:0000000000000001", "h:0000000000000001", "h:0000000000000002"] {
+        newer.push(span("orchestrator.phase", 50, &format!(r#""phase":"plan","agent":"codex","effort":"low","run":"{run}""#)));
+    }
+    for cache in ["hit", "hit", "shared", "miss"] {
+        newer.push(span("verification.run", 10, &format!(r#""cache":"{cache}","passed":true"#)));
+    }
+    newer.push(span("llm.turn", 5, r#""origin":"direct","agent":"claude_code","model":"h:1234567890abcdef""#));
+    newer.push(r#"{"v":1,"ts_ms":1000,"kind":"event","name":"bridge.request","attrs":{"route":"GET:/api/goals","count":10,"total_ms":300,"max_ms":400,"le_10ms":6,"le_50ms":3,"le_100ms":0,"le_250ms":0,"le_1000ms":1,"gt_1000ms":0}}"#.to_string());
+    newer.push("not json".to_string());
+    fs::write(dir.join("events.1.jsonl"), older.join("\n")).expect("write");
+    fs::write(dir.join("events.jsonl"), newer.join("\n")).expect("write");
+}
+
+#[test]
+fn report_aggregates_rotated_files_into_percentiles_turns_cache_and_routes() {
+    let dir = temp_dir("report");
+    write_fixture(&dir);
+    let records = report::read_records(&dir, 0);
+    assert_eq!(records.len(), 19, "malformed lines are skipped");
+    let summary = report::Summary::build(&records);
+    let key = "origin=managed agent=codex model=gpt-6.3-astra effort=low";
+    let turns = summary.turns.get(key).expect("turn group");
+    assert_eq!(turns.duration.count(), 10);
+    assert_eq!(turns.duration.percentile(50), Some(500));
+    assert_eq!(turns.duration.percentile(90), Some(900));
+    assert_eq!(turns.reused, 10);
+    assert_eq!(turns.tokens.cache_permille(), Some(800));
+    assert_eq!(summary.verification_reuse_permille(), Some(750));
+    assert_eq!(summary.phases_per_run.percentile(90), Some(2));
+    let route = summary.routes.get("GET:/api/goals").expect("route");
+    assert_eq!(route.percentile_bound(50), Some(10));
+    assert_eq!(route.percentile_bound(90), Some(50));
+    assert_eq!(route.percentile_bound(99), Some(1000));
+    let text = summary.render_text();
+    assert!(text.contains("verification cache reuse (hit+shared): 75.0%"), "{text}");
+    assert!(report::read_records(&dir, 2000).is_empty(), "--since filters by timestamp");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consent_defaults_off_and_turning_off_forgets_the_install_id() {
+    let dir = temp_dir("consent");
+    assert!(!telemetry::load_consent(&dir).enabled);
+    let on = telemetry::set_consent(&dir, true).expect("on");
+    assert!(on.enabled);
+    assert_eq!(on.install_id.len(), 32);
+    assert_eq!(telemetry::set_consent(&dir, true).expect("on again").install_id, on.install_id);
+    let off = telemetry::set_consent(&dir, false).expect("off");
+    assert!(!off.enabled && off.install_id.is_empty());
+    assert_eq!(telemetry::load_consent(&dir), off);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_keeps_only_schema_fields_drops_small_groups_and_never_sends() {
+    let dir = temp_dir("export");
+    write_fixture(&dir);
+    let summary = report::Summary::build(&report::read_records(&dir, 0));
+    let consent = telemetry::Consent { enabled: true, install_id: "ab".repeat(16), updated_ms: 0 };
+    let payload = telemetry::build_export(&summary, &consent);
+    let text = payload.to_json_string();
+    for forbidden in ["session", "\"pid\"", "\"run\"", "h:", "route", "/api/"] {
+        assert!(!text.contains(forbidden), "{forbidden} leaked: {text}");
+    }
+    let spans = payload.get("spans").and_then(JsonValue::as_array).expect("spans");
+    assert!(spans.iter().all(|s| s.get("count").and_then(JsonValue::as_u64).unwrap_or(0) >= telemetry::MIN_GROUP_SIZE));
+    assert!(spans.iter().any(|s| s.pointer("/dims/model").and_then(JsonValue::as_str) == Some("gpt-6.3-astra")));
+    assert!(
+        !spans.iter().any(|s| s.pointer("/dims/agent").and_then(JsonValue::as_str) == Some("claude_code")),
+        "the single direct turn is below the minimum group size"
+    );
+    assert_eq!(payload.get("verification_reuse_permille").and_then(JsonValue::as_u64), Some(750));
+    assert!(telemetry::preview(&summary, &consent).contains("nothing leaves this machine"));
+    assert!(telemetry::send(&payload, &consent).is_err());
+    let off = telemetry::Consent { enabled: false, install_id: String::new(), updated_ms: 0 };
+    assert_eq!(telemetry::send(&payload, &off), Err("telemetry consent is off".to_string()));
+    let _ = fs::remove_dir_all(&dir);
+}

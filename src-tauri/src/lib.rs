@@ -8,6 +8,7 @@ pub mod connectivity;
 pub mod context_spine_store;
 pub mod goals;
 mod harness_sync;
+pub mod metrics_cli;
 pub mod orchestrator;
 pub mod projects;
 pub mod reply_polish_cache;

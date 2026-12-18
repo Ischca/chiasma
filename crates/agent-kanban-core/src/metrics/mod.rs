@@ -11,8 +11,10 @@
 //! one-shot CLI modes never write to the user's home directory.
 
 mod record;
+pub mod report;
 mod sink;
 mod status_clock;
+pub mod telemetry;
 mod usage;
 
 pub use record::{Attrs, Key, Label, Record, RecordKind, Value};
