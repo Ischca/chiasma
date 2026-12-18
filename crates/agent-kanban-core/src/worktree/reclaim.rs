@@ -25,6 +25,10 @@ const IN_PROGRESS_MARKERS: [&str; 6] = [
 const REMOTE_DEFAULT_FALLBACKS: [&str; 2] =
     ["refs/remotes/origin/main", "refs/remotes/origin/master"];
 
+/// How many commits of `origin`'s default branch since HEAD forked from it, oldest first among
+/// those that touch a file HEAD changes, are looked at for one that took HEAD's changes in.
+const MERGED_COMMIT_SCAN_LIMIT: usize = 32;
+
 /// What `WorktreeManager::reclaim_worktree` did with a worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReclaimOutcome {
@@ -34,8 +38,8 @@ pub enum ReclaimOutcome {
     NotFound,
     /// Kept: uncommitted changes, or a merge, rebase, cherry-pick, revert or bisect in progress.
     KeptUncommitted,
-    /// Kept: HEAD has commits that no remote-tracking branch contains, and their changes are not
-    /// all on `origin`'s default branch either.
+    /// Kept: HEAD has commits that no remote-tracking branch contains, and no commit of `origin`'s
+    /// default branch was found to have all their changes either.
     KeptUnpushed { commits: u32 },
 }
 
@@ -99,8 +103,9 @@ impl WorktreeManager {
     /// `worktrees_base_dir`, and keeps any that still hold work nobody else has: uncommitted
     /// changes (chiasma's own runtime files aside, as in `inspect_live_worktree`), an operation in
     /// progress, or commits no remote-tracking branch contains. Such commits do not count when
-    /// `origin`'s default branch already has all their changes: a squash-merged PR whose branch
-    /// was deleted, then pruned from the remote-tracking branches, leaves them behind.
+    /// `origin`'s default branch took all their changes in, even if later commits there changed
+    /// the same lines again: a squash- or rebase-merged PR whose branch was deleted, then pruned
+    /// from the remote-tracking branches, leaves them behind.
     ///
     /// # Errors
     /// Returns an error when git cannot list, inspect or remove the worktree.
@@ -284,23 +289,76 @@ impl WorktreeManager {
         })
     }
 
-    /// Whether `origin`'s default branch already has every change HEAD makes: merging HEAD into
-    /// it would leave its tree as it is. `false` when that branch is unknown, the merge
-    /// conflicts, or git predates `merge-tree --write-tree` (2.38).
+    /// Whether `origin`'s default branch took in every change HEAD makes: merging HEAD into its
+    /// tip, or into one of its commits since HEAD forked from it, leaves that commit's tree as it
+    /// is. Once later commits change the same lines again, merging into the tip conflicts or
+    /// changes the tree, and only the commit a squash or rebase merge left tells. `false` when
+    /// that branch is unknown, git predates `merge-tree --write-tree` (2.38), or no commit looked
+    /// at has all the changes.
     fn is_merged_into_remote_default(wt_path: &Path) -> bool {
         let Some(default_ref) = Self::remote_default_ref(wt_path) else {
             return false;
         };
-        let merged = Self::git_stdout(
-            wt_path,
-            &["merge-tree", "--write-tree", &default_ref, "HEAD"],
-        );
-        let default_tree =
+        let tip_tree =
             Self::git_stdout(wt_path, &["rev-parse", &format!("{default_ref}^{{tree}}")]);
-        matches!(
-            (merged, default_tree),
-            (Some(merged), Some(tree)) if merged.lines().next() == Some(tree.as_str())
-        )
+        tip_tree.is_some_and(|tree| Self::has_every_change_of_head(wt_path, &default_ref, &tree))
+            || Self::merged_since_fork(wt_path, &default_ref)
+    }
+
+    /// Whether merging HEAD into `commit` leaves `tree`, the tree of `commit`, as it is: `commit`
+    /// already has every change HEAD makes. `false` when the merge conflicts.
+    fn has_every_change_of_head(wt_path: &Path, commit: &str, tree: &str) -> bool {
+        Self::git_stdout(wt_path, &["merge-tree", "--write-tree", commit, "HEAD"])
+            .is_some_and(|merged| merged.lines().next() == Some(tree))
+    }
+
+    /// Whether a commit of `default_ref` since HEAD forked from it has every change HEAD makes, as
+    /// the commit a squash merge leaves, or the last one a rebase merge leaves, does. Such a commit
+    /// touches a file HEAD changes, so only those commits are looked at, the oldest
+    /// `MERGED_COMMIT_SCAN_LIMIT` of them.
+    fn merged_since_fork(wt_path: &Path, default_ref: &str) -> bool {
+        let Some(fork) = Self::git_stdout(wt_path, &["merge-base", "HEAD", default_ref]) else {
+            return false;
+        };
+        let paths = Self::paths_changed_since(wt_path, &fork);
+        if paths.is_empty() {
+            return false;
+        }
+        let range = format!("{fork}..{default_ref}");
+        let mut args = vec![
+            "--literal-pathspecs",
+            "log",
+            "--no-merges",
+            "--no-show-signature",
+            "--format=%H %T",
+            range.as_str(),
+            "--",
+        ];
+        args.extend(paths.iter().map(String::as_str));
+        let Some(log) = Self::git_stdout(wt_path, &args) else {
+            return false;
+        };
+        log.lines()
+            .rev()
+            .take(MERGED_COMMIT_SCAN_LIMIT)
+            .filter_map(|line| line.split_once(' '))
+            .any(|(commit, tree)| Self::has_every_change_of_head(wt_path, commit, tree))
+    }
+
+    /// Paths HEAD changes since `fork`, a rename counting as both its old and its new path.
+    fn paths_changed_since(wt_path: &Path, fork: &str) -> Vec<String> {
+        let args = ["diff", "--name-only", "--no-renames", "-z", fork, "HEAD"];
+        let Some(out) = Self::run_git(wt_path, &args)
+            .ok()
+            .filter(|out| out.status.success())
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     /// `origin`'s default branch as a remote-tracking ref, such as `refs/remotes/origin/main`.
@@ -598,6 +656,100 @@ mod tests {
             ReclaimOutcome::KeptUnpushed { commits: 2 }
         );
         assert!(wt_path.join("c.txt").exists());
+    }
+
+    /// Commits `body` as `name` on `main` and pushes it. Stages only that file, so the session
+    /// worktrees under `repo/.worktrees` stay out of `main`.
+    fn commit_on_main(fx: &Fixture, name: &str, body: &str) {
+        fs::write(fx.repo.join(name), body).unwrap();
+        git(&fx.repo, &["add", "--", name]);
+        git(&fx.repo, &["commit", "-m", &format!("write {name} on main")]);
+        git(&fx.repo, &["push", "origin", "main"]);
+    }
+
+    /// Whether merging the worktree's HEAD into the tip of `origin/main` conflicts, so the tip
+    /// alone cannot tell that the session's work was merged.
+    fn merging_into_tip_conflicts(wt_path: &Path) -> bool {
+        !Command::new("git")
+            .current_dir(wt_path)
+            .args(["merge-tree", "--write-tree", "origin/main", "HEAD"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[test]
+    fn test_reclaim_frees_squash_merged_worktree_after_main_rewrote_its_lines() {
+        let fx = fixture("squash-rewritten");
+        let wt = pushed_session_worktree(&fx, "session-1797000000010");
+        let wt_path = Path::new(&wt.path);
+        commit_file(wt_path, "c.txt", "c\n");
+        git(wt_path, &["push"]);
+        squash_merge_into_main(&fx, &wt.branch);
+        // A later commit on main changes the very line the session added.
+        commit_on_main(&fx, "c.txt", "c, rewritten on main\n");
+        git(&fx.repo, &["push", "origin", "--delete", &wt.branch]);
+        git(&fx.repo, &["remote", "set-head", "origin", "main"]);
+        let head = git(wt_path, &["rev-parse", "HEAD"]);
+        assert!(merging_into_tip_conflicts(wt_path));
+
+        assert_eq!(
+            fx.mgr.reclaim_worktree(&wt.path).unwrap(),
+            ReclaimOutcome::Reclaimed {
+                branch: Some(wt.branch.clone())
+            }
+        );
+        assert!(!wt_path.exists());
+        assert_eq!(git(&fx.repo, &["rev-parse", &wt.branch]), head);
+    }
+
+    #[test]
+    fn test_reclaim_frees_rebase_merged_worktree_after_main_rewrote_its_lines() {
+        let fx = fixture("rebase-rewritten");
+        let wt = pushed_session_worktree(&fx, "session-1797000000011");
+        let wt_path = Path::new(&wt.path);
+        commit_file(wt_path, "c.txt", "c\n");
+        git(wt_path, &["push"]);
+        // A rebase merge replays both session commits onto a main that moved on meanwhile.
+        commit_on_main(&fx, "d.txt", "d\n");
+        git(&fx.repo, &["cherry-pick", &format!("main..{}", wt.branch)]);
+        git(&fx.repo, &["push", "origin", "main"]);
+        commit_on_main(&fx, "c.txt", "c, rewritten on main\n");
+        git(&fx.repo, &["push", "origin", "--delete", &wt.branch]);
+        git(&fx.repo, &["remote", "set-head", "origin", "main"]);
+        assert!(merging_into_tip_conflicts(wt_path));
+
+        assert_eq!(
+            fx.mgr.reclaim_worktree(&wt.path).unwrap(),
+            ReclaimOutcome::Reclaimed {
+                branch: Some(wt.branch.clone())
+            }
+        );
+        assert!(!wt_path.exists());
+    }
+
+    #[test]
+    fn test_reclaim_keeps_work_main_never_took_even_when_main_edits_the_same_file() {
+        let fx = fixture("same-file-unmerged");
+        commit_on_main(&fx, "notes.txt", "1\n2\n3\n4\n5\n");
+        let wt = pushed_session_worktree(&fx, "session-1797000000012");
+        let wt_path = Path::new(&wt.path);
+        squash_merge_into_main(&fx, &wt.branch);
+        git(&fx.repo, &["push", "origin", "--delete", &wt.branch]);
+        // The session goes on to edit the first line, which never reaches main.
+        fs::write(wt_path.join("notes.txt"), "1, from the session\n2\n3\n4\n5\n").unwrap();
+        git(wt_path, &["commit", "-am", "edit notes.txt in the session"]);
+        // Main edits another line of the same file, so merging HEAD into it does not conflict.
+        commit_on_main(&fx, "notes.txt", "1\n2\n3\n4\n5, from main\n");
+        git(&fx.repo, &["remote", "set-head", "origin", "main"]);
+        assert!(!merging_into_tip_conflicts(wt_path));
+
+        assert_eq!(
+            fx.mgr.reclaim_worktree(&wt.path).unwrap(),
+            ReclaimOutcome::KeptUnpushed { commits: 2 }
+        );
+        assert!(wt_path.exists());
     }
 
     #[test]
