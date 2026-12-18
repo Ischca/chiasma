@@ -638,62 +638,47 @@ impl CodexAdapter {
         }
     }
 
-    /// Builds a `codex app-server --stdio` launch & JSON-RPC 2.0 handshake for interactive approval modes.
-    pub fn build_app_server_launch_with_options(
+    fn resolve_app_server_policies(approval_mode: Option<&str>) -> (&'static str, &'static str) {
+        match approval_mode.map(str::trim) {
+            Some("plan_only" | "read_only") => ("never", "read-only"),
+            Some("auto_approve" | "full_auto") => ("never", "workspace-write"),
+            Some("danger_full_access") => ("never", "danger-full-access"),
+            Some("auto_edit") => ("on-request", "workspace-write"),
+            _ => ("untrusted", "workspace-write"),
+        }
+    }
+
+    fn build_app_server_turn_params_json(
+        request_id: &str,
+        thread_id_expr: &str,
         worktree_path: &str,
         prompt: &str,
         opts: &SessionLaunchOptions,
-    ) -> CodexAppServerLaunch {
-        let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
-        let (cli_model, cli_effort) = Self::resolve_model_and_effort(opts.model_variant);
-        if let Some(effort) = cli_effort {
-            args.push("-c".to_string());
-            args.push(format!("model_reasoning_effort=\"{}\"", effort));
-        }
-        Self::append_mcp_and_subagent_config_args(&mut args, worktree_path, opts, true);
-
-        let approval_policy = match opts.approval_mode {
-            Some("auto_edit") => "on-request",
-            _ => "untrusted",
-        };
-        let resume_session_id = opts
-            .resume_session_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
+    ) -> String {
         let cwd_escaped = escape_json_str(worktree_path);
+        let (cli_model, cli_effort) = Self::resolve_model_and_effort(opts.model_variant);
+        let (approval_policy, sandbox_mode) = Self::resolve_app_server_policies(opts.approval_mode);
         let model_field = cli_model
             .map(|m| format!(r#","model":"{}""#, escape_json_str(m)))
             .unwrap_or_default();
-
-        let thread_request = if let Some(sid) = resume_session_id {
-            format!(
-                r#"{{"jsonrpc":"2.0","id":2,"method":"thread/resume","params":{{"threadId":"{}","cwd":"{}","approvalPolicy":"{}","approvalsReviewer":"user","sandbox":"workspace-write"{}}}}}"#,
-                escape_json_str(sid),
-                cwd_escaped,
-                approval_policy,
-                model_field
-            )
-        } else {
-            let dev_instr_field = opts
-                .append_system_prompt
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|ctx| format!(r#","developerInstructions":"{}""#, escape_json_str(ctx)))
-                .unwrap_or_default();
-            format!(
-                r#"{{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{{"cwd":"{}","approvalPolicy":"{}","approvalsReviewer":"user","sandbox":"workspace-write"{}{}}}}}"#,
-                cwd_escaped, approval_policy, model_field, dev_instr_field
-            )
-        };
-
-        let mut writable_roots: Vec<String> = vec![format!("\"{}\"", cwd_escaped)];
-        for root in Self::worktree_writable_roots(worktree_path) {
-            writable_roots.push(format!("\"{}\"", escape_json_str(&root)));
-        }
         let effort_field = cli_effort
             .map(|e| format!(r#","effort":"{}""#, e))
             .unwrap_or_default();
+
+        let sandbox_policy = match sandbox_mode {
+            "read-only" => r#"{"type":"readOnly","networkAccess":false}"#.to_string(),
+            "danger-full-access" => r#"{"type":"dangerFullAccess"}"#.to_string(),
+            _ => {
+                let mut writable_roots: Vec<String> = vec![format!("\"{}\"", cwd_escaped)];
+                for root in Self::worktree_writable_roots(worktree_path) {
+                    writable_roots.push(format!("\"{}\"", escape_json_str(&root)));
+                }
+                format!(
+                    r#"{{"type":"workspaceWrite","writableRoots":[{}],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}}"#,
+                    writable_roots.join(",")
+                )
+            }
+        };
 
         let mut input_items = vec![format!(
             r#"{{"type":"text","text":"{}","text_elements":[]}}"#,
@@ -709,15 +694,99 @@ impl CodexAdapter {
             }
         }
 
-        let turn_request_template = format!(
-            r#"{{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{{"threadId":"{}","cwd":"{}","approvalPolicy":"{}","approvalsReviewer":"user","sandboxPolicy":{{"type":"workspaceWrite","writableRoots":[{}],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}}{}{},"input":[{}]}}}}"#,
-            CODEX_THREAD_ID_PLACEHOLDER,
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"turn/start","params":{{"threadId":"{}","cwd":"{}","approvalPolicy":"{}","approvalsReviewer":"user","sandboxPolicy":{}{}{},"input":[{}]}}}}"#,
+            request_id,
+            thread_id_expr,
             cwd_escaped,
             approval_policy,
-            writable_roots.join(","),
+            sandbox_policy,
             model_field,
             effort_field,
             input_items.join(",")
+        )
+    }
+
+    /// Builds a JSON-RPC 2.0 `turn/start` request for an already-open `codex app-server` thread.
+    pub fn build_app_server_turn_request_with_options(
+        request_id: i64,
+        thread_id: &str,
+        worktree_path: &str,
+        prompt: &str,
+        opts: &SessionLaunchOptions,
+    ) -> String {
+        Self::build_app_server_turn_params_json(
+            &request_id.to_string(),
+            &escape_json_str(thread_id),
+            worktree_path,
+            prompt,
+            opts,
+        )
+    }
+
+    /// Builds a resident `codex app-server --stdio` launch for planner/reviewer turns, honoring
+    /// `plan_only` (`read-only` sandbox + `never` approval) and `chiasma_mcp_only`.
+    pub fn build_resident_app_server_launch(
+        worktree_path: &str,
+        prompt: &str,
+        opts: &SessionLaunchOptions,
+    ) -> CodexAppServerLaunch {
+        Self::build_app_server_launch_with_options(worktree_path, prompt, opts)
+    }
+
+    /// Builds a `codex app-server --stdio` launch & JSON-RPC 2.0 handshake for interactive approval modes.
+    pub fn build_app_server_launch_with_options(
+        worktree_path: &str,
+        prompt: &str,
+        opts: &SessionLaunchOptions,
+    ) -> CodexAppServerLaunch {
+        let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
+        let (cli_model, cli_effort) = Self::resolve_model_and_effort(opts.model_variant);
+        if let Some(effort) = cli_effort {
+            args.push("-c".to_string());
+            args.push(format!("model_reasoning_effort=\"{}\"", effort));
+        }
+        Self::append_mcp_and_subagent_config_args(&mut args, worktree_path, opts, true);
+
+        let (approval_policy, sandbox_mode) = Self::resolve_app_server_policies(opts.approval_mode);
+        let resume_session_id = opts
+            .resume_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let cwd_escaped = escape_json_str(worktree_path);
+        let model_field = cli_model
+            .map(|m| format!(r#","model":"{}""#, escape_json_str(m)))
+            .unwrap_or_default();
+
+        let thread_request = if let Some(sid) = resume_session_id {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"thread/resume","params":{{"threadId":"{}","cwd":"{}","approvalPolicy":"{}","approvalsReviewer":"user","sandbox":"{}"{}}}}}"#,
+                escape_json_str(sid),
+                cwd_escaped,
+                approval_policy,
+                sandbox_mode,
+                model_field
+            )
+        } else {
+            let dev_instr_field = opts
+                .append_system_prompt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|ctx| format!(r#","developerInstructions":"{}""#, escape_json_str(ctx)))
+                .unwrap_or_default();
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{{"cwd":"{}","approvalPolicy":"{}","approvalsReviewer":"user","sandbox":"{}"{}{}}}}}"#,
+                cwd_escaped, approval_policy, sandbox_mode, model_field, dev_instr_field
+            )
+        };
+
+        let turn_request_template = Self::build_app_server_turn_params_json(
+            "3",
+            CODEX_THREAD_ID_PLACEHOLDER,
+            worktree_path,
+            prompt,
+            opts,
         );
 
         CodexAppServerLaunch {
@@ -2064,5 +2133,61 @@ mod tests {
             ),
             r#"{"jsonrpc":"2.0","id":"perm-9","result":{"permissions":{},"scope":"turn"}}"#
         );
+    }
+
+    #[test]
+    fn test_resident_app_server_launch_and_turn_request_honor_plan_only_and_chiasma_mcp() {
+        let tmp = std::env::temp_dir().join(format!(
+            "chiasma-codex-resident-test-{}",
+            std::process::id()
+        ));
+        let chiasma_dir = tmp.join(".chiasma");
+        std::fs::create_dir_all(&chiasma_dir).unwrap();
+        std::fs::write(
+            chiasma_dir.join("chiasma-only-mcp.json"),
+            r#"{"mcpServers":{"chiasma-mcp":{"command":"echo","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+
+        let opts = SessionLaunchOptions {
+            approval_mode: Some("plan_only"),
+            model_variant: Some("gpt-5.3-codex@low"),
+            chiasma_mcp_only: true,
+            ..Default::default()
+        };
+        let launch = CodexAdapter::build_resident_app_server_launch(
+            tmp.to_str().unwrap(),
+            "first plan",
+            &opts,
+        );
+        assert_eq!(&launch.command.args[0..2], ["app-server", "--stdio"]);
+        assert!(launch.command.args.contains(&"mcp_servers={}".to_string()));
+        assert!(launch
+            .command
+            .args
+            .iter()
+            .any(|a| a.contains("mcp_servers.chiasma-mcp.command")));
+        assert!(launch.thread_request.contains(r#""sandbox":"read-only""#));
+        assert!(launch.thread_request.contains(r#""approvalPolicy":"never""#));
+        assert!(launch
+            .turn_request_template
+            .contains(r#""sandboxPolicy":{"type":"readOnly","networkAccess":false}"#));
+        assert!(launch
+            .turn_request_template
+            .contains(r#""approvalPolicy":"never""#));
+
+        let next_turn = CodexAdapter::build_app_server_turn_request_with_options(
+            4,
+            "thr-resident-1",
+            tmp.to_str().unwrap(),
+            "second review",
+            &opts,
+        );
+        assert!(next_turn.contains(r#""id":4"#));
+        assert!(next_turn.contains(r#""threadId":"thr-resident-1""#));
+        assert!(next_turn.contains(r#""sandboxPolicy":{"type":"readOnly","networkAccess":false}"#));
+        assert!(next_turn.contains(r#""approvalPolicy":"never""#));
+
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

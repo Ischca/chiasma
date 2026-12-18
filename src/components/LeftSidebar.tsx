@@ -752,7 +752,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                   role="status"
                 >
                   <div className="sidebar-search-empty-title">
-                    一致するプロジェクト・セッションはありません
+                    一致するプロジェクト・セッションはありません（0件）
                   </div>
                   <div className="sidebar-search-empty-desc">
                     検索対象: プロジェクト・Epic・単発セッション

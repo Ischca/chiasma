@@ -316,12 +316,6 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           latestDeltaNotice={props.latestDeltaNotice}
           onUndoDeltaReflection={props.handleUndoDeltaReflection}
         />
-        <SessionFailureBanner
-          sessionId={session.id}
-          errorEntry={lastErr}
-          {...failureBannerProps}
-          isRunning={props.composerRunning}
-        />
         <ChatTimeline
           key={session.id}
           logs={quickLogs}
@@ -348,6 +342,12 @@ export const QuickSessionStage = React.memo<QuickSessionStageProps>((props) => {
           onFeedback={props.handleQuickFeedback}
           onA2UIAction={props.handleTimelineA2UIAction}
           extraTrailingContent={approvalSlot}
+        />
+        <SessionFailureBanner
+          sessionId={session.id}
+          errorEntry={lastErr}
+          {...failureBannerProps}
+          isRunning={props.composerRunning}
         />
         <SessionProposalCards
           ownerSessionId={session.id}

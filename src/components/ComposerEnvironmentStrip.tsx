@@ -552,6 +552,18 @@ export const ComposerEnvironmentStrip = React.memo<ComposerEnvironmentStripProps
           />
         )}
       </div>
+      {canEdit && (
+        <span
+          className="composer-new-session-summary"
+          data-testid="composer-new-session-summary"
+          title={`作成先: ${repoDisplayLabel} / ブランチ・環境: ${envLabel}${props.draftSessionConfig.linkedIssue ? ` / Issue #${props.draftSessionConfig.linkedIssue.number}` : ""}`}
+        >
+          作成先: {repoDisplayLabel} · {envLabel}
+          {props.draftSessionConfig.linkedIssue
+            ? ` · #${props.draftSessionConfig.linkedIssue.number}`
+            : " · Issue未指定"}
+        </span>
+      )}
     </>
   );
 });

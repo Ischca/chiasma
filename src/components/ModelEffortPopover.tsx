@@ -839,7 +839,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
         >
           <div className="codex-model-flyout-header">
             <span className="codex-model-flyout-title">{spec.label}</span>
-            <span className="codex-model-flyout-subtitle">推論強度</span>
+            <span className="codex-model-flyout-subtitle">推論強度（強: 高精度・低速・高費用 / 弱: 高速・低費用）</span>
           </div>
           <div className="codex-model-flyout-list">
             {spec.effortOptions.map((opt) => {
