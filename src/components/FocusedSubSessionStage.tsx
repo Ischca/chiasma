@@ -273,12 +273,6 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
           latestDeltaNotice={props.latestDeltaNotice}
           onUndoDeltaReflection={props.handleUndoDeltaReflection}
         />
-        <SessionFailureBanner
-          sessionId={focusedSubItem.id}
-          errorEntry={lastErr}
-          {...failureBannerProps}
-          isRunning={props.composerRunning}
-        />
         <ChatTimeline
           key={focusedSubItem.id}
           logs={sessionLogs}
@@ -305,6 +299,12 @@ export const FocusedSubSessionStage = React.memo<FocusedSubSessionStageProps>((p
           onFeedback={props.handleFocusedFeedback}
           onA2UIAction={props.handleTimelineA2UIAction}
           extraTrailingContent={approvalSlot}
+        />
+        <SessionFailureBanner
+          sessionId={focusedSubItem.id}
+          errorEntry={lastErr}
+          {...failureBannerProps}
+          isRunning={props.composerRunning}
         />
         <SessionProposalCards
           ownerSessionId={focusedSubItem.id}

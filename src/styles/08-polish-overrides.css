@@ -1670,3 +1670,412 @@ button.codex-stage-toggle-btn:disabled {
   max-width: min(380px, calc(100vw - 32px));
 }
 
+
+/* ================= STATUS HIERARCHY, ERROR SUMMARY & QUEUE CONTROLS ================= */
+.chat-error-summary-grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+
+.chat-error-summary-grid p {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-secondary);
+}
+
+.chat-error-field-label {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.chat-tool-error-note {
+  margin-left: auto;
+  font-size: var(--text-caption);
+  color: var(--color-danger);
+  font-weight: 500;
+}
+
+.session-failure-banner-next {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-secondary);
+}
+
+.status-hierarchy-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-work);
+  border-left: 2px solid var(--color-primary);
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+}
+
+.status-hierarchy-session {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.status-hierarchy-step {
+  padding-left: var(--space-3);
+  color: var(--text-secondary);
+}
+
+.status-hierarchy-reason,
+.status-hierarchy-next {
+  padding-left: var(--space-3);
+  color: var(--text-muted);
+}
+
+.chia-failure-lead {
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.chia-failure-supplement {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-muted);
+}
+
+.chia-tech-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.attention-controls-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.attention-control-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+  background: var(--surface-work);
+  border: 1px solid var(--border-color);
+  max-width: 240px;
+}
+
+.attention-control-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-muted);
+}
+
+.attention-control-state {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.attention-confirm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-danger-bg);
+  border: 1px solid var(--color-danger-border);
+  color: var(--text-main);
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+}
+
+.attention-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* ================= BATCH A: SIDEBAR, CHAT, COMPOSER & NEW SESSION POLISH ================= */
+.chia-resident-dock.is-compact {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  min-height: 0;
+}
+
+.chia-resident-hero.is-compact {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+}
+
+.sidebar-nav-btn,
+.sidebar-section-header-row {
+  padding-left: var(--space-2);
+}
+
+.codex-chat-stream {
+  width: min(840px, 100%);
+  gap: var(--space-6);
+  padding: 0 var(--space-4);
+}
+
+.codex-assistant-msg,
+.chat-turn-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.codex-composer-shell {
+  width: min(840px, 100%);
+  padding: 0 var(--space-4);
+}
+
+.codex-composer-top-strip {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: var(--space-1) var(--space-2);
+}
+
+.codex-prompt-box {
+  background: var(--surface-composer);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-float);
+}
+
+.codex-blue-send-circle:not(.is-stop) {
+  background: var(--color-primary);
+  color: #0b1220;
+}
+
+.codex-blue-send-circle:not(.is-stop):hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.composer-new-session-summary {
+  margin-left: auto;
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 320px;
+}
+
+/* ================= BATCH B: EPIC BOARD & PHASE LIST ================= */
+.phase-group-section.is-empty-compact {
+  padding: var(--space-1) var(--space-3);
+  border-color: var(--border-subtle);
+}
+
+.phase-group-header.is-empty-compact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-1) 0;
+}
+
+.phase-group-empty-inline {
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+
+.single-epic-board-wrapper .epic-lanes-grid,
+.epic-kanban-grid {
+  overflow-x: auto;
+  padding-bottom: var(--space-8);
+}
+
+.epic-lane {
+  min-width: 240px;
+}
+
+.epic-lane.is-collapsed {
+  min-width: 140px;
+  max-width: 160px;
+  opacity: 0.78;
+}
+
+.epic-lane.is-collapsed .epic-lane-cards,
+.epic-lane.is-collapsed .lane-empty {
+  display: none;
+}
+
+.lane-collapse-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+  cursor: pointer;
+  padding: 2px var(--space-1);
+  border-radius: var(--radius-sm);
+}
+
+.lane-collapse-btn:hover {
+  color: var(--text-main);
+  background: var(--surface-work-hover);
+}
+
+/* ================= BATCH C: KNOWLEDGE, ARCHIVE ================= */
+.project-hub-k-add-details {
+  margin-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-2);
+}
+
+.project-hub-k-add-summary {
+  cursor: pointer;
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+  font-weight: 500;
+  list-style: none;
+}
+
+.archive-drawer-popover {
+  width: min(560px, 92vw);
+}
+
+.archive-drawer-item-actions.is-separated {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-top: var(--space-2);
+}
+
+.archive-drawer-item-kind-label {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+
+/* ================= BATCH D: DIFF, SETTINGS STABILITY & COMPOSER MENUS ================= */
+.settings-modal-card,
+.settings-modal-dialog {
+  width: min(860px, 92vw);
+  height: min(640px, 84vh);
+}
+
+.diff-modal-change-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-work);
+}
+
+.diff-modal-change-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.diff-modal-disabled-reason {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+
+.diff-file-index-sticky {
+  position: sticky;
+  top: calc(-1 * var(--space-3));
+  z-index: 12;
+  background: var(--surface-bg);
+  padding: var(--space-2) 0;
+  margin-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.diff-file-nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.diff-file-nav-current {
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-file-nav-buttons {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+/* ================= VISUAL QA FIXES (1024px RESPONSIVENESS) ================= */
+.chia-resident-dock.is-compact {
+  padding: var(--space-2);
+}
+
+.chia-resident-hero.is-compact,
+.chia-resident-hero.is-compact .chia-avatar,
+.chia-resident-hero.is-compact .chia-avatar svg {
+  width: 28px !important;
+  min-width: 28px !important;
+  height: 28px !important;
+  padding: 0 !important;
+  border: 0 !important;
+}
+
+.board-filter-bar,
+.filter-bar-left,
+.filter-bar-right {
+  flex-wrap: wrap !important;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.attention-queue-header,
+.attention-queue-controls,
+.attention-queue-meta {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.attention-queue-epic,
+.attention-queue-project,
+.attention-queue-agent,
+.attention-queue-wait {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.project-hub-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: var(--space-4);
+}

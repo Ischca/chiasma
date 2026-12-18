@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import { MarkdownMessage } from "./MarkdownMessage";
 import type {
   ProjectKnowledgeKind,
   ProjectRecord,
@@ -351,13 +352,17 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                         <IconClose />
                       </button>
                     </div>
-                    <div className="project-hub-k-content">{item.content}</div>
+                    <div className="project-hub-k-content">
+                      <MarkdownMessage text={item.content} />
+                    </div>
                   </div>
                 ))}
               </div>
             )}
 
-            <div className="project-hub-k-form">
+            <details className="project-hub-k-add-details">
+              <summary className="project-hub-k-add-summary">＋ ナレッジを追加・編集</summary>
+              <div className="project-hub-k-form">
               <div className="filter-pill-group">
                 {(["decision", "note", "doc_path", "url"] as const).map((kind) => (
                   <button
@@ -416,6 +421,7 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                 </button>
               </div>
             </div>
+            </details>
           </section>
         </div>
 
@@ -543,7 +549,11 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                   style={{ outline: "none" }}
                   onClick={() => setAgentPopoverOpen((v) => !v)}
                 >
-                  <span>{project.defaultAgent || "グローバル設定"}</span>
+                  <span>
+                    {project.defaultAgent
+                      ? `個別: ${project.defaultAgent}`
+                      : "グローバル設定を継承（有効）"}
+                  </span>
                 </button>
                 {agentPopoverOpen && (
                   <>
@@ -601,10 +611,10 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                 >
                   <span>
                     {project.defaultApprovalMode === "auto_approve"
-                      ? "自動承認"
+                      ? "個別: 自動承認"
                       : project.defaultApprovalMode === "ask_permission"
-                      ? "毎回確認"
-                      : "グローバル設定"}
+                      ? "個別: 毎回確認"
+                      : "グローバル設定を継承（有効）"}
                   </span>
                 </button>
                 {approvalPopoverOpen && (

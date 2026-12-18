@@ -479,6 +479,49 @@ const KanbanCardIssueStartAction: React.FC<{
   );
 };
 
+const KANBAN_SORT_LABELS: Record<string, string> = {
+  manual: "カスタム順",
+  attention_first: "要対応優先",
+  updated: "最終更新",
+  name: "名前",
+};
+
+function buildLaneClassName(
+  laneId: string,
+  isLaneDropActive: boolean | null | undefined,
+  isCollapsed: boolean
+): string {
+  return [
+    "epic-lane",
+    `lane-${laneId}`,
+    isLaneDropActive ? "lane-drag-over" : "",
+    isCollapsed ? "is-collapsed" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function isLaneCollapsed(
+  itemCount: number,
+  collapsedMap: Record<string, boolean>,
+  laneId: string
+): boolean {
+  return itemCount === 0 && (collapsedMap[laneId] ?? true);
+}
+
+function LaneCollapseButton(props: {
+  isEmptyLane: boolean;
+  isCollapsed: boolean;
+  onToggle: () => void;
+}) {
+  if (!props.isEmptyLane) return null;
+  return (
+    <button type="button" className="lane-collapse-btn" onClick={props.onToggle}>
+      {props.isCollapsed ? "開く" : "畳む"}
+    </button>
+  );
+}
+
 export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((props) => {
   const {
     activeEpic,
@@ -534,6 +577,8 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
   } = props;
 
   const [issuePickerLane, setIssuePickerLane] = React.useState<WorkStage | null>(null);
+  const [collapsedEmptyLanes, setCollapsedEmptyLanes] = React.useState<Record<string, boolean>>({});
+  const sortLabel = KANBAN_SORT_LABELS[kanbanSortBy] ?? "カスタム順";
 
   return (
             <div className="single-epic-board-wrapper">
@@ -754,7 +799,7 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                       onClick={() => setKanbanMenuOpen((v) => !v)}
                     >
                       <IconSliders />
-                      <span>並び替え</span>
+                      <span>並び順: {sortLabel}</span>
                     </button>
 
                     {kanbanMenuOpen && (
@@ -857,12 +902,12 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                     (draggedPayload.kind === "epic_sub_item" ||
                       draggedPayload.kind === "quick_session");
 
+                  const isCollapsed = isLaneCollapsed(laneItems.length, collapsedEmptyLanes, lane.id);
+
                   return (
                     <section
                       key={lane.id}
-                      className={`epic-lane lane-${lane.id} ${
-                        isLaneDropActive ? "lane-drag-over" : ""
-                      }`}
+                      className={buildLaneClassName(lane.id, isLaneDropActive, isCollapsed)}
                       onDragOver={(e) => {
                         if (
                           droppableStage !== null &&
@@ -916,6 +961,16 @@ export const EpicDetailKanbanBoard = React.memo<EpicDetailKanbanBoardProps>((pro
                         </span>
                         <div className="epic-lane-header-right">
                           <span className="lane-count">{laneItems.length}</span>
+                          <LaneCollapseButton
+                            isEmptyLane={laneItems.length === 0}
+                            isCollapsed={isCollapsed}
+                            onToggle={() =>
+                              setCollapsedEmptyLanes((prev) => ({
+                                ...prev,
+                                [lane.id]: !isCollapsed,
+                              }))
+                            }
+                          />
                           {droppableStage !== null && handleAssignIssueToEpicLane && (
                             <StandaloneIssuePickerPopover
                               repoPath={repoPath ?? ""}

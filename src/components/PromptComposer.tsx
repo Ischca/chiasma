@@ -613,17 +613,17 @@ export const PromptComposer = React.memo<PromptComposerProps>(({
                         {
                           id: "auto_approve" as const,
                           label: "フルオート実行",
-                          sub: "隔離Worktree内全権",
+                          sub: "作業範囲: 読み書き・コマンド / 要承認: なし / 変更対象: 選択環境",
                         },
                         {
                           id: "ask_permission" as const,
                           label: "代わりに承認 (都度確認)",
-                          sub: "変更・実行前にカード承認",
+                          sub: "作業範囲: 調査＋提案 / 要承認: 変更・コマンド / 変更対象: 承認後のみ",
                         },
                         {
                           id: "plan_only" as const,
                           label: "読み取り専用 (Planのみ)",
-                          sub: "調査・設計のみ",
+                          sub: "作業範囲: 読取・設計のみ / 要承認: 変更不可 / 変更対象: なし",
                         },
                       ]
                     ).map((mode) => (

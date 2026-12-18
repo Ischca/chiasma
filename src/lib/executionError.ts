@@ -17,6 +17,8 @@ export interface ExecutionErrorDescription {
   title: string;
   source: string;
   message: string;
+  impact: string;
+  nextAction: string;
   action: ExecutionErrorAction;
   resetsAtEpoch?: number | undefined;
 }
@@ -150,25 +152,64 @@ function formatResetHintJa(resetsAtEpoch?: number): string {
     : `${hh}:${mm}頃にリセット予定です。`;
 }
 
+function extractMessageFromJsonRecord(nested: Record<string, unknown>, rawSource: string): string {
+  const candidates = [
+    nested["message"],
+    nested["error_message"],
+    nested["reason"],
+    nested["detail"],
+    nested["summary"],
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  const errCode = typeof nested["code"] === "string" ? nested["code"].trim() : "";
+  return errCode ? `エラーコード: ${errCode}` : rawSource;
+}
+
 function parseErrorPayload(rawSource: string): {
   message: string;
   code: string;
+  isRawJson: boolean;
   payloadError?: Record<string, unknown>;
 } {
   try {
     const payload: unknown = JSON.parse(rawSource);
     if (!isRecord(payload)) {
-      return { message: rawSource, code: "" };
+      return { message: rawSource, code: "", isRawJson: false };
     }
     const nested = isRecord(payload["error"]) ? payload["error"] : payload;
     return {
-      message: typeof nested["message"] === "string" ? nested["message"] : rawSource,
+      message: extractMessageFromJsonRecord(nested, rawSource),
       code: typeof nested["code"] === "string" ? nested["code"] : "",
+      isRawJson: true,
       payloadError: nested,
     };
   } catch {
-    return { message: rawSource, code: "" };
+    return { message: rawSource, code: "", isRawJson: false };
   }
+}
+
+function sanitizeHumanCause(text: string, isRawJson: boolean): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "実行中にエラーが発生しました。";
+  if (/approval\s+policy\s+is\s+never/i.test(trimmed)) {
+    return "実行承認ポリシーが「never」に設定されているため、確認が必要な操作を実行できませんでした。";
+  }
+  if (/enoent|no such file or directory|作業ディレクトリ.*存在|worktree.*missing|does not exist/i.test(trimmed)) {
+    return "作業ディレクトリまたは対象パスが見つからないため、処理を続行できませんでした。";
+  }
+  if (/\bexit_failure\b/i.test(trimmed) || isGenericExitError(trimmed)) {
+    const cleaned = trimmed
+      .replace(/\bexit_failure\b\s*[:：-]?\s*/gi, "")
+      .replace(/\{[\s\S]*\}/g, "")
+      .trim();
+    return cleaned || "エージェントの実行プロセスが異常終了しました。";
+  }
+  if (isRawJson && trimmed.startsWith("{")) {
+    return "プロバイダーから構造化エラーが返されました（原文は詳細を参照）。";
+  }
+  return trimmed;
 }
 
 interface ErrorMatchRule {
@@ -177,6 +218,8 @@ interface ErrorMatchRule {
   pattern: RegExp;
   title: string;
   action: ExecutionErrorAction;
+  impact: string;
+  nextAction: string;
   buildMessage: (resetHint: string) => string;
 }
 
@@ -187,8 +230,10 @@ const ERROR_MATCH_RULES: readonly ErrorMatchRule[] = [
     pattern: AUTH_ERROR_PATTERN,
     title: "ログインを確認してください",
     action: "auth",
+    impact: "このエージェントでの処理が停止しています（完了扱いではありません）。",
+    nextAction: "再ログインするか、別のエージェントに切り替えて再試行してください。",
     buildMessage: () =>
-      "設定の「エージェント & CLI」で接続状態を確認し、再ログイン後に再実行してください。すぐに続けたい場合は、別のエージェントに切り替えて再実行できます。",
+      "認証が切れているか未ログインです。再ログインするか、別のエージェントに切り替えて続行してください。",
   },
   {
     kind: "quota",
@@ -197,10 +242,12 @@ const ERROR_MATCH_RULES: readonly ErrorMatchRule[] = [
       /insufficient_quota|quota\s*exceeded|usage\s*limit|billing|credit\s*balance|利用上限|クォータ/i,
     title: "利用上限（クォータ）に達しました",
     action: "switch_model",
+    impact: "現在のモデル・プロバイダーでは応答を生成できません。",
+    nextAction: "別のモデルまたはプロバイダーに切り替えて再実行してください。",
     buildMessage: (resetHint) =>
       resetHint
-        ? `${resetHint}別のモデルやプロバイダーに切り替えて続行できます。`
-        : "利用上限に達しています。別のモデルやプロバイダーに切り替えるか、プラン状態を確認してください。",
+        ? `${resetHint}利用上限に達しています。`
+        : "利用上限に達しています。",
   },
   {
     kind: "rate_limit",
@@ -209,10 +256,12 @@ const ERROR_MATCH_RULES: readonly ErrorMatchRule[] = [
       /rate[_ ]?limit|too many requests|\b429\b|requests per minute|tokens per minute|limit_reached|レート制限/i,
     title: "レート制限に達しました",
     action: "switch_model",
+    impact: "一時的にリクエストが制限され、応答が中断しています。",
+    nextAction: "時間をおいて再実行するか、別のモデルに切り替えてください。",
     buildMessage: (resetHint) =>
       resetHint
-        ? `${resetHint}待ってから再実行するか、別のモデルに切り替えてください。`
-        : "一時的なレート制限に達しました。少し待って再実行するか、別のモデルに切り替えてください。",
+        ? `${resetHint}一時的なレート制限に達しました。`
+        : "一時的なレート制限に達しました。",
   },
   {
     kind: "overloaded",
@@ -220,8 +269,10 @@ const ERROR_MATCH_RULES: readonly ErrorMatchRule[] = [
     pattern: /overloaded|server is busy|temporarily unavailable|at capacity|\b503\b|\b529\b/i,
     title: "モデルサーバーが混雑しています",
     action: "switch_model",
+    impact: "サーバー高負荷のため応答を完了できませんでした。",
+    nextAction: "少し待って再実行するか、別のモデルに切り替えてください。",
     buildMessage: () =>
-      "サーバーが一時的に高負荷です。少し待って再実行するか、別のモデルに切り替えてください。",
+      "サーバーが一時的に高負荷です。",
   },
   {
     kind: "model",
@@ -229,10 +280,31 @@ const ERROR_MATCH_RULES: readonly ErrorMatchRule[] = [
     pattern: /model.*(?:not supported|not found|does not exist)|unsupported model/i,
     title: "このモデルは利用できません",
     action: "model",
+    impact: "選択中のモデルでは処理を開始できません。",
+    nextAction: "別のモデルを選択するか、CLI のバージョン・接続状態を確認してください。",
     buildMessage: () =>
-      "CLIのバージョン・接続状態を確認して再試行するか、別のモデルを選択してください。",
+      "指定されたモデルが未対応または見つかりませんでした。",
   },
 ];
+
+function resolveGenericAdvice(message: string): { impact: string; nextAction: string } {
+  if (/approval\s+policy\s+is\s+never/i.test(message)) {
+    return {
+      impact: "承認が必要なコマンドや変更がブロックされ、処理が停止しています。",
+      nextAction: "承認モードを確認・変更してから再試行してください。",
+    };
+  }
+  if (/enoent|no such file or directory|作業ディレクトリ|worktree|does not exist/i.test(message)) {
+    return {
+      impact: "対象ディレクトリを参照できず、このターンは完了していません。",
+      nextAction: "リポジトリ / Worktree のパスを確認し、必要なら再作成して再試行してください。",
+    };
+  }
+  return {
+    impact: "この処理は完了していません（完了扱いではありません）。",
+    nextAction: "技術詳細を確認のうえ、再試行または設定見直しを行ってください。",
+  };
+}
 
 export function describeExecutionError(
   raw: string,
@@ -243,7 +315,7 @@ export function describeExecutionError(
   const source = (!error || isGenericExitError(error)) && trimmedDiagnostic
     ? trimmedDiagnostic
     : error;
-  const { message, code, payloadError } = parseErrorPayload(source);
+  const { message, code, isRawJson, payloadError } = parseErrorPayload(source);
   const resetsAtEpoch = extractResetEpoch(`${source}\n${message}`, payloadError);
   const resetHint = formatResetHintJa(resetsAtEpoch);
 
@@ -252,7 +324,9 @@ export function describeExecutionError(
       kind: "resume",
       source,
       title: "CLIの会話を再開できませんでした",
-      message,
+      message: sanitizeHumanCause(message, isRawJson),
+      impact: "前回の会話コンテキストを引き継げず停止しています。",
+      nextAction: "再試行で新しい会話として続行してください。",
       action: "retry",
       resetsAtEpoch,
     };
@@ -267,16 +341,22 @@ export function describeExecutionError(
       source,
       title: matched.title,
       message: matched.buildMessage(resetHint),
+      impact: matched.impact,
+      nextAction: matched.nextAction,
       action: matched.action,
       resetsAtEpoch,
     };
   }
 
+  const cleanMessage = sanitizeHumanCause(message, isRawJson);
+  const advice = resolveGenericAdvice(`${source}\n${message}`);
   return {
     kind: "generic",
     source,
     title: "実行を完了できませんでした",
-    message: message || "時間をおいて再実行してください。",
+    message: cleanMessage,
+    impact: advice.impact,
+    nextAction: advice.nextAction,
     action: "retry",
     resetsAtEpoch,
   };

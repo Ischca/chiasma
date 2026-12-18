@@ -8,7 +8,8 @@ import type {
 import { goalRequest, GOAL_UPDATE_REQUIRED } from "../lib/goalClient";
 import { resolveManagedPanelStatusLabel } from "../lib/providerAuth";
 import type { StreamRawEvent } from "../lib/sessionStream";
-import { isGenericExitError } from "../lib/executionError";
+import { describeExecutionError, isGenericExitError } from "../lib/executionError";
+import { formatHierarchicalStatus } from "../lib/statusHierarchy";
 import { shouldPollOrchestratorRun } from "../lib/orchestratorPolling";
 import { runAwaitsAnswer } from "../lib/orchestratorTimeline";
 import { MASTER_MODEL_CATALOG, UNIFIED_MODEL_CATALOG, getEffortShortLabel, isReasoningEffort } from "../lib/modelCatalog";
@@ -460,6 +461,38 @@ function formatRunModelLabel(rawModel: string, agent: AgentKind): string {
   return `${base}${eff}`.trim();
 }
 
+function resolveRunHierarchyReason(run: OrchestratorRun): string | undefined {
+  if (run.last_error) return describeExecutionError(run.last_error).message;
+  if (run.status === "paused") return "一時停止中です";
+  if (run.status === "needs_input") return run.question || "確認・回答待ちです";
+  return undefined;
+}
+
+function resolveRunHierarchyNextAction(
+  run: OrchestratorRun,
+  activeStep: OrchestratorSubtask | undefined
+): string | undefined {
+  if (run.status === "paused") return "「計画を再開」で次の工程へ進みます";
+  if (run.status === "needs_input") return "質問に回答すると実行を再開します";
+  if (activeStep?.status === "running") return `「${activeStep.title}」の完了を待っています`;
+  return undefined;
+}
+
+function buildRunStatusHierarchy(run: OrchestratorRun) {
+  const activeStep =
+    run.subtasks.find((s) => s.status === "running") ??
+    run.subtasks.find((s) => s.status === "failed") ??
+    run.subtasks.find((s) => s.status === "pending");
+  return formatHierarchicalStatus({
+    sessionName: run.objective || "現在のセッション",
+    sessionStatusLabel: runStatusLabel(run),
+    stepName: activeStep?.title,
+    stepStatusLabel: activeStep ? (ACTIVITY_STATUS_LABELS[activeStep.status] ?? activeStep.status) : undefined,
+    reason: resolveRunHierarchyReason(run),
+    nextAction: resolveRunHierarchyNextAction(run, activeStep),
+  });
+}
+
 // eslint-disable-next-line complexity -- オーケストレータカードの状態表示分岐のため許容
 export function OrchestratorRunCard({
   run,
@@ -484,6 +517,7 @@ export function OrchestratorRunCard({
   const workerLabel = formatRunModelLabel(run.worker_model, run.worker_agent);
   const isDirectAnswer = !isDirectPlan && run.status === "complete" && run.subtasks.length === 0;
   const activity = (run.activity ?? []).map((item, index) => ({ item, index }));
+  const statusHierarchy = buildRunStatusHierarchy(run);
   if (isDirectAnswer) {
     return (
       <section
@@ -530,6 +564,20 @@ export function OrchestratorRunCard({
             {runStatusLabel(run)}
           </span>
         </summary>
+        {run.status !== "complete" && (
+          <div className="status-hierarchy-block" data-testid="orch-status-hierarchy">
+            <div className="status-hierarchy-session">{statusHierarchy.sessionLine}</div>
+            {statusHierarchy.stepLine && (
+              <div className="status-hierarchy-step">{statusHierarchy.stepLine}</div>
+            )}
+            {statusHierarchy.reasonLine && (
+              <div className="status-hierarchy-reason">{statusHierarchy.reasonLine}</div>
+            )}
+            {statusHierarchy.nextActionLine && (
+              <div className="status-hierarchy-next">{statusHierarchy.nextActionLine}</div>
+            )}
+          </div>
+        )}
         <p className="goal-next-action">
           計画・レビュー {orchLabel} · 作業 {workerLabel}
         </p>

@@ -3737,8 +3737,16 @@ export function App() {
       ? resolveSessionStopReasonFor(composerSession, managedRunStates)
       : "none";
   const composerAuthRequired = composerStopReason === "auth_required";
+  const composerManagedFailure = composerSession
+    ? managedRunFailures[`orchestrator:${composerSession.id}`] ??
+      managedRunFailures[`goal:${composerSession.id}`]
+    : undefined;
   const composerHasLatestFailure = Boolean(
-    composerSession && !composerRunning && findLatestErrorSinceLastUser(composerSession.sessionLogs)
+    composerSession &&
+      !composerRunning &&
+      (findLatestErrorSinceLastUser(composerSession.sessionLogs) ||
+        Boolean(composerManagedFailure) ||
+        composerStopReason === "error")
   );
   const composerHasAssistantReply = hasAssistantReplySinceLastUser(
     composerSession?.sessionLogs

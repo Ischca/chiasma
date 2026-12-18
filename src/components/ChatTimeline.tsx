@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ExecutionError } from "./ExecutionError";
-import { findFailureDiagnostic, isGenericExitError } from "../lib/executionError";
+import { describeExecutionError, findFailureDiagnostic, isGenericExitError } from "../lib/executionError";
 import { latestRunTurnId, runAwaitsAnswer, shouldRenderSubmissionReply, stopReasonTurnId } from "../lib/orchestratorTimeline";
 import { appendStreamLogEntries, collectDelegatedSubagents, isAssistantReplyEntry, matchToolResults, processIncomingStreamEvents, type DelegatedSubagent } from "../lib/sessionStream";
 import type {
@@ -426,7 +426,7 @@ const ResponseGroupRow = React.memo<ResponseGroupRowProps>(({
           <span className="chat-tool-chevron"><IconChevronDown /></span>
           <span className="chat-tool-cmd">{e.toolCommand}</span>
           {pending && <span>実行中</span>}
-          {toolResult?.isError && <span className="chat-turn-history-errors">エラー</span>}
+          {toolResult?.isError && <span className="chat-tool-error-note">失敗</span>}
         </summary>
         <pre className="chat-tool-output">
           {toolResult ? toolResult.content || "出力なし" : pending ? "結果を待っています" : "結果なし"}
@@ -506,13 +506,31 @@ const ResponseGroupRow = React.memo<ResponseGroupRowProps>(({
   }
 
   if (isErrorEntry(e)) {
+    const desc = describeExecutionError(e.content);
+    const hasDetails = Boolean(desc.source && desc.source !== desc.message);
     return (
       <div className="chat-error-card">
         <div className="chat-error-title">
           <IconXCircle />
-          <span>実行エラー</span>
+          <span>{desc.title}</span>
         </div>
-        <pre className="chat-error-body">{e.content}</pre>
+        <div className="chat-error-summary-grid">
+          <p className="chat-error-message">
+            <span className="chat-error-field-label">原因:</span> {desc.message}
+          </p>
+          <p className="chat-error-impact">
+            <span className="chat-error-field-label">影響:</span> {desc.impact}
+          </p>
+          <p className="chat-error-next">
+            <span className="chat-error-field-label">対応先:</span> {desc.nextAction}
+          </p>
+        </div>
+        {hasDetails && (
+          <details className="chat-error-details">
+            <summary>技術詳細（原文）</summary>
+            <pre className="chat-error-body">{desc.source}</pre>
+          </details>
+        )}
       </div>
     );
   }
@@ -852,15 +870,22 @@ function FoldedHistoryBadges(props: {
   warningCount: number;
   infoCount: number;
 }) {
+  const issueParts = [
+    props.errorCount > 0 ? `エラー ${props.errorCount}件` : "",
+    props.warningCount > 0 ? `警告 ${props.warningCount}件` : "",
+    props.infoCount > 0 ? `案内 ${props.infoCount}件` : "",
+  ].filter(Boolean);
   return (
     <>
       <span className="chat-turn-history-count">{props.countText}</span>
       {props.latestStepSummary && (
         <span className="chat-turn-history-preview">{props.latestStepSummary}</span>
       )}
-      {props.errorCount > 0 && <span className="chat-turn-history-errors">エラー {props.errorCount}</span>}
-      {props.warningCount > 0 && <span className="chat-turn-history-warnings">警告 {props.warningCount}</span>}
-      {props.infoCount > 0 && <span className="chat-turn-history-info">案内 {props.infoCount}</span>}
+      {issueParts.length > 0 && (
+        <span className={props.errorCount > 0 ? "chat-turn-history-errors" : "chat-turn-history-warnings"}>
+          {issueParts.join(" · ")}
+        </span>
+      )}
     </>
   );
 }
