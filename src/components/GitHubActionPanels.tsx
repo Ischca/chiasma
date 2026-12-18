@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  formatBranchDeleteNotice,
+  formatMergeResultNotice,
   isPrSelfAuthored,
   postGitHubAction,
   summarizePrMergeReadiness,
@@ -9,6 +9,7 @@ import {
 import type { SessionLinkTarget } from "../lib/githubIssues";
 import { collectSessionLinkCandidates } from "../lib/githubPullRequests";
 import type { EpicGroup, GitHubPrDetail, QuickStandaloneSession } from "../types/kanban";
+import { GitHubActionErrorMessage } from "./GitHubActionMessage";
 import { GitHubMarkdownComposer } from "./GitHubMarkdownComposer";
 import {
   IconBranch,
@@ -192,7 +193,9 @@ export const GitHubUnifiedMergePanel: React.FC<{
   const [method, setMethod] = useState<MergeMethod>("squash");
   const [deleteBranch, setDeleteBranch] = useState(!isFork);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; detail?: string | undefined } | null>(
+    null
+  );
 
   useEffect(() => {
     setDeleteBranch(!isFork);
@@ -216,12 +219,12 @@ export const GitHubUnifiedMergePanel: React.FC<{
     });
     setBusy(false);
     if (!res.ok) {
-      setError(res.error || "PR のマージに失敗しました");
+      setError({ message: res.error || "PR のマージに失敗しました", detail: res.errorDetail });
+      // The bridge reply was lost, so only a fresh PR state tells whether the merge landed.
+      if (res.outcomeUnknown) void onRefreshAll();
       return;
     }
-    onBranchDeleteNotice(
-      formatBranchDeleteNotice(res.branchDeleteStatus, res.branchDeleteMessage)
-    );
+    onBranchDeleteNotice(formatMergeResultNotice(res));
     onClose();
     await onRefreshAll();
   };
@@ -283,11 +286,7 @@ export const GitHubUnifiedMergePanel: React.FC<{
         </button>
       </div>
 
-      {error && (
-        <div className="gh-action-error" role="alert">
-          {error}
-        </div>
-      )}
+      {error && <GitHubActionErrorMessage message={error.message} detail={error.detail} />}
     </section>
   );
 };

@@ -21,6 +21,7 @@ import {
   type ActiveActionPanel,
   type MoreMenuItem,
 } from "./GitHubActionPanels";
+import { GitHubActionErrorMessage, GitHubActionNotice } from "./GitHubActionMessage";
 import { GitHubMetadataChipsBar } from "./GitHubMetadataChipsBar";
 import {
   GitHubPullRequestDetailTabs,
@@ -425,17 +426,9 @@ const PrUnifiedControls: React.FC<{
         onError={setActionError}
       />
 
-      {actionError && (
-        <div className="gh-action-error" role="alert">
-          {actionError}
-        </div>
-      )}
+      {actionError && <GitHubActionErrorMessage message={actionError} />}
 
-      {branchDeleteNotice && (
-        <div className={`gh-branch-delete-notice ${branchDeleteNotice.tone}`} role="status">
-          {branchDeleteNotice.text}
-        </div>
-      )}
+      {branchDeleteNotice && <GitHubActionNotice notice={branchDeleteNotice} />}
 
       {postNotice && (
         <div className="gh-branch-delete-notice info gh-post-notice-bar" role="status">
