@@ -8158,6 +8158,17 @@ export function App() {
         dataUrl: img.dataUrl,
       })
     );
+    // Every mode hands images to the agent by saved path, so an unsaved image would silently
+    // reach the agent as a bare label. Keep the draft and let the user resend instead.
+    if (uploadedImagePaths.length !== submittedImages.length) {
+      setPromptInput(trimmedInput);
+      setPastedImages(
+        submittedImages.map((img, idx) => ({ ...img, savedPath: imageSaveResults[idx] || img.savedPath }))
+      );
+      setAttachedContextItems(submittedContext);
+      setToastMessage("添付画像を保存できませんでした。もう一度送信してください。");
+      return;
+    }
 
     if (goalMode || orchestratorMode) {
       const existingQuick = centerMode === "new_session" ? null : activeQuickSession;
@@ -8244,9 +8255,6 @@ export function App() {
           ...img,
           savedPath: submittedChatImages[index]?.savedPath,
         }));
-        if (isOrch && uploadedImagePaths.length !== submittedImages.length) {
-          throw new Error("添付画像を保存できませんでした。もう一度送信してください。");
-        }
         let supplement = false;
         let progressReply = "";
         let question = false;

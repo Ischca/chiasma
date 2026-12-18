@@ -7,6 +7,8 @@ mod cli_llm;
 pub mod connectivity;
 pub mod context_spine_store;
 pub mod goals;
+#[cfg(test)]
+mod image_attachment_tests;
 mod harness_sync;
 pub mod orchestrator;
 pub mod projects;
@@ -32,7 +34,7 @@ use workspace_store::{CachedWorkspaceSnapshot, WorkspaceMetadataCache};
 use agent_kanban_core::{
     acp::{self, AcpPromptConfig},
     adapters::{
-        antigravity::AntigravityAdapter, claude::ClaudeCodeAdapter, codex::CodexAdapter,
+        antigravity::AntigravityAdapter, attachments, claude::ClaudeCodeAdapter, codex::CodexAdapter,
         github::GitHubIssuesAdapter, AgentAdapter, AgentLaunchCommand, IssueTrackerAdapter,
         SessionLaunchOptions,
     },
@@ -1520,6 +1522,7 @@ impl DesktopAppState {
 
     /// Ensures an isolated Git worktree, injects the active 8-component Harness² profile and unified AgentToolRegistry manifest,
     /// and spawns the target CLI agent with explicit `model_variant` and `approval_mode` flags.
+    /// `image_paths` take the same sanitized native + prompt-path route as Direct turns.
     pub fn spawn_direct_worktree_session_with_options(
         &self,
         session_id: &str,
@@ -1529,8 +1532,9 @@ impl DesktopAppState {
         prompt: &str,
         model_variant: Option<&str>,
         approval_mode: Option<&str>,
+        image_paths: &[String],
     ) -> Result<(String, u32, WorktreeInfo, String, u32), String> {
-        self.spawn_direct_worktree_session_v2(
+        self.spawn_direct_worktree_session_v3(
             session_id,
             title,
             base_branch,
@@ -1541,6 +1545,7 @@ impl DesktopAppState {
             None,
             None,
             None,
+            image_paths,
         )
     }
 
@@ -2232,29 +2237,11 @@ impl DesktopAppState {
             format!("{}{}", base_continuity_context, orch_handoff)
         };
 
-        let valid_images: Vec<String> = image_paths
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.contains('\0')
-                    && Path::new(s).is_file()
-                    && (s.contains("/.chiasma/attachments/")
-                        || s.starts_with(&live_wt.path)
-                        || s.starts_with(&active_repo))
-            })
-            .take(6)
-            .collect();
-
-        let image_context = if valid_images.is_empty() {
-            String::new()
-        } else {
-            let lines: Vec<String> = valid_images
-                .iter()
-                .map(|p| format!("- {}", p))
-                .collect();
-            format!("\n\n## Attached Screenshots / Images\n{}", lines.join("\n"))
-        };
+        let valid_images = attachments::sanitize_turn_image_paths(
+            image_paths,
+            &[live_wt.path.as_str(), active_repo.as_str()],
+        );
+        let image_context = attachments::image_prompt_section(&valid_images);
 
         let tc_id = match agent {
             AgentKind::ClaudeCode => "claude_code",
