@@ -3,8 +3,8 @@ use crate::{orchestrator::Activity, DesktopAppState};
 use agent_kanban_core::{
     acp::{self, AcpPromptConfig},
     adapters::{
-        antigravity::AntigravityAdapter, claude::ClaudeCodeAdapter, codex::CodexAdapter,
-        SessionLaunchOptions,
+        antigravity::AntigravityAdapter, attachments, claude::ClaudeCodeAdapter,
+        codex::CodexAdapter, SessionLaunchOptions,
     },
     atomic_write_string,
     json::JsonValue as J,
@@ -1405,6 +1405,38 @@ pub(crate) fn launch_agent_turn(
     )
 }
 
+/// Managed turns hand images over exactly like Direct turns: the sanitized paths go to the
+/// provider's native image input and are also listed in the prompt, so providers without image
+/// input (Claude Code `-p`, the non-ACP Antigravity CLI) can still open the saved files.
+struct TurnImageInputs {
+    paths: Vec<String>,
+    prompt: String,
+    resident_prompt: Option<(u32, String)>,
+}
+
+impl TurnImageInputs {
+    fn new(
+        state: &DesktopAppState,
+        cwd: &str,
+        image_paths: &[String],
+        prompt: &str,
+        resident_prompt: Option<(u32, &str)>,
+    ) -> Self {
+        let repo_path = state.current_repo_path();
+        let paths = attachments::sanitize_turn_image_paths(image_paths, &[cwd, repo_path.as_str()]);
+        let section = attachments::image_prompt_section(&paths);
+        Self {
+            prompt: format!("{prompt}{section}"),
+            resident_prompt: resident_prompt.map(|(pid, text)| (pid, format!("{text}{section}"))),
+            paths,
+        }
+    }
+
+    fn resident(&self) -> Option<(u32, &str)> {
+        self.resident_prompt.as_ref().map(|(pid, text)| (*pid, text.as_str()))
+    }
+}
+
 /// Approval for one agent turn. `mode` may be narrowed for the phase (`plan_only` for planners,
 /// researchers and reviewers), while `unattended` says the whole run is full auto, so a
 /// permission prompt from that read-only phase has no one to answer it.
@@ -1433,6 +1465,9 @@ pub(crate) fn launch_agent_turn_with_harness(
     resident_codex: bool,
 ) -> Result<u32, String> {
     let LaunchApproval { mode: approval, unattended } = approval;
+    let images = TurnImageInputs::new(state, cwd, image_paths, prompt, resident_prompt);
+    let (image_paths, prompt, resident_prompt) =
+        (images.paths.as_slice(), images.prompt.as_str(), images.resident());
     let kind = agent(agent_id);
     let binary = lock_or_recover(&state.toolchains)
         .iter()

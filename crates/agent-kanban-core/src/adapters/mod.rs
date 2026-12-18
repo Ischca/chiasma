@@ -1,4 +1,5 @@
 pub mod antigravity;
+pub mod attachments;
 pub mod claude;
 pub mod codex;
 pub mod github;
