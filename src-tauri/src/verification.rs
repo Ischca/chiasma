@@ -1,6 +1,7 @@
 use agent_kanban_core::harness2::{
     HarnessComponentKind, HarnessProfile, HarnessWorktreeVerificationResult,
 };
+use agent_kanban_core::metrics::{self, Key as MetricKey};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
@@ -435,9 +436,46 @@ impl VerificationCoordinator {
         caller_branch: &str,
         exec: impl FnOnce() -> HarnessWorktreeVerificationResult,
     ) -> (HarnessWorktreeVerificationResult, GateKeyOutcome) {
+        let mut span = metrics::span("verification.run");
+        let (result, outcome, cache) = self.run_deduped_inner(
+            repo_root,
+            worktree_path,
+            scope,
+            profile,
+            caller_session_id,
+            caller_branch,
+            exec,
+        );
+        span.label(MetricKey::Scope, &normalize_scope(scope));
+        span.label(MetricKey::Cache, cache);
+        span.set(MetricKey::Passed, result.passed);
+        span.label(
+            MetricKey::Outcome,
+            match outcome {
+                GateKeyOutcome::Verified(_) => "verified",
+                GateKeyOutcome::ChangedDuringRun => "changed_during_run",
+                GateKeyOutcome::FingerprintUnavailable => "fingerprint_unavailable",
+            },
+        );
+        (result, outcome)
+    }
+
+    /// `cache` is `hit` (reused a cached pass), `shared` (waited for an identical in-flight run),
+    /// `miss` (ran the scripts) or `unkeyed` (no fingerprint, so caching was impossible).
+    #[expect(clippy::too_many_arguments, reason = "run_deduped_with_key の引数をそのまま受け渡す内部関数")]
+    fn run_deduped_inner(
+        &self,
+        repo_root: &str,
+        worktree_path: &str,
+        scope: &str,
+        profile: &HarnessProfile,
+        caller_session_id: &str,
+        caller_branch: &str,
+        exec: impl FnOnce() -> HarnessWorktreeVerificationResult,
+    ) -> (HarnessWorktreeVerificationResult, GateKeyOutcome, &'static str) {
         let Some(key) = compute_input_key(repo_root, worktree_path, profile, scope) else {
             let _permit = self.acquire_permit();
-            return (exec(), GateKeyOutcome::FingerprintUnavailable);
+            return (exec(), GateKeyOutcome::FingerprintUnavailable, "unkeyed");
         };
 
         if let Some(cached) = self.cached_result(&key) {
@@ -449,6 +487,7 @@ impl VerificationCoordinator {
                     worktree_path,
                 ),
                 GateKeyOutcome::Verified(key),
+                "hit",
             );
         }
 
@@ -479,10 +518,13 @@ impl VerificationCoordinator {
                             worktree_path,
                         ),
                         GateKeyOutcome::Verified(key),
+                        "shared",
                     );
                 }
                 drop(guard);
-                self.exec_and_verify_key(repo_root, worktree_path, scope, profile, exec)
+                let (result, outcome) =
+                    self.exec_and_verify_key(repo_root, worktree_path, scope, profile, exec);
+                (result, outcome, "miss")
             }
             Err(slot) => {
                 let mut cleanup = InFlightCleanup {
@@ -516,7 +558,7 @@ impl VerificationCoordinator {
                         GateKeyOutcome::Verified(after)
                     }
                 };
-                (result, outcome)
+                (result, outcome, "miss")
             }
         }
     }

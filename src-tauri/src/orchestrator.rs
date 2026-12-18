@@ -12,6 +12,7 @@ use agent_kanban_core::{
     atomic_write_string,
     json::JsonValue as J,
     lock_or_recover,
+    metrics::{self, Key as MetricKey},
     models::{HarnessMode, SessionStatus, StructuredSessionEvent},
     runner::{SessionOrigin, SessionStreamSnapshot},
     truncate_utf8_bytes,
@@ -87,6 +88,8 @@ pub(crate) struct Activity {
     pub(crate) last_progress_at: u64,
     answer_len: Option<u64>,
     reported_tasks: Vec<String>,
+    /// Wall-clock start, persisted so a phase that spans an app restart still gets a duration.
+    started_at_ms: u64,
 }
 
 impl Activity {
@@ -104,6 +107,7 @@ impl Activity {
             ("processed_event_seq", n(self.processed_event_seq)),
             ("last_progress_at", n(self.last_progress_at)),
             ("answer_len", self.answer_len.map_or(J::Null, n)),
+            ("started_at_ms", n(self.started_at_ms)),
             (
                 "reported_tasks",
                 J::Array(self.reported_tasks.iter().map(|id| s(id)).collect()),
@@ -134,6 +138,7 @@ impl Activity {
             processed_event_seq,
             last_progress_at: number(value, "last_progress_at"),
             answer_len: value.get("answer_len").and_then(J::as_u64),
+            started_at_ms: number(value, "started_at_ms"),
             reported_tasks: value
                 .get("reported_tasks")
                 .and_then(J::as_array)
@@ -160,11 +165,31 @@ impl Activity {
             last_progress_at: now(),
             answer_len: None,
             reported_tasks: vec![],
+            started_at_ms: metrics::unix_ms(),
         }
     }
 
+    /// Updates the status and records an `orchestrator.phase` span when a live phase ends.
+    fn set_status(&mut self, status: &str) {
+        let was_live = self.is_live();
+        status.clone_into(&mut self.status);
+        if !was_live || self.is_live() || self.started_at_ms == 0 || !metrics::enabled() {
+            return;
+        }
+        let (model, effort) = metrics::model_spec_labels(&self.model);
+        let attrs = metrics::Attrs::new()
+            .label(MetricKey::Phase, &self.phase)
+            .label(MetricKey::Agent, &self.agent)
+            .opt(MetricKey::Model, model)
+            .opt(MetricKey::Effort, effort)
+            .label(MetricKey::Outcome, status)
+            .with(MetricKey::Pid, self.pid);
+        let elapsed = metrics::unix_ms().saturating_sub(self.started_at_ms);
+        metrics::record_span("orchestrator.phase", std::time::Duration::from_millis(elapsed), attrs);
+    }
+
     pub(crate) fn mark_interrupted(&mut self) {
-        self.status = "interrupted".into();
+        self.set_status("interrupted");
     }
 
     fn messages(&self) -> Vec<String> {
@@ -193,7 +218,7 @@ impl Activity {
         {
             self.record(snapshot)
         } else {
-            self.status = "interrupted".into();
+            self.set_status("interrupted");
             true
         }
     }
@@ -208,7 +233,7 @@ impl Activity {
         {
             self.record_with_seq(&ss.snapshot, ss.base_event_seq)
         } else {
-            self.status = "interrupted".into();
+            self.set_status("interrupted");
             true
         }
     }
@@ -289,7 +314,7 @@ impl Activity {
         self.processed_event_seq = total_seq;
         self.last_progress_at = now();
         self.external_session_id = external_session_id.cloned();
-        self.status = status.into();
+        self.set_status(status);
         true
     }
 }
@@ -1397,6 +1422,8 @@ pub struct OrchestratorStore {
     inner: Mutex<OrchestratorInner>,
     tick_lock: Mutex<()>,
     save_lock: Mutex<()>,
+    /// Time spent in each run status (planning, needs_input, queued, ...), including waits.
+    status_clock: Mutex<metrics::StatusClock>,
 }
 
 fn is_progress_question(prompt: &str) -> bool {
@@ -1666,6 +1693,7 @@ impl OrchestratorStore {
             }),
             tick_lock: Mutex::new(()),
             save_lock: Mutex::new(()),
+            status_clock: Mutex::new(metrics::StatusClock::new("orchestrator.status")),
         }
     }
 
@@ -1709,7 +1737,13 @@ impl OrchestratorStore {
         atomic_write_string(&path, payload).map_err(|e| e.to_string())
     }
 
+    fn observe_status_metrics(&self, inner: &OrchestratorInner) {
+        lock_or_recover(&self.status_clock)
+            .observe_and_emit(inner.records.iter().map(|run| (run.id.as_str(), run.status.as_str())));
+    }
+
     fn save_inner(&self, inner: &OrchestratorInner) -> Result<(), String> {
+        self.observe_status_metrics(inner);
         let (repo, payload) = Self::save_payload(inner)?;
         self.write_payload(&repo, &payload)
     }
@@ -2963,6 +2997,7 @@ impl OrchestratorStore {
                 }
             }
             let save_payload = if changed {
+                self.observe_status_metrics(&inner);
                 Self::save_payload(&inner).ok()
             } else {
                 None
@@ -5377,6 +5412,10 @@ fn advance_or_plan_with_precheck(
                 return Ok(Vec::new());
             }
             if let Some(skip_summary) = compute_review_skip_summary(state, run, review_precheck) {
+                metrics::event(
+                    "orchestrator.review_skipped",
+                    metrics::Attrs::new().with(MetricKey::Run, metrics::Label::hashed(&run.id)),
+                );
                 run.review_summary = skip_summary;
                 run.manual_review_requested = false;
                 run.status = "complete".into();
@@ -8450,6 +8489,7 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             after_log_id: String::new(),
             answer_len: Some(0),
             reported_tasks: Vec::new(),
+            started_at_ms: 0,
             events: Vec::new(),
         }];
         claude_run.subtasks = vec![OrchestratorSubtask {
@@ -8611,6 +8651,7 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             after_log_id: String::new(),
             answer_len: Some(0),
             reported_tasks: Vec::new(),
+            started_at_ms: 0,
             events: Vec::new(),
         });
         run.answer.push_str("\n404エラーも追加してください");
@@ -8652,6 +8693,7 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             after_log_id: String::new(),
             answer_len: Some(run.answer.len() as u64),
             reported_tasks: Vec::new(),
+            started_at_ms: 0,
             events: Vec::new(),
         });
         let review_repeat = obj(vec![

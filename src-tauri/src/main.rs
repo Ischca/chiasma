@@ -228,6 +228,8 @@ fn main() {
     if args.iter().any(|a| a == "--probe") {
         return;
     }
+    // Local-only timing data; never sent anywhere. `CHIASMA_METRICS=0` turns it off.
+    agent_kanban_core::metrics::init(&state.chiasma_home_dir().join("metrics"));
     let server_only = args.iter().any(|a| a == "--server-only" || a == "--headless");
     if !server_only && try_launch_native_desktop(&repo_dir) {
         return;

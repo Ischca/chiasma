@@ -54,7 +54,11 @@ Supported providers across all engines: `claude_code`, `codex`, `antigravity`.
 - **Frontend -> Rust Bridge**: All `fetch` / `apiFetch` calls in `src/` targeting `/api/...` must resolve to an active route in `src-tauri/src/server/` (`mod.rs`, `session_routes.rs`, `workspace_routes.rs`, `worktree_routes.rs`, `harness_routes.rs`, `browser_routes.rs`).
 - **Agent -> MCP Server**: All tools registered in `crates/agent-kanban-core/src/mcp.rs` must be handled in `KanbanMcpServer::handle_tool_call` or `src-tauri/src/server/harness_routes.rs`.
 
-## 5. Verification Commands
+## 5. Local Performance Metrics
+
+`crates/agent-kanban-core/src/metrics/` records spans/events to `<CHIASMA_HOME_DIR>/metrics/*.jsonl` (local only, async, bounded, type-enforced privacy). Instrumentation lives at the shared seams so every engine and provider is covered uniformly: `LiveProcessRunner` (`llm.turn` for Direct / Orchestrator / Goal / Subagent across `claude_code` / `codex` / `antigravity`), `OrchestratorStore` / `GoalStore` (`*.status` via `metrics::StatusClock`), `VerificationCoordinator` (`verification.run`), and `LocalBridgeServer::route_request` (`bridge.request`). See `docs/METRICS.md`.
+
+## 6. Verification Commands
 - `bun run check:wiring` — Runs `scripts/check-architecture-wiring.mjs` to verify:
   - `docs`: Required guardrail & architecture docs exist.
   - `mcp`: All MCP tools in `mcp.rs` have active handlers.

@@ -2063,6 +2063,16 @@ impl DesktopAppState {
         issue_number: Option<u64>,
         requested_worktree_path: Option<&str>,
     ) -> Result<(String, u32, WorktreeInfo, String, u32), String> {
+        // Worktree preparation, context-spine capsule and CLI spawn; the LLM turn itself is `llm.turn`.
+        let mut launch_span = agent_kanban_core::metrics::span("direct.launch");
+        launch_span.label(
+            agent_kanban_core::metrics::Key::Agent,
+            agent_kanban_core::runner::agent_metric_name(&agent),
+        );
+        launch_span.set(
+            agent_kanban_core::metrics::Key::PromptChars,
+            agent_kanban_core::metrics::text_len(prompt),
+        );
         let storage_root = self.current_repo_path();
         let (project_name, project_repos) = {
             let registry = lock_or_recover(&self.project_registry);

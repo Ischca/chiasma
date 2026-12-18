@@ -9,6 +9,7 @@ use agent_kanban_core::{
     atomic_write_string,
     json::JsonValue as J,
     lock_or_recover,
+    metrics::{self, Key as MetricKey},
     models::{AgentKind, HarnessMode, SessionMode, SessionStatus, StructuredSessionEvent},
     runner::{SessionOrigin, SessionStreamSnapshot},
     truncate_utf8_bytes,
@@ -544,6 +545,8 @@ pub struct GoalStore {
     inner: Mutex<GoalStoreInner>,
     tick_lock: Mutex<()>,
     save_lock: Mutex<()>,
+    /// Time spent in each goal status, the Goal counterpart of `orchestrator.status`.
+    status_clock: Mutex<metrics::StatusClock>,
 }
 
 enum GoalLaunchKind {
@@ -591,6 +594,7 @@ impl GoalStore {
             }),
             tick_lock: Mutex::new(()),
             save_lock: Mutex::new(()),
+            status_clock: Mutex::new(metrics::StatusClock::new("goal.status")),
         }
     }
 
@@ -629,7 +633,13 @@ impl GoalStore {
         atomic_write_string(&path, payload).map_err(|e| e.to_string())
     }
 
+    fn observe_status_metrics(&self, inner: &GoalStoreInner) {
+        lock_or_recover(&self.status_clock)
+            .observe_and_emit(inner.records.iter().map(|goal| (goal.id.as_str(), goal.status.as_str())));
+    }
+
     fn save_inner(&self, inner: &GoalStoreInner) -> Result<(), String> {
+        self.observe_status_metrics(inner);
         let (repo, payload) = Self::save_payload(inner)?;
         self.write_payload(&repo, &payload)
     }
@@ -1167,8 +1177,15 @@ impl GoalStore {
                 break;
             }
             let check_failures = if matches!(plan.kind, GoalLaunchKind::Review { planning: false, .. }) {
+                let mut check_span = metrics::span("goal.check_commands");
                 let (check_log, failures) =
                     run_criterion_check_commands(&plan.goal_snapshot.cwd, &plan.goal_snapshot.criteria);
+                check_span.set(MetricKey::Passed, failures.is_empty());
+                check_span.set(
+                    MetricKey::Count,
+                    plan.goal_snapshot.criteria.iter().filter(|c| !c.check_command.trim().is_empty()).count() as u64,
+                );
+                drop(check_span);
                 if !check_log.is_empty() {
                     plan.prompt = format!("{}\n\n{}", plan.prompt, check_log);
                 }
@@ -1332,6 +1349,7 @@ impl GoalStore {
                 }
             }
             let save_payload = if changed {
+                self.observe_status_metrics(&inner);
                 Self::save_payload(&inner).ok()
             } else {
                 None
