@@ -401,6 +401,11 @@ impl AgentAdapter for AntigravityAdapter {
         AgentKind::Antigravity
     }
 
+    /// agy has no usage field of its own; Claude-compatible `result` lines are still read.
+    fn parse_usage(&self, line: &str) -> Option<crate::metrics::UsageUpdate> {
+        crate::adapters::usage::parse_claude_usage(line)
+    }
+
     fn build_launch_command(
         &self,
         worktree_path: &str,

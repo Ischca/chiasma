@@ -1134,9 +1134,20 @@ impl LocalBridgeServer {
         raw_target: &str,
         body: &str,
     ) -> String {
+        let started = std::time::Instant::now();
         let (path, _query) = raw_target
             .split_once('?')
             .unwrap_or((raw_target, ""));
+        let response = Self::route_api(state, method, path, raw_target, body);
+        agent_kanban_core::metrics::observe_latency(
+            "bridge.request",
+            agent_kanban_core::metrics::Label::route(method, path),
+            started.elapsed(),
+        );
+        response
+    }
+
+    fn route_api(state: &DesktopAppState, method: &str, path: &str, raw_target: &str, body: &str) -> String {
         Self::route_workspace(state, method, path, raw_target, body)
             .or_else(|| Self::route_projects(state, method, path, raw_target, body))
             .or_else(|| Self::route_worktree(state, method, path, raw_target, body))
