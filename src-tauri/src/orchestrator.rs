@@ -90,6 +90,8 @@ pub(crate) struct Activity {
     reported_tasks: Vec<String>,
     /// Wall-clock start, persisted so a phase that spans an app restart still gets a duration.
     started_at_ms: u64,
+    /// Owning run id for metrics only (hashed when recorded); not persisted.
+    metrics_run: String,
 }
 
 impl Activity {
@@ -139,6 +141,7 @@ impl Activity {
             last_progress_at: number(value, "last_progress_at"),
             answer_len: value.get("answer_len").and_then(J::as_u64),
             started_at_ms: number(value, "started_at_ms"),
+            metrics_run: String::new(),
             reported_tasks: value
                 .get("reported_tasks")
                 .and_then(J::as_array)
@@ -166,6 +169,7 @@ impl Activity {
             answer_len: None,
             reported_tasks: vec![],
             started_at_ms: metrics::unix_ms(),
+            metrics_run: String::new(),
         }
     }
 
@@ -183,7 +187,11 @@ impl Activity {
             .opt(MetricKey::Model, model)
             .opt(MetricKey::Effort, effort)
             .label(MetricKey::Outcome, status)
-            .with(MetricKey::Pid, self.pid);
+            .with(MetricKey::Pid, self.pid)
+            .opt(
+                MetricKey::Run,
+                (!self.metrics_run.is_empty()).then(|| metrics::Label::hashed(&self.metrics_run)),
+            );
         let elapsed = metrics::unix_ms().saturating_sub(self.started_at_ms);
         metrics::record_span("orchestrator.phase", std::time::Duration::from_millis(elapsed), attrs);
     }
@@ -1186,6 +1194,7 @@ impl OrchestratorRun {
             .map_or(self.trigger_log_id.as_str(), |entry| text(entry, "id")).into();
         activity.answer_len = Some(self.answer.len() as u64);
         activity.reported_tasks = reported_tasks;
+        activity.metrics_run.clone_from(&self.id);
         self.activity.push(activity);
         if self.activity.len() > MAX_RUN_ACTIVITIES {
             let excess = self.activity.len() - MAX_RUN_ACTIVITIES;
@@ -6088,6 +6097,40 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
     }
 
     #[test]
+    fn orchestrator_run_records_phase_status_and_turn_metrics() {
+        let dir = std::env::temp_dir().join(format!("chiasma-orch-metrics-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(agent_kanban_core::metrics::init(&dir));
+        measure_orchestrator_input("codex", false, false, false);
+        assert!(agent_kanban_core::metrics::flush(std::time::Duration::from_secs(5)));
+        let records = agent_kanban_core::metrics::report::read_records(&dir, 0);
+        let mut phases_by_run: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for record in records.iter().filter(|r| r.name == "orchestrator.phase") {
+            if let (Some(run), Some(phase)) = (record.text("run"), record.text("phase")) {
+                phases_by_run.entry(run.to_string()).or_default().push(phase.to_string());
+            }
+        }
+        assert!(
+            phases_by_run.values().any(|phases| phases == &["plan", "worker", "worker", "review", "worker", "review"]),
+            "{phases_by_run:?}"
+        );
+        let statuses: Vec<_> = records
+            .iter()
+            .filter(|r| r.name == "orchestrator.status")
+            .filter_map(|r| r.text("status"))
+            .collect();
+        for status in ["ready_subtask", "executing_subtask", "ready_review"] {
+            assert!(statuses.contains(&status), "{status} missing from {statuses:?}");
+        }
+        let turn_origins: Vec<_> = records
+            .iter()
+            .filter(|r| r.name == "llm.turn" && r.text("agent") == Some("codex"))
+            .filter_map(|r| r.text("origin"))
+            .collect();
+        assert!(turn_origins.contains(&"managed") && turn_origins.contains(&"orchestrator_worker"), "{turn_origins:?}");
+    }
+
+    #[test]
     fn planner_and_reviewer_models_never_keep_persistent_effort() {
         assert_eq!(bound_planner_model("gpt-6.3-astra@persistent"), "gpt-6.3-astra@xhigh");
         assert_eq!(bound_planner_model("gpt-6.3-astra@high"), "gpt-6.3-astra@high");
@@ -8490,6 +8533,7 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             answer_len: Some(0),
             reported_tasks: Vec::new(),
             started_at_ms: 0,
+            metrics_run: String::new(),
             events: Vec::new(),
         }];
         claude_run.subtasks = vec![OrchestratorSubtask {
@@ -8652,6 +8696,7 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             answer_len: Some(0),
             reported_tasks: Vec::new(),
             started_at_ms: 0,
+            metrics_run: String::new(),
             events: Vec::new(),
         });
         run.answer.push_str("\n404エラーも追加してください");
@@ -8694,6 +8739,7 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             answer_len: Some(run.answer.len() as u64),
             reported_tasks: Vec::new(),
             started_at_ms: 0,
+            metrics_run: String::new(),
             events: Vec::new(),
         });
         let review_repeat = obj(vec![
