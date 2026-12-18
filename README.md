@@ -60,7 +60,18 @@ open ~/Applications/Chiasma.app
 ## Official Repository & Verification
 
 - **Official Repository**: [`https://github.com/Ischca/chiasma`](https://github.com/Ischca/chiasma) (owned by [`Ischca`](https://github.com/Ischca)).
-- **Current Distribution Status**: Pre-built official binaries ([GitHub Releases](https://github.com/Ischca/chiasma/releases)) are **not published yet**, and signed release tags / maintainer signing keys are **not yet introduced**. `scripts/build-macos-app.sh` uses ad-hoc signing (`-`) by default for local builds only.
+- **Current Distribution Status**: Official macOS builds are produced only by [`.github/workflows/release.yml`](.github/workflows/release.yml) from protected `v*` tags, created as draft releases, and published manually by the maintainer. Only assets on a **published** [GitHub Release](https://github.com/Ischca/chiasma/releases) are official. Signed release tags / maintainer signing keys are **not yet introduced**, and `scripts/build-macos-app.sh` uses ad-hoc signing (`-`) by default for local builds.
+- **Verifying Downloads**: Before opening a downloaded build, run all of the following. The full procedure, including expected output, is in [`SECURITY.md`](SECURITY.md#2-verifying-release-downloads--配布物の確かめ方).
+  ```bash
+  # 1. Build provenance: built by GitHub Actions in Ischca/chiasma
+  gh attestation verify Chiasma-vX.Y.Z-macos-arm64.zip --repo Ischca/chiasma
+  # 2. Checksum: run next to SHA256SUMS from the same release; expect "OK"
+  shasum -a 256 -c SHA256SUMS
+  # 3. Apple signature: TeamIdentifier must match the Team ID in the release notes
+  #    (ad-hoc releases show "TeamIdentifier=not set"; rely on steps 1-2 for those)
+  codesign -dv --verbose=4 Chiasma.app 2>&1 | grep -E '^(Authority|TeamIdentifier)='
+  spctl --assess --type execute --verbose=4 Chiasma.app
+  ```
 - **Beware of Impersonation & Unofficial Builds**: Forks or mirrors can copy this `README.md` verbatim. Always verify the repository URL and owner (`Ischca/chiasma`), and do not run pre-built binaries distributed from third-party sites or unofficial forks.
 - **Tag Verification (Planned Workflow)**: Once maintainer-signed release tags (`v*`) are introduced, verify a fetched tag against a trusted maintainer public key (and its fingerprint verified via an out-of-band channel outside GitHub) using [`git verify-tag`](https://git-scm.com/docs/git-verify-tag). See [`SECURITY.md`](SECURITY.md) for verification commands, key revocation/rotation procedures, and how to report impersonation or fake artifacts.
 
