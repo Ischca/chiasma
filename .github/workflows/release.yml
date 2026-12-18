@@ -1,0 +1,231 @@
+name: Release
+
+# Builds Chiasma.app for a pushed v* tag and attaches it to a *draft* GitHub
+# Release. Publishing the draft is a manual maintainer decision.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: Build, Sign & Draft Release (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+      ASSET_DIR: ${{ github.workspace }}/release-assets
+      APP_PATH: ${{ github.workspace }}/target/release/Chiasma.app
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Validate tag name
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag '$TAG' is not a release version (expected vX.Y.Z or vX.Y.Z-suffix)."
+            exit 1
+          fi
+          bundle_version="$(sed -n '/<key>CFBundleShortVersionString<\/key>/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}' scripts/build-macos-app.sh)"
+          tag_version="${TAG#v}"
+          if [[ "${tag_version%%-*}" != "$bundle_version" ]]; then
+            echo "::warning::Tag $TAG does not match CFBundleShortVersionString $bundle_version in scripts/build-macos-app.sh."
+          fi
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (formerly @stable)
+        with:
+          toolchain: stable
+
+      # Install dependencies and compile the Rust binary (including dependency
+      # build scripts) before any signing secret is loaded into the job.
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Pre-build release binary
+        run: cargo build --release --locked -p agent-kanban-desktop
+
+      - name: Select signing mode
+        id: signing
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          names=(APPLE_CERTIFICATE_P12_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_TEAM_ID APPLE_ID APPLE_APP_SPECIFIC_PASSWORD)
+          missing=()
+          for name in "${names[@]}"; do
+            [[ -n "${!name}" ]] || missing+=("$name")
+          done
+          if [[ ${#missing[@]} -eq 0 ]]; then
+            echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+            echo "Signing with Developer ID and notarizing."
+          elif [[ ${#missing[@]} -eq ${#names[@]} ]]; then
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            echo "::notice::Apple signing secrets are not configured; building with ad-hoc signing (not notarized)."
+          else
+            echo "::error::Apple signing secrets are partially configured. Missing: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Import Developer ID certificate
+        id: keychain
+        if: steps.signing.outputs.mode == 'developer-id'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          keychain="$RUNNER_TEMP/chiasma-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          cert_path="$RUNNER_TEMP/developer-id.p12"
+          trap 'rm -f "$cert_path"' EXIT
+          printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$cert_path"
+
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$cert_path" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -f pkcs12 -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          existing=()
+          while IFS= read -r entry; do
+            entry="${entry#"${entry%%[![:space:]]*}"}"
+            existing+=("${entry//\"/}")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+
+          identity="$(security find-identity -v -p codesigning "$keychain" \
+            | awk -v team="($APPLE_TEAM_ID)\"" '/"Developer ID Application: / && index($0, team) {print $2; exit}')"
+          if [[ -z "$identity" ]]; then
+            echo "::error::No valid 'Developer ID Application' identity for the configured Team ID was found in the certificate."
+            exit 1
+          fi
+          echo "keychain=$keychain" >> "$GITHUB_OUTPUT"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+
+      - name: Build Chiasma.app
+        env:
+          CHIASMA_CODESIGN_IDENTITY: ${{ steps.keychain.outputs.identity }}
+          CHIASMA_CODESIGN_HARDENED: ${{ steps.signing.outputs.mode == 'developer-id' && '1' || '0' }}
+        run: ./scripts/build-macos-app.sh
+
+      - name: Verify code signature
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          details="$(codesign -dv --verbose=4 "$APP_PATH" 2>&1)"
+          grep -E '^(Identifier|Format|CodeDirectory|Signature|Authority|TeamIdentifier|Timestamp)' <<<"$details"
+          if [[ "$SIGNING_MODE" == developer-id ]]; then
+            grep -qx "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details" \
+              || { echo "::error::Signed TeamIdentifier does not match APPLE_TEAM_ID."; exit 1; }
+            grep -Eq '^CodeDirectory .*flags=.*runtime' <<<"$details" \
+              || { echo "::error::Hardened runtime is not enabled."; exit 1; }
+          fi
+
+      - name: Notarize and staple
+        if: steps.signing.outputs.mode == 'developer-id'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          submission_zip="$RUNNER_TEMP/Chiasma-notarize.zip"
+          ditto -c -k --keepParent "$APP_PATH" "$submission_zip"
+          result="$(xcrun notarytool submit "$submission_zip" \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+            --wait --timeout 45m --output-format json)"
+          echo "$result"
+          status="$(jq -r '.status' <<<"$result")"
+          if [[ "$status" != Accepted ]]; then
+            submission_id="$(jq -r '.id // empty' <<<"$result")"
+            if [[ -n "$submission_id" ]]; then
+              xcrun notarytool log "$submission_id" \
+                --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+            fi
+            echo "::error::Notarization finished with status '$status'."
+            exit 1
+          fi
+          xcrun stapler staple "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+          spctl --assess --type execute --verbose=4 "$APP_PATH"
+
+      - name: Remove signing keychain
+        if: always() && steps.keychain.outputs.keychain != ''
+        env:
+          KEYCHAIN: ${{ steps.keychain.outputs.keychain }}
+        run: security delete-keychain "$KEYCHAIN" || true
+
+      # Package only after stapling: stapling rewrites the bundle, so checksums
+      # and attestations must cover the final archive that users download.
+      - name: Package archive and SHA256SUMS
+        run: |
+          mkdir -p "$ASSET_DIR"
+          archive="Chiasma-$TAG-macos-arm64.zip"
+          ditto -c -k --keepParent "$APP_PATH" "$ASSET_DIR/$archive"
+          (cd "$ASSET_DIR" && shasum -a 256 "$archive" > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ env.ASSET_DIR }}/Chiasma-*.zip
+            ${{ env.ASSET_DIR }}/SHA256SUMS
+
+      - name: Create or update draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          if [[ "$SIGNING_MODE" == developer-id ]]; then
+            team_id="$(codesign -dv --verbose=4 "$APP_PATH" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+            signing_line="Signed with Apple Developer ID (Team ID \`$team_id\`) and notarized by Apple."
+          else
+            signing_line="Ad-hoc signed only (no Apple Developer ID, not notarized). macOS Gatekeeper will block the first launch."
+          fi
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<EOF
+          ## Verify before running
+
+          - $signing_line
+          - Build provenance: \`gh attestation verify Chiasma-$TAG-macos-arm64.zip --repo Ischca/chiasma\`
+          - Checksum: \`shasum -a 256 -c SHA256SUMS\`
+
+          See [SECURITY.md](https://github.com/Ischca/chiasma/blob/$TAG/SECURITY.md) for the full procedure.
+
+          EOF
+
+          assets=("$ASSET_DIR"/Chiasma-*.zip "$ASSET_DIR/SHA256SUMS")
+          if is_draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$is_draft" != true ]]; then
+              echo "::error::Release $TAG is already published; refusing to replace its assets."
+              exit 1
+            fi
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            echo "Updated assets on existing draft release $TAG."
+          else
+            prerelease=()
+            [[ "$TAG" == *-* ]] && prerelease=(--prerelease)
+            gh release create "$TAG" "${assets[@]}" \
+              --draft --verify-tag "${prerelease[@]}" \
+              --title "Chiasma $TAG" --notes-file "$notes" --generate-notes
+            echo "Created draft release $TAG. Review it and publish manually."
+          fi

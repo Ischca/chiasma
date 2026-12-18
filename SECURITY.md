@@ -33,13 +33,41 @@ Please include:
 ### 1. Official Repository & Current Status / 公式リポジトリと現在の状況
 - **Official Repository / 公式リポジトリ**: `https://github.com/Ischca/chiasma` (Owner: `Ischca`)
 - **Current Status / 現在の状態**:
-  - No official pre-built binaries or [GitHub Releases](https://github.com/Ischca/chiasma/releases) are published yet. / 公式のビルド済みバイナリおよび GitHub Releases は現在未公開です。
+  - Official pre-built binaries are produced only by [`.github/workflows/release.yml`](.github/workflows/release.yml) on GitHub-hosted runners when a maintainer pushes a protected `v*` tag. Each release is created as a draft and published by the maintainer manually. Only assets attached to a **published** release on [GitHub Releases](https://github.com/Ischca/chiasma/releases) are official. / 公式のビルド済みバイナリは、メンテナーが保護された `v*` タグを push したときに、GitHub ホストのランナー上で [`.github/workflows/release.yml`](.github/workflows/release.yml) だけが作ります。Release はまず下書き（draft）として作られ、公開はメンテナーが手動で行います。公式の配布物は [GitHub Releases](https://github.com/Ischca/chiasma/releases) で**公開済み**の Release に添付されたファイルだけです。
   - Maintainer signing keys and signed release tags are **not yet configured**. Local builds via `scripts/build-macos-app.sh` default to ad-hoc signing (`-`). / メンテナーの署名鍵および署名付きリリースタグは**未導入**です。`scripts/build-macos-app.sh` によるローカルビルドは既定でアドホック署名（`-`）です。
 - **Identifying Unofficial Forks & Fake Distributions / 非公式フォーク・偽配布物の見分け方**:
   - Any fork or clone can copy `README.md` and `SECURITY.md`. Never judge authenticity by file contents alone; verify the repository owner (`Ischca`) and URL (`https://github.com/Ischca/chiasma`). / フォークやクローンは `README.md` や `SECURITY.md` をそのまま複製できるため、文書の内容だけで公式性を判断しないでください。
-  - Treat any pre-built binary currently distributed online as unofficial and untrusted. / 現時点で配布されているビルド済みバイナリは公式配布物ではないため、実行しないでください。
+  - Treat any pre-built binary obtained elsewhere, or one that fails the checks in section 2, as unofficial and untrusted. / 公式 Releases 以外から入手したビルド済みバイナリや、2 章の確認に通らないバイナリは、公式の配布物ではありません。実行しないでください。
 
-### 2. Verifying Signed Release Tags (Once Introduced) / 署名付きタグの検証手順（導入後の手順）
+### 2. Verifying Release Downloads / 配布物の確かめ方
+Run all checks below before opening the app. If any check fails, **delete the download and do not run it**. / アプリを開く前に、以下をすべて確認してください。1 つでも失敗したら、**ダウンロードしたファイルを削除し、実行しないでください**。
+
+1. **Build provenance (attestation) / ビルド元の証明**:
+   ```bash
+   gh attestation verify Chiasma-vX.Y.Z-macos-arm64.zip --repo Ischca/chiasma
+   ```
+   This proves the archive was built by GitHub Actions in `Ischca/chiasma`. For a stricter check, also pin the release workflow and tag: / これで、ZIP が `Ischca/chiasma` の GitHub Actions でビルドされたことを確かめられます。より厳密に確かめるときは、リリース用ワークフローとタグも指定します。
+   ```bash
+   gh attestation verify Chiasma-vX.Y.Z-macos-arm64.zip --repo Ischca/chiasma \
+     --signer-workflow Ischca/chiasma/.github/workflows/release.yml \
+     --source-ref refs/tags/vX.Y.Z
+   ```
+2. **Checksum / チェックサムの照合**: Download `SHA256SUMS` from the same release into the same directory, then run: / 同じ Release から `SHA256SUMS` を ZIP と同じディレクトリにダウンロードし、次を実行します。
+   ```bash
+   shasum -a 256 -c SHA256SUMS
+   ```
+   The result must be `Chiasma-vX.Y.Z-macos-arm64.zip: OK`. A checksum only detects corruption or alteration; it does not prove who built the file, because `SHA256SUMS` comes from the same release page. Rely on step 1 for origin (`SHA256SUMS` itself also has an attestation: `gh attestation verify SHA256SUMS --repo Ischca/chiasma`). / 結果が `Chiasma-vX.Y.Z-macos-arm64.zip: OK` になることを確認してください。`SHA256SUMS` は同じ Release ページから入手するため、チェックサムで分かるのは破損や改変の有無だけで、誰がビルドしたかは分かりません。出所は手順 1 で確かめてください（`SHA256SUMS` 自体にも attestation があり、`gh attestation verify SHA256SUMS --repo Ischca/chiasma` で確かめられます）。
+3. **Apple Developer ID signature & Team ID / Apple Developer ID 署名と Team ID の確認**: After unzipping, run: / ZIP を展開したあと、次を実行します。
+   ```bash
+   codesign --verify --deep --strict --verbose=2 Chiasma.app
+   codesign -dv --verbose=4 Chiasma.app 2>&1 | grep -E '^(Authority|TeamIdentifier)='
+   spctl --assess --type execute --verbose=4 Chiasma.app
+   xcrun stapler validate Chiasma.app
+   ```
+   - For a Developer ID release, `Authority=Developer ID Application: ... (<TEAM_ID>)` and `TeamIdentifier=<TEAM_ID>` must show the same Team ID, `spctl` must report `accepted` with `source=Notarized Developer ID`, and `stapler validate` must succeed. Compare the Team ID with the one in the release notes and, once published, with the out-of-band channel below. / Developer ID 署名の Release では、`Authority=Developer ID Application: ... (<TEAM_ID>)` と `TeamIdentifier=<TEAM_ID>` に同じ Team ID が出ること、`spctl` が `accepted` と `source=Notarized Developer ID` を返すこと、`stapler validate` が成功することを確認してください。Team ID は Release ノートに書かれた値と照合します。GitHub 外の確認経路が公開されたら、そちらとも照合してください。
+   - **The official Team ID is not published yet.** It will be listed here when Developer ID signing is enabled. Until then, releases are ad-hoc signed: `codesign` shows `Signature=adhoc` and `TeamIdentifier=not set`, and `spctl` rejects the app. For such releases, rely on steps 1 and 2 only; if macOS blocks the first launch, open it from System Settings > Privacy & Security only after both checks pass. / **公式の Team ID はまだ公開していません。** Developer ID 署名を有効にした時点で、ここに記載します。それまでの Release はアドホック署名で、`codesign` は `Signature=adhoc` と `TeamIdentifier=not set` を表示し、`spctl` はアプリを拒否します。その場合は手順 1 と 2 だけで確かめてください。初回起動が macOS に止められたら、手順 1 と 2 が両方通ったあとに限り、システム設定の「プライバシーとセキュリティ」から開いてください。
+
+### 3. Verifying Signed Release Tags (Once Introduced) / 署名付きタグの検証手順（導入後の手順）
 > **Note**: Signed tags and trusted public keys are not yet published. The procedure below documents the verification workflow to be used once maintainer signing is enabled.
 > **注意**: 署名付きタグと信頼済み公開鍵は現在未公開です。以下は署名導入後に使用する検証手順です。
 
@@ -87,7 +115,7 @@ Please include:
      *(If using the manual steps above in the same shell, you may run `git checkout "${VERIFIED_COMMIT}"`.)*
    - Build or inspect only the source checked out at that verified commit SHA. / 署名とフィンガープリントの一致を確認したあとにのみ、`verify-release-tag.sh` が出力した `Next:` の `git checkout <確定済みSHA>`（または同一シェルで手動設定した `VERIFIED_COMMIT`）で検証済みコミットへ直接切り替えて利用してください。
 
-### 3. Key Rotation & Revocation / 鍵の更新・失効手順
+### 4. Key Rotation & Revocation / 鍵の更新・失効手順
 > **Important**: Removing a signing key from a GitHub account does **not** automatically invalidate local `git verify-tag` checks against previously cached `allowed_signers` files or local GPG keyrings.
 > **重要**: GitHub アカウントから署名鍵を削除しただけでは、利用者の手元に保存された `allowed_signers` や GPG キーリングでのローカル検証は自動的には無効になりません。
 
@@ -96,7 +124,7 @@ When rotating a maintainer signing key or responding to a suspected compromise:
 2. **Publish Notice Out-of-Band**: Announce the revocation of the old key fingerprint and publish the new key fingerprint on the independent verification channel outside GitHub. / GitHub 外の独立した確認経路で、旧鍵の失効と新鍵のフィンガープリントを告知します。
 3. **Update Trusted Key Lists & Revocation Lists**: Update any repository-side verification metadata (`allowed_signers` / revocation list once introduced) and instruct users to remove the revoked key from their local `allowed_signers` (or add it to `gpg.ssh.revocationFile`) / refresh GPG keys (`gpg --refresh-keys`) before verifying tags. Sign subsequent release tags (`v*`) exclusively with the new key and document affected tag ranges. / リポジトリ側の検証メタデータを更新し、利用者にもローカルの `allowed_signers` からの除外（または `gpg.ssh.revocationFile` への追加）・GPG 鍵の更新（`gpg --refresh-keys`）を案内します。以降の新タグは新鍵のみで署名し、影響するタグ範囲も明記します。
 
-### 4. Reporting Impersonation or Fake Artifacts / なりすまし・偽配布物の報告先
+### 5. Reporting Impersonation or Fake Artifacts / なりすまし・偽配布物の報告先
 If you discover an impersonating repository, fake release, or suspicious signature:
 - **Do NOT** discuss exploit details in public Issues. Report via GitHub Private Vulnerability Reporting:
   **https://github.com/Ischca/chiasma/security/advisories/new**
