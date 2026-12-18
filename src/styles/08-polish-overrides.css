@@ -1854,10 +1854,52 @@ button.codex-stage-toggle-btn:disabled {
 }
 
 .codex-composer-top-strip {
+  margin: 0 0 var(--space-2) 0;
+  padding: var(--space-1) 0;
   background: transparent;
   border: 0;
   border-bottom: 1px solid var(--border-subtle);
-  padding: var(--space-1) var(--space-2);
+  border-radius: 0;
+  flex-wrap: nowrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.codex-composer-top-strip .codex-top-strip-left {
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.codex-composer-top-strip .codex-top-strip-right {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: var(--space-1);
+}
+
+.codex-composer-top-strip .codex-inline-popover-anchor {
+  min-width: 0;
+  flex: 0 2 auto;
+}
+
+.codex-composer-top-strip .codex-inline-popover-anchor:first-child {
+  flex: 0 1 auto;
+}
+
+.codex-composer-top-strip .codex-inline-popover-anchor:nth-child(2) {
+  flex: 0 4 auto;
+}
+
+.codex-composer-top-strip .codex-strip-trigger {
+  max-width: 100%;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.codex-composer-top-strip .codex-strip-trigger > span {
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .codex-prompt-box {
@@ -1877,14 +1919,15 @@ button.codex-stage-toggle-btn:disabled {
 }
 
 .composer-new-session-summary {
-  margin-left: auto;
+  flex: 0 999 auto;
+  min-width: 0;
   font-size: var(--text-caption);
   line-height: var(--leading-caption);
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 320px;
+  max-width: 240px;
 }
 
 /* ================= BATCH B: EPIC BOARD & PHASE LIST ================= */
