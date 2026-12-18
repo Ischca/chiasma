@@ -2771,6 +2771,34 @@ textarea:focus {
   line-height: 1.4;
 }
 
+.gh-action-message-text {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.gh-action-raw-detail {
+  margin-top: var(--space-1);
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+}
+
+.gh-action-raw-detail summary {
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.gh-action-raw-detail pre {
+  max-height: 180px;
+  overflow: auto;
+  margin: var(--space-1) 0 0;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  background: rgba(0, 0, 0, 0.25);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .gh-inline-confirm-bar {
   display: inline-flex;
   align-items: center;
