@@ -1224,6 +1224,15 @@ pub struct SelfHealingJob {
 pub struct SelfHealingPrEngine;
 
 impl SelfHealingPrEngine {
+    /// The other provider, so a heal does not repeat the original worker's blind spots.
+    pub fn complementary_healer(original_worker: &AgentKind) -> AgentKind {
+        match original_worker {
+            AgentKind::ClaudeCode => AgentKind::Codex,
+            AgentKind::Codex => AgentKind::ClaudeCode,
+            AgentKind::Antigravity | AgentKind::Custom(_) => AgentKind::ClaudeCode,
+        }
+    }
+
     /// Inspects a PR or Worktree item and prepares a cross-agent Self-Healing loop
     /// that diagnoses real unmerged conflicts / diff check errors in the isolated worktree,
     /// updates the Guardrails/Scripts harness, and returns a 1-click approval digest.
@@ -1232,18 +1241,13 @@ impl SelfHealingPrEngine {
         target_id: &str,
         title: &str,
         branch: &str,
-        original_worker: &AgentKind,
+        healer_agent: &AgentKind,
         has_conflict: bool,
         ci_failed: bool,
         worktree_mgr: &WorktreeManager,
         timestamp: &str,
     ) -> SelfHealingJob {
-        // Choose an adversarial/complementary agent for healing to avoid single-model blind spots
-        let healer_agent = match original_worker {
-            AgentKind::ClaudeCode => AgentKind::Codex,
-            AgentKind::Codex => AgentKind::ClaudeCode,
-            AgentKind::Antigravity | AgentKind::Custom(_) => AgentKind::ClaudeCode,
-        };
+        let healer_agent = healer_agent.clone();
 
         let existing_wt = worktree_mgr.inspect_worktree_by_branch_or_path(branch);
         let (_, _, detected_default_branch) = worktree_mgr.detect_git_metadata();
@@ -1679,7 +1683,7 @@ mod tests {
             "pr-42",
             "Fix webhook signature verification",
             "feat/webhook-sig",
-            &AgentKind::ClaudeCode,
+            &SelfHealingPrEngine::complementary_healer(&AgentKind::ClaudeCode),
             false,
             true,
             &wt_mgr,

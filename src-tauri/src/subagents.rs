@@ -1,6 +1,7 @@
 use crate::{orchestrator::Activity, DesktopAppState, SubagentExecutionEntry};
 use agent_kanban_core::{
-    atomic_write_string, json::JsonValue, lock_or_recover, runner::SessionOrigin,
+    atomic_write_string, harness2::SelfHealingPrEngine, json::JsonValue, lock_or_recover,
+    models::AgentKind, runner::SessionOrigin,
 };
 use std::{
     collections::HashSet,
@@ -30,6 +31,15 @@ fn value<'a>(body: &'a JsonValue, key: &str) -> &'a str {
 
 pub(crate) fn supported_agent(agent: &str) -> bool {
     matches!(agent, "codex" | "claude_code" | "antigravity")
+}
+
+pub(crate) fn agent_kind_from_slug(agent: &str) -> Option<AgentKind> {
+    match agent {
+        "claude_code" => Some(AgentKind::ClaudeCode),
+        "codex" => Some(AgentKind::Codex),
+        "antigravity" => Some(AgentKind::Antigravity),
+        _ => None,
+    }
 }
 
 impl SubagentOverrides {
@@ -66,12 +76,46 @@ pub(crate) enum ModelRole {
 }
 
 impl ModelRole {
-    fn global_keys(self) -> (&'static str, &'static str) {
+    fn global_keys(self) -> (&'static str, &'static str, Option<&'static str>) {
         match self {
-            Self::Worker => ("defaultWorkerModelId", "defaultWorkerEffort"),
-            Self::Reviewer => ("defaultReviewerModelId", "defaultReviewerEffort"),
-            Self::Conductor => ("defaultConductorModelId", "defaultConductorEffort"),
-            Self::Lightweight => ("lightweightModelId", "lightweightEffort"),
+            Self::Worker => (
+                "defaultWorkerModelId",
+                "defaultWorkerEffort",
+                Some("defaultWorkerAgent"),
+            ),
+            Self::Reviewer => (
+                "defaultReviewerModelId",
+                "defaultReviewerEffort",
+                Some("defaultReviewerAgent"),
+            ),
+            Self::Conductor => (
+                "defaultConductorModelId",
+                "defaultConductorEffort",
+                Some("defaultConductorAgent"),
+            ),
+            Self::Lightweight => ("lightweightModelId", "lightweightEffort", None),
+        }
+    }
+
+    fn fallback_effort(self) -> &'static str {
+        if self == Self::Lightweight { "low" } else { "high" }
+    }
+}
+
+/// A role setting resolved to a launchable provider, model and effort.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RoleSelection {
+    pub agent: String,
+    pub model: String,
+    pub effort: String,
+}
+
+impl RoleSelection {
+    pub fn model_spec(&self) -> String {
+        if self.effort.is_empty() {
+            self.model.clone()
+        } else {
+            format!("{}@{}", self.model, self.effort)
         }
     }
 }
@@ -249,31 +293,51 @@ impl DesktopAppState {
         }
     }
 
-    pub(crate) fn resolve_role_model(&self, role: ModelRole) -> (String, String) {
-        let (model_key, effort_key) = role.global_keys();
-        if let Ok(parsed) = JsonValue::parse(&self.load_global_settings_json()) {
-            let saved_model = parsed
-                .get(model_key)
-                .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let saved_effort = parsed
-                .get(effort_key)
+    /// The role setting the user saved in Settings, with its provider. `None` when no model is saved,
+    /// so callers can keep their own fallback instead of a catalog guess.
+    pub(crate) fn saved_role_selection(&self, role: ModelRole) -> Option<RoleSelection> {
+        let parsed = JsonValue::parse(&self.load_global_settings_json()).ok()?;
+        let field = |key: &str| {
+            parsed
+                .get(key)
                 .and_then(JsonValue::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(if role == ModelRole::Lightweight { "low" } else { "high" });
-            if let Some(m) = saved_model {
-                let effort = if role == ModelRole::Worker {
-                    saved_effort
-                } else {
-                    agent_kanban_core::runner::bound_effort_for_short_turn(
-                        saved_effort,
-                        role == ModelRole::Lightweight,
-                    )
-                };
-                return (m.to_string(), effort.to_string());
-            }
+                .map(str::to_string)
+        };
+        let (model_key, effort_key, agent_key) = role.global_keys();
+        let model = field(model_key)?;
+        let saved_effort = field(effort_key).unwrap_or_else(|| role.fallback_effort().into());
+        let effort = if role == ModelRole::Worker {
+            saved_effort
+        } else {
+            agent_kanban_core::runner::bound_effort_for_short_turn(
+                &saved_effort,
+                role == ModelRole::Lightweight,
+            )
+            .to_string()
+        };
+        let agent = agent_key
+            .and_then(field)
+            .filter(|agent| supported_agent(agent))
+            .unwrap_or_else(|| self.catalog_agent_for_model(&model));
+        Some(RoleSelection { agent, model, effort })
+    }
+
+    fn catalog_agent_for_model(&self, model: &str) -> String {
+        lock_or_recover(&self.cached_model_catalog)
+            .0
+            .iter()
+            .find(|e| e.id.eq_ignore_ascii_case(model))
+            .map(|e| e.agent.clone())
+            .filter(|agent| supported_agent(agent))
+            .unwrap_or_else(|| DesktopAppState::oneshot_toolchain_id(model).to_string())
+    }
+
+    /// The saved role setting, else an available catalog model suited to the role.
+    pub(crate) fn resolve_role_selection(&self, role: ModelRole) -> RoleSelection {
+        if let Some(saved) = self.saved_role_selection(role) {
+            return saved;
         }
         let catalog = lock_or_recover(&self.cached_model_catalog).0.clone();
         let is_available = |e: &agent_kanban_core::runner::MasterModelCatalogEntry| {
@@ -296,23 +360,47 @@ impl DesktopAppState {
             ModelRole::Worker | ModelRole::Conductor => catalog.iter().find(|e| is_available(e)),
         };
         if let Some(entry) = picked {
-            let eff = if role == ModelRole::Lightweight {
-                "low".to_string()
-            } else if !entry.default_effort.trim().is_empty() {
+            let effort = if role == ModelRole::Lightweight || entry.default_effort.trim().is_empty() {
+                role.fallback_effort().to_string()
+            } else {
                 entry.default_effort.clone()
-            } else {
-                "high".to_string()
             };
-            return (entry.id.clone(), eff);
+            return RoleSelection { agent: entry.agent.clone(), model: entry.id.clone(), effort };
         }
-        (
-            "default".to_string(),
-            if role == ModelRole::Lightweight {
-                "low".to_string()
-            } else {
-                "medium".to_string()
-            },
-        )
+        RoleSelection {
+            agent: "claude_code".into(),
+            model: "default".into(),
+            effort: if role == ModelRole::Lightweight { "low" } else { "medium" }.into(),
+        }
+    }
+
+    pub(crate) fn toolchain_available(&self, agent: &str) -> bool {
+        lock_or_recover(&self.toolchains)
+            .iter()
+            .any(|t| t.id == agent && t.available)
+    }
+
+    /// A saved role setting whose CLI is installed, as a launchable provider and `model@effort`.
+    pub(crate) fn launchable_role(&self, role: ModelRole) -> Option<(AgentKind, String)> {
+        let selection = self
+            .saved_role_selection(role)
+            .filter(|selection| self.toolchain_available(&selection.agent))?;
+        Some((agent_kind_from_slug(&selection.agent)?, selection.model_spec()))
+    }
+
+    /// The Settings "Reviewer / Self-Healer" role heals when saved and installed; otherwise the
+    /// other provider heals with its CLI default model.
+    pub(crate) fn self_heal_launch(&self, original_worker: &AgentKind) -> (AgentKind, Option<String>) {
+        match self.launchable_role(ModelRole::Reviewer) {
+            Some((agent, model_spec)) => (agent, Some(model_spec)),
+            None => (SelfHealingPrEngine::complementary_healer(original_worker), None),
+        }
+    }
+
+    /// `(model, effort)` for one-shot calls that infer the provider from the model id.
+    pub(crate) fn resolve_role_model(&self, role: ModelRole) -> (String, String) {
+        let selection = self.resolve_role_selection(role);
+        (selection.model, selection.effort)
     }
 
     fn workspace_subagent(&self) -> SubagentOverrides {
@@ -398,4 +486,70 @@ pub(crate) fn normalize_model_spec(
         Some(eff) if !eff.is_empty() => format!("{}@{}", effective_cli_model, eff),
         _ => effective_cli_model.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_state(prefix: &str) -> (DesktopAppState, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        (DesktopAppState::new(dir.to_str().unwrap()), dir)
+    }
+
+    fn set_toolchain(state: &DesktopAppState, id: &str, available: bool) {
+        for tc in lock_or_recover(&state.toolchains).iter_mut() {
+            if tc.id == id {
+                tc.available = available;
+            }
+        }
+    }
+
+    #[test]
+    fn saved_role_selection_carries_the_role_provider_and_effort() {
+        let (state, dir) = temp_state("chiasma-role-selection");
+        assert_eq!(state.saved_role_selection(ModelRole::Reviewer), None);
+        state
+            .save_global_settings_json(
+                r#"{"defaultReviewerAgent":"codex","defaultReviewerModelId":"gpt-6.2-sol","defaultReviewerEffort":"persistent",
+                    "defaultConductorAgent":"antigravity","defaultConductorModelId":"gemini-4-neon","defaultConductorEffort":"max",
+                    "defaultWorkerAgent":"codex","defaultWorkerModelId":"gpt-6.2-sol","defaultWorkerEffort":"persistent",
+                    "lightweightModelId":"claude-haiku-5-5","lightweightEffort":"medium"}"#,
+            )
+            .unwrap();
+        let reviewer = state.saved_role_selection(ModelRole::Reviewer).unwrap();
+        assert_eq!((reviewer.agent.as_str(), reviewer.model_spec().as_str()), ("codex", "gpt-6.2-sol@xhigh"));
+        let conductor = state.resolve_role_selection(ModelRole::Conductor);
+        assert_eq!(conductor.model_spec(), "gemini-4-neon@max");
+        assert_eq!(conductor.agent, "antigravity");
+        // A long worker turn keeps `persistent`; only short-turn roles are bounded.
+        assert_eq!(state.saved_role_selection(ModelRole::Worker).unwrap().effort, "persistent");
+        let light = state.saved_role_selection(ModelRole::Lightweight).unwrap();
+        assert_eq!((light.agent.as_str(), light.effort.as_str()), ("claude_code", "medium"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn self_heal_uses_the_reviewer_role_only_when_its_cli_is_installed() {
+        let (state, dir) = temp_state("chiasma-self-heal-role");
+        assert_eq!(state.self_heal_launch(&AgentKind::ClaudeCode), (AgentKind::Codex, None));
+        state
+            .save_global_settings_json(
+                r#"{"defaultReviewerAgent":"antigravity","defaultReviewerModelId":"gemini-4-neon","defaultReviewerEffort":"high"}"#,
+            )
+            .unwrap();
+        set_toolchain(&state, "antigravity", false);
+        assert_eq!(state.self_heal_launch(&AgentKind::Codex), (AgentKind::ClaudeCode, None));
+        set_toolchain(&state, "antigravity", true);
+        assert_eq!(
+            state.self_heal_launch(&AgentKind::Codex),
+            (AgentKind::Antigravity, Some("gemini-4-neon@high".to_string()))
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
 }

@@ -2787,12 +2787,13 @@ impl DesktopAppState {
                 detected_default_branch
             };
         let mut profile_clone = lock_or_recover(&self.harness_profile).clone();
+        let (healer_agent, healer_model) = self.self_heal_launch(&original_worker);
         let job = SelfHealingPrEngine::heal_pr_or_worktree(
             &mut profile_clone,
             target_id,
             title,
             branch,
-            &original_worker,
+            &healer_agent,
             has_conflict,
             ci_failed,
             &mgr,
@@ -2824,7 +2825,7 @@ impl DesktopAppState {
                 &base_branch,
                 job.healer_agent.clone(),
                 &heal_prompt,
-                None,
+                healer_model.as_deref(),
                 Some("auto_approve"),
                 None,
                 None,
@@ -5443,11 +5444,11 @@ mod tests {
     fn resolve_role_model_returns_valid_candidates() {
         let dir = workspace_test_dir();
         let state = DesktopAppState::new(dir.to_str().unwrap());
-        let (worker_agent, worker_model) = state.resolve_role_model(subagents::ModelRole::Worker);
-        let (light_agent, light_model) =
+        let (worker_model, worker_effort) = state.resolve_role_model(subagents::ModelRole::Worker);
+        let (light_model, light_effort) =
             state.resolve_role_model(subagents::ModelRole::Lightweight);
-        assert!(!worker_agent.trim().is_empty() && !worker_model.trim().is_empty());
-        assert!(!light_agent.trim().is_empty() && !light_model.trim().is_empty());
+        assert!(!worker_model.trim().is_empty() && !worker_effort.trim().is_empty());
+        assert!(!light_model.trim().is_empty() && !light_effort.trim().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

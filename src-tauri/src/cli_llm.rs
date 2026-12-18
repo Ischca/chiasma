@@ -2,7 +2,9 @@
 
 use crate::{kill_child_process_group, subagents, DesktopAppState};
 use agent_kanban_core::{
-    adapters::antigravity::AntigravityAdapter, lock_or_recover, worktree::WorktreeManager,
+    adapters::{antigravity::AntigravityAdapter, claude::claude_cli_effort},
+    lock_or_recover,
+    worktree::WorktreeManager,
 };
 use std::io::Read;
 use std::path::Path;
@@ -105,9 +107,9 @@ fn build_claude_args(
     isolated: bool,
 ) -> Vec<String> {
     let mut args = vec!["-p".to_string(), "--model".to_string(), model.to_string()];
-    if !effort.is_empty() {
+    if let Some(cli_effort) = claude_cli_effort(effort) {
         args.push("--effort".to_string());
-        args.push(effort.to_string());
+        args.push(cli_effort.to_string());
     }
     if isolated {
         args.extend(
@@ -319,6 +321,14 @@ mod tests {
         assert_eq!(args, s(&["-p", "--model", "haiku", "--effort", "low", "--", "hi"]));
         let no_effort = build_cli_llm_args("claude_code", "haiku", "", None, "hi", false);
         assert_eq!(no_effort, s(&["-p", "--model", "haiku", "--", "hi"]));
+    }
+
+    #[test]
+    fn claude_one_shot_effort_matches_session_launch_mapping() {
+        let effort = |value: &str| build_cli_llm_args("claude_code", "haiku", value, None, "hi", false);
+        assert_eq!(effort("xhigh"), s(&["-p", "--model", "haiku", "--effort", "xhigh", "--", "hi"]));
+        assert_eq!(effort("ultra"), s(&["-p", "--model", "haiku", "--effort", "max", "--", "hi"]));
+        assert_eq!(effort("persistent"), s(&["-p", "--model", "haiku", "--", "hi"]));
     }
 
     #[test]

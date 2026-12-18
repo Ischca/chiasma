@@ -566,8 +566,12 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
   const handleStartIssueSubSession = (epicId: string, item: EpicSubItem) => {
     if (!item.issueNumber || item.issueNumber <= 0) return;
     const issueFields = buildIssueStartFields(item, workspaceInfo.currentBranch);
-    const effectiveModelId = item.modelId ?? defaultWorkerModelId;
-    const effectiveEffort = item.effort ?? defaultWorkerEffort;
+    // A model the item already has is resolved by the backend run from the item's own settings.
+    // Without one, the Worker role applies only when it is the item's provider.
+    const modelOverride =
+      !item.modelId && item.assignedAgent === defaultWorkerAgent
+        ? { modelId: defaultWorkerModelId, effort: defaultWorkerEffort }
+        : undefined;
     setEpics((prev) =>
       markSubItemIssueStarted(prev, epicId, item.id, issueFields.worktreeBranch)
     );
@@ -580,7 +584,7 @@ export function useHarnessAndGitHub(params: UseHarnessAndGitHubParams) {
         item.assignedAgent,
         issueFields.backendPrompt,
         epicId,
-        { modelId: effectiveModelId, effort: effectiveEffort },
+        modelOverride,
         { worktreeMode: "worktree", issueNumber: item.issueNumber }
       );
     }

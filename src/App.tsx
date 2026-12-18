@@ -3629,23 +3629,6 @@ export function App() {
     return sessionComposer.getEntry(item.id)?.executionConfig.standard.agent ?? item.assignedAgent;
   };
 
-  const getEffectiveModelForItem = (
-    item: EpicSubItem
-  ): { modelId: string; effort: ReasoningEffort } => {
-    const stored = sessionComposer.getEntry(item.id)?.executionConfig.standard;
-    if (stored) return { modelId: stored.modelId, effort: stored.effort };
-    if (item.stage === "in_review") {
-      return {
-        modelId: item.modelId || defaultReviewerModelId,
-        effort: item.effort || defaultReviewerEffort,
-      };
-    }
-    return {
-      modelId: item.modelId || defaultWorkerModelId,
-      effort: item.effort || defaultWorkerEffort,
-    };
-  };
-
   const currentWorktreePath =
     activeQuickSession?.worktreePath ||
     (selectedSubItemId && focusedSubItem?.worktreePath) ||
@@ -7404,15 +7387,18 @@ export function App() {
     );
   };
 
-  // Spawn a separate background worktree session for conflict resolution or CI fix
+  // Spawn a separate background worktree session for conflict resolution or CI fix.
+  // Each item keeps its own provider; runAgentSessionOnBackend then resolves that session's model and effort.
   const spawnSeparateWorktreeSession = async (
     epicId: string,
-    targetItems: EpicSubItem[],
-    agent: AgentKind
+    targetItems: EpicSubItem[]
   ) => {
     if (targetItems.length === 0) return;
+    const agentById = new Map(targetItems.map((item) => [item.id, getEffectiveAgentForItem(item)]));
+    const agentNames = [...new Set(agentById.values())].map((agent) => AGENT_LABELS[agent].name).join("・");
 
     for (const item of targetItems) {
+      const agent = agentById.get(item.id) ?? item.assignedAgent;
       await syncWorktreeWithBackend(item.id, item.title, epicId, item.worktreePath);
       const itemBranch = formatBranchLabel(
         item.worktreeBranch,
@@ -7434,7 +7420,7 @@ export function App() {
         agent,
         conflictPrompt,
         epicId,
-        getEffectiveModelForItem(item),
+        undefined,
         { turnId }
       );
     }
@@ -7445,6 +7431,7 @@ export function App() {
         const targetIds = new Set(targetItems.map((t) => t.id));
         const updatedItems = ep.items.map((item) => {
           if (!targetIds.has(item.id)) return item;
+          const agent = agentById.get(item.id) ?? item.assignedAgent;
           return {
             ...item,
             stage: "in_progress" as const,
@@ -7473,9 +7460,7 @@ export function App() {
           mentalContextSnapshot: {
             headline: `${targetItems
               .map((t) => t.title)
-              .join(" / ")} を独立Worktreeの別セッション (${
-              AGENT_LABELS[agent].name
-            }) で起動しました。`,
+              .join(" / ")} を独立Worktreeの別セッション (${agentNames}) で起動しました。`,
             remainingSummary: "Worktreeセッションで自走中です。",
             lastUpdated: "たった今",
           },
@@ -7485,9 +7470,7 @@ export function App() {
     );
 
     setToastMessage(
-      `${targetItems.map((t) => t.title).join("・")} を別セッション (${
-        AGENT_LABELS[agent].name
-      }) の独立Worktreeで起動しました`
+      `${targetItems.map((t) => t.title).join("・")} を別セッション (${agentNames}) の独立Worktreeで起動しました`
     );
   };
 
@@ -8547,7 +8530,7 @@ export function App() {
           conflictItems.length > 0
             ? conflictItems
             : activeEpic.items.slice(0, 1);
-        void spawnSeparateWorktreeSession(activeEpic.id, targets, selectedAgent);
+        void spawnSeparateWorktreeSession(activeEpic.id, targets);
         setPromptInput("");
         return;
       }

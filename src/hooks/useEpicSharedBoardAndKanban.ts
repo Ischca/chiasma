@@ -60,7 +60,7 @@ export interface UseEpicSharedBoardAndKanbanParams {
   autoReflectionEnabled: boolean;
   getEffectiveEpicBoard: (ep: EpicGroup) => EpicSharedBoard;
   getEffectiveAgentForItem: (item: EpicSubItem) => AgentKind;
-  spawnSeparateWorktreeSession: (epicId: string, items: EpicSubItem[], agent: AgentKind) => Promise<void>;
+  spawnSeparateWorktreeSession: (epicId: string, items: EpicSubItem[]) => Promise<void>;
   appendSessionTurn: (
     sessionId: string,
     userPrompt: string,
@@ -398,7 +398,7 @@ export function useEpicSharedBoardAndKanban(params: UseEpicSharedBoardAndKanbanP
     if (!activeEpic) return;
     const chosenAgent = getEffectiveAgentForItem(item);
     if (opt.spawnSeparateSession) {
-      void spawnSeparateWorktreeSession(activeEpic.id, [item], chosenAgent);
+      void spawnSeparateWorktreeSession(activeEpic.id, [item]);
       return;
     }
     const itemBranch = item.worktreeBranch.trim() || activeEpic.epicBranch || workspaceInfo.currentBranch || "main";

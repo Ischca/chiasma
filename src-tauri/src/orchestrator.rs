@@ -2526,53 +2526,14 @@ impl OrchestratorStore {
                 if br.is_empty() { "main".into() } else { br }
             });
 
-        let mut orch_agent = text(body, "orchestrator_agent").to_string();
-        let mut orch_model = text(body, "orchestrator_model").to_string();
-        let mut worker_agent = text(body, "worker_agent").to_string();
-        let mut worker_model = text(body, "worker_model").to_string();
-        if orch_agent.is_empty() {
-            if let Ok(global_raw) = fs::read_to_string(state.global_config_file_path()) {
-                if let Ok(global_json) = J::parse(&global_raw) {
-                    if let Some(planner) = global_json.pointer("/composerState/executionConfig/orchestrator/planner") {
-                        orch_agent = text(planner, "agent").into();
-                        let mid = text(planner, "modelId");
-                        let eff = text(planner, "effort");
-                        if !mid.is_empty() {
-                            orch_model = if eff.is_empty() { mid.into() } else { format!("{mid}@{eff}") };
-                        }
-                    }
-                    if worker_agent.is_empty() {
-                        if let Some(sub) = global_json.pointer("/composerState/executionConfig/subagent") {
-                            worker_agent = text(sub, "agent").into();
-                            let mid = text(sub, "modelId");
-                            let eff = text(sub, "effort");
-                            if !mid.is_empty() {
-                                worker_model = if eff.is_empty() { mid.into() } else { format!("{mid}@{eff}") };
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if orch_agent.is_empty() {
-            orch_agent = snap
-                .as_ref()
-                .map(|s| match s.agent {
-                    agent_kanban_core::models::AgentKind::ClaudeCode => "claude_code",
-                    agent_kanban_core::models::AgentKind::Codex => "codex",
-                    agent_kanban_core::models::AgentKind::Antigravity
-                    | agent_kanban_core::models::AgentKind::Custom(_) => "antigravity",
-                })
-                .unwrap_or("claude_code")
-                .into();
-        }
-        if worker_agent.is_empty() {
-            let child = state.resolve_subagent(&SubagentOverrides::default(), &orch_agent);
-            worker_agent = child.agent;
-            if worker_model.is_empty() {
-                worker_model = child.model;
-            }
-        }
+        let session_agent = snap.as_ref().map(|s| match s.agent {
+            agent_kanban_core::models::AgentKind::ClaudeCode => "claude_code",
+            agent_kanban_core::models::AgentKind::Codex => "codex",
+            agent_kanban_core::models::AgentKind::Antigravity
+            | agent_kanban_core::models::AgentKind::Custom(_) => "antigravity",
+        });
+        let (orch_agent, orch_model) = direct_plan_planner(state, sid, body, session_agent);
+        let (worker_agent, worker_model) = direct_plan_worker(state, sid, body, &orch_agent);
 
         let seq = ORCH_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let id = format!("orch-{}-{}-{}", now(), seq, sid);
@@ -3050,6 +3011,64 @@ fn plan_prompt(run: &OrchestratorRun, previous: Option<&Activity>) -> String {
 }
 
 /// Planner and reviewer turns must end; `persistent` (up to 24h) is only meant for workers.
+/// `{agent, modelId, effort}` as a provider and `model@effort`; an effort-only setting keeps its effort.
+fn composer_selection(value: &J) -> Option<(String, String)> {
+    let agent = text(value, "agent");
+    if !crate::subagents::supported_agent(agent) {
+        return None;
+    }
+    let (model, effort) = (text(value, "modelId").trim(), text(value, "effort").trim());
+    let spec = match (model.is_empty(), effort.is_empty()) {
+        (_, true) => model.to_string(),
+        (true, false) => format!("default@{effort}"),
+        (false, false) => format!("{model}@{effort}"),
+    };
+    Some((agent.to_string(), spec))
+}
+
+/// Planner for a plan handed over by a direct session: the request, then the session's own planner,
+/// then the new-session planner, then the Conductor role, and last the session's own provider.
+fn direct_plan_planner(
+    state: &DesktopAppState,
+    sid: &str,
+    body: &J,
+    session_agent: Option<&str>,
+) -> (String, String) {
+    const PLANNER: &str = "/executionConfig/orchestrator/planner";
+    let requested = text(body, "orchestrator_agent");
+    if crate::subagents::supported_agent(requested) {
+        return (requested.to_string(), text(body, "orchestrator_model").to_string());
+    }
+    let composer = state
+        .session_composer_value(sid, PLANNER)
+        .or_else(|| state.global_composer_value(PLANNER))
+        .and_then(|value| composer_selection(&value));
+    let role = || {
+        state
+            .saved_role_selection(crate::subagents::ModelRole::Conductor)
+            .map(|role| (role.agent.clone(), role.model_spec()))
+    };
+    composer
+        .or_else(role)
+        .unwrap_or_else(|| (session_agent.unwrap_or("claude_code").to_string(), String::new()))
+}
+
+/// Worker: the request, then the session's own subagent, then the workspace/global subagent.
+fn direct_plan_worker(state: &DesktopAppState, sid: &str, body: &J, orch_agent: &str) -> (String, String) {
+    let requested = SubagentOverrides::read(body, "worker_agent", "worker_model", "worker_effort");
+    let overrides = if requested.is_empty() {
+        state
+            .session_composer_value(sid, "/executionConfig/subagent")
+            .map(|value| SubagentOverrides::read(&value, "agent", "modelId", "effort"))
+            .filter(|session| crate::subagents::supported_agent(&session.agent))
+            .unwrap_or_default()
+    } else {
+        requested
+    };
+    let child = state.resolve_subagent(&overrides, orch_agent);
+    (child.agent, child.model)
+}
+
 fn bound_planner_model(spec: &str) -> String {
     agent_kanban_core::runner::bound_model_spec_for_short_turn(spec, false)
 }
@@ -6665,6 +6684,47 @@ emit({"type": "result", "subtype": "success", "is_error": False})
             ),
             "ask_permission"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn direct_plan_handoff_prefers_session_planner_then_conductor_role() {
+        let (root, state) = fixture();
+        let plan = |sid: &str| {
+            state
+                .orchestrator
+                .plan_tasks_from_direct(
+                    &state,
+                    &obj(vec![
+                        ("session_id", s(sid)),
+                        ("trigger_log_id", s(&format!("u-{sid}"))),
+                        ("auto_execute", J::Bool(false)),
+                        ("subtasks", J::Array(vec![obj(vec![("title", s("調査")), ("prompt", s("読む"))])])),
+                    ]),
+                )
+                .unwrap()
+        };
+        state
+            .save_global_settings_json(
+                r#"{"defaultConductorAgent":"antigravity","defaultConductorModelId":"gemini-4-neon","defaultConductorEffort":"max"}"#,
+            )
+            .unwrap();
+        let by_role = plan("sess-role");
+        assert_eq!(text(&by_role, "orchestrator_agent"), "antigravity");
+        assert_eq!(text(&by_role, "orchestrator_model"), "gemini-4-neon@max");
+
+        state
+            .save_workspace_state_json(
+                r#"{"quickSessions":[],"uiSessionState":{"sessionComposerSettings":{"sess-own":{"executionConfig":{
+                    "orchestrator":{"planner":{"agent":"codex","modelId":"gpt-6.2-sol","effort":"medium"}},
+                    "subagent":{"agent":"codex","modelId":"","effort":"low"}}}}}}"#,
+            )
+            .unwrap();
+        let by_session = plan("sess-own");
+        assert_eq!(text(&by_session, "orchestrator_agent"), "codex");
+        assert_eq!(text(&by_session, "orchestrator_model"), "gpt-6.2-sol@medium");
+        assert_eq!(text(&by_session, "worker_agent"), "codex");
+        assert_eq!(text(&by_session, "worker_model"), "default@low");
         let _ = fs::remove_dir_all(root);
     }
 }

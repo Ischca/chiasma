@@ -1717,13 +1717,19 @@ impl LocalBridgeServer {
                     .get("base_branch")
                     .and_then(|v| v.as_str())
                     .unwrap_or("main");
-                let (default_lw_model, _) =
+                let (default_lw_model, default_lw_effort) =
                     state.resolve_role_model(crate::subagents::ModelRole::Lightweight);
-                let model_id = parsed
+                let requested_model = parsed
                     .get("model")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let model_id = requested_model.unwrap_or(&default_lw_model);
+                // The lightweight effort belongs to the lightweight model; another model keeps the old `low`.
+                let effort = parsed
+                    .get("effort")
+                    .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&default_lw_model);
+                    .unwrap_or(if requested_model.is_none() { &default_lw_effort } else { "low" });
 
                 let raw_dir = if branch_or_path.is_empty() {
                     state.current_repo_path()
@@ -1774,7 +1780,7 @@ impl LocalBridgeServer {
                         wt_info.branch, base_branch, files_list, diff
                     );
                     if let Some(raw_out) =
-                        state.invoke_cli_llm_oneshot(model_id, "low", &prompt, &resolved_dir)
+                        state.invoke_cli_llm_oneshot(model_id, effort, &prompt, &resolved_dir)
                     {
                         let cleaned = raw_out
                             .lines()

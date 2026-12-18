@@ -971,6 +971,27 @@ fn is_session_busy_in_app(state: &DesktopAppState, session_id: &str) -> bool {
         .any(|o| has_active_orch_run(o, state, session_id))
 }
 
+fn resident_model_variant(state: &DesktopAppState, target: &SessionScanTarget) -> Option<String> {
+    pick_resident_model_variant(
+        target.model_variant.as_deref(),
+        &target.agent_slug,
+        state.saved_role_selection(crate::subagents::ModelRole::Worker),
+    )
+}
+
+/// The session's saved model wins; a session without one uses the Worker role when it is the same provider.
+fn pick_resident_model_variant(
+    saved: Option<&str>,
+    agent_slug: &str,
+    worker_role: Option<crate::subagents::RoleSelection>,
+) -> Option<String> {
+    saved.map(str::to_string).or_else(|| {
+        worker_role
+            .filter(|role| role.agent == agent_slug)
+            .map(|role| role.model_spec())
+    })
+}
+
 fn parse_agent_kind(slug: &str) -> AgentKind {
     match slug {
         "claude_code" => AgentKind::ClaudeCode,
@@ -2078,7 +2099,7 @@ fn process_target_session(
             &target.base_branch,
             agent,
             prompt,
-            target.model_variant.as_deref(),
+            resident_model_variant(state, target).as_deref(),
             target.approval_mode.as_deref(),
             target.external_session_id.as_deref(),
             HarnessMode::NativeFirst,
@@ -2553,7 +2574,7 @@ fn execute_resident_pr_fix_plan(
         &target.base_branch,
         agent,
         prompt,
-        target.model_variant.as_deref(),
+        resident_model_variant(state, target).as_deref(),
         target.approval_mode.as_deref(),
         target.external_session_id.as_deref(),
         HarnessMode::NativeFirst,
@@ -2726,6 +2747,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn resident_relaunch_keeps_session_model_and_falls_back_to_same_provider_worker_role() {
+        let worker = |agent: &str| crate::subagents::RoleSelection {
+            agent: agent.to_string(),
+            model: "gpt-6.2-sol".to_string(),
+            effort: "xhigh".to_string(),
+        };
+        assert_eq!(
+            pick_resident_model_variant(Some("claude-opus-5-5@high"), "claude_code", Some(worker("claude_code"))),
+            Some("claude-opus-5-5@high".to_string())
+        );
+        assert_eq!(
+            pick_resident_model_variant(None, "codex", Some(worker("codex"))),
+            Some("gpt-6.2-sol@xhigh".to_string())
+        );
+        assert_eq!(pick_resident_model_variant(None, "claude_code", Some(worker("codex"))), None);
+        assert_eq!(pick_resident_model_variant(None, "codex", None), None);
     }
 
     #[test]

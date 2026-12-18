@@ -134,6 +134,32 @@ impl DesktopAppState {
             .filter(|config| subagents::supported_agent(&config.agent))
     }
 
+    /// A session's own composer setting (e.g. `/executionConfig/orchestrator/planner`) from the loaded workspace.
+    pub(crate) fn session_composer_value(&self, session_id: &str, pointer: &str) -> Option<JsonValue> {
+        let repo = self.current_repo_path();
+        let cache = lock_or_recover(&self.workspace_metadata);
+        if !cache.loaded || cache.repo != repo {
+            return None;
+        }
+        let key = session_id
+            .strip_prefix("quick:")
+            .or_else(|| session_id.strip_prefix("sub:"))
+            .unwrap_or(session_id);
+        cache
+            .ui_session_state
+            .as_ref()?
+            .get("sessionComposerSettings")?
+            .get(key)?
+            .pointer(pointer)
+            .cloned()
+    }
+
+    /// The new-session composer default (e.g. `/executionConfig/orchestrator/planner`) from global settings.
+    pub(crate) fn global_composer_value(&self, pointer: &str) -> Option<JsonValue> {
+        let parsed = JsonValue::parse(&self.load_global_settings_json()).ok()?;
+        parsed.get("composerState")?.pointer(pointer).cloned()
+    }
+
     pub(crate) fn cached_workspace_subagent(&self) -> subagents::SubagentOverrides {
         if let Some(global_sub) = lock_or_recover(&self.global_subagent_override).clone() {
             return global_sub;

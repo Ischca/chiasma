@@ -21,6 +21,18 @@ const CLAUDE_STREAM_READ_ONLY_ALLOWED_TOOLS: &str = "Read,Glob,Grep,LS,WebFetch,
 
 const CLAUDE_STREAM_READ_ONLY_DISALLOWED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit,EnterPlanMode,ExitPlanMode,AskUserQuestion,Task,Agent,mcp__chiasma-mcp__kanban_toggle_subtask,mcp__chiasma-mcp__kanban_move_card,mcp__chiasma-mcp__kanban_spawn_subagent,mcp__chiasma-mcp__chiasma_plan_tasks,mcp__chiasma-mcp__chiasma_update_task,mcp__chiasma-mcp__chiasma_epic_upsert,mcp__chiasma-mcp__chiasma_session_link_add,mcp__chiasma-mcp__chiasma_session_link_remove,mcp__chiasma-mcp__chiasma_project_knowledge_upsert,mcp__chiasma-mcp__gh_issue_sync,mcp__chiasma-mcp__gh_pr_create,mcp__chiasma-mcp__harness_record_lesson";
 
+/// Claude Code `--effort` level for a catalog effort or its Japanese label; `None` leaves the flag out.
+pub fn claude_cli_effort(effort: &str) -> Option<&'static str> {
+    match effort.trim() {
+        "minimal" | "low" | "低" => Some("low"),
+        "medium" | "中" => Some("medium"),
+        "high" | "高" => Some("high"),
+        "xhigh" | "極高" => Some("xhigh"),
+        "max" | "最大" | "ultra" => Some("max"),
+        _ => None,
+    }
+}
+
 fn resolve_claude_cli_model(model_label: &str) -> Option<&str> {
     if model_label.is_empty() || model_label == "default" {
         return None;
@@ -246,14 +258,7 @@ impl ClaudeCodeAdapter {
                 args.push(m.to_string());
             }
             if let Some(eff) = effort_opt {
-                let cli_effort = match eff {
-                    "minimal" | "low" | "低" => Some("low"),
-                    "medium" | "中" => Some("medium"),
-                    "high" | "高" | "xhigh" => Some("high"),
-                    "max" | "極高" | "ultra" => Some("max"),
-                    _ => None,
-                };
-                if let Some(e) = cli_effort {
+                if let Some(e) = claude_cli_effort(eff) {
                     args.push("--effort".to_string());
                     args.push(e.to_string());
                 }
@@ -784,6 +789,31 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_wt);
+    }
+
+    #[test]
+    fn test_claude_effort_reaches_cli_including_xhigh() {
+        let adapter = ClaudeCodeAdapter;
+        let effort_flag = |spec: &str| {
+            adapter
+                .build_launch_command_with_options(
+                    "/tmp/wt",
+                    "Work",
+                    None,
+                    SessionMode::StructuredStream,
+                    Some(spec),
+                    Some("auto_approve"),
+                )
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--effort")
+                .map(|pair| pair[1].clone())
+        };
+        assert_eq!(effort_flag("claude-opus-5-5@xhigh").as_deref(), Some("xhigh"));
+        assert_eq!(effort_flag("claude-opus-5-5@極高").as_deref(), Some("xhigh"));
+        assert_eq!(effort_flag("claude-opus-5-5@ultra").as_deref(), Some("max"));
+        assert_eq!(effort_flag("claude-opus-5-5@minimal").as_deref(), Some("low"));
+        assert_eq!(effort_flag("claude-opus-5-5@persistent"), None);
     }
 
     #[test]
