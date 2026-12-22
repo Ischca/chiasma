@@ -8,6 +8,7 @@ import {
   type BoardPlacementResult,
 } from "../sessionStatus";
 import { resolveSessionStatusIndicator } from "../sessionStatusIndicator";
+import { isAgentKind } from "../workspaceGuards";
 import type {
   ConversationSource,
   WorkEntity,
@@ -31,6 +32,15 @@ function toEpochSeconds(epochMs: number | undefined): number | undefined {
   return epochMs === undefined ? undefined : Math.floor(epochMs / 1000);
 }
 
+/**
+ * 古い保存データでは agent が欠けていることがある。サイドバーの行がこの関数を毎回呼ぶので、
+ * 表に無い値でも落ちないようにする。
+ */
+function providerLabelOf(agent: unknown): string {
+  if (isAgentKind(agent)) return AGENT_LABELS[agent].short || agent;
+  return typeof agent === "string" ? agent : "";
+}
+
 /** 失敗バナー（`SessionFailureBanner`）と同じ分類で、最新ターンの失敗を写す。 */
 export function resolveSessionFailure(
   logs: SessionLogEntry[] | undefined,
@@ -41,7 +51,7 @@ export function resolveSessionFailure(
   const desc = describeExecutionError(entry.content);
   return {
     kindLabel: desc.title,
-    providerLabel: AGENT_LABELS[agent].short || agent,
+    providerLabel: providerLabelOf(agent),
     reason: desc.message,
     recoveryAction: desc.nextAction,
     authRequired: desc.kind === "auth",
