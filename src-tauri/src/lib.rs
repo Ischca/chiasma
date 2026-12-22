@@ -311,6 +311,7 @@ pub struct DesktopAppState {
     pub chrome_browser: Mutex<browser::IsolatedChromeManager>,
     pub compressed_capsules: Mutex<Vec<CompressedSessionCapsule>>,
     pub cached_model_catalog: Mutex<(Vec<MasterModelCatalogEntry>, Vec<String>)>,
+    pub cached_cli_fingerprint: Mutex<Vec<(String, Option<String>, Option<u64>)>>,
     pub pty_manager: pty::PtyManager,
     pub runner: LiveProcessRunner,
     pub toolchains: Mutex<Vec<ToolchainStatus>>,
@@ -783,6 +784,7 @@ impl DesktopAppState {
             .find(|t| t.id == "cua_driver")
             .and_then(|t| t.binary_path.clone())
             .unwrap_or_else(|| "cua-driver".to_string());
+        let cli_fingerprint = agent_kanban_core::runner::compute_cli_fingerprint(&toolchains);
         let model_catalog = AgentToolchainProbe::resolve_environment_model_catalog(&toolchains);
         let l1_cooldowns = Self::load_l1_cooldowns_from_path(&Self::cooldowns_file_path_for(
             &boot_repo,
@@ -837,6 +839,7 @@ impl DesktopAppState {
             chrome_browser: Mutex::new(browser::IsolatedChromeManager::new(&effective_repo)),
             compressed_capsules: Mutex::new(Vec::new()),
             cached_model_catalog: Mutex::new(model_catalog),
+            cached_cli_fingerprint: Mutex::new(cli_fingerprint),
             pty_manager: pty::PtyManager::new(),
             runner: LiveProcessRunner::new(),
             toolchains: Mutex::new(toolchains),
@@ -865,6 +868,7 @@ impl DesktopAppState {
             .find(|t| t.id == "cua_driver")
             .and_then(|t| t.binary_path.clone())
             .unwrap_or_else(|| "cua-driver".to_string());
+        let cli_fingerprint = agent_kanban_core::runner::compute_cli_fingerprint(&toolchains);
         let model_catalog = AgentToolchainProbe::resolve_environment_model_catalog(&toolchains);
         let l1_cooldowns = Self::load_l1_cooldowns_from_path(&Self::cooldowns_file_path_for(
             repo_path, repo_path,
@@ -920,6 +924,7 @@ impl DesktopAppState {
             chrome_browser: Mutex::new(browser::IsolatedChromeManager::new(repo_path)),
             compressed_capsules: Mutex::new(Vec::new()),
             cached_model_catalog: Mutex::new(model_catalog),
+            cached_cli_fingerprint: Mutex::new(cli_fingerprint),
             pty_manager: pty::PtyManager::new(),
             runner: LiveProcessRunner::new(),
             toolchains: Mutex::new(toolchains),
@@ -995,8 +1000,10 @@ impl DesktopAppState {
 
     pub fn refresh_toolchains(&self) -> Vec<ToolchainStatus> {
         let fresh = AgentToolchainProbe::detect_all();
+        let fp = agent_kanban_core::runner::compute_cli_fingerprint(&fresh);
         let cat = AgentToolchainProbe::resolve_environment_model_catalog(&fresh);
         *lock_or_recover(&self.toolchains) = fresh.clone();
+        *lock_or_recover(&self.cached_cli_fingerprint) = fp;
         *lock_or_recover(&self.cached_model_catalog) = cat;
         self.invalidate_provider_status_cache();
         fresh
@@ -1134,7 +1141,16 @@ impl DesktopAppState {
     }
 
     /// Returns the cached Environment Master Model Catalog resolved against the user's installed agent CLIs.
+    /// Automatically re-scans toolchains if a CLI version or binary modification time changed.
     pub fn get_environment_model_catalog(&self) -> (Vec<MasterModelCatalogEntry>, Vec<String>) {
+        let current_fp = {
+            let tcs = lock_or_recover(&self.toolchains);
+            agent_kanban_core::runner::compute_cli_fingerprint(&tcs)
+        };
+        let cached_fp = lock_or_recover(&self.cached_cli_fingerprint).clone();
+        if current_fp != cached_fp {
+            self.refresh_toolchains();
+        }
         lock_or_recover(&self.cached_model_catalog).clone()
     }
 
