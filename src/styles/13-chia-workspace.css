@@ -261,6 +261,7 @@
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  outline: none;
 }
 
 .chia-btn:disabled {

@@ -177,7 +177,14 @@ export type WorkEntityActionRequest =
 export interface WorkEntityAction {
   request: WorkEntityActionRequest;
   label: string;
-  /** 押せない場合の理由。undefined なら押せる。 */
+  /** 読み上げ用の名前。対象の名前を含めたいときに使い、省略すると label を読む。 */
+  ariaLabel?: string | undefined;
+  /** 切り替え操作が今オンか（ピン留め済みなど）。 */
+  active?: boolean | undefined;
+  /**
+   * 一時的に押せない場合の理由。undefined なら押せる。
+   * その実体にそもそも無い操作（Chia の名前変更など）は一覧に入れず、ここは使わない。
+   */
   disabledReason?: string | undefined;
   /** 影響が個別の行にとどまらない操作（Chia 全体の一時停止など）。確認を挟む。 */
   scope: "entity" | "global";

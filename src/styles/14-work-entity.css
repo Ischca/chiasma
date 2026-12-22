@@ -196,3 +196,38 @@
   font-size: 12px;
   color: var(--text-muted);
 }
+
+/* ================= 操作（WorkEntityActionBar）。セッションのヘッダーに出す文字のボタン ================= */
+
+.work-entity-header-action {
+  background: #232323;
+  border: 1px solid #353535;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  outline: none;
+}
+
+.work-entity-header-action:hover:not(:disabled) {
+  color: var(--text-main);
+  background: #2c2c2c;
+}
+
+.work-entity-header-action[data-tone="danger"] {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.work-entity-header-action:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.chia-popover-action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

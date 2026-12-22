@@ -146,7 +146,7 @@ describe("WorkEntityStatusPill", () => {
 });
 
 describe("ChiaResidentPresence", () => {
-  const handlers = { onToggleResidentPause: noop, onOpenAttentionQueue: noop };
+  const handlers = { onWorkEntityAction: noop, onOpenAttentionQueue: noop };
 
   it("固定行に既存の data-testid を残す", () => {
     const html = renderToStaticMarkup(

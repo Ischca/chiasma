@@ -2,7 +2,7 @@ import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import type { ChiaActivityState, ChiaStatusResponse } from "../lib/chia";
 import { ChiaResidentPresence } from "./ChiaResidentPresence";
-import type { ChiaWorkspaceTab } from "./ChiaWorkspace";
+import type { WorkEntityActionHandler } from "./WorkEntityActionBar";
 import type {
   CenterMode,
   CompressedSessionCapsuleItem,
@@ -151,12 +151,9 @@ export interface LeftSidebarProps {
   setSettingsTab: React.Dispatch<React.SetStateAction<SettingsTabId>>;
   chiaStatus: ChiaStatusResponse | null;
   chiaActivity: ChiaActivityState;
-  onToggleResidentPause: () => void;
+  /** Chia とセッションの操作の実行口。ボタンの一覧は WorkEntity.actions から作る。 */
+  onWorkEntityAction: WorkEntityActionHandler;
   onOpenAttentionQueue: () => void;
-  onOpenChiaWorkspace?: ((tab?: ChiaWorkspaceTab) => void) | undefined;
-  onOpenChiaSettings?: (() => void) | undefined;
-  onOpenProviderLogin?: (() => void) | undefined;
-  onRetryChiaEvaluate?: (() => void) | undefined;
 }
 
 // eslint-disable-next-line complexity -- 大規模既存左サイドバーコンポーネントのため段階的に分割予定
@@ -348,12 +345,8 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
           chiaStatus={props.chiaStatus}
           chiaActivity={props.chiaActivity}
           selected={centerMode === "chia"}
-          onToggleResidentPause={props.onToggleResidentPause}
+          onWorkEntityAction={props.onWorkEntityAction}
           onOpenAttentionQueue={props.onOpenAttentionQueue}
-          onOpenChiaWorkspace={props.onOpenChiaWorkspace}
-          onOpenChiaSettings={props.onOpenChiaSettings}
-          onOpenProviderLogin={props.onOpenProviderLogin}
-          onRetryChiaEvaluate={props.onRetryChiaEvaluate}
         />
 
         <div className="sidebar-space-header">

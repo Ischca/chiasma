@@ -86,23 +86,40 @@ function toSessionApprovals(
 }
 
 function buildSessionActions(params: {
+  title: string;
   isRunning: boolean;
+  stopping: boolean;
   pinned: boolean | undefined;
 }): readonly WorkEntityAction[] {
+  const { title } = params;
   const actions: WorkEntityAction[] = [
     { request: { id: "open" }, label: "開く", scope: "entity" },
-    { request: { id: "rename" }, label: "名前を変更", scope: "entity" },
+    { request: { id: "rename" }, label: "タイトルを編集", ariaLabel: `${title} のタイトルを編集`, scope: "entity" },
   ];
   if (params.pinned !== undefined) {
     actions.push({
       request: { id: "pin" },
-      label: params.pinned ? "ピン留めを外す" : "ピン留め",
+      label: params.pinned ? "ピン留めを解除" : "ピン留め",
+      ariaLabel: params.pinned ? `${title} のピン留めを解除` : `${title} をピン留め`,
+      active: params.pinned,
       scope: "entity",
     });
   }
-  actions.push({ request: { id: "archive" }, label: "アーカイブ", scope: "entity" });
-  if (params.isRunning) {
-    actions.push({ request: { id: "stop_session" }, label: "停止", scope: "entity", tone: "danger" });
+  actions.push({
+    request: { id: "archive" },
+    label: "このセッションをアーカイブ",
+    ariaLabel: `${title} をアーカイブ`,
+    scope: "entity",
+  });
+  if (params.isRunning || params.stopping) {
+    actions.push({
+      request: { id: "stop_session" },
+      label: "停止",
+      ariaLabel: `${title} を停止`,
+      disabledReason: params.stopping ? "停止しています" : undefined,
+      scope: "entity",
+      tone: "danger",
+    });
   }
   return actions;
 }
@@ -115,6 +132,8 @@ export interface SessionAdapterContext {
    * サイドバーの行は、他のセッションの状態が変わっただけでは組み立て直さないようにこちらを使う。
    */
   managedStatus?: string | undefined;
+  /** 停止を要求して応答を待っているセッション。停止ボタンを押せない状態にする。 */
+  stoppingSessionId?: string | undefined;
 }
 
 function managedStatusOf(sessionId: string, context: SessionAdapterContext): string | undefined {
@@ -134,7 +153,12 @@ export function fromQuickSession(
     title: session.title,
     agent: session.agent,
     status: toSessionStatus(placement, session.summary, session, session.agent),
-    actions: buildSessionActions({ isRunning: placement.badge.isRunning, pinned }),
+    actions: buildSessionActions({
+      title: session.title,
+      isRunning: placement.badge.isRunning,
+      stopping: context.stoppingSessionId === session.id,
+      pinned,
+    }),
     approvals: toSessionApprovals(session.id, session),
     extension: { kind: "quick_session", session, pinned },
   };
@@ -152,7 +176,12 @@ export function fromEpicSubItem(
     title: item.title,
     agent: item.assignedAgent,
     status: toSessionStatus(placement, item.stateSummary, item, item.assignedAgent),
-    actions: buildSessionActions({ isRunning: placement.badge.isRunning, pinned: undefined }),
+    actions: buildSessionActions({
+      title: item.title,
+      isRunning: placement.badge.isRunning,
+      stopping: context.stoppingSessionId === item.id,
+      pinned: undefined,
+    }),
     approvals: toSessionApprovals(item.id, item),
     extension: { kind: "epic_sub_item", item, epicName: epic.name },
   };

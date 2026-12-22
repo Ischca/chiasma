@@ -65,19 +65,31 @@ function resolveAttentionCount(
   return status?.runtimeSummary?.pendingApprovalCount ?? pendingApprovals;
 }
 
+const DISCONNECTED_REASON = "Chia に接続できません";
+
 function buildResidentActions(
   activity: ChiaActivityState,
   status: ChiaStatusResponse | null,
   failure: WorkEntityFailure | undefined
 ): readonly WorkEntityAction[] {
   const paused = activity.phase === "paused" || Boolean(status?.paused);
+  // 接続できない間は、Chia に届く操作を押せない状態で出す（画面を開く・設定は手元で済むので押せる）。
+  const unreachable = activity.phase === "disconnected" ? DISCONNECTED_REASON : undefined;
   const actions: WorkEntityAction[] = [
-    { request: { id: "open" }, label: "開く", scope: "entity" },
+    { request: { id: "open" }, label: `${CHIA_RESIDENT_TITLE} を開く`, scope: "entity", tone: "primary" },
     paused
-      ? { request: { id: "resume_resident" }, label: "再開", scope: "global", tone: "primary" }
-      : { request: { id: "pause_resident" }, label: "一時停止", scope: "global" },
+      ? {
+          request: { id: "resume_resident" },
+          label: "再開",
+          disabledReason: unreachable,
+          scope: "global",
+          tone: "primary",
+        }
+      : { request: { id: "pause_resident" }, label: "一時停止", disabledReason: unreachable, scope: "global" },
   ];
-  if (failure) actions.push({ request: { id: "retry_evaluate" }, label: "再評価", scope: "entity" });
+  if (failure) {
+    actions.push({ request: { id: "retry_evaluate" }, label: "再評価", disabledReason: unreachable, scope: "entity" });
+  }
   actions.push({ request: { id: "open_settings" }, label: "モデル・外見設定", scope: "entity" });
   if (failure?.authRequired) {
     actions.push({

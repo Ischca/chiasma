@@ -8,7 +8,12 @@ import {
 import { resolveEpicStatusIndicator } from "../lib/sessionStatusIndicator";
 import { fromEpicSubItem, fromQuickSession } from "../lib/workEntityAdapters/session";
 import { SessionStatusMark } from "./SessionStatusMark";
+import { ROW_ACTION_IDS } from "../lib/workEntityActions";
+import { WorkEntityActionBar, type WorkEntityActionHandler } from "./WorkEntityActionBar";
 import { WorkEntityKindIcon, WorkEntityRow } from "./WorkEntityRow";
+
+/** 行のボタンからアーカイブしたときの理由。復元できることを残す。 */
+const MANUAL_ARCHIVE_REASON = "手動アーカイブ（いつでも復元可）";
 import type {
   CenterMode,
   EpicGroup,
@@ -19,7 +24,6 @@ import {
   IconClose,
   IconEdit,
   IconEpic,
-  IconPin,
   IconSubTree,
 } from "./Icons";
 import type { EditingTitleTargetType } from "./CenterHeader";
@@ -96,6 +100,13 @@ const SidebarSubSessionRow = React.memo<SidebarSubSessionRowProps>((props) => {
     [sub, epic, managedStatus]
   );
   const isSubSelected = !props.selectedQuickId && props.selectedSubItemId === sub.id;
+  const onRowAction: WorkEntityActionHandler = (_entity, action, e) => {
+    if (action.request.id === "rename") {
+      props.startEditingTitle({ kind: "sub_item", id: sub.id, epicId: epic.id, surface: "sidebar" }, sub.title, e);
+    } else if (action.request.id === "archive") {
+      props.handleCompressSubItem(epic.id, sub, MANUAL_ARCHIVE_REASON, e);
+    }
+  };
   const isEditingSub =
     props.editingTitleTarget?.surface === "sidebar" &&
     props.editingTitleTarget.kind === "sub_item" &&
@@ -140,17 +151,7 @@ const SidebarSubSessionRow = React.memo<SidebarSubSessionRowProps>((props) => {
             onOpenIssue={props.onOpenIssue}
             onOpenPr={props.onOpenPr}
           />
-          <button
-            type="button"
-            className="row-hover-delete-btn"
-            title="このセッションをアーカイブ"
-            aria-label={`${sub.title} をアーカイブ`}
-            onClick={(e) =>
-              props.handleCompressSubItem(epic.id, sub, "手動アーカイブ（いつでも復元可）", e)
-            }
-          >
-            <IconClose />
-          </button>
+          <WorkEntityActionBar entity={entity} ids={ROW_ACTION_IDS} mode="row" onAction={onRowAction} />
         </>
       }
     />
@@ -412,6 +413,15 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
     props.editingTitleTarget?.surface === "sidebar" &&
     props.editingTitleTarget.kind === "quick" &&
     props.editingTitleTarget.id === qs.id;
+  const onRowAction: WorkEntityActionHandler = (_entity, action, e) => {
+    if (action.request.id === "pin") {
+      props.handleTogglePinQuickSession(qs.id, e);
+    } else if (action.request.id === "rename") {
+      props.startEditingTitle({ kind: "quick", id: qs.id, surface: "sidebar" }, qs.title, e);
+    } else if (action.request.id === "archive") {
+      props.handleCompressQuickSession(qs, MANUAL_ARCHIVE_REASON, e);
+    }
+  };
 
   return (
     <WorkEntityRow
@@ -459,37 +469,7 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
             onOpenIssue={props.onOpenIssue}
             onOpenPr={props.onOpenPr}
           />
-          <button
-            type="button"
-            className={`row-hover-pin-btn ${qs.pinned ? "pinned" : ""}`}
-            title={qs.pinned ? "ピン留めを解除" : "ピン留め"}
-            aria-label={qs.pinned ? `${qs.title} のピン留めを解除` : `${qs.title} をピン留め`}
-            onClick={(e) => props.handleTogglePinQuickSession(qs.id, e)}
-          >
-            <IconPin />
-          </button>
-          <button
-            type="button"
-            className="row-hover-edit-btn"
-            title="タイトルを編集"
-            aria-label={`${qs.title} のタイトルを編集`}
-            onClick={(e) =>
-              props.startEditingTitle({ kind: "quick", id: qs.id, surface: "sidebar" }, qs.title, e)
-            }
-          >
-            <IconEdit />
-          </button>
-          <button
-            type="button"
-            className="row-hover-delete-btn"
-            title="このセッションをアーカイブ"
-            aria-label={`${qs.title} をアーカイブ`}
-            onClick={(e) =>
-              props.handleCompressQuickSession(qs, "手動アーカイブ（いつでも復元可）", e)
-            }
-          >
-            <IconClose />
-          </button>
+          <WorkEntityActionBar entity={entity} ids={ROW_ACTION_IDS} mode="row" onAction={onRowAction} />
         </>
       }
     />

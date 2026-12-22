@@ -4,7 +4,10 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { isImeComposingEvent } from "./lib/ime";
 import { extractSessionSummaryInput, summarizeEpicStatuses } from "./lib/epicSummary";
 import { AttentionQueuePanel } from "./components/AttentionQueuePanel";
-import { ChiaWorkspace, type ChiaWorkspaceTab } from "./components/ChiaWorkspace";
+import { ChiaWorkspace, type ChiaWorkspaceTab, type ChiaWorkspaceTabRequest } from "./components/ChiaWorkspace";
+import { useWorkEntityDispatch } from "./hooks/useWorkEntityDispatch";
+import { resolveAttentionItemTarget } from "./lib/workEntityActions";
+import { fromEpicSubItem, fromQuickSession } from "./lib/workEntityAdapters/session";
 import {
   fetchResidentAttention,
   fetchResidentStatus,
@@ -7039,14 +7042,17 @@ export function App() {
     };
   }, [stateLoaded, activeProject?.id, refreshResidentState]);
 
-  const handleToggleResidentPause = useCallback(async () => {
-    const nextPaused = !(residentStatus?.paused ?? false);
+  const handleSetResidentPaused = useCallback(async (nextPaused: boolean) => {
     const ok = await setResidentPaused(nextPaused);
     if (ok) {
       await refreshResidentState();
       setToastMessage(nextPaused ? "常駐エージェントを一時停止しました" : "常駐エージェントを再開しました");
     }
-  }, [residentStatus?.paused, refreshResidentState]);
+  }, [refreshResidentState]);
+  const handleToggleResidentPause = useCallback(
+    () => handleSetResidentPaused(!(residentStatus?.paused ?? false)),
+    [residentStatus?.paused, handleSetResidentPaused]
+  );
 
   const handleDelegateToChia = useCallback(
     async (objective: string): Promise<boolean> => {
@@ -7074,9 +7080,13 @@ export function App() {
     [activeProject?.id, selectedSubItemId, selectedQuickId, refreshResidentState]
   );
 
-  const [chiaWorkspaceTab, setChiaWorkspaceTab] = useState<ChiaWorkspaceTab>("chat");
+  const [chiaWorkspaceTabRequest, setChiaWorkspaceTabRequest] = useState<ChiaWorkspaceTabRequest>({
+    tab: "chat",
+    seq: 0,
+  });
   const handleOpenChiaWorkspace = useCallback((tab?: ChiaWorkspaceTab) => {
-    if (tab) setChiaWorkspaceTab(tab);
+    // 同じタブを続けて求められても切り替わるよう、要求ごとに seq を進める。
+    if (tab) setChiaWorkspaceTabRequest((prev) => ({ tab, seq: prev.seq + 1 }));
     setSelectedQuickId(null);
     setSelectedSubItemId(null);
     setCenterMode("chia");
@@ -9660,6 +9670,43 @@ export function App() {
     setEditingTitleDraft(currentTitle);
   };
 
+  const workEntityDispatch = useWorkEntityDispatch({
+    activeProjectId: activeProject?.id,
+    quickSessions,
+    epics,
+    openChiaWorkspace: handleOpenChiaWorkspace,
+    openSession: (sessionId, epicId) => {
+      if (epicId) {
+        setActiveEpicId(epicId);
+        setSelectedQuickId(null);
+        setSelectedSubItemId(sessionId);
+      } else {
+        setSelectedSubItemId(null);
+        setSelectedQuickId(sessionId);
+      }
+      setCenterMode("focus_card");
+    },
+    switchProject: handleSwitchProject,
+    startEditingTitle,
+    togglePinQuickSession: handleTogglePinQuickSession,
+    compressQuickSession: handleCompressQuickSession,
+    compressSubItem: handleCompressSubItem,
+    stopSession: (sessionId, title, epicId) => void handleStopSession(sessionId, title, epicId),
+    setResidentPaused: (paused) => void handleSetResidentPaused(paused),
+    retryEvaluate: handleRetryChiaEvaluate,
+    openSettings: handleOpenChiaSettings,
+    openProviderLogin: handleOpenProviderLogin,
+    refreshResident: refreshResidentState,
+  });
+  const activeSessionEntity = useMemo(() => {
+    const context = { projectId: activeProject?.id, managedRunStates, stoppingSessionId };
+    if (activeQuickSession) return fromQuickSession(activeQuickSession, context);
+    if (centerMode === "focus_card" && focusedSubItem && activeEpic) {
+      return fromEpicSubItem(focusedSubItem, activeEpic, context);
+    }
+    return undefined;
+  }, [activeQuickSession, focusedSubItem, activeEpic, centerMode, activeProject?.id, managedRunStates, stoppingSessionId]);
+
   const commitEditingTitle = () => {
     if (!editingTitleTarget) return;
     const trimmed = editingTitleDraft.trim();
@@ -10604,12 +10651,8 @@ export function App() {
         attentionQueueCount={attentionQueueItems.length}
         chiaStatus={chiaStatus}
         chiaActivity={chiaActivity}
-        onToggleResidentPause={() => void handleToggleResidentPause()}
+        onWorkEntityAction={workEntityDispatch.onAction}
         onOpenAttentionQueue={handleOpenAttentionQueue}
-        onOpenChiaWorkspace={handleOpenChiaWorkspace}
-        onOpenChiaSettings={handleOpenChiaSettings}
-        onOpenProviderLogin={handleOpenProviderLogin}
-        onRetryChiaEvaluate={handleRetryChiaEvaluate}
         selectedQuickId={selectedQuickId}
         setSelectedQuickId={setSelectedQuickId}
         setSelectedSubItemId={setSelectedSubItemId}
@@ -10702,12 +10745,9 @@ export function App() {
           setCenterMode={setCenterMode}
           chiaStatus={chiaStatus}
           chiaActivity={chiaActivity}
-          onToggleResidentPause={() => void handleToggleResidentPause()}
+          onWorkEntityAction={workEntityDispatch.onAction}
           onOpenAttentionQueue={handleOpenAttentionQueue}
-          onOpenChiaWorkspace={handleOpenChiaWorkspace}
-          onOpenChiaSettings={handleOpenChiaSettings}
-          onOpenProviderLogin={handleOpenProviderLogin}
-          onRetryChiaEvaluate={handleRetryChiaEvaluate}
+          activeSessionEntity={activeSessionEntity}
           selectedQuickId={selectedQuickId}
           selectedSubItemId={selectedSubItemId}
           setSelectedSubItemId={setSelectedSubItemId}
@@ -10861,31 +10901,8 @@ export function App() {
               onOpenProviderLogin={handleOpenProviderLogin}
               onRetryChiaEvaluate={handleRetryChiaEvaluate}
               onOpenSession={(item) => {
-                const stopReasonText: string = item.stopReason;
-                if (stopReasonText.startsWith("chia_approval_")) {
-                  handleOpenChiaWorkspace("approvals");
-                  return;
-                }
-                if (stopReasonText === "chia_production_deploy_failed") {
-                  handleOpenChiaWorkspace("history");
-                  return;
-                }
-                const openTarget = () => {
-                  if (item.epicId) {
-                    setActiveEpicId(item.epicId);
-                    setSelectedQuickId(null);
-                    setSelectedSubItemId(item.id);
-                  } else {
-                    setSelectedSubItemId(null);
-                    setSelectedQuickId(item.id);
-                  }
-                  setCenterMode("focus_card");
-                };
-                if (item.projectId && item.projectId !== activeProject?.id) {
-                  void handleSwitchProject(item.projectId).then(openTarget);
-                } else {
-                  openTarget();
-                }
+                const target = resolveAttentionItemTarget(item);
+                workEntityDispatch.openEntity(target.ref, target.section);
               }}
               onSelectDecisionOption={(item, opt) => {
                 if (item.epicId) {
@@ -10912,25 +10929,11 @@ export function App() {
               chiaKarte={chiaKarte}
               residentStatus={residentStatus}
               activeProjectId={activeProject?.id}
-              initialTab={chiaWorkspaceTab}
+              tabRequest={chiaWorkspaceTabRequest}
               onRefreshResident={refreshResidentState}
-              onToggleResidentPause={() => void handleToggleResidentPause()}
-              onRetryChiaEvaluate={handleRetryChiaEvaluate}
-              onOpenProviderLogin={handleOpenProviderLogin}
-              onOpenChiaSettings={handleOpenChiaSettings}
+              onWorkEntityAction={workEntityDispatch.onAction}
               onOpenAttentionQueue={handleOpenAttentionQueue}
-              onOpenSession={(projectId, sessionId) => {
-                const openTarget = () => {
-                  setSelectedSubItemId(null);
-                  setSelectedQuickId(sessionId);
-                  setCenterMode("focus_card");
-                };
-                if (projectId && projectId !== activeProject?.id) {
-                  void handleSwitchProject(projectId).then(openTarget);
-                } else {
-                  openTarget();
-                }
-              }}
+              onOpenEntity={workEntityDispatch.openEntity}
               onUpdateProjectResident={(projectId, residentAgent) =>
                 handleUpdateProject({ id: projectId, residentAgent })
               }
@@ -11563,6 +11566,8 @@ export function App() {
         onMergeWorktreeToBase={handleMergeWorktreeToBase}
         onOpenInExternalApp={handleOpenInExternalApp}
       />
+
+      {workEntityDispatch.dialog}
 
       {/* ================= 2-PANE APPLICATION SETTINGS MODAL (⌘,) ================= */}
       <SettingsModal

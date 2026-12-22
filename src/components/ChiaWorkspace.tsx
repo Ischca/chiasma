@@ -19,7 +19,15 @@ import { isImeComposingEvent } from "../lib/ime";
 import type { ResidentPermission, ResidentStatusResponse } from "../lib/residentAgent";
 import { formatChiaOutcomeLabel } from "../lib/chiaLabels";
 import { formatEpochShort } from "../lib/epochFormat";
-import type { ActivityItem, ConversationItem } from "../lib/workEntity";
+import type {
+  ActivityItem,
+  ConversationItem,
+  WorkEntity,
+  WorkEntityRef,
+  WorkEntitySection,
+} from "../lib/workEntity";
+import { HEADER_ACTION_IDS, type WorkEntityActionId } from "../lib/workEntityActions";
+import { WorkEntityActionBar, type WorkEntityActionHandler } from "./WorkEntityActionBar";
 import { CHIA_RESIDENT_TITLE } from "../lib/workEntityAdapters/chiaResident";
 import { toActivityItems, toConversationItem } from "../lib/workEntityAdapters/chiaHistory";
 import { ActivityList } from "./ActivityList";
@@ -38,6 +46,33 @@ export type ChiaWorkspaceTab =
   | "permissions"
   | "karte";
 
+export interface ChiaWorkspaceTabRequest {
+  tab: ChiaWorkspaceTab;
+  seq: number;
+}
+
+const SECTION_TABS: Record<WorkEntitySection, ChiaWorkspaceTab> = {
+  conversation: "chat",
+  activity: "history",
+  proposals: "proposals",
+  approvals: "approvals",
+  permissions: "permissions",
+  karte: "karte",
+};
+
+/** 共通の区画（`WorkEntitySection`）を Chia 画面のタブに写す。 */
+export function chiaTabFromSection(section: WorkEntitySection): ChiaWorkspaceTab {
+  return SECTION_TABS[section];
+}
+
+const HEADER_TEST_IDS = {
+  pause_resident: "chia-ws-pause-btn",
+  resume_resident: "chia-ws-pause-btn",
+  open_settings: "chia-ws-settings-btn",
+} as const;
+
+const BANNER_TEST_IDS = { resume_resident: "chia-ws-resume-btn" } as const;
+
 export interface ChiaWorkspaceProps {
   chiaStatus: ChiaStatusResponse | null;
   chiaActivity: ChiaActivityState;
@@ -45,14 +80,14 @@ export interface ChiaWorkspaceProps {
   chiaKarte: ChiaKarteResponse | null;
   residentStatus: ResidentStatusResponse | null;
   activeProjectId?: string | undefined;
-  initialTab?: ChiaWorkspaceTab | undefined;
+  /** 開くタブの要求。同じタブをもう一度求められても切り替わるよう、`seq` を毎回進める。 */
+  tabRequest?: ChiaWorkspaceTabRequest | undefined;
   onRefreshResident?: (() => Promise<void>) | undefined;
-  onToggleResidentPause: () => void;
-  onRetryChiaEvaluate: () => void;
-  onOpenProviderLogin: () => void;
-  onOpenChiaSettings: () => void;
+  /** 一時停止・再開・再評価・設定などの操作の実行口（セッションと共通）。 */
+  onWorkEntityAction: WorkEntityActionHandler;
   onOpenAttentionQueue: () => void;
-  onOpenSession?: ((projectId: string, sessionId: string) => void) | undefined;
+  /** 提案から作ったセッションなど、Chia の画面から別の実体を開く。 */
+  onOpenEntity?: ((ref: WorkEntityRef, section?: WorkEntitySection) => void) | undefined;
   onUpdateProjectResident?:
     | ((
         projectId: string,
@@ -100,15 +135,23 @@ function resolveInactiveActionFlags(
   return { visible, labels, hasPaused, hasNoEnabled, hasObserveOnly, hasAuthErr, hasLlmErr };
 }
 
+function inactiveBannerActionIds(flags: ReturnType<typeof resolveInactiveActionFlags>): WorkEntityActionId[] {
+  const ids: WorkEntityActionId[] = [];
+  if (flags.hasPaused) ids.push("resume_resident");
+  if (flags.hasAuthErr) ids.push("open_provider_login");
+  if (flags.hasLlmErr && !flags.hasAuthErr) ids.push("retry_evaluate");
+  return ids;
+}
+
 function ChiaInactiveBanner(props: {
+  entity: WorkEntity;
   summary: ChiaRuntimeSummary | undefined;
   chiaActivity: ChiaActivityState;
-  onToggleResidentPause: () => void;
-  onRetryChiaEvaluate: () => void;
-  onOpenProviderLogin: () => void;
+  onWorkEntityAction: WorkEntityActionHandler;
   onSelectPermissionsTab: () => void;
 }) {
   const flags = resolveInactiveActionFlags(props.summary, props.chiaActivity);
+  const actionIds = useMemo(() => inactiveBannerActionIds(flags), [flags.hasPaused, flags.hasAuthErr, flags.hasLlmErr]);
   if (!flags.visible) return null;
 
   return (
@@ -118,21 +161,9 @@ function ChiaInactiveBanner(props: {
         {flags.labels.length > 0 ? flags.labels.join(" / ") : props.chiaActivity.workSummary}
       </div>
       <div className="chia-ws-alert-actions">
-        {flags.hasPaused && (
-          <button
-            type="button"
-            style={{ outline: "none" }}
-            className="chia-btn chia-btn--primary"
-            data-testid="chia-ws-resume-btn"
-            onClick={props.onToggleResidentPause}
-          >
-            巡回を再開
-          </button>
-        )}
         {(flags.hasNoEnabled || flags.hasObserveOnly) && (
           <button
             type="button"
-            style={{ outline: "none" }}
             className="chia-btn chia-btn--primary"
             data-testid="chia-ws-setup-perm-btn"
             onClick={props.onSelectPermissionsTab}
@@ -140,26 +171,16 @@ function ChiaInactiveBanner(props: {
             {flags.hasNoEnabled ? "プロジェクトを有効化" : "許可を設定"}
           </button>
         )}
-        {flags.hasAuthErr && (
-          <button
-            type="button"
-            style={{ outline: "none" }}
-            className="chia-btn chia-btn--subtle"
-            onClick={props.onOpenProviderLogin}
-          >
-            ログイン設定
-          </button>
-        )}
-        {flags.hasLlmErr && !flags.hasAuthErr && (
-          <button
-            type="button"
-            style={{ outline: "none" }}
-            className="chia-btn chia-btn--subtle"
-            onClick={props.onRetryChiaEvaluate}
-          >
-            再評価
-          </button>
-        )}
+        <WorkEntityActionBar
+          entity={props.entity}
+          ids={actionIds}
+          mode="text"
+          onAction={props.onWorkEntityAction}
+          buttonClassName="chia-btn"
+          primaryClassName="chia-btn--primary"
+          secondaryClassName="chia-btn--subtle"
+          testIds={BANNER_TEST_IDS}
+        />
       </div>
     </div>
   );
@@ -282,14 +303,12 @@ function ChiaChatPanel(props: {
 }
 
 function ChiaWorkspaceHeader(props: {
-  chiaStatus: ChiaStatusResponse | null;
+  entity: WorkEntity;
   chiaActivity: ChiaActivityState;
-  onToggleResidentPause: () => void;
+  onWorkEntityAction: WorkEntityActionHandler;
   onOpenAttentionQueue: () => void;
-  onOpenChiaSettings: () => void;
 }) {
-  const { chiaStatus, chiaActivity } = props;
-  const entity = useChiaResidentEntity(chiaActivity, chiaStatus);
+  const { entity, chiaActivity } = props;
   return (
     <div className="chia-ws-header">
       <div className="chia-ws-identity">
@@ -303,31 +322,16 @@ function ChiaWorkspaceHeader(props: {
         </div>
       </div>
       <div className="chia-ws-header-actions">
-        <button
-          type="button"
-          style={{ outline: "none" }}
-          className="chia-btn chia-btn--subtle"
-          data-testid="chia-ws-pause-btn"
-          onClick={props.onToggleResidentPause}
-        >
-          {chiaActivity.phase === "paused" ? "再開" : "一時停止"}
-        </button>
-        <button
-          type="button"
-          style={{ outline: "none" }}
-          className="chia-btn chia-btn--subtle"
-          onClick={props.onOpenAttentionQueue}
-        >
+        <WorkEntityActionBar
+          entity={entity}
+          ids={HEADER_ACTION_IDS}
+          mode="text"
+          onAction={props.onWorkEntityAction}
+          buttonClassName="chia-btn chia-btn--subtle"
+          testIds={HEADER_TEST_IDS}
+        />
+        <button type="button" className="chia-btn chia-btn--subtle" onClick={props.onOpenAttentionQueue}>
           要対応キュー
-        </button>
-        <button
-          type="button"
-          style={{ outline: "none" }}
-          className="chia-btn chia-btn--subtle"
-          data-testid="chia-ws-settings-btn"
-          onClick={props.onOpenChiaSettings}
-        >
-          モデル・外見設定
         </button>
       </div>
     </div>
@@ -406,14 +410,23 @@ function ChiaWorkspaceBody(props: {
   projects: readonly import("../lib/residentAgent").ResidentProjectStatus[];
   refreshEverything: () => Promise<void>;
   onSelectPermissionsTab: () => void;
-  onOpenSession?: ((projectId: string, sessionId: string) => void) | undefined;
+  onOpenEntity?: ChiaWorkspaceProps["onOpenEntity"];
   onUpdateProjectResident?: ChiaWorkspaceProps["onUpdateProjectResident"];
   chiaKarte: ChiaKarteResponse | null;
   onToggleChiaKarteLearning?: (() => void) | undefined;
   onCorrectChiaKarteEntry?: CorrectChiaKarteHandler | undefined;
   onDeleteChiaKarteEntry?: ((id: string) => void) | undefined;
 }) {
-  const { tab } = props;
+  const { tab, onOpenEntity } = props;
+  // 提案から着手したセッションは単発セッションとして作られる。後で Epic に移っていれば開く側で引き直す。
+  const openSession = useMemo(
+    () =>
+      onOpenEntity
+        ? (projectId: string, sessionId: string) =>
+            onOpenEntity({ kind: "quick_session", sessionId, projectId: projectId || undefined })
+        : undefined,
+    [onOpenEntity]
+  );
   if (tab === "chat") {
     return (
       <ChiaChatPanel
@@ -445,7 +458,7 @@ function ChiaWorkspaceBody(props: {
         proposals={props.ops?.proposals ?? []}
         onRefresh={props.refreshEverything}
         onOpenPermissionsTab={props.onSelectPermissionsTab}
-        onOpenSession={props.onOpenSession}
+        onOpenSession={openSession}
       />
     );
   }
@@ -472,14 +485,14 @@ function ChiaWorkspaceBody(props: {
 }
 
 function useChiaWorkspaceData(params: {
-  initialTab?: ChiaWorkspaceTab | undefined;
+  tabRequest?: ChiaWorkspaceTabRequest | undefined;
   chiaStatus: ChiaStatusResponse | null;
   chiaActivity: ChiaActivityState;
   activeProjectId?: string | undefined;
   onRefreshResident?: (() => Promise<void>) | undefined;
 }) {
-  const { initialTab, chiaStatus, chiaActivity, activeProjectId, onRefreshResident } = params;
-  const [tab, setTab] = useState<ChiaWorkspaceTab>(initialTab ?? "chat");
+  const { tabRequest, chiaStatus, chiaActivity, activeProjectId, onRefreshResident } = params;
+  const [tab, setTab] = useState<ChiaWorkspaceTab>(tabRequest?.tab ?? "chat");
   const [messages, setMessages] = useState<ChiaChatMessage[]>([]);
   const [runtimeSummary, setRuntimeSummary] = useState<ChiaRuntimeSummary | undefined>(
     chiaStatus?.runtimeSummary
@@ -492,8 +505,8 @@ function useChiaWorkspaceData(params: {
   const [draft, setDraft] = useState("");
 
   useEffect(() => {
-    if (initialTab) setTab(initialTab);
-  }, [initialTab]);
+    if (tabRequest) setTab(tabRequest.tab);
+  }, [tabRequest]);
 
   const refreshAll = useCallback(async () => {
     setError(null);
@@ -665,8 +678,9 @@ function computeWorkspaceSummary(params: {
 
 export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
   const { chiaStatus, chiaActivity, residentStatus, activeProjectId, onRefreshResident } = props;
+  const entity = useChiaResidentEntity(chiaActivity, chiaStatus);
   const state = useChiaWorkspaceData({
-    initialTab: props.initialTab,
+    tabRequest: props.tabRequest,
     chiaStatus,
     chiaActivity,
     activeProjectId,
@@ -685,11 +699,10 @@ export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
   return (
     <div className="chia-workspace" data-testid="chia-workspace">
       <ChiaWorkspaceHeader
-        chiaStatus={chiaStatus}
+        entity={entity}
         chiaActivity={chiaActivity}
-        onToggleResidentPause={props.onToggleResidentPause}
+        onWorkEntityAction={props.onWorkEntityAction}
         onOpenAttentionQueue={props.onOpenAttentionQueue}
-        onOpenChiaSettings={props.onOpenChiaSettings}
       />
 
       <ChiaWorkspaceMetrics
@@ -699,11 +712,10 @@ export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
       />
 
       <ChiaInactiveBanner
+        entity={entity}
         summary={summary}
         chiaActivity={chiaActivity}
-        onToggleResidentPause={props.onToggleResidentPause}
-        onRetryChiaEvaluate={props.onRetryChiaEvaluate}
-        onOpenProviderLogin={props.onOpenProviderLogin}
+        onWorkEntityAction={props.onWorkEntityAction}
         onSelectPermissionsTab={() => state.setTab("permissions")}
       />
 
@@ -738,7 +750,7 @@ export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
           projects={projects}
           refreshEverything={state.refreshEverything}
           onSelectPermissionsTab={() => state.setTab("permissions")}
-          onOpenSession={props.onOpenSession}
+          onOpenEntity={props.onOpenEntity}
           onUpdateProjectResident={props.onUpdateProjectResident}
           chiaKarte={props.chiaKarte}
           onToggleChiaKarteLearning={props.onToggleChiaKarteLearning}
