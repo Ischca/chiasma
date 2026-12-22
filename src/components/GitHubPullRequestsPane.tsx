@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import type { SessionLinkTarget } from "../lib/githubIssues";
+import type { SendPrConflictFixResult } from "../lib/prConflictFix";
+import { buildPrSessionIndex, type LinkedSessionRef, type LinkedSessionTarget } from "../lib/sessionLinkDisplay";
 import {
   parseGitHubPrDetailResponse,
   parseGitHubPrListResponse,
@@ -19,7 +21,6 @@ import {
   setCachedPrsList,
 } from "../lib/githubViewCache";
 import { isImeComposingEvent } from "../lib/ime";
-import { buildPrSessionIndex, type LinkedSessionRef } from "../lib/sessionLinkDisplay";
 import { readJsonRecord } from "../lib/workspaceGuards";
 import type {
   EpicGroup,
@@ -44,6 +45,9 @@ export interface GitHubPullRequestsPaneProps {
   initialPrNumber?: { number: number; seq: number } | null | undefined;
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
   onUnlinkPrFromSession?: ((target: SessionLinkTarget, prNumber: number) => void) | undefined;
+  onSendPrConflictFix?:
+    | ((target: LinkedSessionTarget, pr: GitHubPrDetail) => Promise<SendPrConflictFixResult>)
+    | undefined;
   onSyncLinkedPr?: ((detail: GitHubPrDetail) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
@@ -613,6 +617,7 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
           quickSessions={props.quickSessions}
           onLinkPrToSession={props.onLinkPrToSession}
           onUnlinkPrFromSession={props.onUnlinkPrFromSession}
+          onSendPrConflictFix={props.onSendPrConflictFix}
           onNavigateToEpicItem={props.onNavigateToEpicItem}
           onNavigateToQuickSession={props.onNavigateToQuickSession}
           onOpenClosingIssue={props.onOpenClosingIssue}

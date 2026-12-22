@@ -6,6 +6,8 @@ import {
 } from "../lib/githubActions";
 import type { SessionLinkTarget } from "../lib/githubIssues";
 import { findLinkedPrLocations } from "../lib/githubPullRequests";
+import type { SendPrConflictFixResult } from "../lib/prConflictFix";
+import type { LinkedSessionTarget } from "../lib/sessionLinkDisplay";
 import type {
   EpicGroup,
   GitHubMetadataPayload,
@@ -49,6 +51,9 @@ export interface GitHubPullRequestDetailPaneProps {
   onOpenClosingIssue: (issueNumber: number) => void;
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
   onUnlinkPrFromSession?: ((target: SessionLinkTarget, prNumber: number) => void) | undefined;
+  onSendPrConflictFix?:
+    | ((target: LinkedSessionTarget, pr: GitHubPrDetail) => Promise<SendPrConflictFixResult>)
+    | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
   onNavigateToQuickSession: (quickId: string) => void;
 }
@@ -181,6 +186,8 @@ const PrUnifiedPanelSlot: React.FC<{
   activePanel: ActiveActionPanel;
   detail: GitHubPrDetail;
   repoPath: string;
+  epics: EpicGroup[];
+  quickSessions: QuickStandaloneSession[];
   viewerLogin?: string | undefined;
   commentDraft: string;
   reviewDraft: string;
@@ -194,6 +201,11 @@ const PrUnifiedPanelSlot: React.FC<{
   onBranchDeleteNotice: (n: BranchDeleteNotice | null) => void;
   onRunClose: () => void;
   onPostNotice: (msg: string) => void;
+  onSendPrConflictFix?:
+    | ((target: LinkedSessionTarget, pr: GitHubPrDetail) => Promise<SendPrConflictFixResult>)
+    | undefined;
+  onNavigateToEpicItem: (epicId: string, itemId: string) => void;
+  onNavigateToQuickSession: (quickId: string) => void;
 }> = (p) => {
   const isFork = p.detail.isCrossRepository === true;
   if (p.activePanel === "close_confirm") {
@@ -223,6 +235,11 @@ const PrUnifiedPanelSlot: React.FC<{
       <GitHubUnifiedMergePanel
         detail={p.detail}
         repoPath={p.repoPath}
+        epics={p.epics}
+        quickSessions={p.quickSessions}
+        onSendPrConflictFix={p.onSendPrConflictFix}
+        onNavigateToEpicItem={p.onNavigateToEpicItem}
+        onNavigateToQuickSession={p.onNavigateToQuickSession}
         onRefreshAll={p.onRefreshAll}
         onBranchDeleteNotice={p.onBranchDeleteNotice}
         onClose={p.onClosePanel}
@@ -291,6 +308,11 @@ const PrUnifiedControls: React.FC<{
   quickSessions: QuickStandaloneSession[];
   hasLinked: boolean;
   onLinkPrToSession: (target: SessionLinkTarget, pr: GitHubPrDetail) => void;
+  onSendPrConflictFix?:
+    | ((target: LinkedSessionTarget, pr: GitHubPrDetail) => Promise<SendPrConflictFixResult>)
+    | undefined;
+  onNavigateToEpicItem: (epicId: string, itemId: string) => void;
+  onNavigateToQuickSession: (quickId: string) => void;
   onRefreshDetail: () => void;
   onRefreshAll: () => void | Promise<void>;
   onScrollToComments: () => void;
@@ -443,6 +465,8 @@ const PrUnifiedControls: React.FC<{
         activePanel={activePanel}
         detail={detail}
         repoPath={props.repoPath}
+        epics={props.epics}
+        quickSessions={props.quickSessions}
         viewerLogin={props.metadata?.viewerLogin}
         commentDraft={commentDraft}
         reviewDraft={reviewDraft}
@@ -455,6 +479,9 @@ const PrUnifiedControls: React.FC<{
         onRefreshAll={props.onRefreshAll}
         onBranchDeleteNotice={setBranchDeleteNotice}
         onPostNotice={setPostNotice}
+        onSendPrConflictFix={props.onSendPrConflictFix}
+        onNavigateToEpicItem={props.onNavigateToEpicItem}
+        onNavigateToQuickSession={props.onNavigateToQuickSession}
         onRunClose={() =>
           void runPrAction(
             "/api/github/pr/state",
@@ -622,6 +649,9 @@ export const GitHubPullRequestDetailPane: React.FC<GitHubPullRequestDetailPanePr
         quickSessions={quickSessions}
         hasLinked={hasLinked}
         onLinkPrToSession={props.onLinkPrToSession}
+        onSendPrConflictFix={props.onSendPrConflictFix}
+        onNavigateToEpicItem={props.onNavigateToEpicItem}
+        onNavigateToQuickSession={props.onNavigateToQuickSession}
         onRefreshDetail={props.onRefreshDetail}
         onRefreshAll={props.onRefreshAll}
         onScrollToComments={() => {

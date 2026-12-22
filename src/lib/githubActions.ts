@@ -145,6 +145,7 @@ const FAIL_CHECK_STATES = new Set(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED",
 
 export interface PrMergeReadiness {
   canMerge: boolean;
+  isConflicting: boolean;
   mergeableLabel: string;
   mergeableTone: "ok" | "warn" | "bad";
   checksLabel: string;
@@ -211,7 +212,14 @@ export function summarizePrMergeReadiness(detail: GitHubPrDetail): PrMergeReadin
   const canMerge =
     detail.state.toUpperCase() === "OPEN" && !detail.isDraft && !isConflicting;
 
-  return { canMerge, mergeableLabel, mergeableTone, checksLabel, checksTone };
+  return { canMerge, isConflicting, mergeableLabel, mergeableTone, checksLabel, checksTone };
+}
+
+export function isPrConflictResolvable(
+  detail: Pick<GitHubPrDetail, "state" | "mergeable">
+): boolean {
+  if (detail.state.toUpperCase() !== "OPEN") return false;
+  return summarizeMergeable(detail.mergeable || "").isConflicting;
 }
 
 export function applyIssueDetailToSessions(

@@ -107,6 +107,7 @@ import type {
   PastedImageAttachment,
   PrDetailsState,
   ProjectsPayload,
+  GitHubPrDetail,
   ProviderAuthQuotaStatus,
   PulseDigest,
   PrAutopilotMode,
@@ -235,6 +236,14 @@ import { EpicsOverviewBoard } from "./components/EpicsOverviewBoard";
 import { EpicDetailKanbanBoard } from "./components/EpicDetailKanbanBoard";
 import { GitHubIssuesView } from "./components/GitHubIssuesView";
 import { applyIssueDetailToSessions, applyPrDetailToSessions } from "./lib/githubActions";
+import {
+  fetchBaseForConflictFix,
+  patchSessionWithManualConflictFix,
+  resolveTargetSessionInfo,
+  validateSessionForPrConflictFix,
+  type SendPrConflictFixResult,
+} from "./lib/prConflictFix";
+import type { LinkedSessionTarget } from "./lib/sessionLinkDisplay";
 import { useSessionManualCompletion } from "./hooks/useSessionManualCompletion";
 import {
   parseManualCompletion,
@@ -9249,6 +9258,57 @@ export function App() {
     }) => Promise<void>
   >(async () => {});
 
+  const handleSendPrConflictFix = useCallback(
+    async (
+      target: LinkedSessionTarget,
+      pr: GitHubPrDetail
+    ): Promise<SendPrConflictFixResult> => {
+      const { session, repoPath, sessionLabel } = resolveTargetSessionInfo({
+        epics,
+        quickSessions,
+        target,
+        fallbackRepoPath: workspaceInfo.repoPath,
+      });
+      const epicId = target.kind === "epic_sub_item" ? target.epicId : undefined;
+      const isRunning = session
+        ? isSessionRunningForQueue(session, epicId) ||
+          directTurnsInFlight.current.has(session.id) ||
+          activePollingSessionsRef.current.has(session.id)
+        : false;
+      const check = validateSessionForPrConflictFix({ session, pr, isRunning });
+      if (!check.ok || !session) {
+        return { ok: false, error: check.ok ? "送信先のセッションが見つかりません。" : check.error };
+      }
+      if (!repoPath) {
+        return { ok: false, error: "リポジトリパスを特定できませんでした。" };
+      }
+      const fetched = await fetchBaseForConflictFix({
+        repoPath,
+        worktreePath: session.worktreePath,
+        baseBranch: pr.baseRefName,
+      });
+      if (!fetched.ok) {
+        return {
+          ok: false,
+          error: `ベースの取得に失敗しました: ${fetched.error ?? "原因不明"}`,
+        };
+      }
+      const nowMs = Date.now();
+      const queuedWhileRunning =
+        isRunning || findNextQueuedTurnEntry(session.sessionLogs) !== undefined;
+      patchSessionWithManualConflictFix({
+        target,
+        pr,
+        isRunning,
+        nowMs,
+        setQuickSessions,
+        setEpics,
+      });
+      return { ok: true, target, sessionLabel, queuedWhileRunning };
+    },
+    [epics, quickSessions, workspaceInfo.repoPath]
+  );
+
   const {
     rescanningToolchains,
     handleRescanToolchains,
@@ -10841,6 +10901,7 @@ export function App() {
               onUnlinkIssueFromSession={handleUnlinkIssueFromSession}
               onLinkPrToSession={handleLinkPrToSession}
               onUnlinkPrFromSession={handleUnlinkPrFromSession}
+              onSendPrConflictFix={handleSendPrConflictFix}
               onSyncLinkedIssue={(issueDetail) => {
                 const synced = applyIssueDetailToSessions(epics, quickSessions, issueDetail);
                 if (synced.changed) {
