@@ -26,7 +26,12 @@ import {
   setCachedMetadata,
 } from "../lib/githubViewCache";
 import { isImeComposingEvent } from "../lib/ime";
-import { buildIssueSessionIndex, type LinkedSessionRef } from "../lib/sessionLinkDisplay";
+import type { SendPrConflictFixResult } from "../lib/prConflictFix";
+import {
+  buildIssueSessionIndex,
+  type LinkedSessionRef,
+  type LinkedSessionTarget,
+} from "../lib/sessionLinkDisplay";
 import { readJsonRecord } from "../lib/workspaceGuards";
 import type {
   EpicGroup,
@@ -55,6 +60,9 @@ export interface GitHubIssuesViewProps {
   onLinkPrToSession?: ((target: SessionLinkTarget, pr: GitHubPrDetail) => void) | undefined;
   onUnlinkIssueFromSession?: ((target: SessionLinkTarget, issueNumber: number) => void) | undefined;
   onUnlinkPrFromSession?: ((target: SessionLinkTarget, prNumber: number) => void) | undefined;
+  onSendPrConflictFix?:
+    | ((target: LinkedSessionTarget, pr: GitHubPrDetail) => Promise<SendPrConflictFixResult>)
+    | undefined;
   onSyncLinkedIssue?: ((detail: GitHubIssueDetail) => void) | undefined;
   onSyncLinkedPr?: ((detail: GitHubPrDetail) => void) | undefined;
   onNavigateToEpicItem: (epicId: string, itemId: string) => void;
@@ -802,6 +810,7 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
           onUnlinkPrFromSession={(target, prNumber) =>
             props.onUnlinkPrFromSession?.(target, prNumber)
           }
+          onSendPrConflictFix={props.onSendPrConflictFix}
           onSyncLinkedPr={props.onSyncLinkedPr}
           onNavigateToEpicItem={stableNavigateToEpicItem}
           onNavigateToQuickSession={stableNavigateToQuickSession}
