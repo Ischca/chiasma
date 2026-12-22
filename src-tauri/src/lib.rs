@@ -1,8 +1,10 @@
 pub mod browser;
 pub mod chia;
 pub mod chia_bots;
+pub mod chia_chat;
 pub mod chia_growth;
 pub mod chia_karte;
+pub mod chia_operations;
 mod cli_llm;
 pub mod connectivity;
 pub mod context_spine_store;

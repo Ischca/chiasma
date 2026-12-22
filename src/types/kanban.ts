@@ -1147,7 +1147,8 @@ export type CenterMode =
   | "new_session"
   | "project_hub"
   | "github_issues"
-  | "attention_queue";
+  | "attention_queue"
+  | "chia";
 
 export type ComposerMenuKind =
   | "worktree"

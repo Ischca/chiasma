@@ -5,10 +5,38 @@ import type { AgentKind } from "../types/kanban";
 
 export type ResidentPermission = "observe" | "auto_resume" | "auto_fix";
 
+export type ChiaActionPermission = "deny" | "ask" | "auto";
+
+export type ChiaOperationKind =
+  | "pr_merge"
+  | "issue_close"
+  | "production_deploy"
+  | "propose_new_task"
+  | "auto_start_new_task";
+
+export interface ChiaOperationPermissions {
+  prMerge: ChiaActionPermission;
+  issueClose: ChiaActionPermission;
+  productionDeploy: ChiaActionPermission;
+  proposeNewTask: ChiaActionPermission;
+  autoStartNewTask: ChiaActionPermission;
+}
+
+export const DEFAULT_CHIA_OPERATION_PERMISSIONS: ChiaOperationPermissions = {
+  prMerge: "deny",
+  issueClose: "deny",
+  productionDeploy: "deny",
+  proposeNewTask: "deny",
+  autoStartNewTask: "deny",
+};
+
 export interface ResidentAgentConfig {
   enabled: boolean;
   permission: ResidentPermission;
   autoWorktreeReclaim: boolean;
+  operationPermissions?: ChiaOperationPermissions | undefined;
+  productionDeployCommand?: string | null | undefined;
+  maxConcurrentAutoStarts?: number | undefined;
 }
 
 export interface ResidentProjectStatus {
@@ -17,6 +45,9 @@ export interface ResidentProjectStatus {
   enabled: boolean;
   permission: ResidentPermission;
   autoWorktreeReclaim: boolean;
+  operationPermissions: ChiaOperationPermissions;
+  productionDeployCommand?: string | undefined;
+  maxConcurrentAutoStarts: number;
   inFlight: boolean;
   lastTickEpoch: number;
   lastOutcome: string;
@@ -57,6 +88,22 @@ export interface ResidentAttentionItem {
   priorityScore: number;
 }
 
+export function toChiaActionPermission(raw: unknown): ChiaActionPermission {
+  if (raw === "ask" || raw === "auto") return raw;
+  return "deny";
+}
+
+export function parseOperationPermissions(raw: unknown): ChiaOperationPermissions {
+  if (!isJsonRecord(raw)) return { ...DEFAULT_CHIA_OPERATION_PERMISSIONS };
+  return {
+    prMerge: toChiaActionPermission(raw["prMerge"] ?? raw["pr_merge"]),
+    issueClose: toChiaActionPermission(raw["issueClose"] ?? raw["issue_close"]),
+    productionDeploy: toChiaActionPermission(raw["productionDeploy"] ?? raw["production_deploy"]),
+    proposeNewTask: toChiaActionPermission(raw["proposeNewTask"] ?? raw["propose_new_task"]),
+    autoStartNewTask: toChiaActionPermission(raw["autoStartNewTask"] ?? raw["auto_start_new_task"]),
+  };
+}
+
 function toPermission(raw: unknown): ResidentPermission {
   if (raw === "auto_resume" || raw === "auto_fix") return raw;
   return "observe";
@@ -82,6 +129,12 @@ function parseProjectStatus(raw: unknown): ResidentProjectStatus | null {
     enabled: raw["enabled"] === true,
     permission: toPermission(raw["permission"]),
     autoWorktreeReclaim: raw["autoWorktreeReclaim"] === true,
+    operationPermissions: parseOperationPermissions(raw["operationPermissions"]),
+    productionDeployCommand:
+      typeof raw["productionDeployCommand"] === "string"
+        ? raw["productionDeployCommand"]
+        : undefined,
+    maxConcurrentAutoStarts: numOr(raw, "maxConcurrentAutoStarts", 1),
     inFlight: raw["inFlight"] === true,
     lastTickEpoch: numOr(raw, "lastTickEpoch"),
     lastOutcome: strOr(raw, "lastOutcome", "idle"),

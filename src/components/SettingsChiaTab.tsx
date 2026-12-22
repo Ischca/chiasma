@@ -19,6 +19,7 @@ import type { ResidentPermission, ResidentStatusResponse } from "../lib/resident
 import type { AgentKind, ReasoningEffort } from "../types/kanban";
 import { ChiaAvatar } from "./ChiaAvatar";
 import { ChiaKarteSection, type CorrectChiaKarteHandler } from "./ChiaKarteSection";
+import type { ChiaWorkspaceTab } from "./ChiaWorkspace";
 
 export interface ChiaProjectSettingItem {
   id: string;
@@ -64,6 +65,7 @@ export interface SettingsChiaTabProps {
         residentAgent: { enabled: boolean; permission: ResidentPermission }
       ) => Promise<boolean>)
     | undefined;
+  onOpenChiaWorkspace?: ((tab?: ChiaWorkspaceTab) => void) | undefined;
 }
 
 const CHIA_PROVIDER_LABELS: Record<AgentKind, string> = {
@@ -85,12 +87,6 @@ const ACCESSORY_OPTIONS: ChiaAccessory[] = [
   "clipboard",
   "crown",
   "none",
-];
-
-const PERMISSION_OPTIONS: readonly { id: ResidentPermission; label: string }[] = [
-  { id: "observe", label: "監視のみ" },
-  { id: "auto_resume", label: "自動再開" },
-  { id: "auto_fix", label: "CI・レビュー自動修正" },
 ];
 
 function cycleOption<T>(list: readonly T[], current: T): T {
@@ -369,128 +365,6 @@ function ChiaAppearanceCard(props: {
   );
 }
 
-const DEFAULT_RESIDENT_CFG: { enabled: boolean; permission: ResidentPermission } = {
-  enabled: false,
-  permission: "observe",
-};
-
-function ChiaProjectResidentRow(props: {
-  proj: ChiaProjectSettingItem;
-  statusText: string;
-  onUpdateProjectResident?:
-    | ((
-        projectId: string,
-        residentAgent: { enabled: boolean; permission: ResidentPermission }
-      ) => Promise<void> | void)
-    | undefined;
-}) {
-  const { proj, statusText, onUpdateProjectResident } = props;
-  const cfg = proj.residentAgent ?? DEFAULT_RESIDENT_CFG;
-
-  return (
-    <div
-      className="settings-row"
-      data-testid={`settings-chia-project-row-${proj.id}`}
-      style={{ alignItems: "flex-start", gap: "12px", flexWrap: "wrap" }}
-    >
-      <div style={{ minWidth: "160px", flex: "1 1 180px" }}>
-        <div className="settings-row-label">{proj.name}</div>
-        <div className="settings-row-desc">{statusText}</div>
-      </div>
-      <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-        <button
-          type="button"
-          data-testid={`settings-chia-project-toggle-${proj.id}`}
-          className={`project-hub-ghost-btn ${cfg.enabled ? "active" : ""}`}
-          style={{ outline: "none" }}
-          onClick={() =>
-            void onUpdateProjectResident?.(proj.id, {
-              enabled: !cfg.enabled,
-              permission: cfg.permission,
-            })
-          }
-        >
-          {cfg.enabled ? "常駐: 有効" : "常駐: 無効"}
-        </button>
-        {cfg.enabled && (
-          <div className="settings-agent-pill-group">
-            {PERMISSION_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                data-testid={`settings-chia-project-perm-${proj.id}-${opt.id}`}
-                className={`settings-agent-pill-btn ${cfg.permission === opt.id ? "active" : ""}`}
-                style={{ outline: "none" }}
-                onClick={() =>
-                  void onUpdateProjectResident?.(proj.id, {
-                    enabled: true,
-                    permission: opt.id,
-                  })
-                }
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function ChiaProjectsResidentCard(props: {
-  projects: readonly ChiaProjectSettingItem[];
-  residentStatus?: ResidentStatusResponse | null | undefined;
-  residentPaused?: boolean | undefined;
-  onUpdateProjectResident?:
-    | ((
-        projectId: string,
-        residentAgent: { enabled: boolean; permission: ResidentPermission }
-      ) => Promise<void> | void)
-    | undefined;
-}) {
-  const { projects, residentStatus, residentPaused, onUpdateProjectResident } = props;
-  const activeProjects = projects.filter((p) => !p.archived);
-
-  return (
-    <div className="settings-card" data-testid="settings-chia-projects-section">
-      <div className="settings-role-model-header">
-        <div>
-          <div className="settings-row-label">プロジェクト別の常駐監視設定</div>
-          <div className="settings-row-desc">
-            常駐監視の有効化と権限範囲のみプロジェクト別に適用されます。
-          </div>
-        </div>
-      </div>
-
-      {activeProjects.length === 0 ? (
-        <div className="settings-row-desc">登録済みのプロジェクトはありません。</div>
-      ) : (
-        activeProjects.map((proj) => {
-          const cfg = proj.residentAgent ?? DEFAULT_RESIDENT_CFG;
-          const status = residentStatus?.projects.find((s) => s.projectId === proj.id);
-          const statusText = !cfg.enabled
-            ? "無効"
-            : residentPaused
-              ? "全体一時停止中"
-              : status?.lastActionSummary ||
-                (status?.watchedPrCount
-                  ? `PR ${status.watchedPrCount}件監視中`
-                  : "監視待機中");
-          return (
-            <ChiaProjectResidentRow
-              key={proj.id}
-              proj={proj}
-              statusText={statusText}
-              onUpdateProjectResident={onUpdateProjectResident}
-            />
-          );
-        })
-      )}
-    </div>
-  );
-}
-
 export type ChiaAutosaveState = "idle" | "saving" | "saved" | "error";
 type AutosaveState = ChiaAutosaveState;
 
@@ -508,18 +382,95 @@ function getAutosaveText(state: AutosaveState, idleLabel: string): string {
   return idleLabel;
 }
 
+function ChiaProjectLinkSection(props: {
+  enabledCount: number;
+  totalCount: number;
+  onOpenChiaWorkspace?: ((tab?: ChiaWorkspaceTab) => void) | undefined;
+}) {
+  const { enabledCount, totalCount, onOpenChiaWorkspace } = props;
+  return (
+    <section className="settings-scope-group" data-testid="settings-chia-project-group">
+      <div className="settings-scope-header">
+        <div className="settings-scope-title-wrap">
+          <span className="settings-scope-title">プロジェクト別の有効化・操作許可</span>
+          <span className="settings-scope-tag">専用画面で管理</span>
+        </div>
+      </div>
+      <div className="settings-card" data-testid="settings-chia-projects-section">
+        <div className="settings-row" style={{ alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 240px", minWidth: 0 }}>
+            <div className="settings-row-label">
+              有効プロジェクト: {enabledCount} / {totalCount} 件
+            </div>
+            <div className="settings-row-desc">
+              常駐の有効化、PRマージ・Issueクローズ・本番反映・新規タスクの許可は Chia 専用画面で設定できます。
+            </div>
+          </div>
+          {onOpenChiaWorkspace && (
+            <button
+              type="button"
+              className="project-hub-ghost-btn active"
+              data-testid="settings-chia-open-workspace-btn"
+              style={{ outline: "none", flexShrink: 0 }}
+              onClick={() => onOpenChiaWorkspace("permissions")}
+            >
+              Chia 画面で許可を設定
+            </button>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function ChiaPauseControlSection(props: {
+  paused: boolean;
+  onToggleResidentPause?: (() => void) | undefined;
+}) {
+  const { paused, onToggleResidentPause } = props;
+  if (!onToggleResidentPause) return null;
+  return (
+    <section className="settings-scope-group" data-testid="settings-chia-control-group">
+      <div className="settings-scope-header">
+        <div className="settings-scope-title-wrap">
+          <span className="settings-scope-title">緊急停止・全体制御</span>
+          <span className="settings-scope-tag">全プロジェクトに影響</span>
+        </div>
+      </div>
+      <div
+        className={`settings-danger-card ${paused ? "is-paused" : ""}`}
+        data-testid="settings-chia-pause-card"
+      >
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="settings-row-label">全プロジェクトの常駐監視を一時停止</div>
+          <div className="settings-row-desc">
+            {paused
+              ? "現在、全プロジェクトの常駐監視が一時停止中です。再開すると各プロジェクトの設定に従って監視を再開します。"
+              : "すべてのプロジェクトで Chia の自動監視・再開・修復を一時停止します。個別のプロジェクト設定は保持されます。"}
+          </div>
+        </div>
+        <button
+          type="button"
+          data-testid="settings-chia-resident-pause"
+          className={`project-hub-ghost-btn ${paused ? "active" : ""}`}
+          style={{ outline: "none", flexShrink: 0 }}
+          onClick={onToggleResidentPause}
+        >
+          {paused ? "全体監視を再開" : "全体監視を一時停止"}
+        </button>
+      </div>
+    </section>
+  );
+}
+
 export const SettingsChiaTab = React.memo<SettingsChiaTabProps>((props) => {
   const [appearanceSaveState, setAppearanceSaveState] = useState<AutosaveState>("idle");
-  const [projectSaveState, setProjectSaveState] = useState<AutosaveState>("idle");
   const appearanceTimerRef = useRef<number | null>(null);
-  const projectTimerRef = useRef<number | null>(null);
   const appearanceSeqRef = useRef<number>(0);
-  const projectSeqRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
       if (appearanceTimerRef.current !== null) window.clearTimeout(appearanceTimerRef.current);
-      if (projectTimerRef.current !== null) window.clearTimeout(projectTimerRef.current);
     };
   }, []);
 
@@ -553,37 +504,6 @@ export const SettingsChiaTab = React.memo<SettingsChiaTabProps>((props) => {
       } catch {
         if (appearanceSeqRef.current === seq) {
           setAppearanceSaveState("error");
-        }
-      }
-    },
-    [props]
-  );
-
-  const handleUpdateProjectResident = useCallback(
-    async (projectId: string, residentAgent: { enabled: boolean; permission: ResidentPermission }) => {
-      if (!props.onUpdateProjectResident) return;
-      const seq = ++projectSeqRef.current;
-      if (projectTimerRef.current !== null) {
-        window.clearTimeout(projectTimerRef.current);
-        projectTimerRef.current = null;
-      }
-      setProjectSaveState("saving");
-      try {
-        const ok = await props.onUpdateProjectResident(projectId, residentAgent);
-        if (projectSeqRef.current !== seq) return;
-        if (!ok) {
-          setProjectSaveState("error");
-          return;
-        }
-        setProjectSaveState("saved");
-        projectTimerRef.current = window.setTimeout(() => {
-          if (projectSeqRef.current === seq) {
-            setProjectSaveState("idle");
-          }
-        }, 2400);
-      } catch {
-        if (projectSeqRef.current === seq) {
-          setProjectSaveState("error");
         }
       }
     },
@@ -625,59 +545,16 @@ export const SettingsChiaTab = React.memo<SettingsChiaTabProps>((props) => {
         )}
       </section>
 
-      <section className="settings-scope-group" data-testid="settings-chia-project-group">
-        <div className="settings-scope-header">
-          <div className="settings-scope-title-wrap">
-            <span className="settings-scope-title">プロジェクト別の設定</span>
-            <span className="settings-scope-tag">プロジェクト別</span>
-          </div>
-          <span
-            className={`settings-autosave-status ${projectSaveState}`}
-            data-testid="settings-chia-project-autosave"
-          >
-            {getAutosaveText(projectSaveState, "変更はプロジェクト単位で自動保存されます")}
-          </span>
-        </div>
-        <ChiaProjectsResidentCard
-          projects={props.projects ?? []}
-          residentStatus={props.residentStatus}
-          residentPaused={props.residentPaused}
-          onUpdateProjectResident={props.onUpdateProjectResident ? handleUpdateProjectResident : undefined}
-        />
-      </section>
+      <ChiaProjectLinkSection
+        enabledCount={(props.residentStatus?.projects ?? []).filter((p) => p.enabled).length}
+        totalCount={(props.projects ?? []).filter((p) => !p.archived).length}
+        onOpenChiaWorkspace={props.onOpenChiaWorkspace}
+      />
 
-      {props.onToggleResidentPause && (
-        <section className="settings-scope-group" data-testid="settings-chia-control-group">
-          <div className="settings-scope-header">
-            <div className="settings-scope-title-wrap">
-              <span className="settings-scope-title">緊急停止・全体制御</span>
-              <span className="settings-scope-tag">全プロジェクトに影響</span>
-            </div>
-          </div>
-          <div
-            className={`settings-danger-card ${paused ? "is-paused" : ""}`}
-            data-testid="settings-chia-pause-card"
-          >
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div className="settings-row-label">全プロジェクトの常駐監視を一時停止</div>
-              <div className="settings-row-desc">
-                {paused
-                  ? "現在、全プロジェクトの常駐監視が一時停止中です。再開すると各プロジェクトの設定に従って監視を再開します。"
-                  : "すべてのプロジェクトで Chia の自動監視・再開・修復を一時停止します。個別のプロジェクト設定は保持されます。"}
-              </div>
-            </div>
-            <button
-              type="button"
-              data-testid="settings-chia-resident-pause"
-              className={`project-hub-ghost-btn ${paused ? "active" : ""}`}
-              style={{ outline: "none", flexShrink: 0 }}
-              onClick={props.onToggleResidentPause}
-            >
-              {paused ? "全体監視を再開" : "全体監視を一時停止"}
-            </button>
-          </div>
-        </section>
-      )}
+      <ChiaPauseControlSection
+        paused={paused}
+        onToggleResidentPause={props.onToggleResidentPause}
+      />
     </div>
   );
 });

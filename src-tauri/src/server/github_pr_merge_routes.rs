@@ -6,7 +6,7 @@ use agent_kanban_core::json::{JsonObjectBuilder, JsonValue};
 
 impl LocalBridgeServer {
     /// Runs `gh` and returns stdout on exit 0, or the raw failure text (stderr, spawn error or timeout).
-    pub(super) fn run_gh_capture(repo_dir: &str, args: &[String]) -> Result<String, String> {
+    pub(crate) fn run_gh_capture(repo_dir: &str, args: &[String]) -> Result<String, String> {
         let mut gh_cmd = std::process::Command::new("gh");
         gh_cmd.args(args).current_dir(repo_dir);
         let out = agent_kanban_core::run_command_bounded_checked_with_stdin(
@@ -28,6 +28,45 @@ impl LocalBridgeServer {
         Err(stderr)
     }
 
+    /// Shared PR merge helper reused by both the HTTP route and Chia autonomous operations.
+    pub(crate) fn execute_pr_merge_with_runner(
+        repo_dir: &str,
+        number: u64,
+        method: &str,
+        sha: Option<&str>,
+        run_gh: impl Fn(&str, &[String]) -> Result<String, String>,
+    ) -> Result<merge::MergeSuccess, merge::GhActionFailure> {
+        let num = match ga::validate_positive_number(Some(number), "PR") {
+            Ok(n) => n,
+            Err(msg) => {
+                return Err(merge::GhActionFailure {
+                    gh_available: true,
+                    message: msg,
+                    detail: None,
+                })
+            }
+        };
+        let args = match ga::build_pr_merge_api_args(num, method, sha) {
+            Ok(a) => a,
+            Err(msg) => {
+                return Err(merge::GhActionFailure {
+                    gh_available: true,
+                    message: msg,
+                    detail: None,
+                })
+            }
+        };
+        let api = run_gh(repo_dir, &args);
+        let resolved = merge::resolve_merge_result(
+            api.as_ref().map(String::as_str).map_err(String::as_str),
+            || run_gh(repo_dir, &merge::build_pr_merge_state_args(num)).ok(),
+        );
+        if resolved.is_ok() {
+            super::github_cache::invalidate_repo(repo_dir);
+        }
+        resolved
+    }
+
     /// `POST /api/github/pr/merge`: merges via the REST API and confirms the result.
     ///
     /// Any failure (including gh's `unexpected end of JSON input` for an empty error body) is
@@ -41,42 +80,21 @@ impl LocalBridgeServer {
             state,
             parsed.get("repo_path").and_then(JsonValue::as_str),
         );
-        let request = ga::validate_positive_number(
-            parsed.get("number").and_then(JsonValue::as_u64),
-            "PR",
-        )
-        .and_then(|num| {
-            let method = parsed
-                .get("method")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("squash");
-            let sha = parsed.get("sha").and_then(JsonValue::as_str);
-            ga::build_pr_merge_api_args(num, method, sha).map(|args| (num, args))
-        });
-        let (num, args) = match request {
-            Ok(pair) => pair,
-            Err(msg) => {
-                return Self::merge_failure_json(&merge::GhActionFailure {
-                    gh_available: true,
-                    message: msg,
-                    detail: None,
-                })
-            }
-        };
+        let number = parsed.get("number").and_then(JsonValue::as_u64).unwrap_or(0);
+        let method = parsed
+            .get("method")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("squash");
+        let sha = parsed.get("sha").and_then(JsonValue::as_str);
         let delete_branch = parsed
             .get("deleteBranch")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
 
-        let api = Self::run_gh_capture(&repo_dir, &args);
-        let resolved = merge::resolve_merge_result(
-            api.as_ref().map(String::as_str).map_err(String::as_str),
-            || Self::run_gh_capture(&repo_dir, &merge::build_pr_merge_state_args(num)).ok(),
-        );
-        match resolved {
+        match Self::execute_pr_merge_with_runner(&repo_dir, number, method, sha, Self::run_gh_capture)
+        {
             Ok(success) => {
-                super::github_cache::invalidate_repo(&repo_dir);
-                let branch = delete_branch.then(|| Self::delete_pr_remote_branch_safely(&repo_dir, num));
+                let branch = delete_branch.then(|| Self::delete_pr_remote_branch_safely(&repo_dir, number));
                 Self::merge_success_json(&success, branch.as_ref())
             }
             Err(failure) => Self::merge_failure_json(&failure),

@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { isImeComposingEvent } from "./lib/ime";
 import { extractSessionSummaryInput, summarizeEpicStatuses } from "./lib/epicSummary";
 import { AttentionQueuePanel } from "./components/AttentionQueuePanel";
+import { ChiaWorkspace, type ChiaWorkspaceTab } from "./components/ChiaWorkspace";
 import {
   fetchResidentAttention,
   fetchResidentStatus,
@@ -3624,7 +3625,8 @@ export function App() {
       centerMode !== "new_session" &&
       centerMode !== "project_hub" &&
       centerMode !== "github_issues" &&
-      centerMode !== "attention_queue"
+      centerMode !== "attention_queue" &&
+      centerMode !== "chia"
     ) {
       setCenterMode("all_epics");
       setSelectedSubItemId(null);
@@ -7071,6 +7073,14 @@ export function App() {
     },
     [activeProject?.id, selectedSubItemId, selectedQuickId, refreshResidentState]
   );
+
+  const [chiaWorkspaceTab, setChiaWorkspaceTab] = useState<ChiaWorkspaceTab>("chat");
+  const handleOpenChiaWorkspace = useCallback((tab?: ChiaWorkspaceTab) => {
+    if (tab) setChiaWorkspaceTab(tab);
+    setSelectedQuickId(null);
+    setSelectedSubItemId(null);
+    setCenterMode("chia");
+  }, []);
 
   const handleOpenChiaSettings = useCallback(() => {
     setSettingsTab("chia");
@@ -10594,10 +10604,9 @@ export function App() {
         attentionQueueCount={attentionQueueItems.length}
         chiaStatus={chiaStatus}
         chiaActivity={chiaActivity}
-        canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
-        onDelegateToChia={handleDelegateToChia}
         onToggleResidentPause={() => void handleToggleResidentPause()}
         onOpenAttentionQueue={handleOpenAttentionQueue}
+        onOpenChiaWorkspace={handleOpenChiaWorkspace}
         onOpenChiaSettings={handleOpenChiaSettings}
         onOpenProviderLogin={handleOpenProviderLogin}
         onRetryChiaEvaluate={handleRetryChiaEvaluate}
@@ -10693,10 +10702,9 @@ export function App() {
           setCenterMode={setCenterMode}
           chiaStatus={chiaStatus}
           chiaActivity={chiaActivity}
-          canDelegateToChia={Boolean(activeProject?.residentAgent?.enabled)}
-          onDelegateToChia={handleDelegateToChia}
           onToggleResidentPause={() => void handleToggleResidentPause()}
           onOpenAttentionQueue={handleOpenAttentionQueue}
+          onOpenChiaWorkspace={handleOpenChiaWorkspace}
           onOpenChiaSettings={handleOpenChiaSettings}
           onOpenProviderLogin={handleOpenProviderLogin}
           onRetryChiaEvaluate={handleRetryChiaEvaluate}
@@ -10853,6 +10861,15 @@ export function App() {
               onOpenProviderLogin={handleOpenProviderLogin}
               onRetryChiaEvaluate={handleRetryChiaEvaluate}
               onOpenSession={(item) => {
+                const stopReasonText: string = item.stopReason;
+                if (stopReasonText.startsWith("chia_approval_")) {
+                  handleOpenChiaWorkspace("approvals");
+                  return;
+                }
+                if (stopReasonText === "chia_production_deploy_failed") {
+                  handleOpenChiaWorkspace("history");
+                  return;
+                }
                 const openTarget = () => {
                   if (item.epicId) {
                     setActiveEpicId(item.epicId);
@@ -10886,6 +10903,28 @@ export function App() {
                   setCenterMode("focus_card");
                 }
               }}
+            />
+          ) : centerMode === "chia" ? (
+            <ChiaWorkspace
+              chiaStatus={chiaStatus}
+              chiaActivity={chiaActivity}
+              chiaBots={chiaBots}
+              chiaKarte={chiaKarte}
+              residentStatus={residentStatus}
+              activeProjectId={activeProject?.id}
+              initialTab={chiaWorkspaceTab}
+              onRefreshResident={refreshResidentState}
+              onToggleResidentPause={() => void handleToggleResidentPause()}
+              onRetryChiaEvaluate={handleRetryChiaEvaluate}
+              onOpenProviderLogin={handleOpenProviderLogin}
+              onOpenChiaSettings={handleOpenChiaSettings}
+              onOpenAttentionQueue={handleOpenAttentionQueue}
+              onUpdateProjectResident={(projectId, residentAgent) =>
+                handleUpdateProject({ id: projectId, residentAgent })
+              }
+              onToggleChiaKarteLearning={() => void handleToggleChiaKarteLearning()}
+              onCorrectChiaKarteEntry={handleCorrectChiaKarteEntry}
+              onDeleteChiaKarteEntry={(id) => void handleDeleteChiaKarteEntry(id)}
             />
           ) : centerMode === "github_issues" ? (
             <GitHubIssuesView
@@ -11099,7 +11138,7 @@ export function App() {
         </div>
 
         {/* Floating Bottom Codex-Style 2-Tier Prompt Composer (Hidden on bird's-eye All-Epics Overview Board) */}
-        {stateLoaded && (activeQuickSession || (centerMode !== "all_epics" && centerMode !== "project_hub" && centerMode !== "github_issues" && centerMode !== "attention_queue")) && (
+        {stateLoaded && (activeQuickSession || (centerMode !== "all_epics" && centerMode !== "project_hub" && centerMode !== "github_issues" && centerMode !== "attention_queue" && centerMode !== "chia")) && (
           <div className="codex-composer-shell" ref={setComposerElement}>
             <PromptComposer
               draft={promptInput}
@@ -11517,6 +11556,10 @@ export function App() {
       <SettingsModal
         isSettingsOpen={isSettingsOpen}
         setIsSettingsOpen={setIsSettingsOpen}
+        onOpenChiaWorkspace={(tab) => {
+          setIsSettingsOpen(false);
+          handleOpenChiaWorkspace(tab);
+        }}
         settingsTab={settingsTab}
         setSettingsTab={setSettingsTab}
         browserExtensionsSubview={browserExtensionsSubview}

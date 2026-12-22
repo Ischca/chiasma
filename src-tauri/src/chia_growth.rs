@@ -2,7 +2,7 @@
 //!
 //! Integrates abstracted signals from Chia's Karte, Harness² experience count,
 //! and derived bot execution outcomes to improve intervention strategies over time
-//! without ever expanding permissions or automating human-reserved operations.
+//! without ever expanding `ResidentPermission` or `ChiaOperationPermissions`.
 
 use crate::atomic_write_string;
 use crate::chia_bots::ChiaBotTask;
@@ -759,6 +759,7 @@ mod tests {
                     enabled: true,
                     permission: ResidentPermission::Observe,
                     auto_worktree_reclaim: false,
+                    ..Default::default()
                 },
             });
         }

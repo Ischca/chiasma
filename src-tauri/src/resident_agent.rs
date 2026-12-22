@@ -433,13 +433,28 @@ impl ResidentAgentManager {
                 .attention_by_project
                 .get(&proj.id)
                 .map(|v| v.len() as u64)
-                .unwrap_or(0);
+                .unwrap_or(0)
+                + self
+                    .chia
+                    .operations
+                    .pending_approvals()
+                    .into_iter()
+                    .filter(|a| a.project_id == proj.id)
+                    .count() as u64;
             let mut b = JsonObjectBuilder::new()
                 .str("projectId", &proj.id)
                 .str("projectName", &proj.name)
                 .bool_val("enabled", proj.resident_agent.enabled)
                 .str("permission", proj.resident_agent.permission.as_str())
                 .bool_val("autoWorktreeReclaim", proj.resident_agent.auto_worktree_reclaim)
+                .val(
+                    "operationPermissions",
+                    proj.resident_agent.operation_permissions.to_json_value(),
+                )
+                .num_u64(
+                    "maxConcurrentAutoStarts",
+                    proj.resident_agent.max_concurrent_auto_starts as u64,
+                )
                 .bool_val("inFlight", self.in_flight_projects.contains(&proj.id))
                 .num_u64("lastTickEpoch", rt.last_tick_epoch)
                 .str("lastOutcome", if proj.resident_agent.enabled { &rt.last_outcome } else { "disabled" })
@@ -450,6 +465,9 @@ impl ResidentAgentManager {
                 .num_u64("interruptedCount", rt.interrupted_count as u64)
                 .num_u64("incompleteCount", rt.incomplete_count as u64)
                 .num_u64("attentionCount", att_count);
+            if let Some(ref cmd) = proj.resident_agent.production_deploy_command {
+                b = b.str("productionDeployCommand", cmd);
+            }
             if let Some(ref err) = rt.last_error {
                 b = b.str("lastError", err);
             }
@@ -466,13 +484,19 @@ impl ResidentAgentManager {
     }
 
     pub fn build_attention_json(&self) -> String {
-        let mut all: Vec<&ResidentAttentionItem> = self
+        let mut all: Vec<ResidentAttentionItem> = self
             .attention_by_project
             .values()
-            .flat_map(|v| v.iter())
+            .flat_map(|v| v.iter().cloned())
             .collect();
+        for approval in self.chia.operations.pending_approvals() {
+            all.push(approval.to_attention_item());
+        }
+        for failed in &self.chia.operations.failed_deploy_attentions {
+            all.push(failed.clone());
+        }
         all.sort_by_key(|item| std::cmp::Reverse(item.priority_score));
-        let arr = all.into_iter().map(ResidentAttentionItem::to_json_value).collect();
+        let arr = all.iter().map(ResidentAttentionItem::to_json_value).collect();
         JsonObjectBuilder::new()
             .str("status", "ok")
             .val("items", JsonValue::Array(arr))
@@ -498,6 +522,7 @@ struct SessionScanTarget {
     pr_number: Option<u64>,
     pr_url: Option<String>,
     open_prs: Vec<(u64, Option<String>)>,
+    merged_prs: Vec<(u64, Option<String>)>,
     open_issue_numbers: Vec<u64>,
     pr_autopilot_mode: String,
     pr_autopilot_state_json: Option<JsonValue>,
@@ -631,6 +656,15 @@ fn open_issue_numbers_from_session(session: &JsonValue) -> Vec<u64> {
     }
     if let Some(iss) = session.get("linkedIssue") {
         push_issue(iss);
+    }
+    if let Some(num) = session
+        .get("linkedIssueNumber")
+        .and_then(JsonValue::as_u64)
+        .filter(|&n| n > 0)
+    {
+        if seen.insert(num) {
+            out.push(num);
+        }
     }
     out
 }
@@ -1049,6 +1083,7 @@ fn scan_one_session(
         pr_number,
         pr_url,
         open_prs,
+        merged_prs,
         open_issue_numbers,
         pr_autopilot_mode: pa_mode,
         pr_autopilot_state_json: pa_state_json,
@@ -2302,6 +2337,389 @@ fn evaluate_single_project(
     (rt, att, pr_att)
 }
 
+fn collect_all_workspace_sessions(parsed: &JsonValue) -> Vec<&JsonValue> {
+    let mut out = Vec::new();
+    if let Some(epics) = parsed.get("epics").and_then(JsonValue::as_array) {
+        for epic in epics {
+            if let Some(items) = epic.get("items").and_then(JsonValue::as_array) {
+                for item in items {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    if let Some(quicks) = parsed.get("quickSessions").and_then(JsonValue::as_array) {
+        for q in quicks {
+            out.push(q);
+        }
+    }
+    out
+}
+
+fn collect_session_issue_numbers(session: &JsonValue) -> Vec<u64> {
+    let mut nums = Vec::new();
+    if let Some(n) = session
+        .get("linkedIssueNumber")
+        .and_then(JsonValue::as_u64)
+        .filter(|&n| n > 0)
+    {
+        nums.push(n);
+    }
+    if let Some(arr) = session.get("linkedIssues").and_then(JsonValue::as_array) {
+        for item in arr {
+            if let Some(n) = item
+                .get("number")
+                .and_then(JsonValue::as_u64)
+                .filter(|&n| n > 0)
+            {
+                if !nums.contains(&n) {
+                    nums.push(n);
+                }
+            }
+        }
+    }
+    nums
+}
+
+/// 完了済みセッションの `active_auto_starts` を解除し、未完了セッションの紐付け Issue 集合を返す。
+/// また、`production_deploy == Deny` の間に観測された既存 `MERGED` PR をベースライン登録する。
+fn reconcile_workspace_auto_starts_and_merged_baseline(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    parsed: &JsonValue,
+) -> HashSet<String> {
+    use crate::chia_operations::ChiaOperationStore;
+    use crate::projects::{ChiaActionPermission, ChiaOperationKind};
+
+    let mut active_dedup_keys = HashSet::new();
+    let mut done_dedup_keys = Vec::new();
+    let mut merged_pr_nums = Vec::new();
+
+    for session in collect_all_workspace_sessions(parsed) {
+        for (pr_num, _) in merged_prs_from_session(session) {
+            if !merged_pr_nums.contains(&pr_num) {
+                merged_pr_nums.push(pr_num);
+            }
+        }
+        let issue_nums = collect_session_issue_numbers(session);
+        if is_session_done(session) {
+            for n in issue_nums {
+                done_dedup_keys.push(format!("issue:{n}"));
+            }
+        } else {
+            for n in issue_nums {
+                active_dedup_keys.insert(format!("issue:{n}"));
+            }
+        }
+    }
+
+    let deploy_denied = proj
+        .resident_agent
+        .operation_permissions
+        .get(ChiaOperationKind::ProductionDeploy)
+        == ChiaActionPermission::Deny;
+    let chiasma_home = state.chiasma_home_dir();
+    let mut changed = false;
+    {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        for k in &done_dedup_keys {
+            let before = mgr
+                .chia
+                .operations
+                .active_auto_starts
+                .get(&proj.id)
+                .map_or(0, Vec::len);
+            mgr.chia.operations.release_completed_auto_start(&proj.id, k);
+            let after = mgr
+                .chia
+                .operations
+                .active_auto_starts
+                .get(&proj.id)
+                .map_or(0, Vec::len);
+            if before != after {
+                changed = true;
+            }
+        }
+        if deploy_denied {
+            for pr_num in merged_pr_nums {
+                let bk = ChiaOperationStore::baseline_merged_pr_key(&proj.id, pr_num);
+                if mgr.chia.operations.baseline_merged_pr_keys.insert(bk) {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = mgr.chia.save(&chiasma_home);
+        }
+    }
+    active_dedup_keys
+}
+
+/// 設定変更で `production_deploy` を有効化する際、既にマージ済みの PR をさかのぼり対象から除外する。
+pub(crate) fn record_merged_prs_baseline_for_project(state: &DesktopAppState, proj: &ProjectRecord) {
+    use crate::chia_operations::ChiaOperationStore;
+    let chiasma_home = state.chiasma_home_dir();
+    let storage_root = ProjectRegistryStore::storage_root_for_project(&chiasma_home, proj);
+    let parsed = {
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        match state.read_workspace_state_for_repo_cached(&io_guard, &storage_root) {
+            Ok(Some((_, v))) => v,
+            _ => return,
+        }
+    };
+    let mut changed = false;
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    for session in collect_all_workspace_sessions(&parsed) {
+        for (pr_num, _) in merged_prs_from_session(session) {
+            let bk = ChiaOperationStore::baseline_merged_pr_key(&proj.id, pr_num);
+            if mgr.chia.operations.baseline_merged_pr_keys.insert(bk) {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let _ = mgr.chia.save(&chiasma_home);
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "単一未着手Issue候補の提案・承認・自動着手判定に必要")]
+fn process_single_new_task_issue(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    num: u64,
+    title: &str,
+    evidence: &str,
+    existing_dedup_keys: &HashSet<String>,
+    collect_only: bool,
+    now_epoch: u64,
+    propose_perm: crate::projects::ChiaActionPermission,
+    start_perm: crate::projects::ChiaActionPermission,
+) -> bool {
+    use crate::chia_operations::{
+        handle_new_task_candidate, ChiaApprovalItem, ChiaApprovalStatus,
+        ChiaAutoOperationCandidate, ChiaTaskProposal,
+    };
+    use crate::projects::{ChiaActionPermission, ChiaOperationKind};
+
+    let dedup_key = format!("issue:{num}");
+    if !collect_only {
+        let mut store = {
+            let mgr = lock_or_recover(&state.resident_agent);
+            if mgr.runtime.global_paused {
+                return false;
+            }
+            mgr.chia.operations.clone()
+        };
+        let _ = handle_new_task_candidate(
+            &mut store,
+            proj,
+            Some(num),
+            title,
+            evidence,
+            existing_dedup_keys,
+            false,
+            now_epoch,
+            |t, inum, ev| state.start_chia_new_task_session(proj, t, inum, ev, now_epoch, None),
+        );
+        lock_or_recover(&state.resident_agent).chia.operations = store;
+        return true;
+    }
+
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    if mgr.runtime.global_paused {
+        return false;
+    }
+    let mut changed = false;
+    if propose_perm == ChiaActionPermission::Auto
+        && !mgr
+            .chia
+            .operations
+            .proposals
+            .iter()
+            .any(|p| p.project_id == proj.id && p.dedup_key == dedup_key)
+    {
+        mgr.chia.operations.proposals.insert(
+            0,
+            ChiaTaskProposal {
+                id: format!("chia-prop-{}-{now_epoch}-{num}", proj.id),
+                project_id: proj.id.clone(),
+                project_name: proj.name.clone(),
+                issue_number: Some(num),
+                title: title.to_string(),
+                evidence: evidence.to_string(),
+                dedup_key: dedup_key.clone(),
+                status: "proposed".to_string(),
+                session_id: None,
+                created_at_epoch: now_epoch,
+            },
+        );
+        mgr.chia.operations.push_record(
+            now_epoch,
+            &proj.id,
+            &proj.name,
+            ChiaOperationKind::ProposeNewTask,
+            &dedup_key,
+            "executed",
+            &format!("新規タスクを提案しました: {title}"),
+            Some(evidence),
+        );
+        changed = true;
+    } else if propose_perm == ChiaActionPermission::Ask {
+        let res = mgr.chia.operations.enqueue_or_refresh_approval(
+            ChiaApprovalItem {
+                id: format!("chia-op:{}:propose:{dedup_key}", proj.id),
+                project_id: proj.id.clone(),
+                project_name: proj.name.clone(),
+                operation: ChiaOperationKind::ProposeNewTask,
+                target_id: dedup_key.clone(),
+                title: format!("新規タスク提案: {title}"),
+                summary: format!("未着手タスク「{title}」を提案します"),
+                evidence: evidence.to_string(),
+                snapshot_fingerprint: format!("propose:{dedup_key}:{title}"),
+                pr_number: None,
+                issue_number: Some(num),
+                session_id: None,
+                deploy_command: None,
+                status: ChiaApprovalStatus::Pending,
+                created_at_epoch: now_epoch,
+                resolved_at_epoch: None,
+                resolution_reason: None,
+            },
+            now_epoch,
+        );
+        changed |= res.is_some();
+    }
+    if start_perm == ChiaActionPermission::Ask {
+        let already_active = mgr
+            .chia
+            .operations
+            .active_auto_starts
+            .get(&proj.id)
+            .is_some_and(|keys| keys.iter().any(|k| k == &dedup_key));
+        if !already_active {
+            let res = mgr.chia.operations.enqueue_or_refresh_approval(
+                ChiaApprovalItem {
+                    id: format!("chia-op:{}:autostart:{dedup_key}", proj.id),
+                    project_id: proj.id.clone(),
+                    project_name: proj.name.clone(),
+                    operation: ChiaOperationKind::AutoStartNewTask,
+                    target_id: dedup_key.clone(),
+                    title: format!("新規タスク自動着手: {title}"),
+                    summary: format!("未着手タスク「{title}」のセッションを起動します"),
+                    evidence: evidence.to_string(),
+                    snapshot_fingerprint: format!("autostart:{dedup_key}:{title}"),
+                    pr_number: None,
+                    issue_number: Some(num),
+                    session_id: None,
+                    deploy_command: None,
+                    status: ChiaApprovalStatus::Pending,
+                    created_at_epoch: now_epoch,
+                    resolved_at_epoch: None,
+                    resolution_reason: None,
+                },
+                now_epoch,
+            );
+            changed |= res.is_some();
+        }
+    } else if start_perm == ChiaActionPermission::Auto {
+        let cand = ChiaAutoOperationCandidate::NewTask {
+            project_id: proj.id.clone(),
+            issue_number: Some(num),
+            title: title.to_string(),
+            evidence: evidence.to_string(),
+            existing_dedup_keys: existing_dedup_keys.clone(),
+        };
+        if !mgr.chia.operations.pending_auto_candidates.contains(&cand) {
+            mgr.chia.operations.pending_auto_candidates.push(cand);
+        }
+    }
+    changed
+}
+
+pub(crate) fn collect_new_task_candidates_with_runner(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    existing_dedup_keys: &HashSet<String>,
+    collect_only: bool,
+    now_epoch: u64,
+    runner: &dyn crate::chia_operations::ChiaCommandRunner,
+) {
+    use crate::projects::{ChiaActionPermission, ChiaOperationKind};
+
+    let propose_perm = proj
+        .resident_agent
+        .operation_permissions
+        .get(ChiaOperationKind::ProposeNewTask);
+    let start_perm = proj
+        .resident_agent
+        .operation_permissions
+        .get(ChiaOperationKind::AutoStartNewTask);
+    if propose_perm == ChiaActionPermission::Deny && start_perm == ChiaActionPermission::Deny {
+        return;
+    }
+    let Some(ref primary) = proj.primary_repo_path else {
+        return;
+    };
+    if primary.trim().is_empty() {
+        return;
+    }
+    let args = vec![
+        "issue".into(),
+        "list".into(),
+        "--state".into(),
+        "open".into(),
+        "--json".into(),
+        "number,title,url".into(),
+        "--limit".into(),
+        "20".into(),
+    ];
+    let Ok(raw) = runner.run_gh(primary, &args) else {
+        return;
+    };
+    let Ok(JsonValue::Array(issues)) = JsonValue::parse(&raw) else {
+        return;
+    };
+    let chiasma_home = state.chiasma_home_dir();
+    let mut changed = false;
+
+    for issue in issues {
+        let Some(num) = issue.get("number").and_then(JsonValue::as_u64).filter(|&n| n > 0) else {
+            continue;
+        };
+        let title = issue
+            .get("title")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if title.is_empty() || existing_dedup_keys.contains(&format!("issue:{num}")) {
+            continue;
+        }
+        let url = issue.get("url").and_then(JsonValue::as_str).unwrap_or("");
+        let evidence = if url.is_empty() {
+            format!("未着手 Issue #{num}")
+        } else {
+            format!("未着手 Issue #{num} ({url})")
+        };
+        changed |= process_single_new_task_issue(
+            state,
+            proj,
+            num,
+            &title,
+            &evidence,
+            existing_dedup_keys,
+            collect_only,
+            now_epoch,
+            propose_perm,
+            start_perm,
+        );
+    }
+    if changed {
+        let mgr = lock_or_recover(&state.resident_agent);
+        let _ = mgr.chia.save(&chiasma_home);
+    }
+}
+
 fn evaluate_single_project_with_mode(
     state: &DesktopAppState,
     proj: &ProjectRecord,
@@ -2371,6 +2789,19 @@ fn evaluate_single_project_with_mode(
     next_rt.watched_issue_count = scan.watched_issue_count;
     next_rt.interrupted_count = scan.interrupted_count;
     next_rt.incomplete_count = scan.incomplete_count;
+
+    let existing_dedup_keys = reconcile_workspace_auto_starts_and_merged_baseline(state, proj, &parsed);
+    if !collect_only || collection_generation.is_some() {
+        let runner = crate::chia_operations::RealChiaCommandRunner;
+        collect_new_task_candidates_with_runner(
+            state,
+            proj,
+            &existing_dedup_keys,
+            collect_only,
+            now_epoch,
+            &runner,
+        );
+    }
 
     if scan.targets.is_empty() {
         next_rt.last_outcome = "idle_no_targets".to_string();
@@ -2560,6 +2991,12 @@ fn process_target_session(
     pr_attention_items: &mut Vec<ResidentAttentionItem>,
     tick_ctx: &mut ProjectTickContext,
 ) -> Result<(), String> {
+    if let Some(ref primary) = proj.primary_repo_path {
+        for (pr_num, _) in &target.merged_prs {
+            handle_merged_pr_chia_operations(state, proj, primary, target, *pr_num, collect_only, now_epoch);
+        }
+    }
+
     if target.manually_stopped
         || target.has_pending_approval
         || matches!(target.stop_reason.as_str(), "needs_input" | "auth_required")
@@ -2796,6 +3233,398 @@ fn process_target_session(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments, reason = "オープンPRに対する操作別マージ判定・承認登録に必要")]
+fn handle_open_pr_merge_operation(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    pr_json: &JsonValue,
+    pr_head_sha: &str,
+    collect_only: bool,
+    now_epoch: u64,
+) {
+    use crate::chia_operations::{
+        execute_pr_merge_external, flight_key_for_operation, verify_pr_ready_for_merge,
+        ChiaApprovalItem, ChiaApprovalStatus, ChiaAutoOperationCandidate, RealChiaCommandRunner,
+    };
+    use crate::projects::{ChiaActionPermission, ChiaOperationKind};
+
+    let perm = proj
+        .resident_agent
+        .operation_permissions
+        .get(ChiaOperationKind::PrMerge);
+    if perm == ChiaActionPermission::Deny {
+        return;
+    }
+    if verify_pr_ready_for_merge(pr_json, pr_head_sha, Some(&target.pr_autopilot_mode)).is_err() {
+        return;
+    }
+    let chiasma_home = state.chiasma_home_dir();
+    if perm == ChiaActionPermission::Ask {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        if mgr.runtime.global_paused {
+            return;
+        }
+        mgr.chia.operations.enqueue_or_refresh_approval(
+            ChiaApprovalItem {
+                id: format!("chia-op:{}:pr_merge:{pr_num}", proj.id),
+                project_id: proj.id.clone(),
+                project_name: proj.name.clone(),
+                operation: ChiaOperationKind::PrMerge,
+                target_id: format!("pr:{pr_num}"),
+                title: format!("PR #{pr_num} をマージ"),
+                summary: format!("CI成功・競合なし・レビュー完了を確認した PR #{pr_num} をマージします"),
+                evidence: format!("PR #{pr_num} (head: {pr_head_sha})"),
+                snapshot_fingerprint: format!("pr_merge:{pr_num}:{pr_head_sha}"),
+                pr_number: Some(pr_num),
+                issue_number: target.open_issue_numbers.first().copied(),
+                session_id: Some(target.session_id.clone()),
+                deploy_command: None,
+                status: ChiaApprovalStatus::Pending,
+                created_at_epoch: now_epoch,
+                resolved_at_epoch: None,
+                resolution_reason: None,
+            },
+            now_epoch,
+        );
+        let _ = mgr.chia.save(&chiasma_home);
+        return;
+    }
+    if collect_only {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        if mgr.runtime.global_paused {
+            return;
+        }
+        let cand = ChiaAutoOperationCandidate::PrMerge {
+            project_id: proj.id.clone(),
+            session_id: target.session_id.clone(),
+            pr_number: pr_num,
+            head_sha: pr_head_sha.to_string(),
+            pr_autopilot_mode: target.pr_autopilot_mode.clone(),
+        };
+        if !mgr.chia.operations.pending_auto_candidates.contains(&cand) {
+            mgr.chia.operations.pending_auto_candidates.push(cand);
+        }
+        return;
+    }
+    let target_id = format!("pr:{pr_num}");
+    let flight_key = flight_key_for_operation(&proj.id, ChiaOperationKind::PrMerge, &target_id);
+    {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        if mgr.runtime.global_paused || !mgr.chia.operations.try_reserve_in_flight(&flight_key) {
+            return;
+        }
+    }
+    let runner = RealChiaCommandRunner;
+    let res = execute_pr_merge_external(
+        primary,
+        pr_num,
+        pr_head_sha,
+        Some(&target.pr_autopilot_mode),
+        &runner,
+    );
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    mgr.chia.operations.release_in_flight(&flight_key);
+    match res {
+        Ok(success) => {
+            mgr.chia.operations.push_record(
+                now_epoch,
+                &proj.id,
+                &proj.name,
+                ChiaOperationKind::PrMerge,
+                &target_id,
+                "executed",
+                &format!("PR #{pr_num} をマージしました"),
+                success.merge_commit_sha.as_deref(),
+            );
+        }
+        Err(reason) => {
+            mgr.chia.operations.push_record(
+                now_epoch,
+                &proj.id,
+                &proj.name,
+                ChiaOperationKind::PrMerge,
+                &target_id,
+                "failed",
+                &reason,
+                None,
+            );
+        }
+    }
+    let _ = mgr.chia.save(&chiasma_home);
+}
+
+fn handle_merged_pr_issue_close(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    collect_only: bool,
+    now_epoch: u64,
+) {
+    use crate::chia_operations::{
+        execute_issue_close_external, flight_key_for_operation, ChiaApprovalItem,
+        ChiaApprovalStatus, ChiaAutoOperationCandidate, ChiaOperationStore, RealChiaCommandRunner,
+    };
+    use crate::projects::{ChiaActionPermission, ChiaOperationKind};
+
+    let issue_perm = proj
+        .resident_agent
+        .operation_permissions
+        .get(ChiaOperationKind::IssueClose);
+    if issue_perm == ChiaActionPermission::Deny {
+        return;
+    }
+    let chiasma_home = state.chiasma_home_dir();
+    for &issue_num in &target.open_issue_numbers {
+        let processed_key = ChiaOperationStore::post_merge_issue_key(&proj.id, pr_num, issue_num);
+        if lock_or_recover(&state.resident_agent)
+            .chia
+            .operations
+            .processed_post_merge_keys
+            .contains(&processed_key)
+        {
+            continue;
+        }
+        if issue_perm == ChiaActionPermission::Ask {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            if !mgr.runtime.global_paused {
+                mgr.chia.operations.enqueue_or_refresh_approval(
+                    ChiaApprovalItem {
+                        id: format!("chia-op:{}:issue_close:{issue_num}", proj.id),
+                        project_id: proj.id.clone(),
+                        project_name: proj.name.clone(),
+                        operation: ChiaOperationKind::IssueClose,
+                        target_id: format!("issue:{issue_num}"),
+                        title: format!("Issue #{issue_num} をクローズ"),
+                        summary: format!("PR #{pr_num} のマージに伴い Issue #{issue_num} をクローズします"),
+                        evidence: format!("PR #{pr_num} MERGED -> Issue #{issue_num}"),
+                        snapshot_fingerprint: format!("issue_close:{issue_num}:pr:{pr_num}:MERGED"),
+                        pr_number: Some(pr_num),
+                        issue_number: Some(issue_num),
+                        session_id: Some(target.session_id.clone()),
+                        deploy_command: None,
+                        status: ChiaApprovalStatus::Pending,
+                        created_at_epoch: now_epoch,
+                        resolved_at_epoch: None,
+                        resolution_reason: None,
+                    },
+                    now_epoch,
+                );
+                let _ = mgr.chia.save(&chiasma_home);
+            }
+            continue;
+        }
+        if collect_only {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            if !mgr.runtime.global_paused {
+                let cand = ChiaAutoOperationCandidate::IssueClose {
+                    project_id: proj.id.clone(),
+                    session_id: target.session_id.clone(),
+                    pr_number: pr_num,
+                    issue_number: issue_num,
+                };
+                if !mgr.chia.operations.pending_auto_candidates.contains(&cand) {
+                    mgr.chia.operations.pending_auto_candidates.push(cand);
+                }
+            }
+            continue;
+        }
+        let target_id = format!("issue:{issue_num}");
+        let flight_key = flight_key_for_operation(&proj.id, ChiaOperationKind::IssueClose, &target_id);
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            if mgr.runtime.global_paused || !mgr.chia.operations.try_reserve_in_flight(&flight_key) {
+                continue;
+            }
+        }
+        let runner = RealChiaCommandRunner;
+        let res = execute_issue_close_external(primary, pr_num, issue_num, true, &runner);
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        mgr.chia.operations.release_in_flight(&flight_key);
+        match res {
+            Ok(()) => {
+                mgr.chia.operations.processed_post_merge_keys.insert(processed_key);
+                mgr.chia.operations.push_record(
+                    now_epoch,
+                    &proj.id,
+                    &proj.name,
+                    ChiaOperationKind::IssueClose,
+                    &target_id,
+                    "executed",
+                    &format!("PR #{pr_num} のマージ確認後に Issue #{issue_num} をクローズしました"),
+                    None,
+                );
+            }
+            Err(reason) => {
+                mgr.chia.operations.push_record(
+                    now_epoch,
+                    &proj.id,
+                    &proj.name,
+                    ChiaOperationKind::IssueClose,
+                    &target_id,
+                    "failed",
+                    &reason,
+                    None,
+                );
+            }
+        }
+        let _ = mgr.chia.save(&chiasma_home);
+    }
+}
+
+fn handle_merged_pr_production_deploy(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    baseline_key: &str,
+    collect_only: bool,
+    now_epoch: u64,
+) {
+    use crate::chia_operations::{
+        execute_production_deploy_external, flight_key_for_operation,
+        record_failed_deploy_attention, verify_production_deploy_command, ChiaApprovalItem,
+        ChiaApprovalStatus, ChiaAutoOperationCandidate, ChiaOperationStore, RealChiaCommandRunner,
+    };
+    use crate::projects::{ChiaActionPermission, ChiaOperationKind};
+
+    let chiasma_home = state.chiasma_home_dir();
+    let deploy_perm = proj
+        .resident_agent
+        .operation_permissions
+        .get(ChiaOperationKind::ProductionDeploy);
+    if deploy_perm == ChiaActionPermission::Deny {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        if mgr.chia.operations.baseline_merged_pr_keys.insert(baseline_key.to_string()) {
+            let _ = mgr.chia.save(&chiasma_home);
+        }
+        return;
+    }
+    let deploy_key = ChiaOperationStore::post_merge_deploy_key(&proj.id, pr_num);
+    {
+        let mgr = lock_or_recover(&state.resident_agent);
+        if mgr.chia.operations.baseline_merged_pr_keys.contains(baseline_key)
+            || mgr.chia.operations.processed_post_merge_keys.contains(&deploy_key)
+        {
+            return;
+        }
+    }
+    let Ok(cmd) = verify_production_deploy_command(proj) else {
+        return;
+    };
+    if deploy_perm == ChiaActionPermission::Ask {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        if !mgr.runtime.global_paused {
+            mgr.chia.operations.enqueue_or_refresh_approval(
+                ChiaApprovalItem {
+                    id: format!("chia-op:{}:production_deploy:pr:{pr_num}", proj.id),
+                    project_id: proj.id.clone(),
+                    project_name: proj.name.clone(),
+                    operation: ChiaOperationKind::ProductionDeploy,
+                    target_id: "deploy".to_string(),
+                    title: "本番反映コマンドを実行".to_string(),
+                    summary: format!("PR #{pr_num} マージ後に登録済みコマンドを実行します: {cmd}"),
+                    evidence: format!("PR #{pr_num} MERGED / コマンド: {cmd}"),
+                    snapshot_fingerprint: format!("deploy:{cmd}:pr:{pr_num}"),
+                    pr_number: Some(pr_num),
+                    issue_number: None,
+                    session_id: Some(target.session_id.clone()),
+                    deploy_command: Some(cmd),
+                    status: ChiaApprovalStatus::Pending,
+                    created_at_epoch: now_epoch,
+                    resolved_at_epoch: None,
+                    resolution_reason: None,
+                },
+                now_epoch,
+            );
+            let _ = mgr.chia.save(&chiasma_home);
+        }
+        return;
+    }
+    if collect_only {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        if !mgr.runtime.global_paused {
+            let cand = ChiaAutoOperationCandidate::ProductionDeploy {
+                project_id: proj.id.clone(),
+                session_id: target.session_id.clone(),
+                pr_number: pr_num,
+            };
+            if !mgr.chia.operations.pending_auto_candidates.contains(&cand) {
+                mgr.chia.operations.pending_auto_candidates.push(cand);
+            }
+        }
+        return;
+    }
+    let flight_key = flight_key_for_operation(&proj.id, ChiaOperationKind::ProductionDeploy, "deploy");
+    {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        if mgr.runtime.global_paused || !mgr.chia.operations.try_reserve_in_flight(&flight_key) {
+            return;
+        }
+    }
+    let runner = RealChiaCommandRunner;
+    let res = execute_production_deploy_external(primary, &cmd, &runner);
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    mgr.chia.operations.release_in_flight(&flight_key);
+    mgr.chia.operations.processed_post_merge_keys.insert(deploy_key);
+    match res {
+        Ok(out) => {
+            mgr.chia.operations.push_record(
+                now_epoch,
+                &proj.id,
+                &proj.name,
+                ChiaOperationKind::ProductionDeploy,
+                "deploy",
+                "executed",
+                &format!("登録済み本番反映コマンドを実行しました: {cmd}"),
+                Some(out.trim()),
+            );
+        }
+        Err(reason) => {
+            record_failed_deploy_attention(&mut mgr.chia.operations, proj, Some(pr_num), &reason);
+            mgr.chia.operations.push_record(
+                now_epoch,
+                &proj.id,
+                &proj.name,
+                ChiaOperationKind::ProductionDeploy,
+                "deploy",
+                "failed",
+                &reason,
+                None,
+            );
+        }
+    }
+    let _ = mgr.chia.save(&chiasma_home);
+}
+
+fn handle_merged_pr_chia_operations(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    primary: &str,
+    target: &SessionScanTarget,
+    pr_num: u64,
+    collect_only: bool,
+    now_epoch: u64,
+) {
+    let baseline_key = crate::chia_operations::ChiaOperationStore::baseline_merged_pr_key(&proj.id, pr_num);
+    handle_merged_pr_issue_close(state, proj, primary, target, pr_num, collect_only, now_epoch);
+    handle_merged_pr_production_deploy(
+        state,
+        proj,
+        primary,
+        target,
+        pr_num,
+        &baseline_key,
+        collect_only,
+        now_epoch,
+    );
+}
+
 fn resident_pr_snapshot(state: &DesktopAppState, primary: &Path, pr_num: u64) -> Result<JsonValue, String> {
     #[cfg(not(all(test, unix)))]
     let _ = state;
@@ -2844,6 +3673,7 @@ fn sync_single_pr_for_target(
         pr_url.as_deref(),
     )?;
     if pr_state.eq_ignore_ascii_case("MERGED") {
+        handle_merged_pr_chia_operations(state, proj, primary, target, pr_num, collect_only, now_epoch);
         pr_attention_items.push(make_pr_attention_item(
             proj,
             target,
@@ -2868,6 +3698,17 @@ fn sync_single_pr_for_target(
         .get("headRefOid")
         .and_then(JsonValue::as_str)
         .unwrap_or("");
+    handle_open_pr_merge_operation(
+        state,
+        proj,
+        primary,
+        target,
+        pr_num,
+        &pr_json,
+        pr_head_sha,
+        collect_only,
+        now_epoch,
+    );
     let is_cross_repo = pr_json
         .get("isCrossRepository")
         .and_then(JsonValue::as_bool)
@@ -3520,6 +4361,36 @@ fn run_resident_project_tick_with_mode(
             &format!("tick-error:{}:{now_epoch}", proj.id),
             false,
             true,
+        );
+        mgr.chia.push_history(
+            now_epoch,
+            "error",
+            Some(&proj.id),
+            Some(&proj.name),
+            None,
+            "resident_tick",
+            &format!("{} の巡回でエラーが発生しました", proj.name),
+            next_rt.last_error.as_deref().unwrap_or("巡回エラー"),
+            &next_rt.last_outcome,
+        );
+    } else if attention.is_empty()
+        && next_pr_att.is_empty()
+        && finalized_outcomes.is_empty()
+        && mgr
+            .chia
+            .history
+            .first()
+            .is_none_or(|h| {
+                h.event_type == "patrol" || now_epoch.saturating_sub(h.timestamp_epoch) > 2
+            })
+    {
+        mgr.chia.push_or_aggregate_patrol(
+            now_epoch,
+            Some(&proj.id),
+            Some(&proj.name),
+            &format!("{} を巡回（変化なし）", proj.name),
+            "監視対象に要対応・異常はありません",
+            &next_rt.last_outcome,
         );
     }
     let runtime_projects = {
@@ -5444,7 +6315,546 @@ impl DesktopAppState {
 
         // Phase 3 & 4: Re-verify permissions and execute in exact LLM-selected order
         execute_chia_planned_actions(self, &chiasma_home, now_epoch, generation, &collected);
+        let runner = crate::chia_operations::RealChiaCommandRunner;
+        execute_chia_operation_candidates_with_runner(
+            self,
+            &chiasma_home,
+            now_epoch,
+            generation,
+            &collected,
+            &runner,
+            None,
+        );
     }
+}
+
+pub(crate) type ChiaNewTaskLauncher<'a> =
+    &'a dyn Fn(&ProjectRecord, &str, &str, Option<u64>, &str) -> Result<(), String>;
+
+impl DesktopAppState {
+    /// Creates a QuickSession in the project's workspace state and starts it via Chia delegation (or mock launcher).
+    pub(crate) fn start_chia_new_task_session(
+        &self,
+        proj: &ProjectRecord,
+        title: &str,
+        issue_number: Option<u64>,
+        evidence: &str,
+        now_epoch: u64,
+        launcher: Option<ChiaNewTaskLauncher<'_>>,
+    ) -> Result<String, String> {
+        let chiasma_home = self.chiasma_home_dir();
+        let storage_root = ProjectRegistryStore::storage_root_for_project(&chiasma_home, proj);
+        let session_id = match issue_number {
+            Some(n) => format!("chia-task-issue-{n}"),
+            None => format!("chia-task-{now_epoch}"),
+        };
+        let agent = proj
+            .default_agent
+            .clone()
+            .unwrap_or_else(|| "codex".to_string());
+        {
+            let io_guard = lock_or_recover(&self.state_io_lock);
+            let mut root = match self.read_workspace_state_for_repo_cached(&io_guard, &storage_root) {
+                Ok(Some((_, v))) => v,
+                _ => JsonValue::parse(Self::EMPTY_WORKSPACE_STATE)
+                    .unwrap_or_else(|_| JsonValue::Object(BTreeMap::new())),
+            };
+            if let JsonValue::Object(ref mut map) = root {
+                let quicks_entry = map
+                    .entry("quickSessions".to_string())
+                    .or_insert_with(|| JsonValue::Array(Vec::new()));
+                if let JsonValue::Array(ref mut quicks) = quicks_entry {
+                    let exists = quicks
+                        .iter()
+                        .any(|q| q.get("id").and_then(JsonValue::as_str) == Some(&session_id));
+                    if !exists {
+                        let mut sess = JsonObjectBuilder::new()
+                            .str("id", &session_id)
+                            .str("title", title)
+                            .str("agent", &agent)
+                            .str("status", "running")
+                            .num_u64("createdAtEpoch", now_epoch);
+                        if let Some(n) = issue_number {
+                            sess = sess.num_u64("linkedIssueNumber", n);
+                        }
+                        quicks.push(sess.build());
+                    }
+                }
+            }
+            let payload = root.to_json_string();
+            let ws_path_str = Self::state_file_path_for_repo(&storage_root);
+            let ws_path = Path::new(&ws_path_str);
+            if let Some(parent) = ws_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            atomic_write_string(ws_path, &payload)
+                .map_err(|e| format!("新規タスクセッションの保存に失敗しました: {e}"))?;
+            self.invalidate_workspace_state_cache(&storage_root);
+        }
+
+        if let Some(custom_launcher) = launcher {
+            custom_launcher(proj, &session_id, title, issue_number, evidence)?;
+        } else {
+            let objective = format!("{title}\n根拠: {evidence}");
+            let _ = self.plan_and_delegate_chia_bots(
+                crate::chia_bots::Activation::Automatic,
+                proj,
+                &session_id,
+                &objective,
+                "orchestrator",
+                None,
+                proj.primary_repo_path.as_deref(),
+                0,
+            )?;
+        }
+        Ok(session_id)
+    }
+}
+
+/// Executes collected `Auto` operation candidates after re-checking latest permissions, pause, and generation.
+pub(crate) fn execute_chia_operation_candidates_with_runner(
+    state: &DesktopAppState,
+    chiasma_home: &Path,
+    now_epoch: u64,
+    generation: u64,
+    collected: &HashSet<String>,
+    runner: &dyn crate::chia_operations::ChiaCommandRunner,
+    launcher: Option<ChiaNewTaskLauncher<'_>>,
+) {
+    use crate::chia_operations::{
+        check_operation_gate, execute_issue_close_external, execute_pr_merge_external,
+        execute_production_deploy_external, flight_key_for_operation, record_failed_deploy_attention,
+        verify_production_deploy_command, ChiaAutoOperationCandidate, ChiaOperationStore,
+    };
+    use crate::projects::ChiaOperationKind;
+
+    let candidates = {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        if mgr.runtime.global_paused || mgr.chia_pause_generation != generation {
+            mgr.chia.operations.pending_auto_candidates.clear();
+            return;
+        }
+        let all = std::mem::take(&mut mgr.chia.operations.pending_auto_candidates);
+        all.into_iter()
+            .filter(|c| collected.contains(c.project_id()))
+            .collect::<Vec<_>>()
+    };
+
+    for cand in candidates {
+        let Some(proj) = lock_or_recover(&state.project_registry)
+            .find_by_id(cand.project_id())
+            .cloned()
+        else {
+            continue;
+        };
+        let Some(ref primary) = proj.primary_repo_path else {
+            continue;
+        };
+        match cand {
+            ChiaAutoOperationCandidate::PrMerge {
+                project_id,
+                pr_number,
+                head_sha,
+                pr_autopilot_mode,
+                ..
+            } => {
+                let target_id = format!("pr:{pr_number}");
+                let fk = flight_key_for_operation(&project_id, ChiaOperationKind::PrMerge, &target_id);
+                {
+                    let mut mgr = lock_or_recover(&state.resident_agent);
+                    if mgr.chia_pause_generation != generation
+                        || check_operation_gate(&proj, ChiaOperationKind::PrMerge, mgr.runtime.global_paused, false).is_err()
+                        || !mgr.chia.operations.try_reserve_in_flight(&fk)
+                    {
+                        continue;
+                    }
+                }
+                let res = execute_pr_merge_external(
+                    primary,
+                    pr_number,
+                    &head_sha,
+                    Some(&pr_autopilot_mode),
+                    runner,
+                );
+                let mut mgr = lock_or_recover(&state.resident_agent);
+                mgr.chia.operations.release_in_flight(&fk);
+                match res {
+                    Ok(s) => mgr.chia.operations.push_record(
+                        now_epoch,
+                        &proj.id,
+                        &proj.name,
+                        ChiaOperationKind::PrMerge,
+                        &target_id,
+                        "executed",
+                        &format!("PR #{pr_number} をマージしました"),
+                        s.merge_commit_sha.as_deref(),
+                    ),
+                    Err(e) => mgr.chia.operations.push_record(
+                        now_epoch,
+                        &proj.id,
+                        &proj.name,
+                        ChiaOperationKind::PrMerge,
+                        &target_id,
+                        "failed",
+                        &e,
+                        None,
+                    ),
+                }
+                let _ = mgr.chia.save(chiasma_home);
+            }
+            ChiaAutoOperationCandidate::IssueClose {
+                project_id,
+                pr_number,
+                issue_number,
+                ..
+            } => {
+                let target_id = format!("issue:{issue_number}");
+                let processed_key = ChiaOperationStore::post_merge_issue_key(&project_id, pr_number, issue_number);
+                let fk = flight_key_for_operation(&project_id, ChiaOperationKind::IssueClose, &target_id);
+                {
+                    let mut mgr = lock_or_recover(&state.resident_agent);
+                    if mgr.chia_pause_generation != generation
+                        || mgr.chia.operations.processed_post_merge_keys.contains(&processed_key)
+                        || check_operation_gate(&proj, ChiaOperationKind::IssueClose, mgr.runtime.global_paused, false).is_err()
+                        || !mgr.chia.operations.try_reserve_in_flight(&fk)
+                    {
+                        continue;
+                    }
+                }
+                let res = execute_issue_close_external(primary, pr_number, issue_number, true, runner);
+                let mut mgr = lock_or_recover(&state.resident_agent);
+                mgr.chia.operations.release_in_flight(&fk);
+                match res {
+                    Ok(()) => {
+                        mgr.chia.operations.processed_post_merge_keys.insert(processed_key);
+                        mgr.chia.operations.push_record(
+                            now_epoch,
+                            &proj.id,
+                            &proj.name,
+                            ChiaOperationKind::IssueClose,
+                            &target_id,
+                            "executed",
+                            &format!("PR #{pr_number} のマージ確認後に Issue #{issue_number} をクローズしました"),
+                            None,
+                        );
+                    }
+                    Err(e) => mgr.chia.operations.push_record(
+                        now_epoch,
+                        &proj.id,
+                        &proj.name,
+                        ChiaOperationKind::IssueClose,
+                        &target_id,
+                        "failed",
+                        &e,
+                        None,
+                    ),
+                }
+                let _ = mgr.chia.save(chiasma_home);
+            }
+            ChiaAutoOperationCandidate::ProductionDeploy {
+                project_id,
+                pr_number,
+                ..
+            } => {
+                let deploy_key = ChiaOperationStore::post_merge_deploy_key(&project_id, pr_number);
+                let baseline_key = ChiaOperationStore::baseline_merged_pr_key(&project_id, pr_number);
+                let fk = flight_key_for_operation(&project_id, ChiaOperationKind::ProductionDeploy, "deploy");
+                let Ok(cmd) = verify_production_deploy_command(&proj) else {
+                    continue;
+                };
+                {
+                    let mut mgr = lock_or_recover(&state.resident_agent);
+                    if mgr.chia_pause_generation != generation
+                        || mgr.chia.operations.baseline_merged_pr_keys.contains(&baseline_key)
+                        || mgr.chia.operations.processed_post_merge_keys.contains(&deploy_key)
+                        || check_operation_gate(&proj, ChiaOperationKind::ProductionDeploy, mgr.runtime.global_paused, false).is_err()
+                        || !mgr.chia.operations.try_reserve_in_flight(&fk)
+                    {
+                        continue;
+                    }
+                }
+                let res = execute_production_deploy_external(primary, &cmd, runner);
+                let mut mgr = lock_or_recover(&state.resident_agent);
+                mgr.chia.operations.release_in_flight(&fk);
+                mgr.chia.operations.processed_post_merge_keys.insert(deploy_key);
+                match res {
+                    Ok(out) => mgr.chia.operations.push_record(
+                        now_epoch,
+                        &proj.id,
+                        &proj.name,
+                        ChiaOperationKind::ProductionDeploy,
+                        "deploy",
+                        "executed",
+                        &format!("登録済み本番反映コマンドを実行しました: {cmd}"),
+                        Some(out.trim()),
+                    ),
+                    Err(e) => {
+                        record_failed_deploy_attention(&mut mgr.chia.operations, &proj, Some(pr_number), &e);
+                        mgr.chia.operations.push_record(
+                            now_epoch,
+                            &proj.id,
+                            &proj.name,
+                            ChiaOperationKind::ProductionDeploy,
+                            "deploy",
+                            "failed",
+                            &e,
+                            None,
+                        );
+                    }
+                }
+                let _ = mgr.chia.save(chiasma_home);
+            }
+            ChiaAutoOperationCandidate::NewTask {
+                project_id,
+                issue_number,
+                title,
+                evidence,
+                existing_dedup_keys,
+            } => {
+                let dedup_key = match issue_number {
+                    Some(n) => format!("issue:{n}"),
+                    None => format!("title:{}", title.trim().to_ascii_lowercase()),
+                };
+                let fk = flight_key_for_operation(&project_id, ChiaOperationKind::AutoStartNewTask, &dedup_key);
+                {
+                    let mut mgr = lock_or_recover(&state.resident_agent);
+                    let active_count = mgr
+                        .chia
+                        .operations
+                        .active_auto_starts
+                        .get(&project_id)
+                        .map_or(0, Vec::len);
+                    let already = existing_dedup_keys.contains(&dedup_key)
+                        || mgr
+                            .chia
+                            .operations
+                            .active_auto_starts
+                            .get(&project_id)
+                            .is_some_and(|keys| keys.iter().any(|k| k == &dedup_key));
+                    if mgr.chia_pause_generation != generation
+                        || already
+                        || active_count >= proj.resident_agent.max_concurrent_auto_starts as usize
+                        || check_operation_gate(&proj, ChiaOperationKind::AutoStartNewTask, mgr.runtime.global_paused, false).is_err()
+                        || !mgr.chia.operations.try_reserve_in_flight(&fk)
+                    {
+                        continue;
+                    }
+                }
+                let res = state.start_chia_new_task_session(
+                    &proj,
+                    &title,
+                    issue_number,
+                    &evidence,
+                    now_epoch,
+                    launcher,
+                );
+                let mut mgr = lock_or_recover(&state.resident_agent);
+                mgr.chia.operations.release_in_flight(&fk);
+                match res {
+                    Ok(sid) => {
+                        mgr.chia
+                            .operations
+                            .active_auto_starts
+                            .entry(proj.id.clone())
+                            .or_default()
+                            .push(dedup_key.clone());
+                        mgr.chia.operations.push_record(
+                            now_epoch,
+                            &proj.id,
+                            &proj.name,
+                            ChiaOperationKind::AutoStartNewTask,
+                            &dedup_key,
+                            "executed",
+                            &format!("新規タスクに着手しました: {title}"),
+                            Some(&sid),
+                        );
+                    }
+                    Err(e) => mgr.chia.operations.push_record(
+                        now_epoch,
+                        &proj.id,
+                        &proj.name,
+                        ChiaOperationKind::AutoStartNewTask,
+                        &dedup_key,
+                        "failed",
+                        &e,
+                        None,
+                    ),
+                }
+                let _ = mgr.chia.save(chiasma_home);
+            }
+        }
+    }
+}
+
+fn read_session_pr_autopilot_mode(
+    state: &DesktopAppState,
+    proj: &ProjectRecord,
+    session_id: Option<&str>,
+) -> Option<String> {
+    let sid = session_id?;
+    let chiasma_home = state.chiasma_home_dir();
+    let storage_root = ProjectRegistryStore::storage_root_for_project(&chiasma_home, proj);
+    let parsed = {
+        let io_guard = lock_or_recover(&state.state_io_lock);
+        match state.read_workspace_state_for_repo_cached(&io_guard, &storage_root) {
+            Ok(Some((_, v))) => v,
+            _ => return None,
+        }
+    };
+    for s in collect_all_workspace_sessions(&parsed) {
+        if s.get("id").and_then(JsonValue::as_str) == Some(sid) {
+            if let Some(mode) = s.get("prAutopilotMode").and_then(JsonValue::as_str) {
+                return Some(mode.to_string());
+            }
+            if let Some(mode) = s
+                .get("prAutopilot")
+                .and_then(|p| p.get("mode"))
+                .and_then(JsonValue::as_str)
+            {
+                return Some(mode.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Approves and executes a pending Chia operation using lock-free external I/O and diff-only store updates.
+pub(crate) fn approve_chia_operation_with_runner(
+    state: &DesktopAppState,
+    approval_id: &str,
+    now_epoch: u64,
+    runner: &dyn crate::chia_operations::ChiaCommandRunner,
+    launcher: Option<ChiaNewTaskLauncher<'_>>,
+) -> Result<crate::chia_operations::ChiaApprovalItem, String> {
+    use crate::chia_operations::{
+        apply_approval_execution_diff, check_operation_gate, compute_current_snapshot_fingerprint,
+        execute_issue_close_external, execute_pr_merge_external,
+        execute_production_deploy_external, flight_key_for_operation, validate_approval_snapshot,
+        verify_production_deploy_command, ChiaApprovalStatus,
+    };
+    use crate::projects::ChiaOperationKind;
+
+    let chiasma_home = state.chiasma_home_dir();
+    let (pending, proj, flight_key) = {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        let item = mgr
+            .chia
+            .operations
+            .approvals
+            .iter()
+            .find(|a| a.id == approval_id && a.status == ChiaApprovalStatus::Pending)
+            .cloned()
+            .ok_or_else(|| "対象の承認待ち項目が見つかりません".to_string())?;
+        let proj = lock_or_recover(&state.project_registry)
+            .find_by_id(&item.project_id)
+            .cloned()
+            .ok_or_else(|| "対象プロジェクトが見つかりません".to_string())?;
+        check_operation_gate(&proj, item.operation, mgr.runtime.global_paused, true)?;
+        let fk = flight_key_for_operation(&item.project_id, item.operation, &item.target_id);
+        if !mgr.chia.operations.try_reserve_in_flight(&fk) {
+            return Err("同じ対象の操作が既に実行中です".to_string());
+        }
+        (item, proj, fk)
+    };
+
+    let repo_dir = proj
+        .primary_repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            lock_or_recover(&state.resident_agent)
+                .chia
+                .operations
+                .release_in_flight(&flight_key);
+            "対象プロジェクトのプライマリリポジトリが未設定です".to_string()
+        })?
+        .to_string();
+
+    let current_fp = match compute_current_snapshot_fingerprint(&pending, &proj, &repo_dir, runner) {
+        Ok(fp) => fp,
+        Err(e) => {
+            lock_or_recover(&state.resident_agent)
+                .chia
+                .operations
+                .release_in_flight(&flight_key);
+            return Err(e);
+        }
+    };
+
+    if current_fp != pending.snapshot_fingerprint {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        mgr.chia.operations.release_in_flight(&flight_key);
+        let err = validate_approval_snapshot(&mut mgr.chia.operations, approval_id, &current_fp, now_epoch)
+            .err()
+            .unwrap_or_else(|| "承認後に対象の内容が変更されたため承認を無効化しました".to_string());
+        let _ = mgr.chia.save(&chiasma_home);
+        return Err(err);
+    }
+
+    let outcome: Result<(String, Option<String>, Option<String>), String> = match pending.operation {
+        ChiaOperationKind::PrMerge => {
+            let pr_num = pending
+                .pr_number
+                .ok_or_else(|| "PR 番号が記録されていません".to_string())?;
+            let expected_sha = pending
+                .snapshot_fingerprint
+                .rsplit(':')
+                .next()
+                .unwrap_or("");
+            let pa_mode = read_session_pr_autopilot_mode(state, &proj, pending.session_id.as_deref());
+            execute_pr_merge_external(
+                &repo_dir,
+                pr_num,
+                expected_sha,
+                pa_mode.as_deref(),
+                runner,
+            )
+            .map(|s| (format!("PR #{pr_num} をマージしました"), s.merge_commit_sha, None))
+        }
+        ChiaOperationKind::IssueClose => {
+            let pr_num = pending
+                .pr_number
+                .ok_or_else(|| "PR 番号が記録されていません".to_string())?;
+            let issue_num = pending
+                .issue_number
+                .ok_or_else(|| "Issue 番号が記録されていません".to_string())?;
+            execute_issue_close_external(&repo_dir, pr_num, issue_num, true, runner)
+                .map(|()| (format!("Issue #{issue_num} をクローズしました"), None, None))
+        }
+        ChiaOperationKind::ProductionDeploy => match verify_production_deploy_command(&proj) {
+            Ok(cmd) => execute_production_deploy_external(&repo_dir, &cmd, runner)
+                .map(|out| ("本番反映コマンドを実行しました".to_string(), Some(out), None)),
+            Err(e) => Err(e),
+        },
+        ChiaOperationKind::ProposeNewTask => Ok((
+            format!("承認された新規タスク提案を確定しました: {}", pending.title),
+            Some(pending.evidence.clone()),
+            None,
+        )),
+        ChiaOperationKind::AutoStartNewTask => state
+            .start_chia_new_task_session(
+                &proj,
+                &pending.title,
+                pending.issue_number,
+                &pending.evidence,
+                now_epoch,
+                launcher,
+            )
+            .map(|sid| {
+                (
+                    format!("承認された新規タスクに着手しました: {}", pending.title),
+                    Some(sid.clone()),
+                    Some(sid),
+                )
+            }),
+    };
+
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    mgr.chia.operations.release_in_flight(&flight_key);
+    let res = apply_approval_execution_diff(&mut mgr.chia.operations, &proj, &pending, outcome, now_epoch);
+    let _ = mgr.chia.save(&chiasma_home);
+    res
 }
 
 fn execute_chia_planned_actions(
@@ -6053,6 +7463,7 @@ mod tests {
                     enabled: true,
                     permission: ResidentPermission::Observe,
                     auto_worktree_reclaim: false,
+                    ..Default::default()
                 };
             }
             if let Some(pb) = reg.find_by_id_mut(&id) {
@@ -6060,6 +7471,7 @@ mod tests {
                     enabled: true,
                     permission: ResidentPermission::Observe,
                     auto_worktree_reclaim: false,
+                    ..Default::default()
                 };
             }
             reg.save(&chiasma_home).expect("save reg");
@@ -6122,6 +7534,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::AutoResume,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             },
         };
         let state2 = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
@@ -6203,6 +7616,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::AutoResume,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             },
         };
         let (rt, _, _) = evaluate_single_project(
@@ -6286,6 +7700,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::AutoFix,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             };
         }
 
@@ -6372,6 +7787,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::AutoResume,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             },
         };
         let scan = scan_project_workspace_state(&proj, &parsed);
@@ -6415,6 +7831,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::AutoResume,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             };
         }
         let proj = lock_or_recover(&state.project_registry)
@@ -6549,6 +7966,7 @@ mod tests {
             pr_number: Some(10),
             pr_url: None,
             open_prs: vec![(10, None)],
+            merged_prs: Vec::new(),
             open_issue_numbers: Vec::new(),
             pr_autopilot_mode: "auto_fix".to_string(),
             pr_autopilot_state_json: None,
@@ -6824,6 +8242,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::Observe,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             };
         }
         let proj = lock_or_recover(&state.project_registry)
@@ -6936,6 +8355,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::Observe,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             };
         }
         let proj = lock_or_recover(&state.project_registry)
@@ -7129,6 +8549,7 @@ mod tests {
             pr_number: Some(42),
             pr_url: Some("https://github.com/o/r/pull/42".to_string()),
             open_prs: vec![(42, Some("https://github.com/o/r/pull/42".to_string()))],
+            merged_prs: Vec::new(),
             open_issue_numbers: Vec::new(),
             pr_autopilot_mode: "auto_fix".to_string(),
             pr_autopilot_state_json: None,
@@ -7472,6 +8893,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::Observe,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             },
         };
         lock_or_recover(&state.project_registry)
@@ -7685,6 +9107,7 @@ mod tests {
                         enabled: true,
                         permission: ResidentPermission::AutoResume,
                         auto_worktree_reclaim: false,
+                        ..Default::default()
                     };
                 }
             }
@@ -7813,6 +9236,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::Observe,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             },
         };
         {
@@ -8101,6 +9525,7 @@ mod tests {
                         enabled: true,
                         permission: perm,
                         auto_worktree_reclaim: false,
+                        ..Default::default()
                     },
                 });
             }
@@ -9291,6 +10716,7 @@ mod tests {
             pr_number: None,
             pr_url: None,
             open_prs: Vec::new(),
+            merged_prs: Vec::new(),
             open_issue_numbers: Vec::new(),
             pr_autopilot_mode: "auto_fix".to_string(),
             pr_autopilot_state_json: None,
@@ -9655,6 +11081,7 @@ mod tests {
             pr_number: Some(77),
             pr_url: None,
             open_prs: Vec::new(),
+            merged_prs: Vec::new(),
             open_issue_numbers: Vec::new(),
             pr_autopilot_mode: "auto_fix".to_string(),
             pr_autopilot_state_json: None,
@@ -10074,6 +11501,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::Observe,
                 auto_worktree_reclaim: Default::default(),
+                ..Default::default()
             };
             reg.projects = vec![proj];
         }
@@ -10204,6 +11632,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::Observe,
                 auto_worktree_reclaim: Default::default(),
+                ..Default::default()
             };
             reg.projects = vec![proj.clone()];
             proj
@@ -10347,6 +11776,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::Observe,
                 auto_worktree_reclaim: Default::default(),
+                ..Default::default()
             };
             reg.projects = vec![proj];
         }
@@ -10425,6 +11855,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::Observe,
                 auto_worktree_reclaim: Default::default(),
+                ..Default::default()
             };
             reg.projects = vec![proj];
         }
@@ -10519,6 +11950,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::AutoResume,
                 auto_worktree_reclaim: Default::default(),
+                ..Default::default()
             };
             let mut pb = pa.clone();
             pb.id = "proj-b".to_string();
@@ -10854,6 +12286,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::AutoResume,
                 auto_worktree_reclaim: Default::default(),
+                ..Default::default()
             };
             let mut pb = pa.clone();
             pb.id = "proj-b".to_string();
@@ -11092,6 +12525,7 @@ mod tests {
                 enabled: true,
                 permission: ResidentPermission::AutoResume,
                 auto_worktree_reclaim: Default::default(),
+                ..Default::default()
             };
             let mut pb = pa.clone();
             pb.id = "proj-b".to_string();
@@ -11601,5 +13035,299 @@ mod tests {
 
     fn wait_flag_exists(flag: &Path) {
         crate::tests::wait_for_file(flag, std::time::Duration::from_secs(10));
+    }
+
+    struct MockOpsRunner {
+        gh_responses: std::sync::Mutex<Vec<Result<String, String>>>,
+        gh_calls: std::sync::Mutex<Vec<Vec<String>>>,
+        shell_calls: std::sync::Mutex<Vec<String>>,
+        shell_result: Result<String, String>,
+        on_gh_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    impl MockOpsRunner {
+        fn new(gh_responses: Vec<Result<String, String>>, shell_result: Result<String, String>) -> Self {
+            Self {
+                gh_responses: std::sync::Mutex::new(gh_responses),
+                gh_calls: std::sync::Mutex::new(Vec::new()),
+                shell_calls: std::sync::Mutex::new(Vec::new()),
+                shell_result,
+                on_gh_hook: None,
+            }
+        }
+    }
+
+    impl crate::chia_operations::ChiaCommandRunner for MockOpsRunner {
+        fn run_gh(&self, _repo_dir: &str, args: &[String]) -> Result<String, String> {
+            self.gh_calls.lock().expect("lock").push(args.to_vec());
+            if let Some(ref hook) = self.on_gh_hook {
+                hook();
+            }
+            let mut q = self.gh_responses.lock().expect("lock");
+            if q.is_empty() {
+                Err("no mock response".to_string())
+            } else {
+                q.remove(0)
+            }
+        }
+
+        fn run_shell(&self, _repo_dir: &str, command: &str) -> Result<String, String> {
+            self.shell_calls.lock().expect("lock").push(command.to_string());
+            self.shell_result.clone()
+        }
+    }
+
+    #[test]
+    fn test_production_patrol_phase_executes_auto_operations_and_respects_deny_ask_pause() {
+        use crate::chia_operations::ChiaOperationStore;
+        use crate::projects::{ChiaActionPermission, ChiaOperationKind, ChiaOperationPermissions};
+
+        let root = make_temp_dir("chiasma-chia-prod-patrol");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        let state = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let chiasma_home = state.chiasma_home_dir();
+        let proj = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = &mut reg.projects[0];
+            p.resident_agent.enabled = true;
+            p.resident_agent.permission = ResidentPermission::AutoFix;
+            p.resident_agent.production_deploy_command = Some("echo deploy".to_string());
+            let mut ops = ChiaOperationPermissions::default();
+            ops.set(ChiaOperationKind::IssueClose, ChiaActionPermission::Auto);
+            ops.set(ChiaOperationKind::ProductionDeploy, ChiaActionPermission::Deny);
+            p.resident_agent.operation_permissions = ops;
+            p.clone()
+        };
+        let sr = ProjectRegistryStore::storage_root_for_project(&chiasma_home, &proj);
+        let ws_path_str = DesktopAppState::state_file_path_for_repo(&sr);
+        let ws_path = Path::new(&ws_path_str);
+        fs::create_dir_all(ws_path.parent().expect("parent")).expect("mkdir");
+
+        // PR #10 is already MERGED while production_deploy is Deny (baseline), PR #11 is also MERGED with Issue #201
+        let ws = r#"{
+            "workspaceSaveVersion": 1,
+            "epics": [],
+            "quickSessions": [
+                {"id": "s-merged-old", "title": "Old", "agent": "codex", "status": "needs_decision", "linkedPrs": [{"number": 10, "state": "MERGED"}]},
+                {"id": "s-merged-issue", "title": "IssuePR", "agent": "codex", "status": "needs_decision", "linkedIssueNumber": 201, "linkedPrs": [{"number": 11, "state": "MERGED"}]}
+            ]
+        }"#;
+        fs::write(ws_path, ws).expect("write ws");
+
+        // Phase 1 collection with Some(generation) -> collect_only = true, must not execute yet
+        let gen = lock_or_recover(&state.resident_agent).chia_pause_generation;
+        let prev_rt = ResidentProjectPersisted::default();
+        assert!(run_resident_project_tick_with_mode(
+            &state,
+            &proj,
+            &sr,
+            &chiasma_home,
+            1_000,
+            &prev_rt,
+            &[],
+            Some(gen),
+        ));
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            // Both PR #10 and #11 are recorded in baseline while deploy is Deny
+            assert!(mgr.chia.operations.baseline_merged_pr_keys.contains(&ChiaOperationStore::baseline_merged_pr_key(&proj.id, 10)));
+            // Issue #201 close candidate is queued for Phase 3 execution
+            assert!(mgr.chia.operations.pending_auto_candidates.iter().any(|c| matches!(c, crate::chia_operations::ChiaAutoOperationCandidate::IssueClose { issue_number: 201, .. })));
+            assert!(mgr.chia.operations.records.is_empty());
+        }
+
+        // Paused execution phase must NOT execute anything
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.set_global_paused(true);
+        }
+        let mut collected = HashSet::new();
+        collected.insert(proj.id.clone());
+        let runner_paused = MockOpsRunner::new(Vec::new(), Ok("ok".to_string()));
+        execute_chia_operation_candidates_with_runner(&state, &chiasma_home, 1_005, gen, &collected, &runner_paused, None);
+        assert!(runner_paused.gh_calls.lock().expect("lock").is_empty());
+
+        // Resume and re-collect -> Phase 3 executes Issue #201 close once
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.set_global_paused(false);
+        }
+        let gen2 = lock_or_recover(&state.resident_agent).chia_pause_generation;
+        run_resident_project_tick_with_mode(&state, &proj, &sr, &chiasma_home, 1_010, &prev_rt, &[], Some(gen2));
+        let runner_issue = MockOpsRunner::new(
+            vec![
+                Ok(r#"{"state":"MERGED","closingIssuesReferences":[{"number":201}]}"#.to_string()),
+                Ok(r#"{"state":"OPEN","number":201}"#.to_string()),
+                Ok(String::new()),
+            ],
+            Ok("ok".to_string()),
+        );
+        execute_chia_operation_candidates_with_runner(&state, &chiasma_home, 1_015, gen2, &collected, &runner_issue, None);
+        assert_eq!(runner_issue.gh_calls.lock().expect("lock").len(), 3);
+        assert!(lock_or_recover(&state.resident_agent).chia.operations.processed_post_merge_keys.contains(&ChiaOperationStore::post_merge_issue_key(&proj.id, 11, 201)));
+
+        // Enable production_deploy -> PR #10 and #11 are in baseline, so they must NOT be deployed retroactively!
+        let proj_deploy = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            reg.projects[0].resident_agent.operation_permissions.set(ChiaOperationKind::ProductionDeploy, ChiaActionPermission::Auto);
+            reg.projects[0].clone()
+        };
+        record_merged_prs_baseline_for_project(&state, &proj_deploy);
+
+        // Add newly merged PR #12 after deploy was enabled -> this one triggers deploy (and fails -> goes to attention, no retry)
+        let ws2 = r#"{
+            "workspaceSaveVersion": 2,
+            "epics": [],
+            "quickSessions": [
+                {"id": "s-merged-old", "title": "Old", "agent": "codex", "status": "needs_decision", "linkedPrs": [{"number": 10, "state": "MERGED"}]},
+                {"id": "s-merged-new", "title": "NewPR", "agent": "codex", "status": "needs_decision", "linkedPrs": [{"number": 12, "state": "MERGED"}]}
+            ]
+        }"#;
+        fs::write(ws_path, ws2).expect("write ws2");
+        state.invalidate_workspace_state_cache(&sr);
+
+        run_resident_project_tick_with_mode(&state, &proj_deploy, &sr, &chiasma_home, 1_020, &prev_rt, &[], Some(gen2));
+        let runner_fail_deploy = MockOpsRunner::new(Vec::new(), Err("deploy boom".to_string()));
+        execute_chia_operation_candidates_with_runner(&state, &chiasma_home, 1_025, gen2, &collected, &runner_fail_deploy, None);
+        assert_eq!(runner_fail_deploy.shell_calls.lock().expect("lock").len(), 1);
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            let att_json = mgr.build_attention_json();
+            assert!(att_json.contains("chia_production_deploy_failed"));
+            assert!(mgr.chia.operations.processed_post_merge_keys.contains(&ChiaOperationStore::post_merge_deploy_key(&proj.id, 12)));
+        }
+
+        // Restart & re-tick -> PR #12 failed deploy and PR #11 issue close must NOT repeat
+        let state_restarted = DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true);
+        let gen3 = lock_or_recover(&state_restarted.resident_agent).chia_pause_generation;
+        run_resident_project_tick_with_mode(&state_restarted, &proj_deploy, &sr, &chiasma_home, 1_030, &prev_rt, &[], Some(gen3));
+        assert!(lock_or_recover(&state_restarted.resident_agent).chia.operations.pending_auto_candidates.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_ask_approval_no_reenqueue_and_concurrent_reject_and_real_session_launch() {
+        use std::sync::Arc;
+        use crate::chia_operations::{ChiaApprovalItem, ChiaApprovalStatus};
+        use crate::projects::{ChiaActionPermission, ChiaOperationKind, ChiaOperationPermissions};
+
+        let root = make_temp_dir("chiasma-chia-ask-concurrent");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        let state = Arc::new(DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true));
+        let chiasma_home = state.chiasma_home_dir();
+        let proj = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = &mut reg.projects[0];
+            p.resident_agent.enabled = true;
+            let mut ops = ChiaOperationPermissions::default();
+            ops.set(ChiaOperationKind::PrMerge, ChiaActionPermission::Ask);
+            ops.set(ChiaOperationKind::AutoStartNewTask, ChiaActionPermission::Ask);
+            p.resident_agent.operation_permissions = ops;
+            p.clone()
+        };
+        let sr = ProjectRegistryStore::storage_root_for_project(&chiasma_home, &proj);
+        let ws_path_str = DesktopAppState::state_file_path_for_repo(&sr);
+        let ws_path = Path::new(&ws_path_str);
+        fs::create_dir_all(ws_path.parent().expect("parent")).expect("mkdir");
+        fs::write(ws_path, r#"{"workspaceSaveVersion":1,"epics":[],"quickSessions":[{"id":"s-existing","title":"Existing","agent":"codex","status":"running","linkedIssueNumber":50}]}"#).expect("ws");
+
+        // 1. Collect open issues -> #50 is excluded (linked to existing session), #51 is queued as Ask approval
+        let issue_runner = MockOpsRunner::new(
+            vec![Ok(r#"[{"number":50,"title":"Existing","url":"u50"},{"number":51,"title":"New Task 51","url":"u51"}]"#.to_string())],
+            Ok(String::new()),
+        );
+        let mut existing = HashSet::new();
+        existing.insert("issue:50".to_string());
+        collect_new_task_candidates_with_runner(&state, &proj, &existing, true, 100, &issue_runner);
+        let appr_id = {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_eq!(mgr.chia.operations.approvals.len(), 1);
+            assert_eq!(mgr.chia.operations.approvals[0].issue_number, Some(51));
+            mgr.chia.operations.approvals[0].id.clone()
+        };
+
+        // Approve AutoStartNewTask -> launches real session entry in workspace-state.json via mock launcher
+        let launched_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let launched_clone = Arc::clone(&launched_ids);
+        let launcher = move |_p: &ProjectRecord, sid: &str, _t: &str, _inum: Option<u64>, _ev: &str| -> Result<(), String> {
+            launched_clone.lock().expect("lock").push(sid.to_string());
+            Ok(())
+        };
+        let approved = approve_chia_operation_with_runner(&state, &appr_id, 110, &issue_runner, Some(&launcher)).expect("approved");
+        assert_eq!(approved.status, ChiaApprovalStatus::Executed);
+        assert_eq!(launched_ids.lock().expect("lock").as_slice(), &["chia-task-issue-51".to_string()]);
+        let ws_raw = fs::read_to_string(ws_path).expect("read ws");
+        assert!(ws_raw.contains("chia-task-issue-51"));
+
+        // Re-running collection must NOT re-enqueue executed approval
+        let issue_runner2 = MockOpsRunner::new(
+            vec![Ok(r#"[{"number":51,"title":"New Task 51","url":"u51"}]"#.to_string())],
+            Ok(String::new()),
+        );
+        collect_new_task_candidates_with_runner(&state, &proj, &HashSet::new(), true, 120, &issue_runner2);
+        assert_eq!(lock_or_recover(&state.resident_agent).chia.operations.approvals.len(), 1);
+
+        // 2. Concurrent rejection while approval external command is in flight must preserve Rejected status
+        let merge_appr_id = {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia
+                .operations
+                .enqueue_or_refresh_approval(
+                    ChiaApprovalItem {
+                        id: "appr-concurrent-merge".to_string(),
+                        project_id: proj.id.clone(),
+                        project_name: proj.name.clone(),
+                        operation: ChiaOperationKind::PrMerge,
+                        target_id: "pr:88".to_string(),
+                        title: "PR #88".to_string(),
+                        summary: "merge".to_string(),
+                        evidence: "PR #88".to_string(),
+                        snapshot_fingerprint: "pr_merge:88:1234567abcdef".to_string(),
+                        pr_number: Some(88),
+                        issue_number: None,
+                        session_id: None,
+                        deploy_command: None,
+                        status: ChiaApprovalStatus::Pending,
+                        created_at_epoch: 130,
+                        resolved_at_epoch: None,
+                        resolution_reason: None,
+                    },
+                    130,
+                )
+                .expect("enqueued")
+        };
+        let state_for_hook = Arc::clone(&state);
+        let id_for_hook = merge_appr_id.clone();
+        let rejected_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rejected_clone = Arc::clone(&rejected_once);
+        let concurrent_runner = MockOpsRunner {
+            gh_responses: std::sync::Mutex::new(vec![
+                Ok(r#"{"state":"OPEN","headRefOid":"1234567abcdef"}"#.to_string()),
+                Ok(r#"{"state":"OPEN","headRefOid":"1234567abcdef","mergeable":"MERGEABLE","reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}"#.to_string()),
+                Ok(r#"{"merged":true,"sha":"m-88"}"#.to_string()),
+            ]),
+            gh_calls: std::sync::Mutex::new(Vec::new()),
+            shell_calls: std::sync::Mutex::new(Vec::new()),
+            shell_result: Ok(String::new()),
+            on_gh_hook: Some(Box::new(move || {
+                if !rejected_clone.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let mut mgr = lock_or_recover(&state_for_hook.resident_agent);
+                    let _ = mgr.chia.operations.reject_approval(&id_for_hook, "並行却下", 131);
+                }
+            })),
+        };
+        let final_item = approve_chia_operation_with_runner(&state, &merge_appr_id, 132, &concurrent_runner, None).expect("returns item");
+        assert_eq!(final_item.status, ChiaApprovalStatus::Rejected);
+
+        // 3. Completing the launched session clears active_auto_starts
+        let ws_done = r#"{"workspaceSaveVersion":2,"epics":[],"quickSessions":[{"id":"chia-task-issue-51","title":"New Task 51","agent":"codex","status":"done","linkedIssueNumber":51}]}"#;
+        let parsed_done = JsonValue::parse(ws_done).expect("json");
+        reconcile_workspace_auto_starts_and_merged_baseline(&state, &proj, &parsed_done);
+        assert!(!lock_or_recover(&state.resident_agent).chia.operations.active_auto_starts.contains_key(&proj.id));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -267,6 +267,8 @@ impl ChiaDecision {
 pub struct ChiaHistoryEntry {
     pub id: String,
     pub timestamp_epoch: u64,
+    pub last_timestamp_epoch: Option<u64>,
+    pub count: u32,
     pub event_type: String,
     pub project_id: Option<String>,
     pub project_name: Option<String>,
@@ -282,11 +284,15 @@ impl ChiaHistoryEntry {
         let mut b = JsonObjectBuilder::new()
             .str("id", &self.id)
             .num_u64("timestampEpoch", self.timestamp_epoch)
+            .num_u64("count", self.count.max(1) as u64)
             .str("eventType", &self.event_type)
             .str("actionKind", &self.action_kind)
             .str("summary", &self.summary)
             .str("reason", &self.reason)
             .str("outcome", &self.outcome);
+        if let Some(last_ts) = self.last_timestamp_epoch {
+            b = b.num_u64("lastTimestampEpoch", last_ts);
+        }
         if let Some(ref pid) = self.project_id {
             b = b.str("projectId", pid);
         }
@@ -307,6 +313,12 @@ impl ChiaHistoryEntry {
                 .get("timestampEpoch")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
+            last_timestamp_epoch: v.get("lastTimestampEpoch").and_then(JsonValue::as_u64),
+            count: v
+                .get("count")
+                .and_then(JsonValue::as_u64)
+                .map(|n| n.max(1) as u32)
+                .unwrap_or(1),
             event_type: v
                 .get("eventType")
                 .and_then(JsonValue::as_str)
@@ -598,6 +610,8 @@ pub struct ChiaCoordinator {
     pub karte: crate::chia_karte::ChiaKarteStore,
     pub bots: crate::chia_bots::ChiaBotPool,
     pub growth: crate::chia_growth::ChiaGrowthStore,
+    pub operations: crate::chia_operations::ChiaOperationStore,
+    pub chat: crate::chia_chat::ChiaChatStore,
     pub appearance: ChiaAppearanceConfig,
     pub next_seq: u64,
     pub last_recorded_signature: Option<String>,
@@ -702,6 +716,14 @@ impl ChiaCoordinator {
                     .collect()
             })
             .unwrap_or_default();
+        let operations = v
+            .get("operations")
+            .map(crate::chia_operations::ChiaOperationStore::from_json_value)
+            .unwrap_or_default();
+        let chat = v
+            .get("chat")
+            .map(crate::chia_chat::ChiaChatStore::from_json_value)
+            .unwrap_or_default();
         let mut restored = Self {
             decision,
             candidates,
@@ -709,6 +731,8 @@ impl ChiaCoordinator {
             karte,
             bots,
             growth,
+            operations,
+            chat,
             appearance,
             next_seq,
             last_recorded_signature,
@@ -763,7 +787,9 @@ impl ChiaCoordinator {
             .val("candidates", JsonValue::Array(candidates_arr))
             .val("history", JsonValue::Array(history_arr))
             .val("integratedPlanKeys", JsonValue::Array(integrated_arr))
-            .val("recordedHistoryKeys", JsonValue::Array(recorded_history_arr));
+            .val("recordedHistoryKeys", JsonValue::Array(recorded_history_arr))
+            .val("operations", self.operations.to_json_value())
+            .val("chat", self.chat.to_json_value());
         if let Some(ref sig) = self.last_recorded_signature {
             b = b.str("lastRecordedSignature", sig);
         }
@@ -790,6 +816,8 @@ impl ChiaCoordinator {
         let entry = ChiaHistoryEntry {
             id: format!("chia-{}-{}", timestamp_epoch, self.next_seq),
             timestamp_epoch,
+            last_timestamp_epoch: None,
+            count: 1,
             event_type: event_type.to_string(),
             project_id: project_id.map(ToString::to_string),
             project_name: project_name.map(ToString::to_string),
@@ -803,6 +831,41 @@ impl ChiaCoordinator {
         if self.history.len() > MAX_HISTORY_ENTRIES {
             self.history.truncate(MAX_HISTORY_ENTRIES);
         }
+    }
+
+    /// 変化のない巡回（patrol）を直近エントリと集約して履歴肥大化を防ぐ。
+    pub fn push_or_aggregate_patrol(
+        &mut self,
+        timestamp_epoch: u64,
+        project_id: Option<&str>,
+        project_name: Option<&str>,
+        summary: &str,
+        reason: &str,
+        outcome: &str,
+    ) {
+        if let Some(head) = self.history.first_mut() {
+            if head.event_type == "patrol"
+                && head.project_id.as_deref() == project_id
+                && head.summary == summary
+                && head.reason == reason
+                && head.outcome == outcome
+            {
+                head.count = head.count.saturating_add(1);
+                head.last_timestamp_epoch = Some(timestamp_epoch);
+                return;
+            }
+        }
+        self.push_history(
+            timestamp_epoch,
+            "patrol",
+            project_id,
+            project_name,
+            None,
+            "monitor",
+            summary,
+            reason,
+            outcome,
+        );
     }
 
     /// 一時停止や権限変更の後に、以前の実行許可を再利用させない。
@@ -2814,6 +2877,7 @@ mod tests {
                 enabled,
                 permission,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             },
         }
     }
