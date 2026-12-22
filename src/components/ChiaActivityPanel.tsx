@@ -10,6 +10,13 @@ import {
 import { formatChiaOutcomeLabel } from "../lib/chiaLabels";
 import { formatEpochShort } from "../lib/epochFormat";
 import { isImeComposingEvent } from "../lib/ime";
+import { ApprovalCardShell, type ApprovalCardShellClassNames } from "./ApprovalCardShell";
+
+const CHIA_APPROVAL_CLASSES: ApprovalCardShellClassNames = {
+  root: "chia-approval-card",
+  head: "chia-approval-head",
+  actions: "chia-approval-controls",
+};
 
 export const ChiaProposalsPanel = React.memo<{
   proposals: readonly ChiaTaskProposal[];
@@ -178,55 +185,62 @@ export const ChiaApprovalsPanel = React.memo<{
       ) : (
         <div className="chia-card-stack">
           {pending.map((item) => (
-            <div key={item.id} className="chia-approval-card" data-testid={`chia-approval-${item.id}`}>
-              <div className="chia-approval-head">
-                <span className="chia-badge chia-badge--warn">{item.operationLabel || item.operation}</span>
-                <span className="chia-approval-project">{item.projectName}</span>
-                <span className="chia-approval-time">{formatEpochShort(item.createdAtEpoch)}</span>
-              </div>
+            <ApprovalCardShell
+              key={item.id}
+              label={`承認待ち: ${item.operationLabel || item.operation}`}
+              classNames={CHIA_APPROVAL_CLASSES}
+              testId={`chia-approval-${item.id}`}
+              head={
+                <>
+                  <span className="chia-badge chia-badge--warn">{item.operationLabel || item.operation}</span>
+                  <span className="chia-approval-project">{item.projectName}</span>
+                  <span className="chia-approval-time">{formatEpochShort(item.createdAtEpoch)}</span>
+                </>
+              }
+              actions={
+                <>
+                  <input
+                    type="text"
+                    className="chia-input"
+                    placeholder="却下理由（任意）"
+                    value={rejectReason[item.id] ?? ""}
+                    onChange={(e) => setRejectReason((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                    onKeyDown={(e) => {
+                      if (isImeComposingEvent(e)) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleReject(item.id);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="chia-btn chia-btn--primary"
+                    data-testid={`chia-approve-btn-${item.id}`}
+                    disabled={busyId === item.id}
+                    onClick={() => void handleApprove(item.id)}
+                  >
+                    {busyId === item.id ? "処理中" : "承認して実行"}
+                  </button>
+                  <button
+                    type="button"
+                    className="chia-btn chia-btn--subtle"
+                    data-testid={`chia-reject-btn-${item.id}`}
+                    disabled={busyId === item.id}
+                    onClick={() => void handleReject(item.id)}
+                  >
+                    却下
+                  </button>
+                </>
+              }
+            >
               <div className="chia-approval-title">{item.title}</div>
               <div className="chia-approval-summary">{item.summary}</div>
               <div className="chia-approval-evidence">根拠: {item.evidence}</div>
               {item.deployCommand && (
                 <div className="chia-approval-cmd">実行コマンド: <code>{item.deployCommand}</code></div>
               )}
-              <div className="chia-approval-controls">
-                <input
-                  type="text"
-                  className="chia-input"
-                  placeholder="却下理由（任意）"
-                  value={rejectReason[item.id] ?? ""}
-                  onChange={(e) => setRejectReason((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                  onKeyDown={(e) => {
-                    if (isImeComposingEvent(e)) return;
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void handleReject(item.id);
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  style={{ outline: "none" }}
-                  className="chia-btn chia-btn--primary"
-                  data-testid={`chia-approve-btn-${item.id}`}
-                  disabled={busyId === item.id}
-                  onClick={() => void handleApprove(item.id)}
-                >
-                  {busyId === item.id ? "処理中" : "承認して実行"}
-                </button>
-                <button
-                  type="button"
-                  style={{ outline: "none" }}
-                  className="chia-btn chia-btn--subtle"
-                  data-testid={`chia-reject-btn-${item.id}`}
-                  disabled={busyId === item.id}
-                  onClick={() => void handleReject(item.id)}
-                >
-                  却下
-                </button>
-              </div>
-            </div>
+            </ApprovalCardShell>
           ))}
         </div>
       )}
