@@ -1586,6 +1586,17 @@ body {
   gap: 8px;
 }
 
+.chia-popover-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chia-popover-title {
+  font-weight: 700;
+}
+
 .chia-popover-head-right {
   display: inline-flex;
   align-items: center;
