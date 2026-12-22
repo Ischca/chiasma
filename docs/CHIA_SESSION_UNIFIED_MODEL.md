@@ -276,7 +276,7 @@ export function openWorkEntity(ref: WorkEntityRef, section?: WorkEntitySection):
   - Chia に接続できない間（phase が `disconnected`）の一時停止・再開・再評価。理由は「Chia に接続できません」。画面を開く操作と設定は手元で済むので押せる
   - 停止を要求して応答を待っているセッションの停止。理由は「停止しています」
 - 置き場所ごとに出す操作と順は `src/lib/workEntityActions.ts` の `ROW_ACTION_IDS` / `HEADER_ACTION_IDS` / `POPOVER_ACTION_IDS` / `FAILURE_ACTION_IDS` で決めます。描画（`WorkEntityActionBar`）は、この順に実体が持つ操作だけを並べ、種別では分岐しません。ヘッダーは Chia とセッションで同じ一覧を使います。
-- `scope: "global"` の操作は、実行の前に確認を挟みます（`useWorkEntityActionRunner`）。一時停止と再開は、今の状態を反転させず、押した要求のとおりに `setResidentPaused(true / false)` を送ります。
+- `scope: "global"` の操作は、実行の前に確認を挟みます（`useWorkEntityActionRunner`）。一時停止と再開は、今の状態を反転させず、押した要求のとおりに `setResidentPaused(true / false)` を送ります。設定画面の一時停止のボタンだけは段階4bまで例外で、確認を挟まずに今の状態を反転させます。
 
 ### 2.6 共通エンティティ本体
 
@@ -579,14 +579,14 @@ WorkEntityStage
   - Chia のポップオーバー（開く・一時停止・再開・設定と、LLM エラーの認証設定・再評価）
   - Chia 画面の「動けない理由」の欄（再開・認証設定・再評価）
   - 要対応キューの Chia の欄（一時停止・再開と、LLM エラーの認証設定・再評価）
-- 押したときの処理は `useWorkEntityDispatch`（`src/hooks/useWorkEntityDispatch.tsx`）の1か所に集めた。サイドバーの行も、行ごとのハンドラではなくこの入口を呼ぶ。要求の振り分けは `runWorkEntityAction`、開く先の決定は `resolveWorkEntityOpen`（どちらも `src/lib/workEntityActions.ts`）の純粋関数で、App は既存のハンドラを渡すだけにした。派生 Bot の一時停止・再開・中断も、`/api/chia/bots/control` と `/api/chia/bots/complete` に振り分けてある（画面に出すのは段階2bの子行から）
+- 押したときの処理は `useWorkEntityDispatch`（`src/hooks/useWorkEntityDispatch.tsx`）の1か所に集めた（設定画面の一時停止を除く）。サイドバーの行も、行ごとのハンドラではなくこの入口を呼ぶ。要求の振り分けは `runWorkEntityAction`、開く先の決定は `resolveWorkEntityOpen`（どちらも `src/lib/workEntityActions.ts`）の純粋関数で、App は既存のハンドラを渡すだけにした。派生 Bot の一時停止・再開・中断も、`/api/chia/bots/control` と `/api/chia/bots/complete` に振り分けてある（画面に出すのは段階2bの子行から）
 - 要対応キューの項目に `ref` と `section` を足した。Chia の承認待ち・本番反映の失敗は、`mergeResidentAttentionItems` が丸める前の `stopReason` から決める（`resolveResidentAttentionTarget`）。以前は `toSupervisorStopReason` で `needs_input` に丸めた後で前方一致を見ていたため、承認 ID をセッションとして開こうとしていた
 - Chia 画面から開くセッションは、今のプロジェクトで Epic に合流していれば Epic の子として開く。別のプロジェクトのセッションは、切り替えるまで Epic を引けないので、参照の種別のとおりに開く
 - 再評価と認証設定は、一時停止中や未設定で失敗の表示を隠しているときも、今の判断で起きた失敗（`activity.llmError`）があれば出す。状態の応答に残った古い失敗は、表示と同じく使わない
 - Chia 画面のタブは `{ tab, seq }` で要求する。同じタブを続けて求められても切り替わる
 - `ApprovalCardShell`（`src/components/ApprovalCardShell.tsx`）で、ツール実行の承認と Chia の操作の承認の外枠（見出し・本文・ボタン列と読み上げの名前）を揃えた。見た目は今のクラスを受け取るので変えていない
 - `.chia-btn` に `outline: none` を移し、書き直したボタンからインラインの指定を外した
-- 確認: 単体テスト `scripts/test-work-entity-actions.test.tsx`（実行できない操作が出ないこと、押せない操作と理由、確認を挟む操作、一時停止と再開の向き、派生 Bot の API の振り分け、開く先、要対応キューの読み込み）。分離したブリッジ（停止しない模擬の `claude`）で、行のボタン（ピン留め、単発と Epic の子の名前変更、アーカイブ）、ヘッダーからの停止（`/api/session/stop` を呼ぶ）、一時停止と再開の確認と `{"paused":true}` / `{"paused":false}` の送信、要対応キューから「Chia の承認待ち」「本番反映の失敗」「Epic の子セッション」「別のプロジェクトの単発セッション」（切り替えてから開く）を開けることを確かめた
+- 確認: 単体テスト `scripts/test-work-entity-actions.test.tsx`（実行できない操作が出ないこと、押せない操作と理由、確認を挟む操作、一時停止と再開の向き、派生 Bot の API の振り分け、開く先、要対応キューの読み込み）。分離したブリッジ（停止しない模擬の `claude`）で、行のボタン（ピン留め、単発と Epic の子の名前変更、アーカイブ）、ヘッダーからの停止（`/api/session/stop` を呼ぶ）、一時停止と再開の確認と `{"paused":true}` / `{"paused":false}` の送信、要対応キューから「Chia の承認待ち」「本番反映の失敗」「Epic の子セッション」「別のプロジェクトの単発セッション」（切り替えてから開く）を開けること、要対応キューの Chia の欄で一時停止と再開の確認が出て要求が送られること、LLM エラーの再評価と認証設定が動くことを確かめた
 
 段階4bに分けたもの:
 
