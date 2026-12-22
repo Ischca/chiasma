@@ -56,6 +56,8 @@ Supported providers across all engines: `claude_code`, `codex`, `antigravity`.
 
 ### 派生Botの中断と旧クライアントの互換性
 
+`POST /api/chia/bots/delegate` は `autoExecute: false` なら計画を作成したあと、各担当とタスクを個別停止として保存する。再起動や全体の再開では実行しない。開始するときは `POST /api/chia/bots/control` で担当ごとに `botId` と `action: "resume"` を指定する。省略時と `true` の場合は従来どおり権限と依存関係を確認して自動実行する。真偽値以外の指定は計画の作成前に拒否する。
+
 `GET /api/chia/bots` と `POST /api/chia/bots/delegate` の実行中・承認待ちタスクには `attemptId` が付く。中断時は `POST /api/chia/bots/complete` に `taskId`、表示中の `attemptId`、`success: false` を送る。再試行や再開時は同じタスクでも試行IDが変わる。古い試行への通知は再送せず、最新の状態を表示する。
 
 旧クライアントが試行IDなしで実行中のタスクを中断しようとすると `status: "error"` が返り、実行は続く。中断を使うにはクライアントの更新が必要。成功通知は従来どおり実行結果との照合が必要で、終了済みタスクへの再通知では終了状態や再試行回数は変わらない。

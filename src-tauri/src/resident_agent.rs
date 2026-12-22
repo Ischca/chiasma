@@ -3867,6 +3867,7 @@ impl DesktopAppState {
     #[expect(clippy::too_many_arguments, reason = "API委任パラメータと安全検証コンテキストを受け取るため")]
     pub(crate) fn plan_and_delegate_chia_bots(
         &self,
+        activation: crate::chia_bots::Activation,
         proj: &ProjectRecord,
         session_id: &str,
         objective: &str,
@@ -4004,7 +4005,8 @@ impl DesktopAppState {
                 return Err(stale.to_owned());
             }
             mgr.chia.last_llm_error = None;
-            let tasks = mgr.chia.bots.auto_delegate_with_plan(
+            let tasks = mgr.chia.bots.delegate_with_plan(
+                activation,
                 proj,
                 session_id,
                 &plan,
@@ -4034,7 +4036,9 @@ impl DesktopAppState {
             mgr.chia.save(&chiasma_home)?;
             tasks.into_iter().map(|t| t.id).collect()
         };
-        self.reconcile_and_dispatch_chia_bots();
+        if activation == crate::chia_bots::Activation::Automatic {
+            self.reconcile_and_dispatch_chia_bots();
+        }
         let mgr = lock_or_recover(&self.resident_agent);
         let tasks = created_ids
             .iter()
@@ -10207,12 +10211,12 @@ mod tests {
 
         // 1. Delegation fails with OAuthExpired -> records last_llm_error & delegation_failed once; repeats suppressed
         let err1 = state
-            .plan_and_delegate_chia_bots(&proj, "s-ds", "調査して", "quick", None, None, 0)
+            .plan_and_delegate_chia_bots(crate::chia_bots::Activation::Automatic, &proj, "s-ds", "調査して", "quick", None, None, 0)
             .expect_err("first delegation should fail");
         assert!(err1.contains("OAuth"));
         assert_eq!(fs::read_to_string(&count_file).expect("cnt1").lines().count(), 1);
         let err2 = state
-            .plan_and_delegate_chia_bots(&proj, "s-ds", "調査して", "quick", None, None, 0)
+            .plan_and_delegate_chia_bots(crate::chia_bots::Activation::Automatic, &proj, "s-ds", "調査して", "quick", None, None, 0)
             .expect_err("second delegation while auth pending should fail fast");
         assert!(err2.contains("OAuth"));
         assert_eq!(fs::read_to_string(&count_file).expect("cnt2").lines().count(), 1);
@@ -10555,7 +10559,7 @@ mod tests {
 
         // 1. Delegation fails on proj-b / s-b1 -> activity target must be proj-b / s-b1, and proj-a autonomy must be revoked
         let err = state
-            .plan_and_delegate_chia_bots(&proj_b, "s-b1", "調査して", "quick", None, None, 0)
+            .plan_and_delegate_chia_bots(crate::chia_bots::Activation::Automatic, &proj_b, "s-b1", "調査して", "quick", None, None, 0)
             .expect_err("expected oauth error");
         assert!(
             err.contains("認証") || err.contains("OAuth") || err.contains("login"),
@@ -10867,7 +10871,7 @@ mod tests {
 
         // 1. Delegation fails auth on proj-b / s-b1 while proj-a / s-a1 is awaiting_approval
         let _ = state
-            .plan_and_delegate_chia_bots(&proj_b, "s-b1", "調査して", "quick", None, None, 0)
+            .plan_and_delegate_chia_bots(crate::chia_bots::Activation::Automatic, &proj_b, "s-b1", "調査して", "quick", None, None, 0)
             .expect_err("expected oauth error");
         let approval_run_a = crate::chia::ChiaActiveRunSummary {
             project_id: "proj-a".to_string(),
@@ -11137,7 +11141,7 @@ mod tests {
             mgr.chia.last_llm_error = None;
         }
         let _ = state
-            .plan_and_delegate_chia_bots(&proj_b, "chia-proj-b", "調査して", "quick", None, None, 0)
+            .plan_and_delegate_chia_bots(crate::chia_bots::Activation::Automatic, &proj_b, "chia-proj-b", "調査して", "quick", None, None, 0)
             .expect_err("expected oauth error");
         let calls_before_ticks = fs::read_to_string(&calls_log).unwrap_or_default().lines().count();
         state.tick_resident_agents();
@@ -11228,7 +11232,7 @@ mod tests {
         let s1 = Arc::clone(&state);
         let p1 = proj.clone();
         let h1 = std::thread::spawn(move || {
-            s1.plan_and_delegate_chia_bots(&p1, "s-1", "手動委任", "quick", None, None, 0)
+            s1.plan_and_delegate_chia_bots(crate::chia_bots::Activation::Automatic, &p1, "s-1", "手動委任", "quick", None, None, 0)
         });
         wait_started();
         lock_or_recover(&state.resident_agent).runtime.global_paused = true;
@@ -11501,7 +11505,7 @@ mod tests {
         let s2 = Arc::clone(&state);
         let p2 = proj;
         let h2 = std::thread::spawn(move || {
-            s2.plan_and_delegate_chia_bots(&p2, "s-1", "手動委任", "quick", None, None, 0)
+            s2.plan_and_delegate_chia_bots(crate::chia_bots::Activation::Automatic, &p2, "s-1", "手動委任", "quick", None, None, 0)
         });
         wait_flag_exists(&started_flag);
         {

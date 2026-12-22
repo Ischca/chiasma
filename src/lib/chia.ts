@@ -1756,6 +1756,8 @@ export async function delegateChiaBots(payload: {
   projectId: string;
   sessionId: string;
   objective: string;
+  /** false の場合は個別に再開するまで担当を起動しない。 */
+  autoExecute?: boolean;
   engineKind?: string;
   agent?: string;
   worktreePath?: string;

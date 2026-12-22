@@ -70,6 +70,13 @@ impl ChiaBotRole {
     }
 }
 
+/// 起動可否は委任依頼から決める。モデルの応答や別の担当の復帰からは変更しない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Activation {
+    Automatic,
+    Held,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChiaBotStatus {
     Idle,
@@ -791,7 +798,8 @@ impl ChiaBotPool {
             intent_summary: objective.to_string(),
             tasks,
         };
-        self.auto_delegate_with_plan(
+        self.delegate_with_plan(
+            Activation::Automatic,
             proj,
             session_id,
             &plan,
@@ -804,8 +812,9 @@ impl ChiaBotPool {
     }
 
     #[expect(clippy::too_many_arguments, reason = "プロジェクト権限・ワークツリー・委任深度の検証に必要なコンテキストを明示的に渡すため")]
-    pub fn auto_delegate_with_plan(
+    pub(crate) fn delegate_with_plan(
         &mut self,
+        activation: Activation,
         proj: &ProjectRecord,
         session_id: &str,
         plan: &ChiaDelegationPlan,
@@ -848,6 +857,7 @@ impl ChiaBotPool {
             let effective_perm =
                 cap_permission_for_role(proj.resident_agent.permission, planned.role);
             let bot_id = self.acquire_or_spawn_bot(
+                activation,
                 &proj.id,
                 planned.role,
                 agent,
@@ -862,7 +872,7 @@ impl ChiaBotPool {
                 .map(|&dep_idx| created_tasks[dep_idx].id.clone())
                 .collect();
             self.next_seq += 1;
-            let task = ChiaBotTask {
+            let mut task = ChiaBotTask {
                 id: format!("chiabot-task-{}", self.next_seq),
                 plan_id: plan_id.clone(),
                 bot_id,
@@ -887,6 +897,9 @@ impl ChiaBotPool {
                 paused_by_global: false,
                 updated_at_epoch: now_epoch,
             };
+            if activation == Activation::Held {
+                task.pause(false, now_epoch);
+            }
             self.tasks.insert(0, task.clone());
             created_tasks.push(task);
         }
@@ -1108,8 +1121,10 @@ impl ChiaBotPool {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "委任された起動条件と担当ごとの設定を引き継ぐ")]
     fn acquire_or_spawn_bot(
         &mut self,
+        activation: Activation,
         project_id: &str,
         role: ChiaBotRole,
         agent: &str,
@@ -1118,8 +1133,10 @@ impl ChiaBotPool {
         engine_kind: &str,
         now_epoch: u64,
     ) -> String {
+        // 保留中の計画に別の待機タスクの担当を流用すると、その再開時に連動してしまう。
         if let Some(existing) = self.bots.iter_mut().find(|b| {
-            b.project_id == project_id
+            activation == Activation::Automatic
+                && b.project_id == project_id
                 && b.role == role
                 && b.status == ChiaBotStatus::Idle
         }) {
@@ -1139,7 +1156,10 @@ impl ChiaBotPool {
             project_id: project_id.to_string(),
             agent: agent.to_string(),
             effective_permission,
-            status: ChiaBotStatus::Idle,
+            status: match activation {
+                Activation::Automatic => ChiaBotStatus::Idle,
+                Activation::Held => ChiaBotStatus::Paused,
+            },
             depth: 1,
             reuse_count: 0,
             worktree_path: worktree_path.map(ToString::to_string),
@@ -2010,7 +2030,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
             assert!(parse_and_validate_delegation_plan(raw, permission).is_err());
             let project = make_project("p", "P", Path::new("/tmp"), true, permission, "codex");
             assert!(pool
-                .auto_delegate_with_plan(&project, "s", &plan, "direct", None, None, 0, 10)
+                .delegate_with_plan(Activation::Automatic, &project, "s", &plan, "direct", None, None, 0, 10)
                 .is_err());
         }
         assert!(pool.bots.is_empty() && pool.tasks.is_empty());
@@ -2030,19 +2050,19 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         let mut plan = two_step_plan("確認", "実装", "検証");
         plan.tasks[1].depends_on_indices = vec![0, 1];
         let result =
-            pool.auto_delegate_with_plan(&project, "s", &plan, "direct", None, None, 0, 10);
+            pool.delegate_with_plan(Activation::Automatic, &project, "s", &plan, "direct", None, None, 0, 10);
         assert!(result.is_err());
         assert_eq!(pool.next_seq, 0);
         assert!(pool.bots.is_empty() && pool.tasks.is_empty());
 
         plan.tasks[1].depends_on_indices = vec![0, 0];
         let valid = pool
-            .auto_delegate_with_plan(&project, "s", &plan, "direct", None, None, 0, 11)
+            .delegate_with_plan(Activation::Automatic, &project, "s", &plan, "direct", None, None, 0, 11)
             .expect("有効な委任計画");
         assert_eq!(valid[1].depends_on, [valid[0].id.clone()]);
         plan.tasks[1].depends_on_indices = vec![0];
         let duplicate = pool
-            .auto_delegate_with_plan(&project, "s", &plan, "direct", None, None, 0, 12)
+            .delegate_with_plan(Activation::Automatic, &project, "s", &plan, "direct", None, None, 0, 12)
             .expect("正規化後の重複判定");
         assert!(duplicate.is_empty());
     }
@@ -2062,6 +2082,19 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         )
         .expect("呼び出し検出用の CLI");
         (repo, state, project, mock_root, marker)
+    }
+
+    #[test]
+    fn invalid_activation_never_requests_a_plan() {
+        let (repo, state, _, mock_root, marker) = delegation_fixture();
+        for invalid in ["null", "0", r#""false""#, "[]"] {
+            let request = format!(r#"{{"projectId":"p","sessionId":"chia-p","autoExecute":{invalid}}}"#);
+            let reply = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/delegate", &request);
+            assert!(reply.contains("autoExecute"));
+            assert!(!marker.exists());
+        }
+        let _ = fs::remove_dir_all(mock_root);
+        let _ = fs::remove_dir_all(repo);
     }
 
     #[test]
@@ -2126,6 +2159,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
             assert!(!marker.exists(), "{agent}");
         }
         let rejected = state.plan_and_delegate_chia_bots(
+            Activation::Automatic,
             &project,
             "chia-p",
             "調査",
@@ -2154,7 +2188,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         let plan = two_step_plan("確認", "実装", "検証");
         for invalid in ["", "unknown", "Codex"] {
             assert!(pool
-                .auto_delegate_with_plan(&project, "s", &plan, "direct", Some(invalid), None, 0, 1,)
+                .delegate_with_plan(Activation::Automatic, &project, "s", &plan, "direct", Some(invalid), None, 0, 1,)
                 .is_err());
             assert_eq!(pool.next_seq, 0);
         }
@@ -2166,7 +2200,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         ] {
             let session = agent.unwrap_or("default");
             let tasks = pool
-                .auto_delegate_with_plan(&project, session, &plan, "direct", agent, None, 0, 1)
+                .delegate_with_plan(Activation::Automatic, &project, session, &plan, "direct", agent, None, 0, 1)
                 .expect("有効な指定");
             assert_eq!(tasks.len(), 2);
             for task in tasks {
@@ -2273,7 +2307,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         let mut pool = ChiaBotPool::default();
         let plan = two_step_plan("確認", "実装", "検証");
         let tasks = pool
-            .auto_delegate_with_plan(&project, "chia-p", &plan, "direct", None, None, 0, 10)
+            .delegate_with_plan(Activation::Automatic, &project, "chia-p", &plan, "direct", None, None, 0, 10)
             .expect("委任計画");
         let mut other = tasks[0].clone();
         other.id = "other".to_owned();
@@ -2457,7 +2491,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         let mut pool = ChiaBotPool::default();
         let plan = two_step_plan("確認", "実装", "検証");
         let tasks = pool
-            .auto_delegate_with_plan(&project, "chia-p", &plan, "direct", None, None, 0, 10)
+            .delegate_with_plan(Activation::Automatic, &project, "chia-p", &plan, "direct", None, None, 0, 10)
             .expect("委任計画");
         for (key, invalid) in [
             ("dependsOn", JsonValue::Array(vec![JsonValue::Null])),
@@ -2646,7 +2680,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         let mut pool = ChiaBotPool::default();
         let plan = two_step_plan("確認", "実装", "検証");
         let tasks = pool
-            .auto_delegate_with_plan(&project, "s", &plan, "direct", None, None, 0, 10)
+            .delegate_with_plan(Activation::Automatic, &project, "s", &plan, "direct", None, None, 0, 10)
             .expect("委任計画");
         let mut other = tasks[1].clone();
         other.plan_id = "別計画".to_owned();
@@ -2671,7 +2705,7 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         let mut pool = ChiaBotPool::default();
         let plan = two_step_plan("確認", "実装", "検証");
         let tasks = pool
-            .auto_delegate_with_plan(&project, "s", &plan, "direct", None, None, 0, 10)
+            .delegate_with_plan(Activation::Automatic, &project, "s", &plan, "direct", None, None, 0, 10)
             .expect("委任計画");
         assert!(pool
             .complete_task(&tasks[0].id, true, "起動前の結果", 11)
@@ -3484,6 +3518,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         // 1. Failure must NOT fall back to rule-based execution
         fs::write(&llm_mode_flag, "fail").expect("set fail");
         let fail_res = state.plan_and_delegate_chia_bots(
+            Activation::Automatic,
             &proj,
             "chia-proj-llm",
             "CI失敗を修正して",
@@ -3503,6 +3538,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         fs::write(&llm_mode_flag, "plan_parallel").expect("set parallel");
         let (summary_p, tasks_p) = state
             .plan_and_delegate_chia_bots(
+                Activation::Automatic,
                 &proj,
                 "s-llm-p",
                 "曖昧な依頼",
@@ -3520,6 +3556,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         fs::write(&llm_mode_flag, "plan_serial").expect("set serial");
         let (_, tasks_s) = state
             .plan_and_delegate_chia_bots(
+                Activation::Automatic,
                 &proj,
                 "s-llm-s",
                 "調査して修正",
@@ -3723,7 +3760,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
             ],
         };
         let dep_tasks = pool
-            .auto_delegate_with_plan(proj, "q-ok", &plan, "orchestrator", None, None, 0, 200)
+            .delegate_with_plan(Activation::Automatic, proj, "q-ok", &plan, "orchestrator", None, None, 0, 200)
             .expect("plan");
         let t_parent = dep_tasks[0].id.clone();
         let t_child = dep_tasks[1].id.clone();
@@ -4032,17 +4069,12 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
             .build_string();
         let jb = JsonValue::parse(&LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/delegate", &del_b)).expect("jb");
         let bot_b_id = jb.pointer("/tasks/0/botId").and_then(JsonValue::as_str).expect("bot_b").to_string();
-        let ctrl_b = JsonObjectBuilder::new().str("botId", &bot_b_id).str("action", "pause").build_string();
-        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/control", &ctrl_b);
-        {
-            let mut mgr = crate::lock_or_recover(&state.resident_agent);
-            for t in &mut mgr.chia.bots.tasks {
-                if t.bot_id == bot_b_id {
-                    t.status = "paused".to_string();
-                    t.paused_by_global = false;
-                }
-            }
-        }
+        assert_eq!(
+            jb.pointer("/tasks/0/status").and_then(JsonValue::as_str), Some("paused"),
+            "自動実行を無効にした作業は個別の開始要求まで保留する"
+        );
+        state.reconcile_and_dispatch_chia_bots();
+        assert!(!launch_log.exists(), "停止を指定した担当を自動起動しない");
 
         let del_a = JsonObjectBuilder::new()
             .str("projectId", &pid)
@@ -4054,8 +4086,10 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         assert_eq!(ja.get("status").and_then(JsonValue::as_str), Some("ok"));
         state.reconcile_and_dispatch_chia_bots();
 
-        // Wait until Bot A starts running
-        crate::tests::wait_for_non_empty_file(&launch_log, std::time::Duration::from_secs(10));
+        // 個別停止中の担当の出力とは区別し、全体停止の対象が実際に起動した状態で止める。
+        let first = crate::tests::wait_for_non_empty_file(&launch_log, std::time::Duration::from_secs(10));
+        assert!(first.contains("全体停止対象タスク"));
+        assert!(!first.contains("個別停止タスク"));
 
         // 3. Global pause interrupts Bot A (paused_by_global=true) without touching Bot B (paused_by_global=false)
         let _ = fs::remove_file(&slow_flag);
@@ -4149,6 +4183,16 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
             mgr.chia.bots.bots.iter().any(|b| b.id == bot_b_id && b.status == ChiaBotStatus::Paused && !b.paused_by_global),
             "Bot B must remain individually paused"
         );
+        drop(mgr);
+        fs::remove_file(launch_log).expect("全体再開の記録を分離");
+        let request = JsonObjectBuilder::new()
+            .str("botId", bot_b_id)
+            .str("action", "resume")
+            .build_string();
+        let reply = LocalBridgeServer::route_request(&state2, "POST", "/api/chia/bots/control", &request);
+        assert_eq!(JsonValue::parse(&reply).expect("個別再開").get("status").and_then(JsonValue::as_str), Some("ok"));
+        let launched = crate::tests::wait_for_non_empty_file(launch_log, std::time::Duration::from_secs(10));
+        assert!(launched.contains("個別停止タスク"), "担当を指定して再開したときだけ起動する");
     }
 
     fn setup_plan_isolation_git_env() -> (PathBuf, DesktopAppState, String) {
@@ -4297,7 +4341,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         };
         let fail_plan = two_step_plan("起動失敗上限", "起動失敗タスク", "起動失敗の依存QA");
         let fail_tasks = pool
-            .auto_delegate_with_plan(&proj_fix, "s-multi", &fail_plan, "orchestrator", None, None, 0, 300)
+            .delegate_with_plan(Activation::Automatic, &proj_fix, "s-multi", &fail_plan, "orchestrator", None, None, 0, 300)
             .expect("fail_tasks");
         for _ in 0..=MAX_BOT_RETRIES {
             pool.mark_task_launch_failed(&fail_tasks[0].id, "spawn error", 301);
@@ -4307,7 +4351,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
 
         let rst_plan = two_step_plan("再起動中断", "再起動中断タスク", "再起動中断の依存QA");
         let rst_tasks = pool
-            .auto_delegate_with_plan(&proj_fix, "s-multi", &rst_plan, "orchestrator", None, None, 0, 400)
+            .delegate_with_plan(Activation::Automatic, &proj_fix, "s-multi", &rst_plan, "orchestrator", None, None, 0, 400)
             .expect("rst_tasks");
         pool.mark_task_launched(&rst_tasks[0].id, "exec-rst", 999, "/tmp/wt", "feat/x", 1, 401);
         pool.save(chiasma_home).expect("save");
@@ -4361,7 +4405,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         let mut pool = ChiaBotPool::default();
         let serial_plan = two_step_plan("serial", "機能実装", "結合検証");
         let created = pool
-            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 100)
+            .delegate_with_plan(Activation::Automatic, &proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 100)
             .expect("create");
         assert_eq!(created.len(), 2);
 
@@ -4370,7 +4414,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         pool.complete_task(&created[0].id, true, "impl ok", 102).expect("complete");
         pool.mark_task_launched(&created[1].id, "ex-1", 102, &root.to_string_lossy(), "main", 1, 103);
         let dup = pool
-            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 104)
+            .delegate_with_plan(Activation::Automatic, &proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 104)
             .expect("dup");
         assert!(dup.is_empty(), "partially completed active plan must deduplicate");
 
@@ -4391,7 +4435,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
             ],
         };
         let par_created = pool
-            .auto_delegate_with_plan(&proj, "s-1", &parallel_plan, "orchestrator", None, None, 0, 105)
+            .delegate_with_plan(Activation::Automatic, &proj, "s-1", &parallel_plan, "orchestrator", None, None, 0, 105)
             .expect("parallel");
         assert_eq!(par_created.len(), 2, "different dependency structure must create independent plan");
         pool.mark_task_launched(&par_created[0].id, "ex-p0", 103, &root.to_string_lossy(), "main", 1, 106);
@@ -4410,7 +4454,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
                 }],
             };
             let t = pool
-                .auto_delegate_with_plan(&proj, "s-other", &p, "orchestrator", None, None, 0, 200 + i as u64)
+                .delegate_with_plan(Activation::Automatic, &proj, "s-other", &p, "orchestrator", None, None, 0, 200 + i as u64)
                 .expect("hist");
             pool.mark_task_launched(&t[0].id, &format!("ex-h-{i}"), 200, &root.to_string_lossy(), "main", 1, 201);
             pool.complete_task(&t[0].id, true, "done", 202).expect("complete");
@@ -4418,7 +4462,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         assert!(pool.tasks.iter().any(|t| t.id == created[0].id), "completed dep of active plan must survive");
         assert!(pool.tasks.iter().any(|t| t.id == created[1].id), "active task must survive");
         let dup_after_hist = pool
-            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 300)
+            .delegate_with_plan(Activation::Automatic, &proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 300)
             .expect("dup after hist");
         assert!(dup_after_hist.is_empty(), "active plan must still deduplicate after history pruning");
 
@@ -4427,7 +4471,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         pool.save(&root).expect("save");
         let mut reloaded = ChiaBotPool::load(&root);
         let dup_after_reload = reloaded
-            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 301)
+            .delegate_with_plan(Activation::Automatic, &proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 301)
             .expect("dup reload");
         assert!(dup_after_reload.is_empty(), "reloaded partially-completed plan must deduplicate");
 
@@ -4436,7 +4480,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
         reloaded.mark_task_launched(&created[1].id, "ex-1b", 105, &root.to_string_lossy(), "main", 1, 302);
         reloaded.complete_task(&created[1].id, true, "qa ok", 303).expect("complete");
         let re_run = reloaded
-            .auto_delegate_with_plan(&proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 304)
+            .delegate_with_plan(Activation::Automatic, &proj, "s-1", &serial_plan, "orchestrator", None, None, 0, 304)
             .expect("re-run");
         assert_eq!(re_run.len(), 2, "completed plan must allow legitimate re-request");
 

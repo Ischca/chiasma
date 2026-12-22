@@ -197,6 +197,11 @@ fn handle_bots_delegate(state: &DesktopAppState, body: &str) -> String {
     let Some(session_id) = parsed.get("sessionId").and_then(JsonValue::as_str) else {
         return json_err("sessionId が必要です");
     };
+    let activation = match parsed.get("autoExecute") {
+        None | Some(JsonValue::Bool(true)) => crate::chia_bots::Activation::Automatic,
+        Some(JsonValue::Bool(false)) => crate::chia_bots::Activation::Held,
+        _ => return json_err("autoExecute には真偽値を指定してください"),
+    };
     let objective = parsed
         .get("objective")
         .and_then(JsonValue::as_str)
@@ -230,6 +235,7 @@ fn handle_bots_delegate(state: &DesktopAppState, body: &str) -> String {
     };
 
     match state.plan_and_delegate_chia_bots(
+        activation,
         &proj,
         session_id,
         objective,
