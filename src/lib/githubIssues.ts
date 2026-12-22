@@ -491,6 +491,7 @@ export function parseGitHubMetadataResponse(
   if (!data) {
     return {
       ghAvailable: false,
+      metadataComplete: false,
       viewerLogin: "",
       owner: "",
       labels: [],
@@ -526,15 +527,21 @@ export function parseGitHubMetadataResponse(
           id: asString(p["id"], ""),
         }))
     : [];
+  const projectsScopeMissing = data["projectsScopeMissing"] === true;
+  const metadataComplete =
+    data["metadataComplete"] === undefined
+      ? data["ghAvailable"] === true && !projectsScopeMissing
+      : data["metadataComplete"] === true && !projectsScopeMissing;
   return {
     ghAvailable: data["ghAvailable"] === true,
+    metadataComplete,
     viewerLogin: asString(data["viewerLogin"], ""),
     owner: asString(data["owner"], ""),
     labels,
     milestones,
     assignees,
     projects,
-    projectsScopeMissing: data["projectsScopeMissing"] === true,
+    projectsScopeMissing,
   };
 }
 

@@ -237,6 +237,7 @@ export interface GitHubProjectOption {
 
 export interface GitHubMetadataPayload {
   ghAvailable: boolean;
+  metadataComplete?: boolean | undefined;
   viewerLogin: string;
   owner: string;
   labels: GitHubLabelOption[];
