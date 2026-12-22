@@ -1,17 +1,14 @@
-import React from "react";
+import React, { useMemo } from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import {
   countEpicAttentionItems,
   resolveEpicAggregateBadge,
   resolveManagedStatusForSession,
-  resolveQuickSessionPlacement,
-  resolveSubItemPlacement,
 } from "../lib/sessionStatus";
-import {
-  resolveEpicStatusIndicator,
-  resolveSessionStatusIndicator,
-} from "../lib/sessionStatusIndicator";
+import { resolveEpicStatusIndicator } from "../lib/sessionStatusIndicator";
+import { fromEpicSubItem, fromQuickSession } from "../lib/workEntityAdapters/session";
 import { SessionStatusMark } from "./SessionStatusMark";
+import { WorkEntityKindIcon, WorkEntityRow } from "./WorkEntityRow";
 import type {
   CenterMode,
   EpicGroup,
@@ -20,7 +17,6 @@ import type {
 } from "../types/kanban";
 import {
   IconClose,
-  IconCodeSession,
   IconEdit,
   IconEpic,
   IconPin,
@@ -59,96 +55,119 @@ export interface SidebarSubSessionTreeProps extends SessionLinkOpenHandlers {
 }
 
 /** 紐付けバッジは、行の右端にある操作ボタンの枠に重ねる。ホバーで操作ボタンに入れ替わり、行の幅も高さも増やさない。 */
-function actionsClass(session: SessionLinkFields): string {
-  return `session-item-actions ${listSessionLinkBadges(session).length > 0 ? "has-link-badges" : ""}`;
+function actionsClass(session: SessionLinkFields): string | undefined {
+  return listSessionLinkBadges(session).length > 0 ? "has-link-badges" : undefined;
 }
 
-const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>((props) => (
+function TitleEditInput(props: {
+  draft: string;
+  setDraft: React.Dispatch<React.SetStateAction<string>>;
+  commit: () => void;
+  cancel: () => void;
+}) {
+  return (
+    <input
+      type="text"
+      className="inline-title-edit-input"
+      value={props.draft}
+      autoFocus
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => props.setDraft(e.target.value)}
+      onBlur={props.commit}
+      onKeyDown={(e) => {
+        if (isImeComposingEvent(e)) return;
+        if (e.key === "Enter") props.commit();
+        if (e.key === "Escape") props.cancel();
+      }}
+    />
+  );
+}
+
+interface SidebarSubSessionRowProps extends Omit<SidebarSubSessionTreeProps, "epic" | "managedRunStates"> {
+  epic: EpicGroup;
+  sub: EpicSubItem;
+  managedStatus: string | undefined;
+}
+
+const SidebarSubSessionRow = React.memo<SidebarSubSessionRowProps>((props) => {
+  const { sub, epic, managedStatus } = props;
+  const entity = useMemo(
+    () => fromEpicSubItem(sub, epic, { managedStatus }),
+    [sub, epic, managedStatus]
+  );
+  const isSubSelected = !props.selectedQuickId && props.selectedSubItemId === sub.id;
+  const isEditingSub =
+    props.editingTitleTarget?.surface === "sidebar" &&
+    props.editingTitleTarget.kind === "sub_item" &&
+    props.editingTitleTarget.id === sub.id;
+  return (
+    <WorkEntityRow
+      entity={entity}
+      variant="child"
+      selected={isSubSelected}
+      icon={null}
+      editor={
+        isEditingSub ? (
+          <TitleEditInput
+            draft={props.editingTitleDraft}
+            setDraft={props.setEditingTitleDraft}
+            commit={props.commitEditingTitle}
+            cancel={() => props.setEditingTitleTarget(null)}
+          />
+        ) : undefined
+      }
+      triggerProps={{
+        onClick: () => {
+          props.setSelectedQuickId(null);
+          props.setSelectedSubItemId(sub.id);
+          props.setCenterMode("focus_card");
+        },
+        onDoubleClick: (e) =>
+          props.startEditingTitle(
+            { kind: "sub_item", id: sub.id, epicId: epic.id, surface: "sidebar" },
+            sub.title,
+            e
+          ),
+      }}
+      actionsClassName={actionsClass(sub)}
+      actions={
+        <>
+          <SessionLinkBadges
+            session={sub}
+            max={1}
+            compact
+            className="in-actions-slot"
+            onOpenIssue={props.onOpenIssue}
+            onOpenPr={props.onOpenPr}
+          />
+          <button
+            type="button"
+            className="row-hover-delete-btn"
+            title="このセッションをアーカイブ"
+            aria-label={`${sub.title} をアーカイブ`}
+            onClick={(e) =>
+              props.handleCompressSubItem(epic.id, sub, "手動アーカイブ（いつでも復元可）", e)
+            }
+          >
+            <IconClose />
+          </button>
+        </>
+      }
+    />
+  );
+});
+
+const SidebarSubSessionTree = React.memo<SidebarSubSessionTreeProps>(({ epic, managedRunStates, ...rest }) => (
   <div className="sub-session-tree">
-    {props.epic.items.map((sub) => {
-      const isSubSelected = !props.selectedQuickId && props.selectedSubItemId === sub.id;
-      const isEditingSub =
-        props.editingTitleTarget?.surface === "sidebar" &&
-        props.editingTitleTarget.kind === "sub_item" &&
-        props.editingTitleTarget.id === sub.id;
-      const subPlacement = resolveSubItemPlacement(
-        sub,
-        resolveManagedStatusForSession(sub.id, props.managedRunStates)
-      );
-      return (
-        <div
-          key={sub.id}
-          className={`session-item-btn sub-session-item ${isSubSelected ? "selected" : ""}`}
-        >
-          {isEditingSub ? (
-            <input
-              type="text"
-              className="inline-title-edit-input"
-              value={props.editingTitleDraft}
-              autoFocus
-              onClick={(e) => e.stopPropagation()}
-              onChange={(e) => props.setEditingTitleDraft(e.target.value)}
-              onBlur={props.commitEditingTitle}
-              onKeyDown={(e) => {
-                if (isImeComposingEvent(e)) return;
-                if (e.key === "Enter") props.commitEditingTitle();
-                if (e.key === "Escape") props.setEditingTitleTarget(null);
-              }}
-            />
-          ) : (
-            <button
-              type="button"
-              className="session-item-trigger"
-              aria-label={`${sub.title}（${subPlacement.badge.badgeText}）`}
-              title={`${subPlacement.badge.badgeText}: ${sub.title}`}
-              onClick={() => {
-                props.setSelectedQuickId(null);
-                props.setSelectedSubItemId(sub.id);
-                props.setCenterMode("focus_card");
-              }}
-              onDoubleClick={(e) =>
-                props.startEditingTitle(
-                  { kind: "sub_item", id: sub.id, epicId: props.epic.id, surface: "sidebar" },
-                  sub.title,
-                  e
-                )
-              }
-            >
-              <span className="session-text">{sub.title}</span>
-            </button>
-          )}
-          {!isEditingSub && (
-            <div className={actionsClass(sub)}>
-              <SessionLinkBadges
-                session={sub}
-                max={1}
-                compact
-                className="in-actions-slot"
-                onOpenIssue={props.onOpenIssue}
-                onOpenPr={props.onOpenPr}
-              />
-              <button
-                type="button"
-                className="row-hover-delete-btn"
-                title="このセッションをアーカイブ"
-                aria-label={`${sub.title} をアーカイブ`}
-                onClick={(e) =>
-                  props.handleCompressSubItem(
-                    props.epic.id,
-                    sub,
-                    "手動アーカイブ（いつでも復元可）",
-                    e
-                  )
-                }
-              >
-                <IconClose />
-              </button>
-            </div>
-          )}
-          <SessionStatusMark indicator={resolveSessionStatusIndicator(subPlacement)} />
-        </div>
-      );
-    })}
+    {epic.items.map((sub) => (
+      <SidebarSubSessionRow
+        key={sub.id}
+        {...rest}
+        epic={epic}
+        sub={sub}
+        managedStatus={resolveManagedStatusForSession(sub.id, managedRunStates)}
+      />
+    ))}
   </div>
 ));
 
@@ -384,9 +403,10 @@ export interface SidebarQuickRowProps extends SessionLinkOpenHandlers {
 
 export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
   const { qs } = props;
-  const qsPlacement = resolveQuickSessionPlacement(
-    qs,
-    resolveManagedStatusForSession(qs.id, props.managedRunStates)
+  const managedStatus = resolveManagedStatusForSession(qs.id, props.managedRunStates);
+  const entity = useMemo(
+    () => fromQuickSession(qs, { managedStatus }),
+    [qs, managedStatus]
   );
   const isEditing =
     props.editingTitleTarget?.surface === "sidebar" &&
@@ -394,56 +414,43 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
     props.editingTitleTarget.id === qs.id;
 
   return (
-    <div
-      key={qs.id}
-      draggable={!isEditing}
-      onDragStart={() => props.setDraggedPayload({ kind: "quick_session", quickId: qs.id })}
-      onDragEnd={() => {
-        props.setDraggedPayload(null);
-        props.setDragOverTarget(null);
+    <WorkEntityRow
+      entity={entity}
+      selected={props.selectedQuickId === qs.id}
+      rootProps={{
+        draggable: !isEditing,
+        onDragStart: () => props.setDraggedPayload({ kind: "quick_session", quickId: qs.id }),
+        onDragEnd: () => {
+          props.setDraggedPayload(null);
+          props.setDragOverTarget(null);
+        },
+        title: "単発セッション — ドラッグして任意のEpicへ合流 / ダブルクリックで名前変更",
       }}
-      className={`session-item-btn ${props.selectedQuickId === qs.id ? "selected" : ""}`}
-      title="単発セッション — ドラッグして任意のEpicへ合流 / ダブルクリックで名前変更"
-    >
-      {isEditing ? (
+      editor={
+        isEditing ? (
+          <>
+            <WorkEntityKindIcon entity={entity} />
+            <TitleEditInput
+              draft={props.editingTitleDraft}
+              setDraft={props.setEditingTitleDraft}
+              commit={props.commitEditingTitle}
+              cancel={() => props.setEditingTitleTarget(null)}
+            />
+          </>
+        ) : undefined
+      }
+      triggerProps={{
+        onClick: () => {
+          props.setSelectedQuickId(qs.id);
+          props.setSelectedSubItemId(null);
+          props.setCenterMode("focus_card");
+        },
+        onDoubleClick: (e) =>
+          props.startEditingTitle({ kind: "quick", id: qs.id, surface: "sidebar" }, qs.title, e),
+      }}
+      actionsClassName={actionsClass(qs)}
+      actions={
         <>
-          <span className="quick-kind-icon" title="単発セッション"><IconCodeSession /></span>
-          <input
-            type="text"
-            className="inline-title-edit-input"
-            value={props.editingTitleDraft}
-            autoFocus
-            onClick={(e) => e.stopPropagation()}
-            onChange={(e) => props.setEditingTitleDraft(e.target.value)}
-            onBlur={props.commitEditingTitle}
-            onKeyDown={(e) => {
-              if (isImeComposingEvent(e)) return;
-              if (e.key === "Enter") props.commitEditingTitle();
-              if (e.key === "Escape") props.setEditingTitleTarget(null);
-            }}
-          />
-        </>
-      ) : (
-        <button
-          type="button"
-          className="session-item-trigger"
-          aria-label={`${qs.title}（${qsPlacement.badge.badgeText}）`}
-          title={`${qsPlacement.badge.badgeText}: ${qs.title}`}
-          onClick={() => {
-            props.setSelectedQuickId(qs.id);
-            props.setSelectedSubItemId(null);
-            props.setCenterMode("focus_card");
-          }}
-          onDoubleClick={(e) =>
-            props.startEditingTitle({ kind: "quick", id: qs.id, surface: "sidebar" }, qs.title, e)
-          }
-        >
-          <span className="quick-kind-icon" title="単発セッション"><IconCodeSession /></span>
-          <span className="session-text">{qs.title}</span>
-        </button>
-      )}
-      {!isEditing && (
-        <div className={actionsClass(qs)}>
           <SessionLinkBadges
             session={qs}
             max={1}
@@ -483,13 +490,8 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
           >
             <IconClose />
           </button>
-        </div>
-      )}
-      <SessionStatusMark
-        indicator={resolveSessionStatusIndicator(
-          resolveQuickSessionPlacement(qs, resolveManagedStatusForSession(qs.id, props.managedRunStates))
-        )}
-      />
-    </div>
+        </>
+      }
+    />
   );
 });

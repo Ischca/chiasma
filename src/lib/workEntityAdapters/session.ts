@@ -100,13 +100,23 @@ function buildSessionActions(params: {
 export interface SessionAdapterContext {
   projectId?: string | undefined;
   managedRunStates?: Record<string, string> | undefined;
+  /**
+   * 行ごとに解決済みの Orchestrator / Goal の状態。渡すと `managedRunStates` は引かない。
+   * サイドバーの行は、他のセッションの状態が変わっただけでは組み立て直さないようにこちらを使う。
+   */
+  managedStatus?: string | undefined;
+}
+
+function managedStatusOf(sessionId: string, context: SessionAdapterContext): string | undefined {
+  if ("managedStatus" in context) return context.managedStatus;
+  return resolveManagedStatusForSession(sessionId, context.managedRunStates);
 }
 
 export function fromQuickSession(
   session: QuickStandaloneSession,
   context: SessionAdapterContext = {}
 ): WorkEntity {
-  const managedStatus = resolveManagedStatusForSession(session.id, context.managedRunStates);
+  const managedStatus = managedStatusOf(session.id, context);
   const placement = resolveQuickSessionPlacement(session, managedStatus);
   const pinned = Boolean(session.pinned);
   return {
@@ -125,7 +135,7 @@ export function fromEpicSubItem(
   epic: EpicGroup,
   context: SessionAdapterContext = {}
 ): WorkEntity {
-  const managedStatus = resolveManagedStatusForSession(item.id, context.managedRunStates);
+  const managedStatus = managedStatusOf(item.id, context);
   const placement = resolveSubItemPlacement(item, managedStatus);
   return {
     ref: { kind: "epic_sub_item", sessionId: item.id, epicId: epic.id, projectId: context.projectId },

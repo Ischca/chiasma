@@ -17,7 +17,8 @@ import {
 import { isImeComposingEvent } from "../lib/ime";
 import type { ResidentPermission, ResidentStatusResponse } from "../lib/residentAgent";
 import { formatChiaOutcomeLabel } from "../lib/chiaLabels";
-import { ChiaAvatar, chiaActivityPhaseToMood } from "./ChiaAvatar";
+import { WorkEntityKindIcon } from "./WorkEntityRow";
+import { useChiaResidentEntity, WorkEntityStatusPill } from "./WorkEntityStatusPill";
 import {
   ChiaApprovalsPanel,
   ChiaHistoryPanel,
@@ -315,21 +316,15 @@ function ChiaWorkspaceHeader(props: {
   onOpenChiaSettings: () => void;
 }) {
   const { chiaStatus, chiaActivity } = props;
+  const entity = useChiaResidentEntity(chiaActivity, chiaStatus);
   return (
     <div className="chia-ws-header">
       <div className="chia-ws-identity">
-        <ChiaAvatar
-          config={chiaStatus?.appearance}
-          mood={chiaActivityPhaseToMood(chiaActivity.phase)}
-          size={40}
-          testId="chia-ws-avatar"
-        />
+        <WorkEntityKindIcon entity={entity} size={40} testId="chia-ws-avatar" />
         <div>
           <div className="chia-ws-title-row">
-            <h1 className="chia-ws-title">Chia</h1>
-            <span className={`chia-phase-pill chia-phase-pill--${chiaActivity.phase}`} data-testid="chia-ws-phase">
-              {chiaActivity.label}
-            </span>
+            <h1 className="chia-ws-title">{entity.title}</h1>
+            <WorkEntityStatusPill entity={entity} testId="chia-ws-phase" />
           </div>
           <div className="chia-ws-subtitle">{chiaActivity.workSummary}</div>
         </div>

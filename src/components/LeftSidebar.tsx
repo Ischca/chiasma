@@ -347,6 +347,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
         <ChiaResidentPresence
           chiaStatus={props.chiaStatus}
           chiaActivity={props.chiaActivity}
+          selected={centerMode === "chia"}
           onToggleResidentPause={props.onToggleResidentPause}
           onOpenAttentionQueue={props.onOpenAttentionQueue}
           onOpenChiaWorkspace={props.onOpenChiaWorkspace}

@@ -3,7 +3,7 @@
  * 保存データの形は変えず、既存の `QuickStandaloneSession` / `EpicSubItem` / Chia の API 応答から
  * `workEntityAdapters/` のアダプタで組み立てる。設計は `docs/CHIA_SESSION_UNIFIED_MODEL.md`。
  */
-import type { ChiaAppearanceConfig, ChiaApprovalItem, ChiaBotRole } from "./chia";
+import type { ChiaActivityPhase, ChiaAppearanceConfig, ChiaApprovalItem, ChiaBotRole } from "./chia";
 import type { SessionStopReason } from "./sessionStatus";
 import type {
   AgentKind,
@@ -194,8 +194,14 @@ export type WorkEntityApproval =
 // ---------------------------------------------------------------------------
 
 export type WorkEntityExtension =
-  | { kind: "chia_resident"; appearance: ChiaAppearanceConfig | undefined; activeBotCount: number }
-  | { kind: "chia_bot_task"; role: ChiaBotRole; objective: string }
+  | {
+      kind: "chia_resident";
+      appearance: ChiaAppearanceConfig | undefined;
+      activeBotCount: number;
+      /** アバターの表情を決める。状態の tone より細かい（判断中と実行中で顔が違う）。 */
+      phase: ChiaActivityPhase;
+    }
+  | { kind: "chia_bot_task"; role: ChiaBotRole; objective: string; taskStatus: string }
   | { kind: "quick_session"; session: QuickStandaloneSession; pinned: boolean }
   | { kind: "epic_sub_item"; item: EpicSubItem; epicName: string };
 

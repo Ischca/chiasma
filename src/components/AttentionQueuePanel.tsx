@@ -22,6 +22,7 @@ import {
 } from "./ChiaAvatar";
 import { IconCheck, IconChevronRight, IconEpic, IconExternalIde } from "./Icons";
 import { useProviderAuthActions } from "./ProviderAuthContext";
+import { useChiaResidentEntity, WorkEntityStatusPill } from "./WorkEntityStatusPill";
 
 export interface AttentionQueuePanelProps {
   items: AttentionQueueItem[];
@@ -174,6 +175,20 @@ function ChiaBotsStrip({ chiaBots }: { chiaBots: ChiaBotsResponse | null | undef
       </div>
     </div>
   );
+}
+
+function ChiaBannerPhasePill(props: { chiaActivity: ChiaActivityState; chiaStatus: ChiaStatusResponse | null }) {
+  const entity = useChiaResidentEntity(props.chiaActivity, props.chiaStatus);
+  return <WorkEntityStatusPill entity={entity} testId="chia-banner-phase" />;
+}
+
+/** 要対応キューの Chia の状態。サイドバーの行やヘッダーと同じ状態表示を使う。 */
+function ChiaBannerPhase(props: {
+  chiaActivity: ChiaActivityState | undefined;
+  chiaStatus: ChiaStatusResponse | null | undefined;
+}) {
+  if (!props.chiaActivity?.label) return null;
+  return <ChiaBannerPhasePill chiaActivity={props.chiaActivity} chiaStatus={props.chiaStatus ?? null} />;
 }
 
 function deriveBannerMood(
@@ -579,14 +594,7 @@ function ChiaSummaryBanner(props: {
           testId="chia-banner-avatar"
         />
         <span className="chia-badge">Chia</span>
-        {vm.phase && vm.phaseLabel && (
-          <span
-            className={`chia-phase-pill chia-phase-pill--${vm.phase}`}
-            data-testid="chia-banner-phase"
-          >
-            {vm.phaseLabel}
-          </span>
-        )}
+        <ChiaBannerPhase chiaActivity={chiaActivity} chiaStatus={chiaStatus} />
         <span className="chia-summary-text" data-testid="chia-decision-summary">
           {vm.summaryText}
         </span>

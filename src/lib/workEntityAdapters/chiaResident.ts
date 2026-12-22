@@ -126,6 +126,7 @@ export function fromChiaResident(input: ChiaResidentAdapterInput): WorkEntity {
       kind: "chia_resident",
       appearance: status?.appearance,
       activeBotCount: activity.activeBotCount,
+      phase: activity.phase,
     },
   };
 }

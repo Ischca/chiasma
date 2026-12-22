@@ -124,6 +124,6 @@ export function fromChiaBotTask(
     status,
     actions: buildBotTaskActions(task, bot, parent),
     approvals: [],
-    extension: { kind: "chia_bot_task", role: task.role, objective: task.objective },
+    extension: { kind: "chia_bot_task", role: task.role, objective: task.objective, taskStatus: task.status },
   };
 }
