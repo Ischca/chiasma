@@ -309,7 +309,8 @@ pub enum ResidentPermission {
     Observe,
     /// 監視・提案に加えて、中断セッション（disconnected / rate_limit）の自動再開を許可
     AutoResume,
-    /// 上記に加えて、CI失敗・レビュー指摘・コンフリクトの自動修正を許可（マージ・本番反映・Issueクローズは不可）
+    /// 上記に加えて、CI失敗・レビュー指摘・コンフリクトの自動修正を許可
+    /// （マージ・本番反映・Issueクローズ・新規タスクの可否は `operation_permissions` で個別に制御）
     AutoFix,
 }
 
@@ -340,11 +341,190 @@ impl ResidentPermission {
     }
 }
 
+/// 操作別の自動実行許可レベル（初期値および不正・欠落時は常に `Deny`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChiaActionPermission {
+    #[default]
+    Deny,
+    Ask,
+    Auto,
+}
+
+impl ChiaActionPermission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "deny" => Some(Self::Deny),
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// 操作別許可の対象となる Chia アクション種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChiaOperationKind {
+    PrMerge,
+    IssueClose,
+    ProductionDeploy,
+    ProposeNewTask,
+    AutoStartNewTask,
+}
+
+impl ChiaOperationKind {
+    pub const ALL: [Self; 5] = [
+        Self::PrMerge,
+        Self::IssueClose,
+        Self::ProductionDeploy,
+        Self::ProposeNewTask,
+        Self::AutoStartNewTask,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PrMerge => "pr_merge",
+            Self::IssueClose => "issue_close",
+            Self::ProductionDeploy => "production_deploy",
+            Self::ProposeNewTask => "propose_new_task",
+            Self::AutoStartNewTask => "auto_start_new_task",
+        }
+    }
+
+    pub fn camel_key(self) -> &'static str {
+        match self {
+            Self::PrMerge => "prMerge",
+            Self::IssueClose => "issueClose",
+            Self::ProductionDeploy => "productionDeploy",
+            Self::ProposeNewTask => "proposeNewTask",
+            Self::AutoStartNewTask => "autoStartNewTask",
+        }
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            Self::PrMerge => "PRマージ",
+            Self::IssueClose => "Issueクローズ",
+            Self::ProductionDeploy => "本番反映",
+            Self::ProposeNewTask => "新規タスクの提案",
+            Self::AutoStartNewTask => "新規タスクの自動着手",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "pr_merge" | "prMerge" => Some(Self::PrMerge),
+            "issue_close" | "issueClose" => Some(Self::IssueClose),
+            "production_deploy" | "productionDeploy" => Some(Self::ProductionDeploy),
+            "propose_new_task" | "proposeNewTask" => Some(Self::ProposeNewTask),
+            "auto_start_new_task" | "autoStartNewTask" => Some(Self::AutoStartNewTask),
+            _ => None,
+        }
+    }
+}
+
+/// プロジェクト単位・操作別の実行許可設定（既定はすべて `Deny`）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChiaOperationPermissions {
+    pub pr_merge: ChiaActionPermission,
+    pub issue_close: ChiaActionPermission,
+    pub production_deploy: ChiaActionPermission,
+    pub propose_new_task: ChiaActionPermission,
+    pub auto_start_new_task: ChiaActionPermission,
+}
+
+impl ChiaOperationPermissions {
+    pub fn get(&self, kind: ChiaOperationKind) -> ChiaActionPermission {
+        match kind {
+            ChiaOperationKind::PrMerge => self.pr_merge,
+            ChiaOperationKind::IssueClose => self.issue_close,
+            ChiaOperationKind::ProductionDeploy => self.production_deploy,
+            ChiaOperationKind::ProposeNewTask => self.propose_new_task,
+            ChiaOperationKind::AutoStartNewTask => self.auto_start_new_task,
+        }
+    }
+
+    pub fn set(&mut self, kind: ChiaOperationKind, perm: ChiaActionPermission) {
+        match kind {
+            ChiaOperationKind::PrMerge => self.pr_merge = perm,
+            ChiaOperationKind::IssueClose => self.issue_close = perm,
+            ChiaOperationKind::ProductionDeploy => self.production_deploy = perm,
+            ChiaOperationKind::ProposeNewTask => self.propose_new_task = perm,
+            ChiaOperationKind::AutoStartNewTask => self.auto_start_new_task = perm,
+        }
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        for kind in ChiaOperationKind::ALL {
+            map.insert(
+                kind.camel_key().to_string(),
+                JsonValue::Str(self.get(kind).as_str().to_string()),
+            );
+        }
+        JsonValue::Object(map)
+    }
+
+    pub fn from_json_value(v: &JsonValue) -> Self {
+        let mut out = Self::default();
+        for kind in ChiaOperationKind::ALL {
+            let parsed = v
+                .get(kind.camel_key())
+                .or_else(|| v.get(kind.as_str()))
+                .and_then(JsonValue::as_str)
+                .and_then(ChiaActionPermission::parse)
+                .unwrap_or(ChiaActionPermission::Deny);
+            out.set(kind, parsed);
+        }
+        out
+    }
+
+    pub fn apply_patch_json(&mut self, v: &JsonValue) -> Result<(), String> {
+        let Some(obj) = v.as_object() else {
+            return Err("operationPermissions はオブジェクトで指定してください".to_string());
+        };
+        for (raw_key, raw_val) in obj {
+            let kind = ChiaOperationKind::parse(raw_key)
+                .ok_or_else(|| format!("不明な操作種別です: {raw_key}"))?;
+            let raw_str = raw_val
+                .as_str()
+                .ok_or_else(|| format!("操作別許可の値には文字列を指定してください: {raw_key}"))?;
+            let parsed = ChiaActionPermission::parse(raw_str)
+                .ok_or_else(|| format!("不正な操作別許可レベルです ({raw_key}): {raw_str}"))?;
+            self.set(kind, parsed);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidentAgentConfig {
     pub enabled: bool,
     pub permission: ResidentPermission,
     pub auto_worktree_reclaim: bool,
+    pub operation_permissions: ChiaOperationPermissions,
+    pub production_deploy_command: Option<String>,
+    pub max_concurrent_auto_starts: u32,
+}
+
+impl Default for ResidentAgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            permission: ResidentPermission::default(),
+            auto_worktree_reclaim: false,
+            operation_permissions: ChiaOperationPermissions::default(),
+            production_deploy_command: None,
+            max_concurrent_auto_starts: 1,
+        }
+    }
 }
 
 impl ResidentAgentConfig {
@@ -358,6 +538,21 @@ impl ResidentAgentConfig {
         map.insert(
             "autoWorktreeReclaim".to_string(),
             JsonValue::Bool(self.auto_worktree_reclaim),
+        );
+        map.insert(
+            "operationPermissions".to_string(),
+            self.operation_permissions.to_json_value(),
+        );
+        map.insert(
+            "productionDeployCommand".to_string(),
+            match &self.production_deploy_command {
+                Some(cmd) => JsonValue::Str(cmd.clone()),
+                None => JsonValue::Null,
+            },
+        );
+        map.insert(
+            "maxConcurrentAutoStarts".to_string(),
+            JsonValue::Uint(self.max_concurrent_auto_starts as u64),
         );
         JsonValue::Object(map)
     }
@@ -376,10 +571,28 @@ impl ResidentAgentConfig {
             .get("autoWorktreeReclaim")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
+        let operation_permissions = v
+            .get("operationPermissions")
+            .map(ChiaOperationPermissions::from_json_value)
+            .unwrap_or_default();
+        let production_deploy_command = v
+            .get("productionDeployCommand")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let max_concurrent_auto_starts = v
+            .get("maxConcurrentAutoStarts")
+            .and_then(JsonValue::as_u64)
+            .map(|n| (n.clamp(1, 5)) as u32)
+            .unwrap_or(1);
         Self {
             enabled,
             permission,
             auto_worktree_reclaim,
+            operation_permissions,
+            production_deploy_command,
+            max_concurrent_auto_starts,
         }
     }
 
@@ -396,6 +609,34 @@ impl ResidentAgentConfig {
         }
         if let Some(reclaim) = v.get("autoWorktreeReclaim").and_then(JsonValue::as_bool) {
             self.auto_worktree_reclaim = reclaim;
+        }
+        if let Some(op_perms) = v.get("operationPermissions") {
+            self.operation_permissions.apply_patch_json(op_perms)?;
+        }
+        if let Some(cmd_val) = v.get("productionDeployCommand") {
+            match cmd_val {
+                JsonValue::Null => self.production_deploy_command = None,
+                JsonValue::Str(raw) => {
+                    let trimmed = raw.trim();
+                    self.production_deploy_command = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                _ => {
+                    return Err("productionDeployCommand は文字列または null で指定してください".to_string());
+                }
+            }
+        }
+        if let Some(limit_val) = v.get("maxConcurrentAutoStarts") {
+            let Some(n) = limit_val.as_u64() else {
+                return Err("maxConcurrentAutoStarts は 1 から 5 の整数で指定してください".to_string());
+            };
+            if !(1..=5).contains(&n) {
+                return Err("maxConcurrentAutoStarts は 1 から 5 の範囲で指定してください".to_string());
+            }
+            self.max_concurrent_auto_starts = n as u32;
         }
         Ok(())
     }

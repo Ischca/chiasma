@@ -504,12 +504,27 @@ impl LocalBridgeServer {
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string);
                     }
+                    let mut deploy_enabled_proj: Option<crate::projects::ProjectRecord> = None;
                     if let Some(resident_val) = parsed.get("residentAgent") {
+                        let was_deploy_denied = proj
+                            .resident_agent
+                            .operation_permissions
+                            .get(crate::projects::ChiaOperationKind::ProductionDeploy)
+                            == crate::projects::ChiaActionPermission::Deny;
                         if let Err(e) = proj.resident_agent.apply_patch_json(resident_val) {
                             return Some(format!(
                                 r#"{{"status":"error","error":"{}"}}"#,
                                 escape_json_str(&e)
                             ));
+                        }
+                        if was_deploy_denied
+                            && proj
+                                .resident_agent
+                                .operation_permissions
+                                .get(crate::projects::ChiaOperationKind::ProductionDeploy)
+                                != crate::projects::ChiaActionPermission::Deny
+                        {
+                            deploy_enabled_proj = Some(proj.clone());
                         }
                     }
                     if let Err(e) = registry.save(&chiasma_home) {
@@ -517,6 +532,10 @@ impl LocalBridgeServer {
                             r#"{{"status":"error","error":"{}"}}"#,
                             escape_json_str(&e)
                         ));
+                    }
+                    drop(registry);
+                    if let Some(ref p) = deploy_enabled_proj {
+                        crate::resident_agent::record_merged_prs_baseline_for_project(state, p);
                     }
                 }
                 Self::build_projects_payload_json(state)

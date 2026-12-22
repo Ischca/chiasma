@@ -23,6 +23,7 @@ import {
   type ChiaAutosaveState,
   type ChiaProjectSettingItem,
 } from "./SettingsChiaTab";
+import type { ChiaWorkspaceTab } from "./ChiaWorkspace";
 import { SettingsBrowserTab } from "./SettingsBrowserTab";
 import type { ChiaAppearanceConfig, ChiaKarteResponse } from "../lib/chia";
 import type { CorrectChiaKarteHandler } from "./ChiaKarteSection";
@@ -123,6 +124,7 @@ export interface SettingsModalProps {
         residentAgent: { enabled: boolean; permission: ResidentPermission }
       ) => Promise<boolean>)
     | undefined;
+  onOpenChiaWorkspace?: ((tab?: ChiaWorkspaceTab) => void) | undefined;
   defaultWorkerAgent: AgentKind;
   setDefaultWorkerAgent: React.Dispatch<React.SetStateAction<AgentKind>>;
   defaultWorkerModelId: string;
@@ -519,6 +521,7 @@ export const SettingsModal = React.memo<SettingsModalProps>((props) => {
                 residentPaused={props.residentPaused}
                 onToggleResidentPause={props.onToggleResidentPause}
                 onUpdateProjectResident={props.onUpdateProjectResident}
+                onOpenChiaWorkspace={props.onOpenChiaWorkspace}
               />
             )}
             {props.settingsTab === "browser" && renderBrowserTab(props)}

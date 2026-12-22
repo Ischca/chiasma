@@ -3,7 +3,7 @@
 //! and failure recovery.
 //!
 //! Enforces strict safety invariants:
-//! - Derived bots cannot exceed parent project's `ResidentPermission`
+//! - Derived bots cannot exceed parent project's `ResidentPermission` or `ChiaOperationPermissions`
 //! - No unbounded recursive spawning (`MAX_DELEGATION_DEPTH = 1`)
 //! - No duplicate active/queued work for the same `(project_id, session_id, role)`
 //! - Strict project isolation and no full Karte transmission to derived bots
@@ -1671,6 +1671,7 @@ pub(crate) mod tests {
                 enabled,
                 permission,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             },
         }
     }
@@ -4336,6 +4337,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
                 enabled: true,
                 permission: ResidentPermission::AutoFix,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             },
             ..proj_snap
         };
@@ -4400,6 +4402,7 @@ echo '{{"intentSummary":"調査後に修正","tasks":[{{"role":"researcher","obj
                 enabled: true,
                 permission: ResidentPermission::AutoFix,
                 auto_worktree_reclaim: false,
+                ..Default::default()
             },
         };
         let mut pool = ChiaBotPool::default();

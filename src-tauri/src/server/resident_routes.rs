@@ -498,6 +498,337 @@ fn handle_chia_appearance(state: &DesktopAppState, body: &str) -> String {
         .build_string()
 }
 
+fn query_param(raw_target: &str, key: &str) -> Option<String> {
+    let query = raw_target.split('?').nth(1)?;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k == key && !v.trim().is_empty() {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+fn build_project_operations_settings_json(proj: &crate::projects::ProjectRecord) -> String {
+    let mut b = JsonObjectBuilder::new()
+        .str("status", "ok")
+        .str("projectId", &proj.id)
+        .str("projectName", &proj.name)
+        .bool_val("enabled", proj.resident_agent.enabled)
+        .str("permission", proj.resident_agent.permission.as_str())
+        .bool_val(
+            "autoWorktreeReclaim",
+            proj.resident_agent.auto_worktree_reclaim,
+        )
+        .val(
+            "operationPermissions",
+            proj.resident_agent.operation_permissions.to_json_value(),
+        )
+        .num_u64(
+            "maxConcurrentAutoStarts",
+            proj.resident_agent.max_concurrent_auto_starts as u64,
+        );
+    if let Some(ref cmd) = proj.resident_agent.production_deploy_command {
+        b = b.str("productionDeployCommand", cmd);
+    }
+    b.build_string()
+}
+
+fn handle_operations_settings_get(state: &DesktopAppState, raw_target: &str) -> String {
+    let Some(project_id) = query_param(raw_target, "projectId") else {
+        return json_err("projectId が必要です");
+    };
+    let registry = lock_or_recover(&state.project_registry);
+    let Some(proj) = registry.find_by_id(&project_id) else {
+        return json_err("対象プロジェクトが見つかりません");
+    };
+    build_project_operations_settings_json(proj)
+}
+
+fn handle_operations_settings_post(state: &DesktopAppState, body: &str) -> String {
+    use crate::projects::{ChiaActionPermission, ChiaOperationKind};
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(project_id) = parsed.get("projectId").and_then(JsonValue::as_str) else {
+        return json_err("projectId が必要です");
+    };
+    let chiasma_home = state.chiasma_home_dir();
+    let (out, enabled_deploy_now, proj_clone) = {
+        let mut registry = lock_or_recover(&state.project_registry);
+        let Some(proj) = registry.find_by_id_mut(project_id) else {
+            return json_err("対象プロジェクトが見つかりません");
+        };
+        let was_deploy_denied = proj
+            .resident_agent
+            .operation_permissions
+            .get(ChiaOperationKind::ProductionDeploy)
+            == ChiaActionPermission::Deny;
+        if let Err(e) = proj.resident_agent.apply_patch_json(&parsed) {
+            return json_err(&e);
+        }
+        let is_deploy_enabled = proj
+            .resident_agent
+            .operation_permissions
+            .get(ChiaOperationKind::ProductionDeploy)
+            != ChiaActionPermission::Deny;
+        let out = build_project_operations_settings_json(proj);
+        let proj_clone = proj.clone();
+        if let Err(e) = registry.save(&chiasma_home) {
+            return json_err(&e);
+        }
+        (out, was_deploy_denied && is_deploy_enabled, proj_clone)
+    };
+    if enabled_deploy_now {
+        crate::resident_agent::record_merged_prs_baseline_for_project(state, &proj_clone);
+    }
+    out
+}
+
+fn handle_operations_approve(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(approval_id) = parsed.get("approvalId").and_then(JsonValue::as_str) else {
+        return json_err("approvalId が必要です");
+    };
+    let now_epoch = crate::now_epoch_secs();
+    let runner = crate::chia_operations::RealChiaCommandRunner;
+    let res = crate::resident_agent::approve_chia_operation_with_runner(
+        state,
+        approval_id,
+        now_epoch,
+        &runner,
+        None,
+    );
+    state.emit_chia_activity_update("operation_approved");
+    match res {
+        Ok(item) => JsonObjectBuilder::new()
+            .str("status", "ok")
+            .val("approval", item.to_json_value())
+            .build_string(),
+        Err(e) => json_err(&e),
+    }
+}
+
+fn handle_operations_reject(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(approval_id) = parsed.get("approvalId").and_then(JsonValue::as_str) else {
+        return json_err("approvalId が必要です");
+    };
+    let reason = parsed
+        .get("reason")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let chiasma_home = state.chiasma_home_dir();
+    let now_epoch = crate::now_epoch_secs();
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    match mgr
+        .chia
+        .operations
+        .reject_approval(approval_id, reason, now_epoch)
+    {
+        Ok(item) => {
+            if let Err(e) = mgr.chia.save(&chiasma_home) {
+                return json_err(&e);
+            }
+            drop(mgr);
+            state.emit_chia_activity_update("operation_rejected");
+            JsonObjectBuilder::new()
+                .str("status", "ok")
+                .val("approval", item.to_json_value())
+                .build_string()
+        }
+        Err(e) => json_err(&e),
+    }
+}
+
+fn handle_proposals_start(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(proposal_id) = parsed.get("proposalId").and_then(JsonValue::as_str) else {
+        return json_err("proposalId が必要です");
+    };
+    let now_epoch = crate::now_epoch_secs();
+    let res =
+        crate::resident_agent::start_chia_proposal_with_launcher(state, proposal_id, now_epoch, None);
+    state.emit_chia_activity_update("proposal_started");
+    match res {
+        Ok(item) => JsonObjectBuilder::new()
+            .str("status", "ok")
+            .val("proposal", item.to_json_value())
+            .build_string(),
+        Err(e) => json_err(&e),
+    }
+}
+
+fn handle_proposals_dismiss(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(proposal_id) = parsed.get("proposalId").and_then(JsonValue::as_str) else {
+        return json_err("proposalId が必要です");
+    };
+    let reason = parsed
+        .get("reason")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let now_epoch = crate::now_epoch_secs();
+    let res = crate::resident_agent::dismiss_chia_proposal(state, proposal_id, reason, now_epoch);
+    state.emit_chia_activity_update("proposal_dismissed");
+    match res {
+        Ok(item) => JsonObjectBuilder::new()
+            .str("status", "ok")
+            .val("proposal", item.to_json_value())
+            .build_string(),
+        Err(e) => json_err(&e),
+    }
+}
+
+fn compute_state_runtime_summary(state: &DesktopAppState) -> crate::chia_chat::ChiaRuntimeSummary {
+    let projects = lock_or_recover(&state.project_registry).projects.clone();
+    let mgr = lock_or_recover(&state.resident_agent);
+    crate::chia_chat::compute_chia_runtime_summary(
+        &projects,
+        &mgr.runtime.projects,
+        &mgr.chia.operations,
+        mgr.chia.last_llm_error.as_ref(),
+        mgr.runtime.global_paused,
+        crate::now_epoch_secs(),
+    )
+}
+
+fn handle_chia_chat_get(state: &DesktopAppState) -> String {
+    let summary = compute_state_runtime_summary(state);
+    let mgr = lock_or_recover(&state.resident_agent);
+    let messages_arr = mgr
+        .chia
+        .chat
+        .messages
+        .iter()
+        .map(crate::chia_chat::ChiaChatMessage::to_json_value)
+        .collect();
+    JsonObjectBuilder::new()
+        .str("status", "ok")
+        .val("messages", JsonValue::Array(messages_arr))
+        .val("runtimeSummary", summary.to_json_value())
+        .build_string()
+}
+
+fn handle_chia_chat_clear(state: &DesktopAppState) -> String {
+    let chiasma_home = state.chiasma_home_dir();
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    mgr.chia.chat.clear();
+    if let Err(e) = mgr.chia.save(&chiasma_home) {
+        return json_err(&e);
+    }
+    JsonObjectBuilder::new().str("status", "ok").build_string()
+}
+
+fn handle_chia_chat_post(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let message = parsed
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if message.is_empty() {
+        return json_err("message が必要です");
+    }
+    let project_id_opt = parsed
+        .get("projectId")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let chiasma_home = state.chiasma_home_dir();
+    let now_epoch = crate::now_epoch_secs();
+    let projects = lock_or_recover(&state.project_registry).projects.clone();
+    let target_project = project_id_opt
+        .as_deref()
+        .and_then(|pid| projects.iter().find(|p| p.id == pid))
+        .or_else(|| projects.iter().find(|p| !p.archived && p.resident_agent.enabled))
+        .or_else(|| projects.iter().find(|p| !p.archived))
+        .cloned();
+    let (provider, _, model_id, _) = state.chia_effective_provider_context();
+    let (summary, decision, candidates, history, ops, global_paused) = {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        mgr.chia.chat.push_message(crate::chia_chat::ChiaChatMessage {
+            id: String::new(),
+            role: "user".to_string(),
+            content: message.to_string(),
+            timestamp_epoch: now_epoch,
+            provider: None,
+            model_id: None,
+            delegated_tasks: Vec::new(),
+            llm_error: None,
+        });
+        let summary = crate::chia_chat::compute_chia_runtime_summary(
+            &projects,
+            &mgr.runtime.projects,
+            &mgr.chia.operations,
+            mgr.chia.last_llm_error.as_ref(),
+            mgr.runtime.global_paused,
+            now_epoch,
+        );
+        let _ = mgr.chia.save(&chiasma_home);
+        (
+            summary,
+            mgr.chia.decision.clone(),
+            mgr.chia.candidates.clone(),
+            mgr.chia.history.clone(),
+            mgr.chia.operations.clone(),
+            mgr.runtime.global_paused,
+        )
+    };
+
+    let assistant_msg = crate::chia_chat::execute_chia_chat_llm_and_intent(
+        message,
+        target_project.as_ref(),
+        &summary,
+        &decision,
+        &candidates,
+        &projects,
+        &history,
+        &ops,
+        &provider,
+        &model_id,
+        global_paused,
+        now_epoch,
+        |prompt, system_prompt| state.invoke_chia_llm_detailed(prompt, system_prompt),
+        |proj, objective| {
+            let sid = format!("chia-chat-{}", proj.id);
+            state
+                .plan_and_delegate_chia_bots(
+                    crate::chia_bots::Activation::Automatic,
+                    proj,
+                    &sid,
+                    objective,
+                    "orchestrator",
+                    None,
+                    proj.primary_repo_path.as_deref(),
+                    0,
+                )
+                .map(|(_, tasks)| tasks.into_iter().map(|t| t.id).collect())
+        },
+    );
+
+    let (reply_msg, messages_arr) = {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        let saved_reply = mgr.chia.chat.push_message(assistant_msg);
+        let arr: Vec<JsonValue> = mgr
+            .chia
+            .chat
+            .messages
+            .iter()
+            .map(crate::chia_chat::ChiaChatMessage::to_json_value)
+            .collect();
+        let _ = mgr.chia.save(&chiasma_home);
+        (saved_reply, arr)
+    };
+    state.emit_chia_activity_update("chat_replied");
+    JsonObjectBuilder::new()
+        .str("status", "ok")
+        .val("message", reply_msg.to_json_value())
+        .val("messages", JsonValue::Array(messages_arr))
+        .val("runtimeSummary", summary.to_json_value())
+        .build_string()
+}
+
 impl LocalBridgeServer {
     pub(super) fn route_resident(
         state: &DesktopAppState,
@@ -526,6 +857,7 @@ impl LocalBridgeServer {
                     mgr.tracked_autonomous_runs.clone()
                 };
                 let active_runs = state.collect_active_run_summaries(&runs_snapshot);
+                let runtime_summary = compute_state_runtime_summary(state);
                 let mgr = lock_or_recover(&state.resident_agent);
                 let base_json = mgr.chia.build_status_json(mgr.runtime.global_paused);
                 let activity_val = mgr.chia.build_activity_json_value_with_runs_and_delegation(
@@ -545,6 +877,7 @@ impl LocalBridgeServer {
                     spec_obj.insert("configuredEffort".to_string(), JsonValue::Str(configured_effort));
                     obj.insert("modelSpec".to_string(), JsonValue::Object(spec_obj));
                     obj.insert("activity".to_string(), activity_val);
+                    obj.insert("runtimeSummary".to_string(), runtime_summary.to_json_value());
                     JsonValue::Object(obj).to_json_string()
                 } else {
                     base_json
@@ -595,6 +928,23 @@ impl LocalBridgeServer {
             }
             ("POST", "/api/chia/growth/rollback") => handle_growth_rollback(state, body),
             ("POST", "/api/chia/appearance") => handle_chia_appearance(state, body),
+            ("GET", "/api/chia/operations") => {
+                let mgr = lock_or_recover(&state.resident_agent);
+                mgr.chia.operations.build_json()
+            }
+            ("POST", "/api/chia/operations/approve") => handle_operations_approve(state, body),
+            ("POST", "/api/chia/operations/reject") => handle_operations_reject(state, body),
+            ("POST", "/api/chia/proposals/start") => handle_proposals_start(state, body),
+            ("POST", "/api/chia/proposals/dismiss") => handle_proposals_dismiss(state, body),
+            ("GET", "/api/chia/operations/settings") => {
+                handle_operations_settings_get(state, _raw_target)
+            }
+            ("POST", "/api/chia/operations/settings") => {
+                handle_operations_settings_post(state, body)
+            }
+            ("GET", "/api/chia/chat") => handle_chia_chat_get(state),
+            ("POST", "/api/chia/chat") => handle_chia_chat_post(state, body),
+            ("POST", "/api/chia/chat/clear") => handle_chia_chat_clear(state),
             _ => return None,
         })
     }

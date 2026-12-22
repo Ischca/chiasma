@@ -2,6 +2,7 @@ import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import type { ChiaActivityState, ChiaStatusResponse } from "../lib/chia";
 import { ChiaResidentPresence } from "./ChiaResidentPresence";
+import type { ChiaWorkspaceTab } from "./ChiaWorkspace";
 import type {
   CenterMode,
   CompressedSessionCapsuleItem,
@@ -150,10 +151,9 @@ export interface LeftSidebarProps {
   setSettingsTab: React.Dispatch<React.SetStateAction<SettingsTabId>>;
   chiaStatus: ChiaStatusResponse | null;
   chiaActivity: ChiaActivityState;
-  canDelegateToChia: boolean;
-  onDelegateToChia: (objective: string) => Promise<boolean>;
   onToggleResidentPause: () => void;
   onOpenAttentionQueue: () => void;
+  onOpenChiaWorkspace?: ((tab?: ChiaWorkspaceTab) => void) | undefined;
   onOpenChiaSettings?: (() => void) | undefined;
   onOpenProviderLogin?: (() => void) | undefined;
   onRetryChiaEvaluate?: (() => void) | undefined;
@@ -347,10 +347,9 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
         <ChiaResidentPresence
           chiaStatus={props.chiaStatus}
           chiaActivity={props.chiaActivity}
-          canDelegateToChia={props.canDelegateToChia}
-          onDelegateToChia={props.onDelegateToChia}
           onToggleResidentPause={props.onToggleResidentPause}
           onOpenAttentionQueue={props.onOpenAttentionQueue}
+          onOpenChiaWorkspace={props.onOpenChiaWorkspace}
           onOpenChiaSettings={props.onOpenChiaSettings}
           onOpenProviderLogin={props.onOpenProviderLogin}
           onRetryChiaEvaluate={props.onRetryChiaEvaluate}

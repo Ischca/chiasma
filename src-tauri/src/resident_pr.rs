@@ -1,6 +1,7 @@
 //! Pure PR autopilot planning & safe push execution for the resident agent (#94, #133).
 //! Mirrors `src/lib/prAutopilot.ts` invariants: trusted review filtering, per-key/streak/daily
-//! attempt caps, post-fix push, and strict exclusion of merge/deploy/issue-close.
+//! attempt caps, and post-fix push. Operation-level merge/deploy/issue-close are gated separately
+//! in `chia_operations.rs` and never bypass `auto_fix_merge` deduplication.
 
 use agent_kanban_core::json::{JsonObjectBuilder, JsonValue};
 use agent_kanban_core::worktree::{PushError, PushOutcome, WorktreeManager};

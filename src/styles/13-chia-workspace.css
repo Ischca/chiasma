@@ -1,0 +1,556 @@
+/* ================= CHIA WORKSPACE & PERMISSIONS UI ================= */
+.chia-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 960px;
+  margin: 0 auto;
+  color: var(--text-main);
+}
+
+.chia-ws-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.chia-ws-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.chia-ws-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chia-ws-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+
+.chia-ws-subtitle {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.chia-ws-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chia-ws-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 10px;
+}
+
+.chia-metric-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--surface-work);
+}
+
+.chia-metric-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chia-metric-val {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.chia-ws-alert,
+.chia-onboarding-card,
+.chia-confirm-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.08);
+  font-size: 13px;
+}
+
+.chia-confirm-banner {
+  flex-direction: column;
+  align-items: flex-start;
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.chia-confirm-title {
+  font-weight: 650;
+  color: var(--text-main);
+}
+
+.chia-confirm-body {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.chia-confirm-actions,
+.chia-ws-alert-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chia-onboarding-card {
+  border-color: rgba(96, 165, 250, 0.4);
+  background: rgba(96, 165, 250, 0.08);
+}
+
+.chia-onboarding-title {
+  font-weight: 650;
+}
+
+.chia-onboarding-body {
+  flex: 1 1 240px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.chia-ws-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--border-color);
+  padding-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.chia-ws-tab {
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chia-ws-tab.is-active {
+  color: var(--text-main);
+  background: var(--surface-work);
+  border-color: var(--border-strong);
+}
+
+.chia-ws-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chia-chat-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 320px;
+}
+
+.chia-chat-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chia-quick-prompts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.chia-chip-btn {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-work);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.chia-chip-btn:hover:not(:disabled) {
+  background: var(--surface-work-hover);
+  color: var(--text-main);
+}
+
+.chia-delegation-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--surface-work);
+}
+
+.chia-delegation-list {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.chia-chat-messages {
+  flex: 1;
+  min-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--surface-work);
+}
+
+.chia-chat-bubble {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-composer);
+  max-width: 92%;
+}
+
+.chia-chat-bubble--user {
+  align-self: flex-end;
+  border-color: rgba(96, 165, 250, 0.35);
+}
+
+.chia-chat-bubble--assistant {
+  align-self: flex-start;
+}
+
+.chia-chat-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chia-chat-content {
+  font-size: 13.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.chia-chat-delegated {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.chia-chat-err-detail {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.1);
+  font-size: 12px;
+}
+
+.chia-chat-composer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chia-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-composer);
+  color: var(--text-main);
+  font-size: 13px;
+  outline: none;
+}
+
+.chia-btn {
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-work);
+  color: var(--text-main);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chia-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.chia-btn--primary {
+  border-color: rgba(96, 165, 250, 0.55);
+  background: rgba(96, 165, 250, 0.18);
+}
+
+.chia-btn--danger {
+  border-color: rgba(248, 113, 113, 0.6);
+  background: rgba(248, 113, 113, 0.2);
+}
+
+.chia-btn--subtle {
+  background: transparent;
+}
+
+.chia-perm-panel,
+.chia-approvals-panel,
+.chia-history-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.chia-perm-grid,
+.chia-card-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chia-perm-card,
+.chia-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--surface-work);
+}
+
+.chia-perm-card-head,
+.chia-approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chia-perm-card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chia-perm-card-title,
+.chia-approval-title {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.chia-perm-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chia-perm-section-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.chia-op-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chia-op-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-composer);
+}
+
+.chia-op-info {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.chia-op-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.chia-op-desc,
+.chia-approval-evidence,
+.chia-history-reason {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.chia-seg-group {
+  display: inline-flex;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+}
+
+.chia-seg-btn {
+  padding: 5px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.chia-seg-btn.is-active {
+  background: rgba(96, 165, 250, 0.22);
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.chia-perm-extras {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.chia-perm-extra-field {
+  flex: 1 1 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chia-perm-extra-field--small {
+  flex: 0 0 180px;
+}
+
+.chia-inline-form,
+.chia-approval-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chia-history-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chia-history-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-work);
+}
+
+.chia-history-time {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.chia-history-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.chia-history-summary {
+  font-size: 13px;
+}
+
+.chia-badge,
+.chia-status-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.chia-status-chip.is-on {
+  border-color: rgba(52, 211, 153, 0.5);
+  color: #34d399;
+}
+
+.chia-empty-state {
+  padding: 24px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.chia-inline-error {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.12);
+  font-size: 12.5px;
+}
+
+.chia-inline-info {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  background: rgba(96, 165, 250, 0.12);
+  font-size: 12.5px;
+}
+
+@media (max-width: 720px) {
+  .chia-ws-metrics {
+    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  }
+}

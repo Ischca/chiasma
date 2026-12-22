@@ -1,5 +1,12 @@
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
-import type { ResidentAttentionItem, ResidentStatusResponse } from "./residentAgent";
+import {
+  parseOperationPermissions,
+  type ChiaOperationKind,
+  type ChiaOperationPermissions,
+  type ResidentAttentionItem,
+  type ResidentPermission,
+  type ResidentStatusResponse,
+} from "./residentAgent";
 import { isJsonRecord, readJsonRecord } from "./workspaceGuards";
 
 export type ChiaLifecycleState =
@@ -58,6 +65,8 @@ export interface ChiaDecision {
 export interface ChiaHistoryEntry {
   id: string;
   timestampEpoch: number;
+  lastTimestampEpoch?: number | undefined;
+  count?: number | undefined;
   eventType: string;
   projectId?: string | undefined;
   projectName?: string | undefined;
@@ -189,6 +198,19 @@ export interface ChiaModelSpec {
   configuredEffort?: string | undefined;
 }
 
+export interface ChiaRuntimeSummary {
+  lastPatrolEpoch?: number | undefined;
+  nextPatrolEpoch?: number | undefined;
+  enabledProjectCount: number;
+  totalProjectCount: number;
+  watchedPrCount: number;
+  watchedIssueCount: number;
+  monitoredSessionCount: number;
+  pendingApprovalCount: number;
+  inactiveReasons: string[];
+  inactiveReasonLabels: string[];
+}
+
 export interface ChiaStatusResponse {
   status: string;
   name: string;
@@ -201,6 +223,7 @@ export interface ChiaStatusResponse {
   activity?: ChiaActivityState | undefined;
   llmError?: ChiaLlmErrorInfo | undefined;
   modelSpec?: ChiaModelSpec | undefined;
+  runtimeSummary?: ChiaRuntimeSummary | undefined;
 }
 
 export type KarteCategory =
@@ -441,6 +464,8 @@ function parseHistoryEntry(raw: unknown): ChiaHistoryEntry | null {
   return {
     id,
     timestampEpoch: numOr(raw, "timestampEpoch"),
+    lastTimestampEpoch: typeof raw["lastTimestampEpoch"] === "number" ? raw["lastTimestampEpoch"] : undefined,
+    count: typeof raw["count"] === "number" ? raw["count"] : undefined,
     eventType: strOr(raw, "eventType", "decision"),
     projectId: typeof raw["projectId"] === "string" ? raw["projectId"] : undefined,
     projectName: typeof raw["projectName"] === "string" ? raw["projectName"] : undefined,
@@ -659,6 +684,7 @@ function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusRe
     activity: parseActivityState(data["activity"]),
     llmError: parseLlmErrorInfo(data["llmError"]),
     modelSpec: parseModelSpec(data["modelSpec"]),
+    runtimeSummary: parseRuntimeSummary(data["runtimeSummary"]),
   };
 }
 
@@ -1896,4 +1922,432 @@ export async function updateChiaAppearance(
   const data = await readJsonRecord(res);
   if (!data || data["status"] !== "ok") return null;
   return parseAppearance(data["appearance"]);
+}
+
+export type ChiaApprovalStatus = "pending" | "executed" | "rejected" | "invalidated" | "failed";
+
+export interface ChiaApprovalItem {
+  id: string;
+  projectId: string;
+  projectName: string;
+  operation: ChiaOperationKind;
+  operationLabel: string;
+  targetId: string;
+  title: string;
+  summary: string;
+  evidence: string;
+  snapshotFingerprint: string;
+  prNumber?: number | undefined;
+  issueNumber?: number | undefined;
+  sessionId?: string | undefined;
+  deployCommand?: string | undefined;
+  status: ChiaApprovalStatus;
+  createdAtEpoch: number;
+  resolvedAtEpoch?: number | undefined;
+  resolutionReason?: string | undefined;
+}
+
+export interface ChiaTaskProposal {
+  id: string;
+  projectId: string;
+  projectName: string;
+  issueNumber?: number | undefined;
+  title: string;
+  evidence: string;
+  dedupKey: string;
+  status: string;
+  sessionId?: string | undefined;
+  createdAtEpoch: number;
+}
+
+export interface ChiaOperationRecord {
+  id: string;
+  timestampEpoch: number;
+  projectId: string;
+  projectName: string;
+  operation: ChiaOperationKind;
+  operationLabel: string;
+  targetId: string;
+  outcome: string;
+  reason: string;
+  detail?: string | undefined;
+}
+
+export interface ChiaOperationsResponse {
+  status: string;
+  approvals: ChiaApprovalItem[];
+  proposals: ChiaTaskProposal[];
+  records: ChiaOperationRecord[];
+}
+
+export interface ChiaProjectOperationSettingsResponse {
+  status: string;
+  projectId: string;
+  projectName: string;
+  enabled: boolean;
+  permission: ResidentPermission;
+  autoWorktreeReclaim: boolean;
+  operationPermissions: ChiaOperationPermissions;
+  productionDeployCommand?: string | undefined;
+  maxConcurrentAutoStarts: number;
+}
+
+export interface ChiaOperationSettingsPatch {
+  projectId: string;
+  enabled?: boolean | undefined;
+  permission?: ResidentPermission | undefined;
+  autoWorktreeReclaim?: boolean | undefined;
+  operationPermissions?: Partial<ChiaOperationPermissions> | undefined;
+  productionDeployCommand?: string | null | undefined;
+  maxConcurrentAutoStarts?: number | undefined;
+}
+
+function toOperationKind(raw: unknown): ChiaOperationKind {
+  switch (raw) {
+    case "pr_merge":
+    case "issue_close":
+    case "production_deploy":
+    case "propose_new_task":
+    case "auto_start_new_task":
+      return raw;
+    default:
+      return "pr_merge";
+  }
+}
+
+function toApprovalStatus(raw: unknown): ChiaApprovalStatus {
+  switch (raw) {
+    case "executed":
+    case "rejected":
+    case "invalidated":
+    case "failed":
+      return raw;
+    default:
+      return "pending";
+  }
+}
+
+function parseApprovalItem(raw: unknown): ChiaApprovalItem | null {
+  if (!isJsonRecord(raw)) return null;
+  const id = strOr(raw, "id");
+  const projectId = strOr(raw, "projectId");
+  if (!id || !projectId) return null;
+  return {
+    id,
+    projectId,
+    projectName: strOr(raw, "projectName", projectId),
+    operation: toOperationKind(raw["operation"]),
+    operationLabel: strOr(raw, "operationLabel"),
+    targetId: strOr(raw, "targetId"),
+    title: strOr(raw, "title"),
+    summary: strOr(raw, "summary"),
+    evidence: strOr(raw, "evidence"),
+    snapshotFingerprint: strOr(raw, "snapshotFingerprint"),
+    prNumber: typeof raw["prNumber"] === "number" ? raw["prNumber"] : undefined,
+    issueNumber: typeof raw["issueNumber"] === "number" ? raw["issueNumber"] : undefined,
+    sessionId: typeof raw["sessionId"] === "string" ? raw["sessionId"] : undefined,
+    deployCommand: typeof raw["deployCommand"] === "string" ? raw["deployCommand"] : undefined,
+    status: toApprovalStatus(raw["status"]),
+    createdAtEpoch: numOr(raw, "createdAtEpoch"),
+    resolvedAtEpoch: typeof raw["resolvedAtEpoch"] === "number" ? raw["resolvedAtEpoch"] : undefined,
+    resolutionReason: typeof raw["resolutionReason"] === "string" ? raw["resolutionReason"] : undefined,
+  };
+}
+
+function parseTaskProposal(raw: unknown): ChiaTaskProposal | null {
+  if (!isJsonRecord(raw)) return null;
+  const id = strOr(raw, "id");
+  const projectId = strOr(raw, "projectId");
+  if (!id || !projectId) return null;
+  return {
+    id,
+    projectId,
+    projectName: strOr(raw, "projectName", projectId),
+    issueNumber: typeof raw["issueNumber"] === "number" ? raw["issueNumber"] : undefined,
+    title: strOr(raw, "title"),
+    evidence: strOr(raw, "evidence"),
+    dedupKey: strOr(raw, "dedupKey"),
+    status: strOr(raw, "status", "proposed"),
+    sessionId: typeof raw["sessionId"] === "string" ? raw["sessionId"] : undefined,
+    createdAtEpoch: numOr(raw, "createdAtEpoch"),
+  };
+}
+
+function parseOperationRecord(raw: unknown): ChiaOperationRecord | null {
+  if (!isJsonRecord(raw)) return null;
+  const id = strOr(raw, "id");
+  const projectId = strOr(raw, "projectId");
+  if (!id || !projectId) return null;
+  return {
+    id,
+    timestampEpoch: numOr(raw, "timestampEpoch"),
+    projectId,
+    projectName: strOr(raw, "projectName", projectId),
+    operation: toOperationKind(raw["operation"]),
+    operationLabel: strOr(raw, "operationLabel"),
+    targetId: strOr(raw, "targetId"),
+    outcome: strOr(raw, "outcome"),
+    reason: strOr(raw, "reason"),
+    detail: typeof raw["detail"] === "string" ? raw["detail"] : undefined,
+  };
+}
+
+function parseOperationSettings(data: Record<string, unknown> | null): ChiaProjectOperationSettingsResponse | null {
+  if (!data || data["status"] !== "ok") return null;
+  const projectId = strOr(data, "projectId");
+  if (!projectId) return null;
+  const permRaw = data["permission"];
+  const permission: ResidentPermission =
+    permRaw === "auto_resume" || permRaw === "auto_fix" ? permRaw : "observe";
+  return {
+    status: "ok",
+    projectId,
+    projectName: strOr(data, "projectName", projectId),
+    enabled: data["enabled"] === true,
+    permission,
+    autoWorktreeReclaim: data["autoWorktreeReclaim"] === true,
+    operationPermissions: parseOperationPermissions(data["operationPermissions"]),
+    productionDeployCommand:
+      typeof data["productionDeployCommand"] === "string"
+        ? data["productionDeployCommand"]
+        : undefined,
+    maxConcurrentAutoStarts: numOr(data, "maxConcurrentAutoStarts", 1),
+  };
+}
+
+export async function fetchChiaOperations(): Promise<ChiaOperationsResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/operations`);
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") return null;
+  const approvals = Array.isArray(data["approvals"])
+    ? data["approvals"].map(parseApprovalItem).filter((x): x is ChiaApprovalItem => x !== null)
+    : [];
+  const proposals = Array.isArray(data["proposals"])
+    ? data["proposals"].map(parseTaskProposal).filter((x): x is ChiaTaskProposal => x !== null)
+    : [];
+  const records = Array.isArray(data["records"])
+    ? data["records"].map(parseOperationRecord).filter((x): x is ChiaOperationRecord => x !== null)
+    : [];
+  return { status: "ok", approvals, proposals, records };
+}
+
+export async function approveChiaOperation(
+  approvalId: string
+): Promise<{ ok: boolean; approval?: ChiaApprovalItem | undefined; error?: string | undefined }> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/operations/approve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ approvalId }),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") {
+    return { ok: false, error: typeof data?.["error"] === "string" ? data["error"] : "承認の実行に失敗しました" };
+  }
+  return { ok: true, approval: parseApprovalItem(data["approval"]) ?? undefined };
+}
+
+export async function rejectChiaOperation(
+  approvalId: string,
+  reason?: string
+): Promise<{ ok: boolean; approval?: ChiaApprovalItem | undefined; error?: string | undefined }> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/operations/reject`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ approvalId, reason }),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") {
+    return { ok: false, error: typeof data?.["error"] === "string" ? data["error"] : "却下に失敗しました" };
+  }
+  return { ok: true, approval: parseApprovalItem(data["approval"]) ?? undefined };
+}
+
+export async function startChiaProposal(
+  proposalId: string
+): Promise<{ ok: boolean; proposal?: ChiaTaskProposal | undefined; error?: string | undefined }> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/proposals/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ proposalId }),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") {
+    return { ok: false, error: typeof data?.["error"] === "string" ? data["error"] : "提案タスクの着手に失敗しました" };
+  }
+  return { ok: true, proposal: parseTaskProposal(data["proposal"]) ?? undefined };
+}
+
+export async function dismissChiaProposal(
+  proposalId: string,
+  reason?: string
+): Promise<{ ok: boolean; proposal?: ChiaTaskProposal | undefined; error?: string | undefined }> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/proposals/dismiss`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ proposalId, reason }),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") {
+    return { ok: false, error: typeof data?.["error"] === "string" ? data["error"] : "提案の見送りに失敗しました" };
+  }
+  return { ok: true, proposal: parseTaskProposal(data["proposal"]) ?? undefined };
+}
+
+export async function fetchChiaOperationSettings(
+  projectId: string
+): Promise<ChiaProjectOperationSettingsResponse | null> {
+  const res = await apiFetch(
+    `${BRIDGE_BASE_URL}/api/chia/operations/settings?projectId=${encodeURIComponent(projectId)}`
+  );
+  return parseOperationSettings(await readJsonRecord(res));
+}
+
+export async function updateChiaOperationSettings(
+  patch: ChiaOperationSettingsPatch
+): Promise<ChiaProjectOperationSettingsResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/operations/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return parseOperationSettings(await readJsonRecord(res));
+}
+
+export type ChiaChatRole = "user" | "assistant";
+
+export interface ChiaChatLlmError {
+  code: string;
+  kindLabel: string;
+  provider: string;
+  providerLabel: string;
+  reason: string;
+  recoveryAction: string;
+  authRequired: boolean;
+  retryable: boolean;
+}
+
+export interface ChiaChatMessage {
+  id: string;
+  role: ChiaChatRole;
+  content: string;
+  timestampEpoch: number;
+  provider?: string | undefined;
+  modelId?: string | undefined;
+  delegatedTasks: string[];
+  llmError?: ChiaChatLlmError | undefined;
+}
+
+export interface ChiaChatHistoryResponse {
+  status: string;
+  messages: ChiaChatMessage[];
+  runtimeSummary?: ChiaRuntimeSummary | undefined;
+}
+
+export interface ChiaChatSendResponse {
+  status: string;
+  message?: ChiaChatMessage | undefined;
+  messages: ChiaChatMessage[];
+  runtimeSummary?: ChiaRuntimeSummary | undefined;
+  error?: string | undefined;
+}
+
+function parseRuntimeSummary(raw: unknown): ChiaRuntimeSummary | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  return {
+    lastPatrolEpoch: typeof raw["lastPatrolEpoch"] === "number" ? raw["lastPatrolEpoch"] : undefined,
+    nextPatrolEpoch: typeof raw["nextPatrolEpoch"] === "number" ? raw["nextPatrolEpoch"] : undefined,
+    enabledProjectCount: numOr(raw, "enabledProjectCount"),
+    totalProjectCount: numOr(raw, "totalProjectCount"),
+    watchedPrCount: numOr(raw, "watchedPrCount"),
+    watchedIssueCount: numOr(raw, "watchedIssueCount"),
+    monitoredSessionCount: numOr(raw, "monitoredSessionCount"),
+    pendingApprovalCount: numOr(raw, "pendingApprovalCount"),
+    inactiveReasons: parseStringList(raw["inactiveReasons"]),
+    inactiveReasonLabels: parseStringList(raw["inactiveReasonLabels"]),
+  };
+}
+
+function parseChatLlmError(raw: unknown): ChiaChatLlmError | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const code = strOr(raw, "code");
+  if (!code) return undefined;
+  return {
+    code,
+    kindLabel: strOr(raw, "kindLabel"),
+    provider: strOr(raw, "provider"),
+    providerLabel: strOr(raw, "providerLabel"),
+    reason: strOr(raw, "reason"),
+    recoveryAction: strOr(raw, "recoveryAction"),
+    authRequired: raw["authRequired"] === true,
+    retryable: raw["retryable"] !== false,
+  };
+}
+
+function parseChatMessage(raw: unknown): ChiaChatMessage | null {
+  if (!isJsonRecord(raw)) return null;
+  const id = strOr(raw, "id");
+  if (!id) return null;
+  const role: ChiaChatRole = raw["role"] === "user" ? "user" : "assistant";
+  return {
+    id,
+    role,
+    content: strOr(raw, "content"),
+    timestampEpoch: numOr(raw, "timestampEpoch"),
+    provider: typeof raw["provider"] === "string" ? raw["provider"] : undefined,
+    modelId: typeof raw["modelId"] === "string" ? raw["modelId"] : undefined,
+    delegatedTasks: parseStringList(raw["delegatedTasks"]),
+    llmError: parseChatLlmError(raw["llmError"]),
+  };
+}
+
+export async function fetchChiaChatHistory(): Promise<ChiaChatHistoryResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/chat`);
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") return null;
+  const messages = Array.isArray(data["messages"])
+    ? data["messages"].map(parseChatMessage).filter((m): m is ChiaChatMessage => m !== null)
+    : [];
+  return {
+    status: "ok",
+    messages,
+    runtimeSummary: parseRuntimeSummary(data["runtimeSummary"]),
+  };
+}
+
+export async function sendChiaChatMessage(
+  message: string,
+  projectId?: string
+): Promise<ChiaChatSendResponse> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, projectId }),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") {
+    return {
+      status: "error",
+      messages: [],
+      error: typeof data?.["error"] === "string" ? data["error"] : "会話の送信に失敗しました",
+    };
+  }
+  const messages = Array.isArray(data["messages"])
+    ? data["messages"].map(parseChatMessage).filter((m): m is ChiaChatMessage => m !== null)
+    : [];
+  return {
+    status: "ok",
+    message: parseChatMessage(data["message"]) ?? undefined,
+    messages,
+    runtimeSummary: parseRuntimeSummary(data["runtimeSummary"]),
+  };
+}
+
+export async function clearChiaChatHistory(): Promise<boolean> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/chat/clear`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  const data = await readJsonRecord(res);
+  return data?.["status"] === "ok";
 }
