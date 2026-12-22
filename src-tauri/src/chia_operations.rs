@@ -437,6 +437,39 @@ pub struct ChiaOperationStore {
 }
 
 impl ChiaOperationStore {
+    /// Returns true if recent auto-start failures for this target should block immediate retry
+    /// (within 300s cooldown or >= 3 consecutive failures since the last success).
+    #[must_use]
+    pub fn auto_start_retry_blocked(
+        &self,
+        project_id: &str,
+        dedup_key: &str,
+        now_epoch: u64,
+    ) -> bool {
+        let mut consecutive_failures = 0usize;
+        for rec in &self.records {
+            if rec.project_id != project_id
+                || rec.operation != ChiaOperationKind::AutoStartNewTask
+                || rec.target_id != dedup_key
+            {
+                continue;
+            }
+            if rec.outcome == "executed" {
+                break;
+            }
+            if rec.outcome == "failed" {
+                if consecutive_failures == 0 && now_epoch.saturating_sub(rec.timestamp_epoch) < 300 {
+                    return true;
+                }
+                consecutive_failures += 1;
+                if consecutive_failures >= 3 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn to_json_value(&self) -> JsonValue {
         let mut active_map = BTreeMap::new();
         for (pid, keys) in &self.active_auto_starts {

@@ -322,6 +322,9 @@ async function startIsolatedBridge(options = {}) {
         : JSON.stringify(options.seedState);
       fs.writeFileSync(stateFile, seed);
     }
+    if (typeof options.onBeforeStart === 'function') {
+      await options.onBeforeStart({ root, repo, home, ui, stateFile });
+    }
     bundleUi(ui);
     const port = options.port || await availablePort();
     const env = isolatedEnv({ home, repo, ui, port, mockBinDir: mockBin.dir, extra: options.env || {} });

@@ -10919,6 +10919,18 @@ export function App() {
               onOpenProviderLogin={handleOpenProviderLogin}
               onOpenChiaSettings={handleOpenChiaSettings}
               onOpenAttentionQueue={handleOpenAttentionQueue}
+              onOpenSession={(projectId, sessionId) => {
+                const openTarget = () => {
+                  setSelectedSubItemId(null);
+                  setSelectedQuickId(sessionId);
+                  setCenterMode("focus_card");
+                };
+                if (projectId && projectId !== activeProject?.id) {
+                  void handleSwitchProject(projectId).then(openTarget);
+                } else {
+                  openTarget();
+                }
+              }}
               onUpdateProjectResident={(projectId, residentAgent) =>
                 handleUpdateProject({ id: projectId, residentAgent })
               }

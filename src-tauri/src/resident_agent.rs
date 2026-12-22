@@ -5463,15 +5463,22 @@ impl DesktopAppState {
             return Err("常駐監視が無効またはアーカイブ済みのため委任できません".to_string());
         }
         let all_projects = lock_or_recover(&self.project_registry).projects.clone();
-        if let Some(suffix) = session_id.strip_prefix("chia-") {
-            let expected = format!("chia-{}", proj.id);
-            if all_projects.iter().any(|p| p.id != proj.id && p.id == suffix) {
-                return Err("指定された Chia 依頼は別のプロジェクトに所属しています".to_string());
+        if !session_id.starts_with("chia-task-") {
+            if let Some(suffix) = session_id.strip_prefix("chia-") {
+                let expected = format!("chia-{}", proj.id);
+                let expected_chat = format!("chia-chat-{}", proj.id);
+                let bare_suffix = suffix.strip_prefix("chat-").unwrap_or(suffix);
+                if all_projects
+                    .iter()
+                    .any(|p| p.id != proj.id && p.id == bare_suffix)
+                {
+                    return Err("指定された Chia 依頼は別のプロジェクトに所属しています".to_string());
+                }
+                if session_id != expected && session_id != expected_chat {
+                    return Err("正規の Chia 専用依頼のみ受け付けます".to_string());
+                }
+                return Ok(());
             }
-            if session_id != expected {
-                return Err("正規の Chia 専用依頼のみ受け付けます".to_string());
-            }
-            return Ok(());
         }
         let wrong_origin = lock_or_recover(&self.session_project_origins)
             .get(session_id)
@@ -6332,6 +6339,26 @@ pub(crate) type ChiaNewTaskLauncher<'a> =
     &'a dyn Fn(&ProjectRecord, &str, &str, Option<u64>, &str) -> Result<(), String>;
 
 impl DesktopAppState {
+    fn mutate_quick_sessions_in_storage(
+        &self,
+        storage_root: &str,
+        mutator: impl FnOnce(&mut Vec<JsonValue>),
+    ) {
+        let io_guard = lock_or_recover(&self.state_io_lock);
+        if let Ok(Some((_, mut root))) =
+            self.read_workspace_state_for_repo_cached(&io_guard, storage_root)
+        {
+            if let JsonValue::Object(ref mut map) = root {
+                if let Some(JsonValue::Array(ref mut quicks)) = map.get_mut("quickSessions") {
+                    mutator(quicks);
+                }
+            }
+            let ws_path_str = Self::state_file_path_for_repo(storage_root);
+            let _ = atomic_write_string(Path::new(&ws_path_str), &root.to_json_string());
+            self.invalidate_workspace_state_cache(storage_root);
+        }
+    }
+
     /// Creates a QuickSession in the project's workspace state and starts it via Chia delegation (or mock launcher).
     pub(crate) fn start_chia_new_task_session(
         &self,
@@ -6352,6 +6379,7 @@ impl DesktopAppState {
             .default_agent
             .clone()
             .unwrap_or_else(|| "codex".to_string());
+        let mut created_session = false;
         {
             let io_guard = lock_or_recover(&self.state_io_lock);
             let mut root = match self.read_workspace_state_for_repo_cached(&io_guard, &storage_root) {
@@ -6372,31 +6400,34 @@ impl DesktopAppState {
                             .str("id", &session_id)
                             .str("title", title)
                             .str("agent", &agent)
-                            .str("status", "running")
+                            .str("status", "todo")
                             .num_u64("createdAtEpoch", now_epoch);
                         if let Some(n) = issue_number {
                             sess = sess.num_u64("linkedIssueNumber", n);
                         }
                         quicks.push(sess.build());
+                        created_session = true;
                     }
                 }
             }
-            let payload = root.to_json_string();
-            let ws_path_str = Self::state_file_path_for_repo(&storage_root);
-            let ws_path = Path::new(&ws_path_str);
-            if let Some(parent) = ws_path.parent() {
-                let _ = fs::create_dir_all(parent);
+            if created_session {
+                let payload = root.to_json_string();
+                let ws_path_str = Self::state_file_path_for_repo(&storage_root);
+                let ws_path = Path::new(&ws_path_str);
+                if let Some(parent) = ws_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                atomic_write_string(ws_path, &payload)
+                    .map_err(|e| format!("新規タスクセッションの保存に失敗しました: {e}"))?;
+                self.invalidate_workspace_state_cache(&storage_root);
             }
-            atomic_write_string(ws_path, &payload)
-                .map_err(|e| format!("新規タスクセッションの保存に失敗しました: {e}"))?;
-            self.invalidate_workspace_state_cache(&storage_root);
         }
 
-        if let Some(custom_launcher) = launcher {
-            custom_launcher(proj, &session_id, title, issue_number, evidence)?;
+        let launch_res = if let Some(custom_launcher) = launcher {
+            custom_launcher(proj, &session_id, title, issue_number, evidence)
         } else {
             let objective = format!("{title}\n根拠: {evidence}");
-            let _ = self.plan_and_delegate_chia_bots(
+            self.plan_and_delegate_chia_bots(
                 crate::chia_bots::Activation::Automatic,
                 proj,
                 &session_id,
@@ -6405,7 +6436,28 @@ impl DesktopAppState {
                 None,
                 proj.primary_repo_path.as_deref(),
                 0,
-            )?;
+            )
+            .map(|_| ())
+        };
+
+        if let Err(err) = launch_res {
+            if created_session {
+                self.mutate_quick_sessions_in_storage(&storage_root, |quicks| {
+                    quicks.retain(|q| q.get("id").and_then(JsonValue::as_str) != Some(&session_id));
+                });
+            }
+            return Err(err);
+        }
+        if created_session {
+            self.mutate_quick_sessions_in_storage(&storage_root, |quicks| {
+                for q in quicks.iter_mut() {
+                    if q.get("id").and_then(JsonValue::as_str) == Some(&session_id) {
+                        if let JsonValue::Object(ref mut qmap) = q {
+                            qmap.insert("status".to_string(), JsonValue::Str("running".to_string()));
+                        }
+                    }
+                }
+            });
         }
         Ok(session_id)
     }
@@ -6633,6 +6685,7 @@ pub(crate) fn execute_chia_operation_candidates_with_runner(
                             .is_some_and(|keys| keys.iter().any(|k| k == &dedup_key));
                     if mgr.chia_pause_generation != generation
                         || already
+                        || mgr.chia.operations.auto_start_retry_blocked(&project_id, &dedup_key, now_epoch)
                         || active_count >= proj.resident_agent.max_concurrent_auto_starts as usize
                         || check_operation_gate(&proj, ChiaOperationKind::AutoStartNewTask, mgr.runtime.global_paused, false).is_err()
                         || !mgr.chia.operations.try_reserve_in_flight(&fk)
@@ -6669,16 +6722,29 @@ pub(crate) fn execute_chia_operation_candidates_with_runner(
                             Some(&sid),
                         );
                     }
-                    Err(e) => mgr.chia.operations.push_record(
-                        now_epoch,
-                        &proj.id,
-                        &proj.name,
-                        ChiaOperationKind::AutoStartNewTask,
-                        &dedup_key,
-                        "failed",
-                        &e,
-                        None,
-                    ),
+                    Err(e) => {
+                        mgr.chia.operations.push_record(
+                            now_epoch,
+                            &proj.id,
+                            &proj.name,
+                            ChiaOperationKind::AutoStartNewTask,
+                            &dedup_key,
+                            "failed",
+                            &e,
+                            None,
+                        );
+                        mgr.chia.push_history(
+                            now_epoch,
+                            "failed",
+                            Some(&proj.id),
+                            Some(&proj.name),
+                            None,
+                            "auto_start_new_task",
+                            &format!("新規タスクの着手に失敗しました: {title}"),
+                            &e,
+                            "failed",
+                        );
+                    }
                 }
                 let _ = mgr.chia.save(chiasma_home);
             }
@@ -6855,6 +6921,238 @@ pub(crate) fn approve_chia_operation_with_runner(
     let res = apply_approval_execution_diff(&mut mgr.chia.operations, &proj, &pending, outcome, now_epoch);
     let _ = mgr.chia.save(&chiasma_home);
     res
+}
+
+/// Starts a proposed Chia task as an explicit user action, enforcing pause, enabled,
+/// `autoStartNewTask` permission (Ask/Auto allowed, Deny blocked), dedup, and concurrency limits.
+pub(crate) fn start_chia_proposal_with_launcher(
+    state: &DesktopAppState,
+    proposal_id: &str,
+    now_epoch: u64,
+    launcher: Option<ChiaNewTaskLauncher<'_>>,
+) -> Result<crate::chia_operations::ChiaTaskProposal, String> {
+    use crate::chia_operations::{check_operation_gate, flight_key_for_operation};
+    use crate::projects::ChiaOperationKind;
+
+    let chiasma_home = state.chiasma_home_dir();
+    let proposal = {
+        let mgr = lock_or_recover(&state.resident_agent);
+        mgr.chia
+            .operations
+            .proposals
+            .iter()
+            .find(|p| p.id == proposal_id)
+            .cloned()
+    }
+    .ok_or_else(|| "対象の提案が見つかりません".to_string())?;
+
+    if proposal.status == "started" {
+        return Err("この提案はすでに着手済みです".to_string());
+    }
+    if proposal.status == "dismissed" {
+        return Err("見送られた提案は着手できません".to_string());
+    }
+
+    let proj = lock_or_recover(&state.project_registry)
+        .find_by_id(&proposal.project_id)
+        .cloned()
+        .ok_or_else(|| "対象プロジェクトが見つかりません".to_string())?;
+
+    let existing_dedup_keys = {
+        let storage_root = ProjectRegistryStore::storage_root_for_project(&chiasma_home, &proj);
+        let parsed_opt = {
+            let io_guard = lock_or_recover(&state.state_io_lock);
+            state
+                .read_workspace_state_for_repo_cached(&io_guard, &storage_root)
+                .ok()
+                .flatten()
+                .map(|(_, parsed)| parsed)
+        };
+        match parsed_opt {
+            Some(parsed) => reconcile_workspace_auto_starts_and_merged_baseline(state, &proj, &parsed),
+            None => HashSet::new(),
+        }
+    };
+
+    let fk = flight_key_for_operation(
+        &proj.id,
+        ChiaOperationKind::AutoStartNewTask,
+        &proposal.dedup_key,
+    );
+    {
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        check_operation_gate(
+            &proj,
+            ChiaOperationKind::AutoStartNewTask,
+            mgr.runtime.global_paused,
+            true,
+        )?;
+        if existing_dedup_keys.contains(&proposal.dedup_key)
+            || mgr
+                .chia
+                .operations
+                .active_auto_starts
+                .get(&proj.id)
+                .is_some_and(|keys| keys.iter().any(|k| k == &proposal.dedup_key))
+        {
+            return Err("同じタスクがすでに進行中または着手済みです".to_string());
+        }
+        let active_count = mgr
+            .chia
+            .operations
+            .active_auto_starts
+            .get(&proj.id)
+            .map_or(0, Vec::len);
+        if active_count >= proj.resident_agent.max_concurrent_auto_starts as usize {
+            return Err(format!(
+                "同時実行数の上限（{}件）に達しています",
+                proj.resident_agent.max_concurrent_auto_starts
+            ));
+        }
+        if !mgr.chia.operations.try_reserve_in_flight(&fk) {
+            return Err("同じ提案が現在着手処理中です".to_string());
+        }
+    }
+
+    let launch_res = state.start_chia_new_task_session(
+        &proj,
+        &proposal.title,
+        proposal.issue_number,
+        &proposal.evidence,
+        now_epoch,
+        launcher,
+    );
+
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    mgr.chia.operations.release_in_flight(&fk);
+    match launch_res {
+        Ok(sid) => {
+            mgr.chia
+                .operations
+                .active_auto_starts
+                .entry(proj.id.clone())
+                .or_default()
+                .push(proposal.dedup_key.clone());
+            let updated = if let Some(p) = mgr
+                .chia
+                .operations
+                .proposals
+                .iter_mut()
+                .find(|p| p.id == proposal_id)
+            {
+                p.status = "started".to_string();
+                p.session_id = Some(sid.clone());
+                p.clone()
+            } else {
+                proposal
+            };
+            mgr.chia.operations.push_record(
+                now_epoch,
+                &proj.id,
+                &proj.name,
+                ChiaOperationKind::AutoStartNewTask,
+                &updated.dedup_key,
+                "executed",
+                &format!("提案タスクに着手しました: {}", updated.title),
+                Some(&sid),
+            );
+            mgr.chia.push_history(
+                now_epoch,
+                "executed",
+                Some(&proj.id),
+                Some(&proj.name),
+                Some(&sid),
+                "auto_start_new_task",
+                &format!("提案タスクに着手しました: {}", updated.title),
+                &updated.evidence,
+                "executed",
+            );
+            let _ = mgr.chia.save(&chiasma_home);
+            Ok(updated)
+        }
+        Err(err) => {
+            mgr.chia.operations.push_record(
+                now_epoch,
+                &proj.id,
+                &proj.name,
+                ChiaOperationKind::AutoStartNewTask,
+                &proposal.dedup_key,
+                "failed",
+                &err,
+                None,
+            );
+            mgr.chia.push_history(
+                now_epoch,
+                "failed",
+                Some(&proj.id),
+                Some(&proj.name),
+                None,
+                "auto_start_new_task",
+                &format!("提案タスクの着手に失敗しました: {}", proposal.title),
+                &err,
+                "failed",
+            );
+            let _ = mgr.chia.save(&chiasma_home);
+            Err(err)
+        }
+    }
+}
+
+/// Dismisses a proposed Chia task so it is not re-proposed on future patrols.
+pub(crate) fn dismiss_chia_proposal(
+    state: &DesktopAppState,
+    proposal_id: &str,
+    reason: &str,
+    now_epoch: u64,
+) -> Result<crate::chia_operations::ChiaTaskProposal, String> {
+    use crate::projects::ChiaOperationKind;
+
+    let chiasma_home = state.chiasma_home_dir();
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    let updated = {
+        let Some(p) = mgr
+            .chia
+            .operations
+            .proposals
+            .iter_mut()
+            .find(|p| p.id == proposal_id)
+        else {
+            return Err("対象の提案が見つかりません".to_string());
+        };
+        if p.status == "started" {
+            return Err("すでに着手済みの提案は見送れません".to_string());
+        }
+        p.status = "dismissed".to_string();
+        p.clone()
+    };
+    let why = if reason.trim().is_empty() {
+        "ユーザーが見送りを選択"
+    } else {
+        reason.trim()
+    };
+    mgr.chia.operations.push_record(
+        now_epoch,
+        &updated.project_id,
+        &updated.project_name,
+        ChiaOperationKind::ProposeNewTask,
+        &updated.dedup_key,
+        "rejected",
+        &format!("提案を見送りました（{why}）: {}", updated.title),
+        None,
+    );
+    mgr.chia.push_history(
+        now_epoch,
+        "skipped",
+        Some(&updated.project_id),
+        Some(&updated.project_name),
+        None,
+        "propose_new_task",
+        &format!("提案を見送りました: {}", updated.title),
+        why,
+        "skipped",
+    );
+    mgr.chia.save(&chiasma_home)?;
+    Ok(updated)
 }
 
 fn execute_chia_planned_actions(
@@ -13327,6 +13625,192 @@ mod tests {
         let parsed_done = JsonValue::parse(ws_done).expect("json");
         reconcile_workspace_auto_starts_and_merged_baseline(&state, &proj, &parsed_done);
         assert!(!lock_or_recover(&state.resident_agent).chia.operations.active_auto_starts.contains_key(&proj.id));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_auto_start_and_approval_roll_back_new_session_and_respect_retry_cooldown() {
+        use std::sync::Arc;
+        use crate::chia_operations::{ChiaApprovalItem, ChiaApprovalStatus, ChiaAutoOperationCandidate};
+        use crate::projects::{ChiaActionPermission, ChiaOperationKind, ChiaOperationPermissions};
+
+        let root = make_temp_dir("chiasma-chia-rollback");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        let state = Arc::new(DesktopAppState::with_workspace_override(&repo.to_string_lossy(), true));
+        let chiasma_home = state.chiasma_home_dir();
+        let proj = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let p = &mut reg.projects[0];
+            p.resident_agent.enabled = true;
+            let mut perms = ChiaOperationPermissions::default();
+            perms.set(ChiaOperationKind::AutoStartNewTask, ChiaActionPermission::Auto);
+            p.resident_agent.operation_permissions = perms;
+            p.resident_agent.max_concurrent_auto_starts = 2;
+            p.clone()
+        };
+        let storage_root = ProjectRegistryStore::storage_root_for_project(&chiasma_home, &proj);
+        let ws_path = DesktopAppState::state_file_path_for_repo(&storage_root);
+        fs::create_dir_all(Path::new(&ws_path).parent().expect("parent")).expect("dir");
+        atomic_write_string(
+            Path::new(&ws_path),
+            r#"{"workspaceSaveVersion":2,"epics":[],"quickSessions":[{"id":"existing-1","title":"Keep Me","agent":"codex","status":"done"}]}"#,
+        )
+        .expect("write ws");
+
+        let read_quicks = || -> Vec<String> {
+            let raw = fs::read_to_string(&ws_path).expect("read");
+            let parsed = JsonValue::parse(&raw).expect("parse");
+            parsed
+                .get("quickSessions")
+                .and_then(JsonValue::as_array)
+                .expect("quicks")
+                .iter()
+                .filter_map(|q| q.get("id").and_then(JsonValue::as_str).map(ToString::to_string))
+                .collect()
+        };
+
+        // 1. Auto-start fails -> newly created session is rolled back, existing session kept, failure recorded
+        let fail_launcher: ChiaNewTaskLauncher<'_> = &|_, _, _, _, _| Err("launcher boom".to_string());
+        let ok_launcher: ChiaNewTaskLauncher<'_> = &|_, _, _, _, _| Ok(());
+        let mut collected = HashSet::new();
+        collected.insert(proj.id.clone());
+        let runner = MockOpsRunner::new(Vec::new(), Ok(String::new()));
+
+        let gen = {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia
+                .operations
+                .pending_auto_candidates
+                .push(ChiaAutoOperationCandidate::NewTask {
+                    project_id: proj.id.clone(),
+                    issue_number: Some(71),
+                    title: "Task 71".to_string(),
+                    evidence: "Issue #71".to_string(),
+                    existing_dedup_keys: HashSet::new(),
+                });
+            mgr.chia_pause_generation
+        };
+        execute_chia_operation_candidates_with_runner(&state, &chiasma_home, 1_000, gen, &collected, &runner, Some(fail_launcher));
+        assert_eq!(read_quicks(), vec!["existing-1".to_string()]);
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.history.iter().any(|h| h.outcome == "failed" && h.reason.contains("launcher boom")));
+            assert!(mgr.chia.operations.auto_start_retry_blocked(&proj.id, "issue:71", 1_100));
+            assert!(!mgr.chia.operations.auto_start_retry_blocked(&proj.id, "issue:71", 1_301));
+        }
+
+        // 2. Within cooldown (1_100), auto-start does NOT retry even with ok_launcher
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia
+                .operations
+                .pending_auto_candidates
+                .push(ChiaAutoOperationCandidate::NewTask {
+                    project_id: proj.id.clone(),
+                    issue_number: Some(71),
+                    title: "Task 71".to_string(),
+                    evidence: "Issue #71".to_string(),
+                    existing_dedup_keys: HashSet::new(),
+                });
+        }
+        execute_chia_operation_candidates_with_runner(&state, &chiasma_home, 1_100, gen, &collected, &runner, Some(ok_launcher));
+        assert_eq!(read_quicks(), vec!["existing-1".to_string()]);
+
+        // 3. After cooldown (1_301), auto-start retries and succeeds
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia
+                .operations
+                .pending_auto_candidates
+                .push(ChiaAutoOperationCandidate::NewTask {
+                    project_id: proj.id.clone(),
+                    issue_number: Some(71),
+                    title: "Task 71".to_string(),
+                    evidence: "Issue #71".to_string(),
+                    existing_dedup_keys: HashSet::new(),
+                });
+        }
+        execute_chia_operation_candidates_with_runner(&state, &chiasma_home, 1_301, gen, &collected, &runner, Some(ok_launcher));
+        assert_eq!(read_quicks(), vec!["existing-1".to_string(), "chia-task-issue-71".to_string()]);
+
+        // 4. Approval start fails -> newly created session is rolled back; next approval succeeds
+        let appr_fail = {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia
+                .operations
+                .enqueue_or_refresh_approval(
+                    ChiaApprovalItem {
+                        id: "appr-start-fail".to_string(),
+                        project_id: proj.id.clone(),
+                        project_name: proj.name.clone(),
+                        operation: ChiaOperationKind::AutoStartNewTask,
+                        target_id: "issue:72".to_string(),
+                        title: "Task 72".to_string(),
+                        summary: "start".to_string(),
+                        evidence: "Issue #72".to_string(),
+                        snapshot_fingerprint: "auto_start:issue:72".to_string(),
+                        pr_number: None,
+                        issue_number: Some(72),
+                        session_id: None,
+                        deploy_command: None,
+                        status: ChiaApprovalStatus::Pending,
+                        created_at_epoch: 1_310,
+                        resolved_at_epoch: None,
+                        resolution_reason: None,
+                    },
+                    1_310,
+                )
+                .expect("enqueue")
+        };
+        let failed_res = approve_chia_operation_with_runner(&state, &appr_fail, 1_311, &runner, Some(fail_launcher));
+        assert!(failed_res.is_err());
+        assert_eq!(
+            lock_or_recover(&state.resident_agent)
+                .chia
+                .operations
+                .approvals
+                .iter()
+                .find(|a| a.id == appr_fail)
+                .map(|a| a.status),
+            Some(ChiaApprovalStatus::Failed)
+        );
+        assert_eq!(read_quicks(), vec!["existing-1".to_string(), "chia-task-issue-71".to_string()]);
+
+        let appr_ok = {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.operations.approvals.push(ChiaApprovalItem {
+                id: "appr-start-ok".to_string(),
+                project_id: proj.id.clone(),
+                project_name: proj.name.clone(),
+                operation: ChiaOperationKind::AutoStartNewTask,
+                target_id: "issue:72".to_string(),
+                title: "Task 72".to_string(),
+                summary: "start".to_string(),
+                evidence: "Issue #72".to_string(),
+                snapshot_fingerprint: "auto_start:issue:72".to_string(),
+                pr_number: None,
+                issue_number: Some(72),
+                session_id: None,
+                deploy_command: None,
+                status: ChiaApprovalStatus::Pending,
+                created_at_epoch: 1_320,
+                resolved_at_epoch: None,
+                resolution_reason: None,
+            });
+            "appr-start-ok".to_string()
+        };
+        let ok_item = approve_chia_operation_with_runner(&state, &appr_ok, 1_321, &runner, Some(ok_launcher)).expect("ok item");
+        assert_eq!(ok_item.status, ChiaApprovalStatus::Executed);
+        assert_eq!(
+            read_quicks(),
+            vec![
+                "existing-1".to_string(),
+                "chia-task-issue-71".to_string(),
+                "chia-task-issue-72".to_string()
+            ]
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

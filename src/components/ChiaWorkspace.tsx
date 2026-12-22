@@ -17,11 +17,23 @@ import {
 import { isImeComposingEvent } from "../lib/ime";
 import type { ResidentPermission, ResidentStatusResponse } from "../lib/residentAgent";
 import { ChiaAvatar, chiaActivityPhaseToMood } from "./ChiaAvatar";
-import { ChiaApprovalsPanel, ChiaHistoryPanel, formatEpochShort } from "./ChiaActivityPanel";
+import {
+  ChiaApprovalsPanel,
+  ChiaHistoryPanel,
+  ChiaProposalsPanel,
+  formatChiaOutcomeLabel,
+  formatEpochShort,
+} from "./ChiaActivityPanel";
 import { ChiaKarteSection, type CorrectChiaKarteHandler } from "./ChiaKarteSection";
 import { ChiaPermissionsPanel } from "./ChiaPermissionsPanel";
 
-export type ChiaWorkspaceTab = "chat" | "history" | "approvals" | "permissions" | "karte";
+export type ChiaWorkspaceTab =
+  | "chat"
+  | "history"
+  | "proposals"
+  | "approvals"
+  | "permissions"
+  | "karte";
 
 export interface ChiaWorkspaceProps {
   chiaStatus: ChiaStatusResponse | null;
@@ -37,6 +49,7 @@ export interface ChiaWorkspaceProps {
   onOpenProviderLogin: () => void;
   onOpenChiaSettings: () => void;
   onOpenAttentionQueue: () => void;
+  onOpenSession?: ((projectId: string, sessionId: string) => void) | undefined;
   onUpdateProjectResident?:
     | ((
         projectId: string,
@@ -207,7 +220,7 @@ function ChiaChatPanel(props: {
           <div className="chia-delegation-list">
             {activeTasks.slice(0, 4).map((t) => (
               <span key={t.id} className="chia-badge">
-                {BOT_ROLE_LABELS[t.role] ?? t.role}: {t.objective} ({t.status})
+                {BOT_ROLE_LABELS[t.role] ?? t.role}: {t.objective} ({formatChiaOutcomeLabel(t.status)})
               </span>
             ))}
           </div>
@@ -386,6 +399,29 @@ function ChiaWorkspaceMetrics(props: {
   );
 }
 
+function ChiaKarteTabView(props: {
+  chiaKarte: ChiaKarteResponse | null;
+  onToggleChiaKarteLearning?: (() => void) | undefined;
+  onCorrectChiaKarteEntry?: CorrectChiaKarteHandler | undefined;
+  onDeleteChiaKarteEntry?: ((id: string) => void) | undefined;
+}) {
+  if (!props.chiaKarte) {
+    return (
+      <div className="chia-empty-state" data-testid="chia-karte-empty">
+        カルテ情報はまだ読み込まれていません。
+      </div>
+    );
+  }
+  return (
+    <ChiaKarteSection
+      chiaKarte={props.chiaKarte}
+      onToggleChiaKarteLearning={props.onToggleChiaKarteLearning}
+      onCorrectChiaKarteEntry={props.onCorrectChiaKarteEntry}
+      onDeleteChiaKarteEntry={props.onDeleteChiaKarteEntry}
+    />
+  );
+}
+
 function ChiaWorkspaceBody(props: {
   tab: ChiaWorkspaceTab;
   messages: readonly ChiaChatMessage[];
@@ -401,6 +437,8 @@ function ChiaWorkspaceBody(props: {
   ops: ChiaOperationsResponse | null;
   projects: readonly import("../lib/residentAgent").ResidentProjectStatus[];
   refreshEverything: () => Promise<void>;
+  onSelectPermissionsTab: () => void;
+  onOpenSession?: ((projectId: string, sessionId: string) => void) | undefined;
   onUpdateProjectResident?: ChiaWorkspaceProps["onUpdateProjectResident"];
   chiaKarte: ChiaKarteResponse | null;
   onToggleChiaKarteLearning?: (() => void) | undefined;
@@ -426,6 +464,16 @@ function ChiaWorkspaceBody(props: {
   if (tab === "history") {
     return <ChiaHistoryPanel history={props.history} records={props.ops?.records ?? []} />;
   }
+  if (tab === "proposals") {
+    return (
+      <ChiaProposalsPanel
+        proposals={props.ops?.proposals ?? []}
+        onRefresh={props.refreshEverything}
+        onOpenPermissionsTab={props.onSelectPermissionsTab}
+        onOpenSession={props.onOpenSession}
+      />
+    );
+  }
   if (tab === "approvals") {
     return <ChiaApprovalsPanel approvals={props.ops?.approvals ?? []} onRefresh={props.refreshEverything} />;
   }
@@ -438,17 +486,13 @@ function ChiaWorkspaceBody(props: {
       />
     );
   }
-  return props.chiaKarte ? (
-    <ChiaKarteSection
+  return (
+    <ChiaKarteTabView
       chiaKarte={props.chiaKarte}
       onToggleChiaKarteLearning={props.onToggleChiaKarteLearning}
       onCorrectChiaKarteEntry={props.onCorrectChiaKarteEntry}
       onDeleteChiaKarteEntry={props.onDeleteChiaKarteEntry}
     />
-  ) : (
-    <div className="chia-empty-state" data-testid="chia-karte-empty">
-      カルテ情報はまだ読み込まれていません。
-    </div>
   );
 }
 
@@ -560,13 +604,15 @@ function useChiaWorkspaceData(params: {
 function ChiaWorkspaceTabs(props: {
   tab: ChiaWorkspaceTab;
   historyCount: number;
+  proposedCount: number;
   pendingCount: number;
   onSelectTab: (tab: ChiaWorkspaceTab) => void;
 }) {
-  const { tab, historyCount, pendingCount, onSelectTab } = props;
+  const { tab, historyCount, proposedCount, pendingCount, onSelectTab } = props;
   const items: readonly { id: ChiaWorkspaceTab; label: string }[] = [
     { id: "chat", label: "会話" },
     { id: "history", label: `活動履歴 (${historyCount})` },
+    { id: "proposals", label: `提案 (${proposedCount})` },
     { id: "approvals", label: `承認待ち (${pendingCount})` },
     { id: "permissions", label: "できること・許可" },
     { id: "karte", label: "カルテ" },
@@ -615,6 +661,15 @@ function ChiaWorkspaceOnboarding(props: {
   );
 }
 
+function computeOpsCounts(ops: ChiaOperationsResponse | null, historyCount: number) {
+  if (!ops) return { pendingCount: 0, proposedCount: 0, historyCount };
+  return {
+    pendingCount: ops.approvals.filter((a) => a.status === "pending").length,
+    proposedCount: ops.proposals.filter((p) => p.status === "proposed").length,
+    historyCount: historyCount + ops.records.length,
+  };
+}
+
 function computeWorkspaceSummary(params: {
   runtimeSummary: ChiaRuntimeSummary | undefined;
   chiaStatus: ChiaStatusResponse | null;
@@ -623,11 +678,10 @@ function computeWorkspaceSummary(params: {
   history: ChiaHistoryEntry[];
 }) {
   const summary = params.runtimeSummary ?? params.chiaStatus?.runtimeSummary;
-  const pendingCount = (params.ops?.approvals ?? []).filter((a) => a.status === "pending").length;
   const projects = params.residentStatus?.projects ?? [];
   const enabledCount = summary?.enabledProjectCount ?? projects.filter((p) => p.enabled).length;
-  const historyCount = params.history.length + (params.ops?.records.length ?? 0);
-  return { summary, pendingCount, projects, enabledCount, historyCount };
+  const counts = computeOpsCounts(params.ops, params.history.length);
+  return { summary, projects, enabledCount, ...counts };
 }
 
 export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
@@ -640,13 +694,14 @@ export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
     onRefreshResident,
   });
 
-  const { summary, pendingCount, projects, enabledCount, historyCount } = computeWorkspaceSummary({
-    runtimeSummary: state.runtimeSummary,
-    chiaStatus,
-    ops: state.ops,
-    residentStatus,
-    history: state.history,
-  });
+  const { summary, pendingCount, proposedCount, projects, enabledCount, historyCount } =
+    computeWorkspaceSummary({
+      runtimeSummary: state.runtimeSummary,
+      chiaStatus,
+      ops: state.ops,
+      residentStatus,
+      history: state.history,
+    });
 
   return (
     <div className="chia-workspace" data-testid="chia-workspace">
@@ -682,6 +737,7 @@ export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
       <ChiaWorkspaceTabs
         tab={state.tab}
         historyCount={historyCount}
+        proposedCount={proposedCount}
         pendingCount={pendingCount}
         onSelectTab={state.setTab}
       />
@@ -702,6 +758,8 @@ export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
           ops={state.ops}
           projects={projects}
           refreshEverything={state.refreshEverything}
+          onSelectPermissionsTab={() => state.setTab("permissions")}
+          onOpenSession={props.onOpenSession}
           onUpdateProjectResident={props.onUpdateProjectResident}
           chiaKarte={props.chiaKarte}
           onToggleChiaKarteLearning={props.onToggleChiaKarteLearning}

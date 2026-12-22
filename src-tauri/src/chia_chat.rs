@@ -523,7 +523,7 @@ pub fn execute_chia_chat_llm_and_intent(
     model_id: &str,
     global_paused: bool,
     now_epoch: u64,
-    llm_call: impl FnOnce(&str, &str) -> Result<String, ChiaLlmErrorInfo>,
+    llm_call: impl FnOnce(&str, &str) -> Result<String, Box<ChiaLlmErrorInfo>>,
     delegate_fn: impl FnOnce(&ProjectRecord, &str) -> Result<Vec<String>, String>,
 ) -> ChiaChatMessage {
     let context = build_chia_chat_context(summary, decision, candidates, projects, history, ops);
@@ -618,7 +618,7 @@ pub fn process_chia_chat_turn(
     model_id: &str,
     global_paused: bool,
     now_epoch: u64,
-    llm_call: impl FnOnce(&str, &str) -> Result<String, ChiaLlmErrorInfo>,
+    llm_call: impl FnOnce(&str, &str) -> Result<String, Box<ChiaLlmErrorInfo>>,
     delegate_fn: impl FnOnce(&ProjectRecord, &str) -> Result<Vec<String>, String>,
 ) -> ChiaChatMessage {
     chat_store.push_message(ChiaChatMessage {
@@ -867,7 +867,7 @@ mod tests {
             false,
             100,
             |_, _| {
-                Err(ChiaLlmErrorInfo {
+                Err(Box::new(ChiaLlmErrorInfo {
                     code: "auth_required".to_string(),
                     kind_label: "認証切れ".to_string(),
                     provider: "claude_code".to_string(),
@@ -883,7 +883,7 @@ mod tests {
                     target_project_name: None,
                     target_session_id: None,
                     target_title: None,
-                })
+                }))
             },
             |_, _| Ok(Vec::new()),
         );
@@ -905,7 +905,7 @@ mod tests {
             false,
             101,
             |_, _| {
-                Err(ChiaLlmErrorInfo {
+                Err(Box::new(ChiaLlmErrorInfo {
                     code: "rate_limited".to_string(),
                     kind_label: "レート制限".to_string(),
                     provider: "codex".to_string(),
@@ -921,7 +921,7 @@ mod tests {
                     target_project_name: None,
                     target_session_id: None,
                     target_title: None,
-                })
+                }))
             },
             |_, _| Ok(Vec::new()),
         );

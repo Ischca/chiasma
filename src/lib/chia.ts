@@ -2162,6 +2162,37 @@ export async function rejectChiaOperation(
   return { ok: true, approval: parseApprovalItem(data["approval"]) ?? undefined };
 }
 
+export async function startChiaProposal(
+  proposalId: string
+): Promise<{ ok: boolean; proposal?: ChiaTaskProposal | undefined; error?: string | undefined }> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/proposals/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ proposalId }),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") {
+    return { ok: false, error: typeof data?.["error"] === "string" ? data["error"] : "提案タスクの着手に失敗しました" };
+  }
+  return { ok: true, proposal: parseTaskProposal(data["proposal"]) ?? undefined };
+}
+
+export async function dismissChiaProposal(
+  proposalId: string,
+  reason?: string
+): Promise<{ ok: boolean; proposal?: ChiaTaskProposal | undefined; error?: string | undefined }> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/proposals/dismiss`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ proposalId, reason }),
+  });
+  const data = await readJsonRecord(res);
+  if (!data || data["status"] !== "ok") {
+    return { ok: false, error: typeof data?.["error"] === "string" ? data["error"] : "提案の見送りに失敗しました" };
+  }
+  return { ok: true, proposal: parseTaskProposal(data["proposal"]) ?? undefined };
+}
+
 export async function fetchChiaOperationSettings(
   projectId: string
 ): Promise<ChiaProjectOperationSettingsResponse | null> {

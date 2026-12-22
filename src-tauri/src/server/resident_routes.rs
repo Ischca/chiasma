@@ -639,6 +639,45 @@ fn handle_operations_reject(state: &DesktopAppState, body: &str) -> String {
     }
 }
 
+fn handle_proposals_start(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(proposal_id) = parsed.get("proposalId").and_then(JsonValue::as_str) else {
+        return json_err("proposalId が必要です");
+    };
+    let now_epoch = crate::now_epoch_secs();
+    let res =
+        crate::resident_agent::start_chia_proposal_with_launcher(state, proposal_id, now_epoch, None);
+    state.emit_chia_activity_update("proposal_started");
+    match res {
+        Ok(item) => JsonObjectBuilder::new()
+            .str("status", "ok")
+            .val("proposal", item.to_json_value())
+            .build_string(),
+        Err(e) => json_err(&e),
+    }
+}
+
+fn handle_proposals_dismiss(state: &DesktopAppState, body: &str) -> String {
+    let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+    let Some(proposal_id) = parsed.get("proposalId").and_then(JsonValue::as_str) else {
+        return json_err("proposalId が必要です");
+    };
+    let reason = parsed
+        .get("reason")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let now_epoch = crate::now_epoch_secs();
+    let res = crate::resident_agent::dismiss_chia_proposal(state, proposal_id, reason, now_epoch);
+    state.emit_chia_activity_update("proposal_dismissed");
+    match res {
+        Ok(item) => JsonObjectBuilder::new()
+            .str("status", "ok")
+            .val("proposal", item.to_json_value())
+            .build_string(),
+        Err(e) => json_err(&e),
+    }
+}
+
 fn compute_state_runtime_summary(state: &DesktopAppState) -> crate::chia_chat::ChiaRuntimeSummary {
     let projects = lock_or_recover(&state.project_registry).projects.clone();
     let mgr = lock_or_recover(&state.resident_agent);
@@ -750,11 +789,7 @@ fn handle_chia_chat_post(state: &DesktopAppState, body: &str) -> String {
         &model_id,
         global_paused,
         now_epoch,
-        |prompt, system_prompt| {
-            state
-                .invoke_chia_llm_detailed(prompt, system_prompt)
-                .map_err(|b| *b)
-        },
+        |prompt, system_prompt| state.invoke_chia_llm_detailed(prompt, system_prompt),
         |proj, objective| {
             let sid = format!("chia-chat-{}", proj.id);
             state
@@ -899,6 +934,8 @@ impl LocalBridgeServer {
             }
             ("POST", "/api/chia/operations/approve") => handle_operations_approve(state, body),
             ("POST", "/api/chia/operations/reject") => handle_operations_reject(state, body),
+            ("POST", "/api/chia/proposals/start") => handle_proposals_start(state, body),
+            ("POST", "/api/chia/proposals/dismiss") => handle_proposals_dismiss(state, body),
             ("GET", "/api/chia/operations/settings") => {
                 handle_operations_settings_get(state, _raw_target)
             }
