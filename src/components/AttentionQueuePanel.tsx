@@ -23,6 +23,16 @@ import {
 import { IconCheck, IconChevronRight, IconEpic, IconExternalIde } from "./Icons";
 import { useProviderAuthActions } from "./ProviderAuthContext";
 import { useChiaResidentEntity, WorkEntityStatusPill } from "./WorkEntityStatusPill";
+import type { WorkEntity } from "../lib/workEntity";
+import { FAILURE_ACTION_IDS, pickWorkEntityActions, type WorkEntityActionId } from "../lib/workEntityActions";
+import { fromChiaResident } from "../lib/workEntityAdapters/chiaResident";
+import { WorkEntityActionBar, type WorkEntityActionHandler } from "./WorkEntityActionBar";
+
+const RESIDENT_TOGGLE_IDS: readonly WorkEntityActionId[] = ["pause_resident", "resume_resident"];
+const SUMMARY_FAILURE_TEST_IDS = {
+  open_provider_login: "attention-open-provider-login",
+  retry_evaluate: "attention-retry-chia-eval",
+} as const;
 
 export interface AttentionQueuePanelProps {
   items: AttentionQueueItem[];
@@ -39,9 +49,8 @@ export interface AttentionQueuePanelProps {
   onDelegateToChia?: ((objective: string) => Promise<boolean>) | undefined;
   onToggleAutoResume: () => void;
   onTogglePauseAutoResume: () => void;
-  onToggleResidentPause?: (() => void) | undefined;
-  onOpenProviderLogin?: (() => void) | undefined;
-  onRetryChiaEvaluate?: (() => void) | undefined;
+  /** Chia の一時停止・再開・再評価・認証設定の実行口（Chia 画面やセッションと共通）。 */
+  onWorkEntityAction?: WorkEntityActionHandler | undefined;
   onOpenSession: (item: AttentionQueueItem) => void;
   onSelectDecisionOption: (item: AttentionQueueItem, option: DecisionOption) => void;
 }
@@ -403,8 +412,8 @@ function ChiaLlmTechDetails(props: {
 function ChiaSummaryLlmError(props: {
   chiaActivity: ChiaActivityState | undefined;
   chiaStatus: ChiaStatusResponse | null | undefined;
-  onOpenProviderLogin?: (() => void) | undefined;
-  onRetryChiaEvaluate?: (() => void) | undefined;
+  residentEntity: WorkEntity | undefined;
+  onWorkEntityAction?: WorkEntityActionHandler | undefined;
 }) {
   const err = resolveSummaryLlmError(props.chiaActivity, props.chiaStatus);
   if (!err) return null;
@@ -433,30 +442,19 @@ function ChiaSummaryLlmError(props: {
         <div className="chia-llm-error-recovery" data-testid="chia-attention-error-recovery">
           補足・推奨操作: {err.recoveryAction || desc.nextAction}
         </div>
-        <div className="chia-llm-error-actions">
-          {err.authRequired && props.onOpenProviderLogin && (
-            <button
-              type="button"
-              className="btn-primary-sm"
-              style={{ outline: "none" }}
-              data-testid="attention-open-provider-login"
-              onClick={() => props.onOpenProviderLogin?.()}
-            >
-              アカウント別ログイン画面へ
-            </button>
-          )}
-          {props.onRetryChiaEvaluate && (
-            <button
-              type="button"
-              className="btn-secondary-sm"
-              style={{ outline: "none" }}
-              data-testid="attention-retry-chia-eval"
-              onClick={() => props.onRetryChiaEvaluate?.()}
-            >
-              再試行
-            </button>
-          )}
-        </div>
+        {props.residentEntity && props.onWorkEntityAction && (
+          <div className="chia-llm-error-actions">
+            <WorkEntityActionBar
+              entity={props.residentEntity}
+              ids={FAILURE_ACTION_IDS}
+              mode="text"
+              onAction={props.onWorkEntityAction}
+              primaryClassName="btn-primary-sm"
+              secondaryClassName="btn-secondary-sm"
+              testIds={SUMMARY_FAILURE_TEST_IDS}
+            />
+          </div>
+        )}
       </div>
       <ChiaLlmTechDetails
         providerLabel={err.providerLabel}
@@ -560,8 +558,8 @@ function ChiaSummaryBanner(props: {
   chiaAgent: AgentKind;
   canDelegateToChia: boolean;
   onDelegateToChia: ((objective: string) => Promise<boolean>) | undefined;
-  onOpenProviderLogin?: (() => void) | undefined;
-  onRetryChiaEvaluate?: (() => void) | undefined;
+  residentEntity: WorkEntity | undefined;
+  onWorkEntityAction?: WorkEntityActionHandler | undefined;
 }) {
   const {
     chiaActivity,
@@ -571,8 +569,6 @@ function ChiaSummaryBanner(props: {
     chiaAgent,
     canDelegateToChia,
     onDelegateToChia,
-    onOpenProviderLogin,
-    onRetryChiaEvaluate,
   } = props;
   const auth = useProviderAuthActions();
   if (!chiaActivity && !chiaStatus && !canDelegateToChia) return null;
@@ -605,8 +601,8 @@ function ChiaSummaryBanner(props: {
           <ChiaSummaryLlmError
             chiaActivity={chiaActivity}
             chiaStatus={chiaStatus}
-            onOpenProviderLogin={onOpenProviderLogin}
-            onRetryChiaEvaluate={onRetryChiaEvaluate}
+            residentEntity={props.residentEntity}
+            onWorkEntityAction={props.onWorkEntityAction}
           />
           <ChiaParallelApprovalBanner chiaActivity={chiaActivity} chiaStatus={chiaStatus} />
         </>
@@ -672,9 +668,7 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
     onDelegateToChia,
     onToggleAutoResume,
     onTogglePauseAutoResume,
-    onToggleResidentPause,
-    onOpenProviderLogin,
-    onRetryChiaEvaluate,
+    onWorkEntityAction,
     onOpenSession,
     onSelectDecisionOption,
   } = props;
@@ -682,27 +676,38 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
   const [pendingControl, setPendingControl] = useState<AttentionControlMeta | null>(null);
   const auth = useProviderAuthActions();
   const sortedItems = useMemo(() => sortAttentionItems(items, sortMode), [items, sortMode]);
+  const residentEntity = useMemo(
+    () => (chiaActivity ? fromChiaResident({ activity: chiaActivity, status: chiaStatus ?? null, operations: null }) : undefined),
+    [chiaActivity, chiaStatus]
+  );
+  // 一時停止と再開は Chia の操作の一覧から引く。ボタンの文言と送る要求を同じ判定にそろえる。
+  const residentToggle = residentEntity ? pickWorkEntityActions(residentEntity, RESIDENT_TOGGLE_IDS)[0] : undefined;
+  const residentPausedNow = residentToggle ? residentToggle.request.id === "resume_resident" : Boolean(residentPaused);
   const controlsMeta = useMemo(
     () =>
       buildAttentionControlsMeta({
         queueCount: items.length,
         activeBotCount: chiaActivity?.activeBots.length ?? 0,
-        residentActive: Boolean(residentActive && onToggleResidentPause),
-        residentPaused: Boolean(residentPaused),
+        residentActive: Boolean(residentActive && onWorkEntityAction && residentToggle),
+        residentPaused: residentPausedNow,
         autoResumeEnabled,
         autoResumePaused,
       }),
-    [items.length, chiaActivity?.activeBots.length, residentActive, onToggleResidentPause, residentPaused, autoResumeEnabled, autoResumePaused]
+    [items.length, chiaActivity?.activeBots.length, residentActive, onWorkEntityAction, residentToggle, residentPausedNow, autoResumeEnabled, autoResumePaused]
   );
 
   const executeControlAction = (id: AttentionControlActionId) => {
-    if (id === "resident_pause") onToggleResidentPause?.();
-    else if (id === "auto_resume_toggle") onToggleAutoResume();
-    else onTogglePauseAutoResume();
+    if (id === "auto_resume_toggle") onToggleAutoResume();
+    else if (id === "auto_resume_pause") onTogglePauseAutoResume();
     setPendingControl(null);
   };
 
-  const handleControlClick = (ctrl: AttentionControlMeta) => {
+  const handleControlClick = (ctrl: AttentionControlMeta, event: React.MouseEvent<HTMLButtonElement>) => {
+    if (ctrl.id === "resident_pause") {
+      // 確認は共通の実行口が Chia 全体の操作として挟む。
+      if (residentEntity && residentToggle) onWorkEntityAction?.(residentEntity, residentToggle, event);
+      return;
+    }
     if (ctrl.requiresConfirm) {
       setPendingControl((prev) => (prev?.id === ctrl.id ? null : ctrl));
       return;
@@ -755,7 +760,7 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
                   }
                   className={`board-sliders-btn ${
                     ctrl.id === "resident_pause"
-                      ? residentPaused
+                      ? residentPausedNow
                         ? "is-paused"
                         : "active"
                       : ctrl.id === "auto_resume_toggle"
@@ -767,7 +772,7 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
                           : ""
                   }`}
                   style={{ outline: "none" }}
-                  onClick={() => handleControlClick(ctrl)}
+                  onClick={(event) => handleControlClick(ctrl, event)}
                 >
                   <span>{ctrl.buttonLabel}</span>
                 </button>
@@ -820,8 +825,8 @@ export const AttentionQueuePanel = React.memo<AttentionQueuePanelProps>((props) 
         chiaAgent={chiaAgent ?? "claude_code"}
         canDelegateToChia={Boolean(canDelegateToChia)}
         onDelegateToChia={onDelegateToChia}
-        onOpenProviderLogin={onOpenProviderLogin}
-        onRetryChiaEvaluate={onRetryChiaEvaluate}
+        residentEntity={residentEntity}
+        onWorkEntityAction={onWorkEntityAction}
       />
 
       {items.length === 0 ? (

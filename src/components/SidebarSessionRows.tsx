@@ -11,9 +11,6 @@ import { SessionStatusMark } from "./SessionStatusMark";
 import { ROW_ACTION_IDS } from "../lib/workEntityActions";
 import { WorkEntityActionBar, type WorkEntityActionHandler } from "./WorkEntityActionBar";
 import { WorkEntityKindIcon, WorkEntityRow } from "./WorkEntityRow";
-
-/** 行のボタンからアーカイブしたときの理由。復元できることを残す。 */
-const MANUAL_ARCHIVE_REASON = "手動アーカイブ（いつでも復元可）";
 import type {
   CenterMode,
   EpicGroup,
@@ -50,12 +47,8 @@ export interface SidebarSubSessionTreeProps extends SessionLinkOpenHandlers {
   setSelectedQuickId: React.Dispatch<React.SetStateAction<string | null>>;
   setSelectedSubItemId: React.Dispatch<React.SetStateAction<string | null>>;
   setCenterMode: React.Dispatch<React.SetStateAction<CenterMode>>;
-  handleCompressSubItem: (
-    epicId: string,
-    item: EpicSubItem,
-    reason: string,
-    e?: React.MouseEvent
-  ) => void;
+  /** 行の操作（名前変更・アーカイブ）の実行口。ヘッダーや Chia と同じ処理を呼ぶ。 */
+  onWorkEntityAction: WorkEntityActionHandler;
 }
 
 /** 紐付けバッジは、行の右端にある操作ボタンの枠に重ねる。ホバーで操作ボタンに入れ替わり、行の幅も高さも増やさない。 */
@@ -100,13 +93,6 @@ const SidebarSubSessionRow = React.memo<SidebarSubSessionRowProps>((props) => {
     [sub, epic, managedStatus]
   );
   const isSubSelected = !props.selectedQuickId && props.selectedSubItemId === sub.id;
-  const onRowAction: WorkEntityActionHandler = (_entity, action, e) => {
-    if (action.request.id === "rename") {
-      props.startEditingTitle({ kind: "sub_item", id: sub.id, epicId: epic.id, surface: "sidebar" }, sub.title, e);
-    } else if (action.request.id === "archive") {
-      props.handleCompressSubItem(epic.id, sub, MANUAL_ARCHIVE_REASON, e);
-    }
-  };
   const isEditingSub =
     props.editingTitleTarget?.surface === "sidebar" &&
     props.editingTitleTarget.kind === "sub_item" &&
@@ -151,7 +137,7 @@ const SidebarSubSessionRow = React.memo<SidebarSubSessionRowProps>((props) => {
             onOpenIssue={props.onOpenIssue}
             onOpenPr={props.onOpenPr}
           />
-          <WorkEntityActionBar entity={entity} ids={ROW_ACTION_IDS} mode="row" onAction={onRowAction} />
+          <WorkEntityActionBar entity={entity} ids={ROW_ACTION_IDS} mode="row" onAction={props.onWorkEntityAction} />
         </>
       }
     />
@@ -368,7 +354,7 @@ export const SidebarEpicRow = React.memo<SidebarEpicRowProps>((props) => {
             setSelectedQuickId={props.setSelectedQuickId}
             setSelectedSubItemId={props.setSelectedSubItemId}
             setCenterMode={props.setCenterMode}
-            handleCompressSubItem={props.handleCompressSubItem}
+            onWorkEntityAction={props.onWorkEntityAction}
           />
         )}
     </div>
@@ -394,12 +380,8 @@ export interface SidebarQuickRowProps extends SessionLinkOpenHandlers {
   setSelectedQuickId: React.Dispatch<React.SetStateAction<string | null>>;
   setSelectedSubItemId: React.Dispatch<React.SetStateAction<string | null>>;
   setCenterMode: React.Dispatch<React.SetStateAction<CenterMode>>;
-  handleTogglePinQuickSession: (quickId: string, e?: React.MouseEvent) => void;
-  handleCompressQuickSession: (
-    qs: QuickStandaloneSession,
-    reason: string,
-    e?: React.MouseEvent
-  ) => void;
+  /** 行の操作（ピン留め・名前変更・アーカイブ）の実行口。ヘッダーや Chia と同じ処理を呼ぶ。 */
+  onWorkEntityAction: WorkEntityActionHandler;
 }
 
 export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
@@ -413,15 +395,6 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
     props.editingTitleTarget?.surface === "sidebar" &&
     props.editingTitleTarget.kind === "quick" &&
     props.editingTitleTarget.id === qs.id;
-  const onRowAction: WorkEntityActionHandler = (_entity, action, e) => {
-    if (action.request.id === "pin") {
-      props.handleTogglePinQuickSession(qs.id, e);
-    } else if (action.request.id === "rename") {
-      props.startEditingTitle({ kind: "quick", id: qs.id, surface: "sidebar" }, qs.title, e);
-    } else if (action.request.id === "archive") {
-      props.handleCompressQuickSession(qs, MANUAL_ARCHIVE_REASON, e);
-    }
-  };
 
   return (
     <WorkEntityRow
@@ -469,7 +442,7 @@ export const SidebarQuickRow = React.memo<SidebarQuickRowProps>((props) => {
             onOpenIssue={props.onOpenIssue}
             onOpenPr={props.onOpenPr}
           />
-          <WorkEntityActionBar entity={entity} ids={ROW_ACTION_IDS} mode="row" onAction={onRowAction} />
+          <WorkEntityActionBar entity={entity} ids={ROW_ACTION_IDS} mode="row" onAction={props.onWorkEntityAction} />
         </>
       }
     />

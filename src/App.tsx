@@ -10175,7 +10175,7 @@ export function App() {
       setSelectedSubItemId={setSelectedSubItemId}
       setCenterMode={setCenterMode}
       handleArchiveEpic={handleArchiveEpic}
-      handleCompressSubItem={handleCompressSubItem}
+      onWorkEntityAction={workEntityDispatch.onAction}
       handleBundleQuickSessionIntoEpic={handleBundleQuickSessionIntoEpic}
       handleMoveSubItemBetweenEpics={handleMoveSubItemBetweenEpics}
       onOpenIssue={openGitHubIssueInView}
@@ -10201,8 +10201,7 @@ export function App() {
       setSelectedQuickId={setSelectedQuickId}
       setSelectedSubItemId={setSelectedSubItemId}
       setCenterMode={setCenterMode}
-      handleTogglePinQuickSession={handleTogglePinQuickSession}
-      handleCompressQuickSession={handleCompressQuickSession}
+      onWorkEntityAction={workEntityDispatch.onAction}
       onOpenIssue={openGitHubIssueInView}
       onOpenPr={openGitHubPrInView}
     />
@@ -10897,9 +10896,7 @@ export function App() {
               onDelegateToChia={handleDelegateToChia}
               onToggleAutoResume={() => setAutoResumeEnabled((v) => !v)}
               onTogglePauseAutoResume={() => setAutoResumePaused((v) => !v)}
-              onToggleResidentPause={() => void handleToggleResidentPause()}
-              onOpenProviderLogin={handleOpenProviderLogin}
-              onRetryChiaEvaluate={handleRetryChiaEvaluate}
+              onWorkEntityAction={workEntityDispatch.onAction}
               onOpenSession={(item) => {
                 const target = resolveAttentionItemTarget(item);
                 workEntityDispatch.openEntity(target.ref, target.section);

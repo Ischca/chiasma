@@ -9,7 +9,7 @@ import type { EpicGroup, EpicSubItem, QuickStandaloneSession } from "../types/ka
 const MANUAL_ARCHIVE_REASON = "手動アーカイブ（いつでも復元可）";
 const INTERRUPT_SUMMARY = "利用者が中断しました";
 
-type TitleTarget = { kind: "sub_item" | "quick"; id: string; epicId?: string | undefined; surface: "main" };
+type TitleTarget = { kind: "sub_item" | "quick"; id: string; epicId?: string | undefined; surface: "sidebar" };
 
 /** App が持つ既存のハンドラと状態。共通の操作はここに渡した処理だけを呼ぶ。 */
 export interface WorkEntityDispatchDeps {
@@ -69,13 +69,14 @@ function buildEffects(deps: WorkEntityDispatchDeps): WorkEntityActionEffects {
   const afterBotChange = () => void deps.refreshResident();
   return {
     open: (ref, section) => openEntity(ref, section, deps),
+    // 名前の変更は一覧の行にだけ出すので、行の中で入力欄を開く。
     rename: (ref) => {
       const found = findSession(ref, deps);
       if (found?.kind === "quick") {
-        deps.startEditingTitle({ kind: "quick", id: found.session.id, surface: "main" }, found.session.title);
+        deps.startEditingTitle({ kind: "quick", id: found.session.id, surface: "sidebar" }, found.session.title);
       } else if (found?.kind === "sub") {
         deps.startEditingTitle(
-          { kind: "sub_item", id: found.session.id, epicId: found.epicId, surface: "main" },
+          { kind: "sub_item", id: found.session.id, epicId: found.epicId, surface: "sidebar" },
           found.session.title
         );
       }

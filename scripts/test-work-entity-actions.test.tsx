@@ -112,6 +112,35 @@ describe("Chia で実行できない操作の扱い", () => {
   });
 });
 
+describe("動けない理由の欄から直す操作", () => {
+  it("一時停止中でも、今の判断で起きた認証エラーなら再開・再評価・認証設定を出す", () => {
+    const entity = fromChiaResident({
+      activity: makeActivity("paused", { llmError: makeLlmError() }),
+      status: makeChiaStatus({ paused: true }),
+      operations: null,
+    });
+    expect(ids(entity.actions)).toEqual(["open", "resume_resident", "retry_evaluate", "open_settings", "open_provider_login"]);
+    expect(ids(pickWorkEntityActions(entity, FAILURE_ACTION_IDS))).toEqual(["open_provider_login", "retry_evaluate"]);
+  });
+
+  it("失敗の欄のボタンは既存の test id と見た目の class を保つ", () => {
+    const entity = chia("monitoring", { llmError: makeLlmError() });
+    const html = renderToStaticMarkup(
+      <WorkEntityActionBar
+        entity={entity}
+        ids={FAILURE_ACTION_IDS}
+        mode="text"
+        primaryClassName="btn-primary-sm"
+        secondaryClassName="btn-secondary-sm"
+        testIds={{ open_provider_login: "attention-open-provider-login", retry_evaluate: "attention-retry-chia-eval" }}
+        onAction={noop}
+      />
+    );
+    expect(html).toMatch(/class="btn-primary-sm"[^>]*data-testid="attention-open-provider-login"/);
+    expect(html).toMatch(/class="btn-secondary-sm"[^>]*data-testid="attention-retry-chia-eval"/);
+  });
+});
+
 describe("行のボタンは今の見た目と読み上げを保つ", () => {
   it("単発セッションはピン留め・名前変更・アーカイブの順で、既存のクラスと aria-label を出す", () => {
     const entity = fromQuickSession(makeQuick({ title: "作業", pinned: true }));

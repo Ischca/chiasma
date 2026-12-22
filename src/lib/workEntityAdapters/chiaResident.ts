@@ -67,10 +67,20 @@ function resolveAttentionCount(
 
 const DISCONNECTED_REASON = "Chia に接続できません";
 
+/**
+ * 再評価と認証設定は、一時停止中や未設定で失敗の表示を隠しているときも、今の判断で起きた失敗
+ * （`activity.llmError`）なら出す。「動けない理由」の欄から直せるようにするため。
+ * 状態の応答に残った古い失敗は、表示と同じく一時停止中・未設定では使わない。
+ */
+function resolveRecoveryNeeds(activity: ChiaActivityState, status: ChiaStatusResponse | null) {
+  const error = activity.llmError ?? resolveVisibleChiaLlmError(activity, status);
+  const llmReason = status?.runtimeSummary?.inactiveReasons.includes("llm_error") ?? false;
+  return { retry: Boolean(error) || llmReason, login: error?.authRequired === true };
+}
+
 function buildResidentActions(
   activity: ChiaActivityState,
-  status: ChiaStatusResponse | null,
-  failure: WorkEntityFailure | undefined
+  status: ChiaStatusResponse | null
 ): readonly WorkEntityAction[] {
   const paused = activity.phase === "paused" || Boolean(status?.paused);
   // 接続できない間は、Chia に届く操作を押せない状態で出す（画面を開く・設定は手元で済むので押せる）。
@@ -87,11 +97,12 @@ function buildResidentActions(
         }
       : { request: { id: "pause_resident" }, label: "一時停止", disabledReason: unreachable, scope: "global" },
   ];
-  if (failure) {
+  const recovery = resolveRecoveryNeeds(activity, status);
+  if (recovery.retry) {
     actions.push({ request: { id: "retry_evaluate" }, label: "再評価", disabledReason: unreachable, scope: "entity" });
   }
   actions.push({ request: { id: "open_settings" }, label: "モデル・外見設定", scope: "entity" });
-  if (failure?.authRequired) {
+  if (recovery.login) {
     actions.push({
       request: { id: "open_provider_login" },
       label: "認証設定を開く",
@@ -132,7 +143,7 @@ export function fromChiaResident(input: ChiaResidentAdapterInput): WorkEntity {
     title: CHIA_RESIDENT_TITLE,
     agent: isAgentKind(agent) ? agent : undefined,
     status: entityStatus,
-    actions: buildResidentActions(activity, status, failure),
+    actions: buildResidentActions(activity, status),
     approvals,
     extension: {
       kind: "chia_resident",
