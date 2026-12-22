@@ -75,6 +75,7 @@ impl LocalBridgeServer {
         );
         match resolved {
             Ok(success) => {
+                super::github_cache::invalidate_repo(&repo_dir);
                 let branch = delete_branch.then(|| Self::delete_pr_remote_branch_safely(&repo_dir, num));
                 Self::merge_success_json(&success, branch.as_ref())
             }
