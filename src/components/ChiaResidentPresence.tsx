@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { formatChiaTargetLabel, resolveVisibleChiaLlmError } from "../lib/chiaLabels";
 import { formatHierarchicalStatus } from "../lib/statusHierarchy";
 import {
   formatLlmErrorTargetLabel,
@@ -70,28 +71,6 @@ function resolvePopoverRationale(
   return matchesProject && matchesSession && topCand.reason ? topCand.reason : chiaActivity.workSummary;
 }
 
-function resolvePopoverLlmError(
-  chiaActivity: ChiaActivityState,
-  chiaStatus: ChiaStatusResponse | null
-) {
-  const pausedOrDisabled = chiaActivity.phase === "paused" || chiaActivity.phase === "disabled";
-  return pausedOrDisabled ? undefined : (chiaActivity.llmError ?? chiaStatus?.llmError);
-}
-
-function joinProjectAndSession(
-  projectLabel: string | undefined,
-  sessionLabel: string | undefined
-): string {
-  if (projectLabel && sessionLabel) return `${projectLabel} / ${sessionLabel}`;
-  return projectLabel ?? sessionLabel ?? "";
-}
-
-function formatChiaTargetLabel(chiaActivity: ChiaActivityState): string {
-  const projectLabel = chiaActivity.targetProjectName ?? chiaActivity.targetProjectId;
-  const sessionLabel = chiaActivity.targetTitle ?? chiaActivity.targetSessionId;
-  return joinProjectAndSession(projectLabel, sessionLabel);
-}
-
 function ChiaPopoverLlmError(props: {
   chiaActivity: ChiaActivityState;
   chiaStatus: ChiaStatusResponse | null;
@@ -99,7 +78,7 @@ function ChiaPopoverLlmError(props: {
   onOpenProviderLogin?: (() => void) | undefined;
   onRetryChiaEvaluate?: (() => void) | undefined;
 }) {
-  const err = resolvePopoverLlmError(props.chiaActivity, props.chiaStatus);
+  const err = resolveVisibleChiaLlmError(props.chiaActivity, props.chiaStatus);
   if (!err) return null;
   const modelSuffix = err.modelId ? ` / ${err.modelId}` : "";
   const errorTargetLabel = formatLlmErrorTargetLabel(err, props.chiaStatus);

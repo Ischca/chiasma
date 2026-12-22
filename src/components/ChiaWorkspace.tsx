@@ -16,12 +16,12 @@ import {
 } from "../lib/chia";
 import { isImeComposingEvent } from "../lib/ime";
 import type { ResidentPermission, ResidentStatusResponse } from "../lib/residentAgent";
+import { formatChiaOutcomeLabel } from "../lib/chiaLabels";
 import { ChiaAvatar, chiaActivityPhaseToMood } from "./ChiaAvatar";
 import {
   ChiaApprovalsPanel,
   ChiaHistoryPanel,
   ChiaProposalsPanel,
-  formatChiaOutcomeLabel,
   formatEpochShort,
 } from "./ChiaActivityPanel";
 import { ChiaKarteSection, type CorrectChiaKarteHandler } from "./ChiaKarteSection";

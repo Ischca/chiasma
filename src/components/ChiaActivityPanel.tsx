@@ -9,31 +9,8 @@ import {
   type ChiaOperationRecord,
   type ChiaTaskProposal,
 } from "../lib/chia";
+import { formatChiaOutcomeLabel } from "../lib/chiaLabels";
 import { isImeComposingEvent } from "../lib/ime";
-
-const CHIA_STATUS_LABELS: Record<string, string> = {
-  executed: "実行済み",
-  failed: "失敗",
-  rejected: "却下",
-  invalidated: "無効化",
-  pending: "承認待ち",
-  skipped: "見送り",
-  patrol: "巡回",
-  paused: "一時停止",
-  resumed: "再開",
-  proposed: "提案中",
-  started: "着手済み",
-  dismissed: "見送り",
-  running: "実行中",
-  queued: "待機中",
-  completed: "完了",
-  done: "完了",
-  cancelled: "中断",
-};
-
-export function formatChiaOutcomeLabel(raw: string): string {
-  return CHIA_STATUS_LABELS[raw] ?? raw;
-}
 
 export function formatEpochShort(epoch?: number): string {
   if (!epoch || epoch <= 0) return "未記録";
