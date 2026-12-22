@@ -320,6 +320,25 @@ body {
   background: #666;
 }
 
+/* 一時停止: 中が空の輪に2本線。未接続: 破線の輪。どちらも色ではなく形で区別する */
+.status-mark-paused {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+  color: #a1a1aa;
+}
+
+.mini-health-dot.offline {
+  width: 8px;
+  height: 8px;
+  min-width: 8px;
+  background: transparent;
+  border: 1.4px dashed #a1a1aa;
+}
+
 .left-sidebar-footer {
   border-top: 1px solid var(--border-color);
   padding-top: 10px;
