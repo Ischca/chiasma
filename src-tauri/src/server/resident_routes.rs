@@ -203,12 +203,20 @@ fn handle_bots_delegate(state: &DesktopAppState, body: &str) -> String {
         .get("engineKind")
         .and_then(JsonValue::as_str)
         .unwrap_or("orchestrator");
-    let agent_override = parsed.get("agent").and_then(JsonValue::as_str);
+    let agent_override = match crate::chia_bots::read_agent_override(parsed.get("agent")) {
+        Ok(agent) => agent,
+        Err(reason) => return json_err(reason),
+    };
     let worktree_path = parsed.get("worktreePath").and_then(JsonValue::as_str);
-    let parent_depth = parsed
-        .get("parentDepth")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(0) as u8;
+    let parent_depth = match parsed.get("parentDepth") {
+        None => 0,
+        Some(value) => {
+            let Some(depth) = value.as_u64().and_then(|n| u8::try_from(n).ok()) else {
+                return json_err("parentDepth は 0 から 255 の整数で指定してください");
+            };
+            depth
+        }
+    };
 
     let Some(proj) = lock_or_recover(&state.project_registry)
         .projects

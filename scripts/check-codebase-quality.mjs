@@ -128,11 +128,12 @@ if (memoPropViolations === 0) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Zero production .unwrap() across ALL Rust modules (src-tauri/src & crates/agent-kanban-core/src)
+// 3. アプリと両方のライブラリで本番コードの .unwrap() を禁止する。
 // ---------------------------------------------------------------------------
 const rustFiles = [
   ...walkFiles("src-tauri/src", [".rs"]),
   ...walkFiles("crates/agent-kanban-core/src", [".rs"]),
+  ...walkFiles("crates/chiasma-agent-core/src", [".rs"]),
 ];
 let unwrapViolations = 0;
 for (const file of rustFiles) {

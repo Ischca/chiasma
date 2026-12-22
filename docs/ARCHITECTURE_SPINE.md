@@ -54,6 +54,10 @@ Supported providers across all engines: `claude_code`, `codex`, `antigravity`.
 - **Frontend -> Rust Bridge**: All `fetch` / `apiFetch` calls in `src/` targeting `/api/...` must resolve to an active route in `src-tauri/src/server/` (`mod.rs`, `session_routes.rs`, `workspace_routes.rs`, `worktree_routes.rs`, `harness_routes.rs`, `browser_routes.rs`).
 - **Agent -> MCP Server**: All tools registered in `crates/agent-kanban-core/src/mcp.rs` must be handled in `KanbanMcpServer::handle_tool_call` or `src-tauri/src/server/harness_routes.rs`.
 
+## エージェントの共通判定
+
+[`chiasma-agent-core`](../crates/chiasma-agent-core/README.md) はホストから受け取った値を検証する。`src-tauri/src/chia_bots.rs` が委任計画、依存関係、再試行を、`chia_karte.rs` が定型語彙を、`cli_llm.rs` が失敗の分類を使用する。`agent-kanban-core/src/runner.rs` は同じプロバイダー識別子を使う。L1 の認証・モデル設定や L2〜L4 の文脈、プロジェクトごとの権限、計画の永続化は既存のホスト側で扱う。ライブラリを導入しても他アプリへのデータ転送は始まらない。
+
 ## 5. Verification Commands
 - `bun run check:wiring` — Runs `scripts/check-architecture-wiring.mjs` to verify:
   - `docs`: Required guardrail & architecture docs exist.

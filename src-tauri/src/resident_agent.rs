@@ -3514,6 +3514,9 @@ impl DesktopAppState {
         worktree_path: Option<&str>,
         parent_depth: u8,
     ) -> Result<(String, Vec<crate::chia_bots::ChiaBotTask>), String> {
+        // 再帰委任や不明な明示指定は依頼内容をモデルへ渡す前に打ち切る。
+        crate::chia_bots::validate_parent_depth(parent_depth)?;
+        crate::chia_bots::validate_agent_override(agent_override)?;
         self.validate_chia_delegation_target(proj, session_id)?;
         let (karte_hint, growth_desc) = {
             let mgr = lock_or_recover(&self.resident_agent);
@@ -3872,7 +3875,9 @@ impl DesktopAppState {
             if mgr.runtime.global_paused {
                 return;
             }
-            if mgr.chia.integrated_session_keys.contains(plan_key) {
+            if mgr.chia.integrated_session_keys.contains(plan_key)
+                || mgr.chia.bots.synthesis_blocked(plan_key)
+            {
                 return;
             }
             let related: Vec<&crate::chia_bots::ChiaBotTask> = mgr
@@ -4488,7 +4493,7 @@ impl DesktopAppState {
         now_epoch: u64,
     ) {
         {
-            let mgr = lock_or_recover(&self.resident_agent);
+            let mut mgr = lock_or_recover(&self.resident_agent);
             let still_queued = mgr
                 .chia
                 .bots
@@ -4496,6 +4501,10 @@ impl DesktopAppState {
                 .iter()
                 .any(|t| t.id == task.id && t.status == "queued");
             if !still_queued || !mgr.chia.bots.bot_accepts_dispatch(&task.bot_id) {
+                return;
+            }
+            if crate::chia_bots::validate_agent_override(task.agent_override.as_deref()).is_err() {
+                mgr.chia.bots.reject_invalid_agent(task, now_epoch);
                 return;
             }
         }
@@ -4531,7 +4540,7 @@ impl DesktopAppState {
             proj.default_agent.as_deref(),
         );
         let (agent_slug, effective_model_variant) = match task.agent_override.as_deref() {
-            Some(ov) if crate::subagents::supported_agent(ov) => {
+            Some(ov) => {
                 let mv = if ov == resolved_role.agent {
                     resolved_role.model_variant()
                 } else {
@@ -4539,7 +4548,7 @@ impl DesktopAppState {
                 };
                 (ov.to_string(), mv)
             }
-            _ => (
+            None => (
                 resolved_role.agent.clone(),
                 resolved_role.model_variant(),
             ),

@@ -4,6 +4,8 @@ use crate::{kill_child_process_group, subagents, DesktopAppState};
 use agent_kanban_core::{
     adapters::antigravity::AntigravityAdapter, lock_or_recover, worktree::WorktreeManager,
 };
+use chiasma_agent_core::failure::MAX_FAILURE_CAPTURE_BYTES;
+pub use chiasma_agent_core::failure::{classify_cli_failure, ExitFailureKind};
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -19,17 +21,7 @@ pub struct CliLlmRequest<'a> {
     pub isolated: bool,
 }
 
-const MAX_FAILURE_CAPTURE_BYTES: usize = 64 * 1024;
 const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitFailureKind {
-    OAuthExpired,
-    NotLoggedIn,
-    RateLimited,
-    InvalidModel,
-    Other,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliLlmError {
@@ -63,186 +55,6 @@ impl CliLlmError {
             Self::ExitFailure(ExitFailureKind::OAuthExpired | ExitFailureKind::NotLoggedIn)
         )
     }
-}
-
-/// Classifies CLI failure output into a safe category without retaining raw stdout/stderr.
-pub fn classify_cli_failure(stdout: &str, stderr: &str) -> ExitFailureKind {
-    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    if is_oauth_expired_text(&combined) {
-        ExitFailureKind::OAuthExpired
-    } else if is_not_logged_in_text(&combined) {
-        ExitFailureKind::NotLoggedIn
-    } else if is_rate_limited_text(&combined) {
-        ExitFailureKind::RateLimited
-    } else if is_invalid_model_text(&combined) {
-        ExitFailureKind::InvalidModel
-    } else {
-        ExitFailureKind::Other
-    }
-}
-
-fn is_oauth_expired_text(lower: &str) -> bool {
-    [
-        "oauth token has expired",
-        "oauth_expired",
-        "token has expired",
-        "token_expired",
-        "expired_token",
-        "token expired",
-        "session expired",
-        "invalid_grant",
-        "token revoked",
-        "invalid_token",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-        || (lower.contains("refresh token")
-            && (lower.contains("expired") || lower.contains("invalid") || lower.contains("revoked")))
-        || (lower.contains("oauth")
-            && (lower.contains("expired")
-                || lower.contains("revoked")
-                || lower.contains("re-authenticate")
-                || lower.contains("reauthenticate")))
-        || ((contains_http_status_code(lower, "401") || lower.contains("authentication_error"))
-            && lower.contains("expired"))
-}
-
-fn is_not_logged_in_text(lower: &str) -> bool {
-    [
-        "not logged in",
-        "claude auth login",
-        "codex login",
-        "agy auth login",
-        "login required",
-        "auth_required",
-        "authentication required",
-        "unauthenticated",
-        "unauthorized",
-        "no credentials",
-        "missing api key",
-        "invalid api key",
-        "authentication_error",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-        || (lower.contains("please run") && lower.contains("login"))
-        || (lower.contains("api key") && lower.contains("required"))
-        || contains_http_status_code(lower, "401")
-}
-
-fn is_rate_limited_text(lower: &str) -> bool {
-    [
-        "rate limit",
-        "rate_limit",
-        "ratelimit",
-        "too many requests",
-        "quota exceeded",
-        "insufficient_quota",
-        "usage limit",
-        "credit balance",
-        "overloaded",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-        || contains_http_status_code(lower, "429")
-        || contains_http_status_code(lower, "529")
-        || (lower.contains("quota")
-            && (lower.contains("limit") || lower.contains("exceeded") || lower.contains("exhausted")))
-}
-
-/// Matches an HTTP status code only when bounded as a standalone numeric token in an HTTP/status/error context,
-/// avoiding false positives from request IDs or model names (e.g. `req_40123`, `gpt-429-preview`, `trace-529-1`).
-fn contains_http_status_code(lower: &str, code: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let code_bytes = code.as_bytes();
-    let mut start = 0;
-    while let Some(rel) = lower[start..].find(code) {
-        let idx = start + rel;
-        let end = idx + code_bytes.len();
-        let prev_ok = idx == 0 || !is_id_char(bytes[idx - 1]);
-        let next_ok = end == bytes.len() || !is_id_char(bytes[end]);
-        if prev_ok && next_ok && has_http_error_context(lower, idx, end) {
-            return true;
-        }
-        start = idx + 1;
-    }
-    false
-}
-
-fn is_id_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
-
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn has_http_error_context(lower: &str, idx: usize, end: usize) -> bool {
-    let prefix_raw = &lower[..idx];
-    let prefix_trimmed = prefix_raw.trim_end_matches([' ', '\t', ':', '=', '"', '\'']);
-    let has_http_prefix = [
-        "http",
-        "http/1.0",
-        "http/1.1",
-        "http/2",
-        "http/3",
-        "status",
-        "status_code",
-        "statuscode",
-        "status-code",
-        "http_status",
-        "httpstatus",
-        "http_code",
-        "error_code",
-        "err_code",
-        "error",
-        "err",
-    ]
-    .iter()
-    .any(|kw| {
-        prefix_trimmed.ends_with(kw) && {
-            let before = prefix_trimmed.len() - kw.len();
-            before == 0 || !is_id_char(prefix_trimmed.as_bytes()[before - 1])
-        }
-    });
-    if has_http_prefix {
-        return true;
-    }
-    let preceded_by_kv = prefix_raw.trim_end().ends_with(['=', ':']);
-    if preceded_by_kv {
-        return false;
-    }
-    let suffix_trimmed = lower[end..].trim_start();
-    [
-        "unauthorized",
-        "too many requests",
-        "overloaded",
-    ]
-    .iter()
-    .any(|kw| suffix_trimmed.starts_with(kw))
-}
-
-fn is_invalid_model_text(lower: &str) -> bool {
-    [
-        "model_not_found",
-        "model not found",
-        "invalid_model",
-        "invalid model",
-        "unknown model",
-        "unsupported model",
-        "no such model",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-        || (lower.contains("model")
-            && (lower.contains("does not exist")
-                || lower.contains("not available")
-                || lower.contains("not supported")
-                || lower.contains("not found")))
 }
 
 fn combined_prompt(system_prompt: Option<&str>, prompt: &str) -> String {
@@ -394,14 +206,6 @@ fn read_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>,
     (buf, truncated)
 }
 
-fn failure_stdout_slice(stdout_text: &str) -> &str {
-    if stdout_text.len() <= MAX_FAILURE_CAPTURE_BYTES {
-        stdout_text
-    } else {
-        &stdout_text[..floor_char_boundary(stdout_text, MAX_FAILURE_CAPTURE_BYTES)]
-    }
-}
-
 fn run_child(mut cmd: std::process::Command, timeout: Duration) -> Result<String, CliLlmError> {
     #[cfg(unix)]
     {
@@ -427,7 +231,7 @@ fn run_child(mut cmd: std::process::Command, timeout: Duration) -> Result<String
     let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
     if !success {
-        let kind = classify_cli_failure(failure_stdout_slice(&stdout_text), &stderr_text);
+        let kind = classify_cli_failure(&stdout_text, &stderr_text);
         return Err(CliLlmError::ExitFailure(kind));
     }
     if stdout_truncated {
