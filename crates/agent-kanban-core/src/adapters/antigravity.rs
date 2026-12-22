@@ -159,9 +159,25 @@ impl AntigravityAdapter {
                 });
                 (base_model.to_string(), clamped)
             }
-            other => (other.to_string(), effective_effort),
+            other => Self::align_effort_suffix(other, effective_effort),
         };
         (Some(resolved_model), clamped_effort)
+    }
+
+    /// `agy` rejects `--model gemini-helium-high --effort low` as conflicting, so make the suffix
+    /// of a model we have no family entry for follow the requested effort.
+    fn align_effort_suffix(
+        model: &str,
+        effort: Option<&'static str>,
+    ) -> (String, Option<&'static str>) {
+        let (Some(requested), Some((base, suffix))) = (effort, model.rsplit_once('-')) else {
+            return (model.to_string(), effort);
+        };
+        if !matches!(suffix, "low" | "medium" | "high" | "xhigh") {
+            return (model.to_string(), effort);
+        }
+        let aligned = if requested == "max" { "xhigh" } else { requested };
+        (format!("{base}-{aligned}"), Some(aligned))
     }
 
     /// Builds an `agy` CLI launch command granting Read access (`--add-dir`) to attached image directories.
@@ -746,6 +762,18 @@ mod tests {
         assert_eq!(
             AntigravityAdapter::resolve_cli_model_and_effort("gemini-4-argon-medium@max"),
             (Some("gemini-4-argon-high".to_string()), Some("high"))
+        );
+        assert_eq!(
+            AntigravityAdapter::resolve_cli_model_and_effort("gemini-helium-high@low"),
+            (Some("gemini-helium-low".to_string()), Some("low"))
+        );
+        assert_eq!(
+            AntigravityAdapter::resolve_cli_model_and_effort("gemini-helium-high"),
+            (Some("gemini-helium-high".to_string()), None)
+        );
+        assert_eq!(
+            AntigravityAdapter::resolve_cli_model_and_effort("claude-opus-5-5-high@low"),
+            (Some("claude-opus-5-5".to_string()), Some("low"))
         );
 
         // Verify HarnessMode first-turn context vs resume non-reinjection & Strict slash isolation

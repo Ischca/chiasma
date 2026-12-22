@@ -35,6 +35,8 @@ export interface AgentModelSpec {
   supportedEfforts: ReasoningEffort[];
   effortOptions: ModelEffortOption[];
   description: string;
+  /** Other CLI IDs of the same model, so selections saved under them still resolve here. */
+  aliases?: string[] | undefined;
   source?: ModelCatalogSource | undefined;
   requiresCliUpdate?: boolean | undefined;
 }

@@ -1123,6 +1123,15 @@ impl AgentToolchainProbe {
             }
         }
 
+        for entry in &catalog {
+            let tokens = match entry.agent.as_str() {
+                "codex" => codex_tokens,
+                "claude_code" => claude_tokens,
+                _ => agy_tokens,
+            };
+            matched_env_tokens.extend(entry.aliases.iter().filter(|a| tokens.contains(*a)).cloned());
+        }
+
         let mut existing_ids: std::collections::HashSet<String> =
             catalog.iter().map(|e| e.id.clone()).collect();
         let mut ignored_unknown: Vec<String> = Vec::new();
@@ -1147,8 +1156,15 @@ impl AgentToolchainProbe {
             &mut catalog,
             &mut ignored_unknown,
         );
-        promote_provider_tokens(
+        let agy_ungrouped_tokens = promote_agy_effort_families(
             agy_tokens,
+            agy_source_label,
+            &matched_env_tokens,
+            &mut existing_ids,
+            &mut catalog,
+        );
+        promote_provider_tokens(
+            &agy_ungrouped_tokens,
             "antigravity",
             agy_source_label,
             is_valid_dynamic_agy_model,
@@ -1163,6 +1179,61 @@ impl AgentToolchainProbe {
 
         (catalog, ignored_unknown)
     }
+}
+
+/// Splits an `agy models` ID such as `gemini-helium-high` into its base model and effort.
+fn split_agy_effort_suffix(token: &str) -> Option<(&str, &str)> {
+    let (base, effort) = token.rsplit_once('-')?;
+    (!base.is_empty() && matches!(effort, "low" | "medium" | "high" | "xhigh"))
+        .then_some((base, effort))
+}
+
+/// `agy models` lists one ID per effort of the same model, so register each model once and
+/// return the tokens that carry no effort suffix.
+///
+/// The entry ID is a real variant (`claude-opus-5-5-high`) rather than the bare base name because
+/// catalog IDs are looked up without the agent, and the base name belongs to Claude Code's own entry.
+fn promote_agy_effort_families(
+    tokens: &std::collections::HashSet<String>,
+    source_label: &str,
+    matched_env_tokens: &std::collections::HashSet<String>,
+    existing_ids: &mut std::collections::HashSet<String>,
+    catalog: &mut Vec<MasterModelCatalogEntry>,
+) -> std::collections::HashSet<String> {
+    let mut families: std::collections::BTreeMap<&str, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    let mut ungrouped = std::collections::HashSet::new();
+    for token in tokens.iter().filter(|t| !matched_env_tokens.contains(*t)) {
+        match split_agy_effort_suffix(token) {
+            Some((base, effort)) if is_valid_dynamic_agy_model(token) => {
+                families.entry(base).or_default().push(effort);
+            }
+            _ => {
+                ungrouped.insert(token.clone());
+            }
+        }
+    }
+    for (base, mut efforts) in families {
+        efforts.sort_by_key(|effort| effort_rank(effort));
+        let mut entry = build_dynamic_model_entry(base, "antigravity", source_label, "local");
+        let default_effort = [entry.default_effort.as_str(), "high", "medium"]
+            .into_iter()
+            .find(|effort| efforts.contains(effort))
+            .unwrap_or(efforts[0])
+            .to_string();
+        entry.id = format!("{base}-{default_effort}");
+        entry.resolved_cli_model = entry.id.clone();
+        entry.aliases = efforts.iter().map(|effort| format!("{base}-{effort}")).collect();
+        if ungrouped.remove(base) {
+            entry.aliases.push(base.to_string());
+        }
+        entry.supported_efforts = efforts.into_iter().map(str::to_string).collect();
+        entry.default_effort = default_effort;
+        if existing_ids.insert(entry.id.clone()) {
+            catalog.push(entry);
+        }
+    }
+    ungrouped
 }
 
 fn promote_provider_tokens(
@@ -1301,6 +1372,11 @@ fn infer_codex_label_and_tier(id: &str) -> (String, String, &'static str) {
 }
 
 fn infer_agy_label_and_tier(id: &str) -> (String, String, &'static str) {
+    if id.starts_with("claude-") {
+        let (name, _, tier) = infer_claude_label_and_tier(id);
+        // Claude Code lists the same model, so the name alone cannot tell the two rows apart.
+        return (format!("Claude {name} (Antigravity)"), format!("{name} (Antigravity)"), tier);
+    }
     let words: Vec<String> = id.split('-').map(title_case_segment).collect();
     let label = words.join(" ");
     let lower = id.to_ascii_lowercase();
@@ -1400,7 +1476,7 @@ fn merge_remote_provider_set(
                 existing.detected_source = detected_source.to_string();
                 existing.requires_cli_update = true;
             }
-        } else {
+        } else if !catalog.iter().any(|e| e.agent == agent && e.aliases.contains(id)) {
             catalog.push(build_dynamic_model_entry(id, agent, detected_source, "remote"));
         }
     }
@@ -4033,6 +4109,76 @@ mod tests {
         assert!(ignored.contains(&"gpt-noise".to_string()));
         assert!(!ignored.contains(&"claude-opus-5-6".to_string()));
         assert!(!ignored.contains(&"gpt-6.4-astra".to_string()));
+    }
+
+    fn token_set(tokens: &[&str]) -> std::collections::HashSet<String> {
+        tokens.iter().map(|t| (*t).to_string()).collect()
+    }
+
+    #[test]
+    fn test_resolve_catalog_lists_each_model_once() {
+        let claude_tokens = token_set(&["claude-opus-5-5", "claude-fable-5", "claude-fable-5-1"]);
+        let codex_tokens = token_set(&["gpt-5.6-terra", "gpt-5.2-codex"]);
+        let agy_tokens = token_set(&[
+            "gemini-4-neon-high",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+            "gemini-pro-orchestrator",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-high",
+        ]);
+        let (mut catalog, _) = AgentToolchainProbe::resolve_catalog_with_probed_tokens(
+            &codex_tokens,
+            "codex",
+            &claude_tokens,
+            "claude",
+            &agy_tokens,
+            "agy",
+        );
+        let remote = crate::remote_models::RemoteModelSnapshot {
+            anthropic_models: token_set(&["claude-fable-5", "claude-opus-5-5"]),
+            ..Default::default()
+        };
+        merge_remote_models_into_catalog(&mut catalog, &remote);
+
+        let dynamic: Vec<&str> = catalog
+            .iter()
+            .filter(|e| e.source != "master")
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(
+            dynamic,
+            vec![
+                "claude-opus-5-5-high",
+                "gemini-4-carbon-high",
+                "gemini-helium-high",
+                "gemini-pro-orchestrator",
+            ]
+        );
+        assert_catalog_entry(&catalog, "claude-opus-5-5", "claude_code", "Claude Opus 5.5", "flagship", "master");
+        assert_catalog_entry(
+            &catalog,
+            "claude-opus-5-5-high",
+            "antigravity",
+            "Claude Opus 5.5 (Antigravity)",
+            "flagship",
+            "local",
+        );
+        let helium = catalog.iter().find(|e| e.id == "gemini-helium-high").unwrap();
+        assert_eq!(helium.label, "Gemini Helium");
+        assert_eq!(helium.supported_efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert!(helium.aliases.contains(&"gemini-helium-low".to_string()));
+
+        let labels: std::collections::HashSet<&str> =
+            catalog.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels.len(), catalog.len());
     }
 
     #[test]

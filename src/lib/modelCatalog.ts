@@ -570,6 +570,7 @@ export interface EnvModelInput {
   defaultEffort?: string;
   supportedInEnv?: boolean;
   resolvedCliModel?: string | undefined;
+  aliases?: string[] | undefined;
   detectionSource?: string | undefined;
   source?: string | undefined;
   requiresCliUpdate?: boolean | undefined;
@@ -578,6 +579,7 @@ export interface EnvModelInput {
 interface EnvModelStatus {
   supportedInEnv: boolean;
   resolvedCliModel?: string | undefined;
+  aliases: string[];
   detectionSource?: string | undefined;
   source?: ModelCatalogSource | undefined;
   requiresCliUpdate?: boolean | undefined;
@@ -611,6 +613,12 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   }
 }
 
+function readAliases(item: EnvModelInput): string[] {
+  return Array.isArray(item.aliases)
+    ? item.aliases.filter((alias) => typeof alias === "string" && alias !== item.id)
+    : [];
+}
+
 function buildEnvStatusMap(envModels: EnvModelInput[]): Map<string, EnvModelStatus> {
   const envMap = new Map<string, EnvModelStatus>();
   for (const item of envModels) {
@@ -618,6 +626,7 @@ function buildEnvStatusMap(envModels: EnvModelInput[]): Map<string, EnvModelStat
     envMap.set(item.id, {
       supportedInEnv: item.supportedInEnv !== false,
       resolvedCliModel: item.resolvedCliModel,
+      aliases: readAliases(item),
       detectionSource: item.detectionSource,
       source: isModelCatalogSource(item.source) ? item.source : undefined,
       requiresCliUpdate: item.requiresCliUpdate === true,
@@ -760,9 +769,10 @@ function buildDynamicEffortOptions(
   efforts: ReasoningEffort[],
   defEff: ReasoningEffort
 ) {
+  const baseId = normalizedId.replace(/-(low|medium|high|xhigh)$/, "");
   const options =
     agent === "antigravity"
-      ? buildGeminiEfforts(normalizedId, efforts, defEff, false)
+      ? buildGeminiEfforts(baseId, efforts, defEff, baseId !== normalizedId)
       : buildFiveStepEfforts(
           agent === "codex" ? "codex" : "claude",
           defEff,
@@ -810,6 +820,7 @@ export function toDynamicModelSpec(
     description: item.resolvedCliModel
       ? `${label} [CLI: ${item.resolvedCliModel}]`
       : label,
+    aliases: readAliases(item),
     source,
     ...(item.requiresCliUpdate === true ? { requiresCliUpdate: true } : {}),
   };
@@ -888,16 +899,19 @@ export function syncEnvironmentModelCatalog(
     const status = envMap.get(m.id);
     const source: ModelCatalogSource = status?.source ?? "master";
     const requiresCliUpdate = status?.requiresCliUpdate === true;
+    const aliases = status?.aliases ?? [];
     if (status?.resolvedCliModel && status.resolvedCliModel !== m.id) {
       return {
         ...m,
         description: `${m.description} [CLI: ${status.resolvedCliModel}]`,
+        aliases,
         source,
         ...(requiresCliUpdate ? { requiresCliUpdate: true } : {}),
       };
     }
     return {
       ...m,
+      aliases,
       source,
       ...(requiresCliUpdate ? { requiresCliUpdate: true } : {}),
     };
@@ -957,6 +971,14 @@ export const LEGACY_MODEL_ID_MAP: Record<string, string> = {
   "gemini-3.1-flash-lite": "gemini-3.8-flash",
 };
 
+function findSpecByCanonicalIdOrAlias(modelId: string): AgentModelSpec | undefined {
+  const normalizedId = normalizeCatalogModelId(modelId);
+  return (
+    UNIFIED_MODEL_CATALOG.find((m) => m.id === normalizedId) ??
+    UNIFIED_MODEL_CATALOG.find((m) => m.aliases?.includes(modelId))
+  );
+}
+
 export function getModelSpecById(
   modelId?: string,
   fallbackAgent: AgentKind = "claude_code"
@@ -964,8 +986,7 @@ export function getModelSpecById(
   if (modelId) {
     const directFound = UNIFIED_MODEL_CATALOG.find((m) => m.id === modelId);
     if (directFound) return directFound;
-    const normalizedId = normalizeCatalogModelId(modelId);
-    const found = UNIFIED_MODEL_CATALOG.find((m) => m.id === normalizedId);
+    const found = findSpecByCanonicalIdOrAlias(modelId);
     if (found) return found;
   }
   const fallback =
@@ -978,10 +999,9 @@ export function getModelSpecById(
   return fallback;
 }
 
-/** Spec for an ID in the current catalog (legacy IDs are mapped forward), or undefined. Unlike getModelSpecById, never substitutes another model. */
+/** Spec for an ID in the current catalog (legacy IDs and aliases are mapped forward), or undefined. Unlike getModelSpecById, never substitutes another model. */
 export function findCatalogModelSpec(modelId: string): AgentModelSpec | undefined {
-  const normalizedId = normalizeCatalogModelId(modelId);
-  return UNIFIED_MODEL_CATALOG.find((m) => m.id === normalizedId);
+  return findSpecByCanonicalIdOrAlias(modelId);
 }
 
 export function getEffortShortLabel(
