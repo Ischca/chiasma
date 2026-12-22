@@ -5,7 +5,8 @@ Chia（常駐エージェント）とセッションを、一覧・状態表示�
 - 対象のコード: `e076d86`（#175 マージ後の main）
 - 前提の調査: 先行 Bot の現状調査レポートは引き継ぎの途中で切れていて、全文を参照できませんでした。この設計書の「現状」欄は上のコミットのコードを読み直して確かめた内容です。
 - 段階1（型・アダプタ・取得と購読の口）は実装済みです（`src/lib/workEntity.ts`、`src/lib/workEntityAdapters/`、`src/lib/workEntityStore.ts`）。実装で決めたことは各節に反映し、まとめを7章の段階1に書いています。
-- 段階2は、一覧の行と状態表示の共通化までを実装しました（7章の段階2）。派生 Bot タスクの子行と、ポーリングの `setState` の抑制は段階2bに分けています。段階3以降は未着手です。
+- 段階2は、一覧の行と状態表示の共通化までを実装しました（7章の段階2）。派生 Bot タスクの子行と、ポーリングの `setState` の抑制は段階2bに分けています。
+- 段階3（履歴）と段階4（操作と遷移）を実装しました（7章）。失敗表示の統合（`WorkFailureBanner`）は段階4bに分けています。
 
 ## 0. 4領域の方針の要約
 
@@ -267,6 +268,15 @@ export function openWorkEntity(ref: WorkEntityRef, section?: WorkEntitySection):
 
 - セッションの `ApprovalMode`（`ask_permission` / `auto_approve`）と、Chia の操作別許可（`deny` / `ask` / `auto`、`src/lib/residentAgent.ts:8`）は、意味が違うので統合しません。
 - `pause_resident` は Chia 全体に効くので `scope: "global"` にします。Chia の行に出しても、その行だけの操作とは扱いません。
+
+#### 実行できない操作の扱い（段階4で実装）
+
+- その実体に無い操作は、操作の一覧に入れません。Chia の名前変更・ピン留め・アーカイブ・停止、セッションの一時停止・再評価・設定がこれに当たります。一覧に無い操作は、行・ヘッダー・ポップオーバーのどこにも出ません。押せない状態で並べることもしません。
+- 操作はあるが今は押せない場合は、アダプタが `disabledReason` を付けます。ボタンは押せない状態で出し、理由をツールチップに出します。今あるのは次の2つです。
+  - Chia に接続できない間（phase が `disconnected`）の一時停止・再開・再評価。理由は「Chia に接続できません」。画面を開く操作と設定は手元で済むので押せる
+  - 停止を要求して応答を待っているセッションの停止。理由は「停止しています」
+- 置き場所ごとに出す操作と順は `src/lib/workEntityActions.ts` の `ROW_ACTION_IDS` / `HEADER_ACTION_IDS` / `POPOVER_ACTION_IDS` / `FAILURE_ACTION_IDS` で決めます。描画（`WorkEntityActionBar`）は、この順に実体が持つ操作だけを並べ、種別では分岐しません。ヘッダーは Chia とセッションで同じ一覧を使います。
+- `scope: "global"` の操作は、実行の前に確認を挟みます（`useWorkEntityActionRunner`）。一時停止と再開は、今の状態を反転させず、押した要求のとおりに `setResidentPaused(true / false)` を送ります。
 
 ### 2.6 共通エンティティ本体
 
@@ -547,20 +557,40 @@ WorkEntityStage
 - 確認: 6.3節の `data-testid` が残っていること。Chia の9つの phase と認証エラーの見た目をすべて撮影して確かめる
 - 戻し方: 行の部品を差し替えただけなので、コミットを戻せば元の見た目に戻る
 
-### 段階3: 履歴
+### 段階3: 履歴（実装済み）
 
-- `ChatTimeline` から吹き出し部品を切り出す（描画結果は変えない）
-- Chia の会話を `ConversationView`、活動を `ActivityList` に置き換える
-- Chia の会話の時刻を epoch 秒のまま扱い、表示の書式を共通にする
-- 確認: 80件を超える長いセッションの会話で、描画とスクロールの性能が落ちていないこと
-- 戻し方: 切り出しと置き換えは別コミットにして、片方だけ戻せるようにする
+実装したこと:
 
-### 段階4: 操作と遷移
+- `ChatTimeline` から吹き出しの外枠を `src/components/conversation/ConversationBubbles.tsx` に切り出した（`ConversationUserBubble`、`ConversationAssistantRow`、`ConversationCopyButton`）。返信の推敲（`useReplyPolish`）、画像、送信状態の中身は `ChatTimeline` に残したので、Chia の会話は推敲の流れに入らない。マークアップは切り出し前と同じ
+- Chia の会話を `ConversationView`（`src/components/ConversationView.tsx`）で描く。`ChiaChatMessage` を `toConversationItem` で写し、セッションと同じ `.chat-msg-row` の吹き出しにした。改行は `MarkdownMessage` が `<br>` で保つ
+- Chia の活動を `ActivityList`（`src/components/ActivityList.tsx`）で描く。巡回・判断と操作の記録を `toActivityItems` で新しい順の1本にした。操作の記録だけ、結果ごとの札の色を残している
+- 時刻の書式を `src/lib/epochFormat.ts` の `formatEpochShort` に移し、会話・活動・巡回時刻で共有した
+- `data-testid`（`chia-chat-messages`、`chia-chat-msg-<role>`、`chia-chat-llm-error`、`chia-chat-retry-btn`、`chia-history-panel`、`chia-history-empty`）は残した
+- Chia 画面は、今のところストア（`getHistory`）を通さず、`useChiaWorkspaceData` が取得した値をアダプタで写している。ストアを App に配線するのは段階2bで、そのときに `getHistory` に置き換える
+- 確認: 単体テスト `scripts/test-work-entity-actions.test.tsx`（会話と活動の描画）。分離したブリッジで、90件のログを持つセッションを開き、描画される行が48件に抑えられること、20フレームのスクロールが331ミリ秒で済むことを確かめた。Chia の会話（失敗と再試行を含む）と活動を撮影した
 
-- `WorkEntityActionBar`、`ApprovalCardShell`、`WorkFailureBanner` を入れる
-- 要対応の項目に `ref` を足し、`App.tsx` の文字列による振り分けと `onOpenSession` を `openWorkEntity(ref)` に置き換える。Epic の子セッションも開けるようにする
-- 確認: 要対応キューから「Chia の承認待ち」「本番デプロイの失敗」「Epic の子セッション」「別プロジェクトのセッション」をそれぞれ開けること。派生 Bot の一時停止・再開・中断と、セッションの停止が、今の画面と同じ API を呼ぶこと
-- 戻し方: `ref` を足すだけで、古い経路は1リリースのあいだ併存させる。問題があれば呼び出し側だけを戻す
+### 段階4: 操作と遷移（実装済み。失敗表示の統合は段階4b）
+
+実装したこと:
+
+- `WorkEntityActionBar`（`src/components/WorkEntityActionBar.tsx`）で、`WorkEntity.actions` からボタンを並べる。行のホバー（アイコン）と、ヘッダー・ポップオーバー・失敗表示（文字）の2つの形がある。使っている所は次のとおり
+  - サイドバーのセッションの行（ピン留め・名前変更・アーカイブ）。Epic の子の行にも名前変更のボタンが出るようになった（対応表 3.3 のとおり）
+  - セッションのヘッダー（実行中の停止）と Chia 画面のヘッダー（一時停止・再開・設定）。同じ `HEADER_ACTION_IDS` を使う
+  - Chia のポップオーバー（開く・一時停止・再開・設定と、LLM エラーの認証設定・再評価）
+  - Chia 画面の「動けない理由」の欄（再開・認証設定・再評価）
+- 押したときの処理は `useWorkEntityDispatch`（`src/hooks/useWorkEntityDispatch.tsx`）の1か所に集めた。要求の振り分けは `runWorkEntityAction`、開く先の決定は `resolveWorkEntityOpen`（どちらも `src/lib/workEntityActions.ts`）の純粋関数で、App は既存のハンドラを渡すだけにした。派生 Bot の一時停止・再開・中断も、`/api/chia/bots/control` と `/api/chia/bots/complete` に振り分けてある（画面に出すのは段階2bの子行から）
+- 要対応キューの項目に `ref` と `section` を足した。Chia の承認待ち・本番反映の失敗は、`mergeResidentAttentionItems` が丸める前の `stopReason` から決める（`resolveResidentAttentionTarget`）。以前は `toSupervisorStopReason` で `needs_input` に丸めた後で前方一致を見ていたため、承認 ID をセッションとして開こうとしていた
+- Chia 画面から開くセッションは、今のプロジェクトで Epic に合流していれば Epic の子として開く。別のプロジェクトのセッションは、切り替えるまで Epic を引けないので、参照の種別のとおりに開く
+- Chia 画面のタブは `{ tab, seq }` で要求する。同じタブを続けて求められても切り替わる
+- `ApprovalCardShell`（`src/components/ApprovalCardShell.tsx`）で、ツール実行の承認と Chia の操作の承認の外枠（見出し・本文・ボタン列と読み上げの名前）を揃えた。見た目は今のクラスを受け取るので変えていない
+- `.chia-btn` に `outline: none` を移し、書き直したボタンからインラインの指定を外した
+- 確認: 単体テスト `scripts/test-work-entity-actions.test.tsx`（実行できない操作が出ないこと、押せない操作と理由、確認を挟む操作、一時停止と再開の向き、派生 Bot の API の振り分け、開く先、要対応キューの読み込み）。分離したブリッジ（停止しない模擬の `claude`）で、行のボタン、ヘッダーからの停止（`/api/session/stop` を呼ぶ）、一時停止の確認と `{"paused":true}` の送信、要対応キューから「Chia の承認待ち」「本番反映の失敗」「Epic の子セッション」を開けることを確かめた。「別のプロジェクトのセッション」は単体テストで確かめた
+
+段階4bに分けたもの:
+
+- `WorkFailureBanner` への統合。`SessionFailureBanner`、ポップオーバーの LLM エラー、要対応キューの `ChiaSummaryLlmError` の見た目を1つにする。ボタンはすでに共通の操作を通している（要対応キューの Chia の欄を除く）
+- 要対応キューの Chia の欄と設定画面の一時停止は、まだ `handleToggleResidentPause`（今の状態の反転）を呼んでいる。共通の操作に置き換える
+- 別のプロジェクトの単発セッションが Epic に合流していた場合に、切り替え後に引き直す
 
 ## 8. 未決事項
 
