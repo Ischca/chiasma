@@ -14,6 +14,7 @@
 | [provider](src/provider.rs) | Claude Code・Codex・Antigravity の識別子と実行ファイル名 | 探索できる場所、モデルとアカウント、認証、CLI の引数とツールの権限 |
 | [failure](src/failure.rs) | 失敗時の出力を認証の期限切れ・未認証・利用制限・モデル不正・その他に分類 | プロセスの終了判定、出力の読み取り上限、利用者への案内 |
 | [karte](src/karte.rs) | 形式2の定型語彙、同義の方針、衝突・抑止の除外 | 学習の可否、ファイルの読み書き、表示言語、本人の確定と送信許可 |
+| [operation](src/operation.rs) | 操作の許可判定、派生 Bot の権限上限、承認待ちの重複防止と失効、自動着手の再試行抑止 | 許可設定の読み書き、現在の対象の取得、実行・記録・保存、画面文言への変換 |
 
 `agent-kanban-core` は引き続き作業ツリー、セッション、MCP と CLI の起動を扱います。両方のライブラリの依存方向は `agent-kanban-core` から `chiasma-agent-core` への一方向です。
 

@@ -7,5 +7,6 @@ pub mod delegation;
 pub mod execution;
 pub mod failure;
 pub mod karte;
+pub mod operation;
 pub mod orchestration;
 pub mod provider;

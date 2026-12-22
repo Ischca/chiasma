@@ -69,6 +69,7 @@ Supported providers across all engines: `claude_code`, `codex`, `antigravity`.
 - `src-tauri/src/resident_agent.rs` は監視時刻と停止世代を `cycle` に渡す。`chia.rs` は `decision` で進捗・中断・依存関係を評価し、モデルの回答を観測済みの候補に限定する。起動前に現在の対象とプロジェクト権限を取り直す。
 - `resident_agent.rs` と `chia_bots.rs` は `orchestration` で計画と結果統合を行い、`delegation` と `execution` で役割、依存順、実行状態、失敗伝播、再試行を管理する。モデルの指示で権限や担当範囲を広げない。未完了の担当や一部失敗を統合成功として扱わない。
 - `chia_karte.rs` は定型語彙、`cli_llm.rs` は失敗分類、`agent-kanban-core/src/runner.rs` はプロバイダー識別子を共通化する。L1 の認証・モデル設定、L2〜L4 の文脈、利用者への表示と保管はホストが扱う。
+- `chia_operations.rs` は `operation` で操作単位の実行許可、派生 Bot の権限上限、承認待ちの再利用と失効、自動着手の再試行抑止を判定する。設定の読み書き、`gh` やコマンドの実行、履歴の保存、画面文言への変換はホストが担う。
 
 ## 5. Verification Commands
 - `bun run check:wiring` — Runs `scripts/check-architecture-wiring.mjs` to verify:
