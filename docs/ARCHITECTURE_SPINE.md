@@ -54,9 +54,19 @@ Supported providers across all engines: `claude_code`, `codex`, `antigravity`.
 - **Frontend -> Rust Bridge**: All `fetch` / `apiFetch` calls in `src/` targeting `/api/...` must resolve to an active route in `src-tauri/src/server/` (`mod.rs`, `session_routes.rs`, `workspace_routes.rs`, `worktree_routes.rs`, `harness_routes.rs`, `browser_routes.rs`).
 - **Agent -> MCP Server**: All tools registered in `crates/agent-kanban-core/src/mcp.rs` must be handled in `KanbanMcpServer::handle_tool_call` or `src-tauri/src/server/harness_routes.rs`.
 
+### 派生Botの中断と旧クライアントの互換性
+
+`GET /api/chia/bots` と `POST /api/chia/bots/delegate` の実行中・承認待ちタスクには `attemptId` が付く。中断時は `POST /api/chia/bots/complete` に `taskId`、表示中の `attemptId`、`success: false` を送る。再試行や再開時は同じタスクでも試行IDが変わる。古い試行への通知は再送せず、最新の状態を表示する。
+
+旧クライアントが試行IDなしで実行中のタスクを中断しようとすると `status: "error"` が返り、実行は続く。中断を使うにはクライアントの更新が必要。成功通知は従来どおり実行結果との照合が必要で、終了済みタスクへの再通知では終了状態や再試行回数は変わらない。
+
 ## エージェントの共通判定
 
-[`chiasma-agent-core`](../crates/chiasma-agent-core/README.md) はホストから受け取った値を検証する。`src-tauri/src/chia_bots.rs` が委任計画、依存関係、再試行を、`chia_karte.rs` が定型語彙を、`cli_llm.rs` が失敗の分類を使用する。`agent-kanban-core/src/runner.rs` は同じプロバイダー識別子を使う。L1 の認証・モデル設定や L2〜L4 の文脈、プロジェクトごとの権限、計画の永続化は既存のホスト側で扱う。ライブラリを導入しても他アプリへのデータ転送は始まらない。
+[`chiasma-agent-core`](../crates/chiasma-agent-core/README.md) が判断から実行までの状態遷移を持つ。各プロセスの起動・停止、権限の照合、保存の責務はホストに残す。導入しても別アプリとの通信や認証情報の共有は始まらない。
+
+- `src-tauri/src/resident_agent.rs` は監視時刻と停止世代を `cycle` に渡す。`chia.rs` は `decision` で進捗・中断・依存関係を評価し、モデルの回答を観測済みの候補に限定する。起動前に現在の対象とプロジェクト権限を取り直す。
+- `resident_agent.rs` と `chia_bots.rs` は `orchestration` で計画と結果統合を行い、`delegation` と `execution` で役割、依存順、実行状態、失敗伝播、再試行を管理する。モデルの指示で権限や担当範囲を広げない。未完了の担当や一部失敗を統合成功として扱わない。
+- `chia_karte.rs` は定型語彙、`cli_llm.rs` は失敗分類、`agent-kanban-core/src/runner.rs` はプロバイダー識別子を共通化する。L1 の認証・モデル設定、L2〜L4 の文脈、利用者への表示と保管はホストが扱う。
 
 ## 5. Verification Commands
 - `bun run check:wiring` — Runs `scripts/check-architecture-wiring.mjs` to verify:

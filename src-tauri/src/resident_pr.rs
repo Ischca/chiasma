@@ -827,15 +827,48 @@ pub fn execute_resident_pr_push(
     expected_verified_head_sha: Option<&str>,
     state: &PrAutopilotStateDoc,
 ) -> PrAutopilotStateDoc {
-    let mut next = state.clone();
-    let verified_sha = match verify_pre_push_git_state(
+    execute_resident_pr_push_if_current(
         repo_path,
         worktree_path,
         branch,
         expected_head_sha,
         expected_local_base_sha,
         expected_verified_head_sha,
-    ) {
+        state,
+        || true,
+    )
+    .unwrap_or_else(|| state.clone())
+}
+
+/// Git の検証完了後、push する直前に停止世代・実行許可を照合する。
+/// 失効していた場合は成功・失敗のどちらも記録しない。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "検証対象のコミットと最終認可を同時に指定するため"
+)]
+pub(crate) fn execute_resident_pr_push_if_current(
+    repo_path: Option<&Path>,
+    worktree_path: &Path,
+    branch: &str,
+    expected_head_sha: &str,
+    expected_local_base_sha: Option<&str>,
+    expected_verified_head_sha: Option<&str>,
+    state: &PrAutopilotStateDoc,
+    current: impl FnOnce() -> bool,
+) -> Option<PrAutopilotStateDoc> {
+    let mut next = state.clone();
+    let verified = verify_pre_push_git_state(
+        repo_path,
+        worktree_path,
+        branch,
+        expected_head_sha,
+        expected_local_base_sha,
+        expected_verified_head_sha,
+    );
+    if !current() {
+        return None;
+    }
+    let verified_sha = match verified {
         Ok(sha) => sha,
         Err(reason) => {
             next.last_action = None;
@@ -844,7 +877,7 @@ pub fn execute_resident_pr_push(
             } else {
                 format!("push 中止: {reason}")
             };
-            return next;
+            return Some(next);
         }
     };
     match WorktreeManager::push_commit(worktree_path, &verified_sha, branch) {
@@ -860,7 +893,7 @@ pub fn execute_resident_pr_push(
             next.status = format!("push 失敗: {msg}");
         }
     }
-    next
+    Some(next)
 }
 
 #[cfg(test)]

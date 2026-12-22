@@ -5,7 +5,7 @@
 
 use crate::projects::{ProjectRecord, ProjectRegistryStore, ResidentPermission};
 use crate::resident_pr::{
-    execute_resident_pr_push, plan_resident_pr_action, FixTurnOutcome, PrAutopilotStateDoc,
+    execute_resident_pr_push_if_current, plan_resident_pr_action, FixTurnOutcome, PrAutopilotStateDoc,
     ResidentPrPlan,
 };
 use crate::{atomic_write_string, DesktopAppState};
@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 const RESIDENT_RUNTIME_FILE: &str = "resident-agent.json";
 const DEFAULT_TICK_INTERVAL_SECS: u64 = 30;
 const PR_POLL_INTERVAL_SECS: u64 = 90;
-const MAX_BACKOFF_SECS: u64 = 1800;
+use chiasma_agent_core::cycle::backoff_secs;
+#[cfg(test)]
+use chiasma_agent_core::cycle::MAX_BACKOFF_SECS;
 const MAX_AUTO_RESUMES_PER_DAY: u64 = 3;
 
 #[derive(Debug, Clone, Default)]
@@ -332,6 +334,9 @@ pub struct TestReconcileSync {
     pub proceed: std::sync::Arc<std::sync::Barrier>,
 }
 
+/// プロバイダー、利用アカウント、モデル、推論設定。評価時の照合用で、保存しない。
+pub(crate) type ChiaProviderContext = (String, String, String, String);
+
 #[derive(Debug, Default)]
 pub struct ResidentAgentManager {
     pub runtime: ResidentRuntimeStore,
@@ -342,16 +347,22 @@ pub struct ResidentAgentManager {
     pub in_flight_sessions: HashSet<String>,
     pub tracked_autonomous_runs: Vec<TrackedAutonomousRun>,
     pub dispatching_chia_bots: bool,
+    // 進行中の問い合わせはプロセス内限定。完了した計画だけを永続化する。
+    synthesizing_plan_keys: HashSet<String>,
     pub chia_evaluating: bool,
     pub chia_delegating: bool,
     pub active_delegations: Vec<crate::chia::ChiaActiveDelegation>,
     pub next_delegation_token: u64,
     pub chia_pause_generation: u64,
+    pub(crate) chia_evaluation_generation: u64,
+    pub(crate) chia_evaluation_context: Option<ChiaProviderContext>,
     pub attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub pr_attention_by_project: BTreeMap<String, Vec<ResidentAttentionItem>>,
     pub notified_keys: HashSet<String>,
     #[cfg(test)]
     pub test_reconcile_sync: Option<std::sync::Arc<TestReconcileSync>>,
+    #[cfg(all(test, unix))]
+    test_launch_probe: Option<std::sync::Arc<tests::planned_launch::Probe>>,
 }
 
 impl ResidentAgentManager {
@@ -366,11 +377,39 @@ impl ResidentAgentManager {
         }
     }
 
+    fn invalidate_chia_evaluation(&mut self) {
+        self.chia_evaluation_generation = self.chia_evaluation_generation.wrapping_add(1);
+        self.chia_evaluation_context = None;
+        self.chia_evaluating = false;
+        self.chia.revoke_cached_evaluation();
+    }
+
+    /// 評価を始めた時点で旧世代に基づく実行を禁止する。
+    fn begin_chia_evaluation(&mut self, context: &ChiaProviderContext) -> u64 {
+        self.invalidate_chia_evaluation();
+        self.chia_evaluation_context = Some(context.clone());
+        self.chia_evaluating = true;
+        self.chia_evaluation_generation
+    }
+
+    pub(crate) fn chia_evaluation_current(
+        &self,
+        generation: u64,
+        context: &ChiaProviderContext,
+    ) -> bool {
+        self.chia_evaluation_generation == generation
+            && self.chia_evaluation_context.as_ref() == Some(context)
+            && self.chia.last_llm_fingerprint.is_some()
+            && !self.chia_evaluating
+            && !self.runtime.global_paused
+    }
+
     pub fn set_global_paused(&mut self, paused: bool) -> bool {
         let changed = self.runtime.global_paused != paused;
         self.runtime.global_paused = paused;
         if paused && changed {
             self.chia_pause_generation = self.chia_pause_generation.wrapping_add(1);
+            self.invalidate_chia_evaluation();
         }
         changed
     }
@@ -1078,11 +1117,6 @@ fn utc_date_key(epoch_secs: u64) -> String {
     iso.get(..10).unwrap_or(&iso).to_string()
 }
 
-fn backoff_secs(consecutive_failures: u32) -> u64 {
-    let exp = consecutive_failures.saturating_sub(1).min(6);
-    (30u64.saturating_mul(1u64 << exp)).min(MAX_BACKOFF_SECS)
-}
-
 fn has_active_orch_run(
     orch: &crate::orchestrator::OrchestratorStore,
     state: &DesktopAppState,
@@ -1498,6 +1532,48 @@ fn sync_linked_issue_in_workspace(
     })
 }
 
+/// 起動前の永続化と準備の間に取消が入った場合だけ、自分が書いた記録を戻す。
+/// 更新された別ターンの記録やユーザーによる設定変更は上書きしない。
+struct LaunchMarker {
+    field: &'static str,
+    previous: Option<JsonValue>,
+    written: String,
+}
+
+impl LaunchMarker {
+    fn set(obj: &mut BTreeMap<String, JsonValue>, field: &'static str, written: JsonValue) -> Self {
+        // 保存後に Uint が Number として再読されても、同じ JSON なら自分の記録。
+        let serialized = written.to_json_string();
+        let previous = obj.insert(field.to_owned(), written);
+        Self {
+            field,
+            previous,
+            written: serialized,
+        }
+    }
+
+    fn matches(&self, session: &BTreeMap<String, JsonValue>) -> bool {
+        session
+            .get(self.field)
+            .is_some_and(|v| v.to_json_string() == self.written)
+    }
+
+    fn restore(&self, state: &DesktopAppState, storage_root: &str, session_id: &str) -> Result<(), String> {
+        patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
+            if !self.matches(obj) {
+                return false;
+            }
+            if let Some(ref previous) = self.previous {
+                obj.insert(self.field.to_owned(), previous.clone());
+            } else {
+                obj.remove(self.field);
+            }
+            true
+        })?;
+        Ok(())
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "autoResumeState の各フィールドを明示して永続化するため")]
 fn patch_auto_resume_state(
     state: &DesktopAppState,
@@ -1510,7 +1586,7 @@ fn patch_auto_resume_state(
     now_epoch: u64,
     pending_turn_seq: Option<u64>,
     pending_runner_instance_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<LaunchMarker, String> {
     let mut b = JsonObjectBuilder::new()
         .str("dateKey", date_key)
         .num_u64("countToday", count_today)
@@ -1524,14 +1600,13 @@ fn patch_auto_resume_state(
         b = b.str("pendingRunnerInstanceId", rid);
     }
     let ar_val = b.build();
+    let mut marker = None;
     let saved = patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
-        obj.insert("autoResumeState".to_string(), ar_val.clone());
+        marker = Some(LaunchMarker::set(obj, "autoResumeState", ar_val.clone()));
         true
     })?;
-    if !saved {
-        return Err(format!("セッション {session_id} の autoResumeState 保存先が見つかりません"));
-    }
-    Ok(())
+    marker.filter(|_| saved)
+        .ok_or_else(|| format!("セッション {session_id} の autoResumeState 保存先が見つかりません"))
 }
 
 fn classify_failure_reason(err: &str) -> (&'static str, &'static str) {
@@ -1838,13 +1913,19 @@ fn patch_pr_autopilot_state(
     session_id: &str,
     next_state: &PrAutopilotStateDoc,
 ) -> Result<bool, String> {
+    Ok(stage_pr_state(state, storage_root, session_id, next_state)?.is_some())
+}
+
+fn stage_pr_state(
+    state: &DesktopAppState,
+    storage_root: &str,
+    session_id: &str,
+    next_state: &PrAutopilotStateDoc,
+) -> Result<Option<LaunchMarker>, String> {
     let state_val = next_state.to_json_value();
-    patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
-        let Some(mut pa_obj) = obj
-            .get("prAutopilot")
-            .and_then(JsonValue::as_object)
-            .cloned()
-        else {
+    let mut marker = None;
+    let saved = patch_session_json_in_workspace(state, storage_root, session_id, |obj| {
+        let Some(mut pa_obj) = obj.get("prAutopilot").and_then(JsonValue::as_object).cloned() else {
             return false;
         };
         let mode = pa_obj.get("mode").and_then(JsonValue::as_str).unwrap_or("off");
@@ -1852,9 +1933,10 @@ fn patch_pr_autopilot_state(
             return false;
         }
         pa_obj.insert("state".to_string(), state_val.clone());
-        obj.insert("prAutopilot".to_string(), JsonValue::Object(pa_obj));
+        marker = Some(LaunchMarker::set(obj, "prAutopilot", JsonValue::Object(pa_obj)));
         true
-    })
+    })?;
+    Ok(marker.filter(|_| saved))
 }
 
 fn clear_pr_last_action_in_workspace(
@@ -2033,14 +2115,173 @@ struct FinalizedOutcomeRecord {
     outcome_str: String,
 }
 
+/// 同じ候補が再評価されても、前の判断の実行権は持ち越さない。
+#[derive(Clone, Copy)]
+struct SelectedAction<'a> {
+    candidate: &'a crate::chia::ChiaCandidate,
+    fingerprint: &'a str,
+    evaluation: u64,
+}
+
+impl SelectedAction<'_> {
+    fn current(self, mgr: &ResidentAgentManager, context: &ChiaProviderContext) -> bool {
+        let selected = self.candidate;
+        mgr.chia_evaluation_current(self.evaluation, context)
+            && mgr.chia.last_llm_fingerprint.as_deref() == Some(self.fingerprint)
+            && mgr.chia.decision.state == crate::chia::ChiaLifecycleState::Acting
+            && mgr.chia.candidates.iter().any(|live| {
+                live.executable_autonomously
+                    && live.action_kind == selected.action_kind
+                    && live.project_id == selected.project_id
+                    && live.session_id == selected.session_id
+                    && live.kind == selected.kind
+                    && live.epic_id == selected.epic_id
+                    && live.permission == selected.permission
+                    && live.pr_number == selected.pr_number
+                    && live.stop_reason == selected.stop_reason
+            })
+    }
+}
+
+/// 収集中の検証済み修正の push にも、監視を開始した世代を引き継ぐ。
+#[derive(Clone, Copy, Default)]
+struct LaunchPermit<'a> {
+    generation: u64,
+    now_epoch: u64,
+    selected: Option<SelectedAction<'a>>,
+}
+
+impl LaunchPermit<'_> {
+    fn current(self, state: &DesktopAppState, proj: &ProjectRecord) -> bool {
+        let evaluation = self
+            .selected
+            .map(|s| (s, state.chia_effective_provider_context()));
+        let same_project = lock_or_recover(&state.project_registry)
+            .find_by_id(&proj.id)
+            .is_some_and(|p| {
+                !p.archived
+                    && p.resident_agent.enabled
+                    && p.resident_agent.permission == proj.resident_agent.permission
+                    && p.space_id == proj.space_id
+                    && p.primary_repo_path == proj.primary_repo_path
+                    && p.linked_repo_paths == proj.linked_repo_paths
+                    && p.default_agent == proj.default_agent
+                    && p.default_model == proj.default_model
+                    && p.default_approval_mode == proj.default_approval_mode
+            });
+        let mgr = lock_or_recover(&state.resident_agent);
+        same_project
+            && !mgr.runtime.global_paused
+            && self.generation == mgr.chia_pause_generation
+            && mgr
+                .runtime
+                .projects
+                .get(&proj.id)
+                .is_none_or(|rt| self.now_epoch >= rt.next_allowed_tick_epoch)
+            && evaluation.is_none_or(|(s, context)| {
+                s.candidate.project_id == proj.id
+                    && s.candidate.permission == proj.resident_agent.permission.as_str()
+                    && s.current(&mgr, &context)
+            })
+    }
+}
+
+/// ワークツリーやプロバイダーの準備も I/O を伴う。ランナーに渡す直前にも
+/// 同じセッション・作業先・権限であることを読み直す。
+struct ResidentLaunch<'a> {
+    state: &'a DesktopAppState,
+    project: &'a ProjectRecord,
+    storage: &'a str,
+    target: &'a SessionScanTarget,
+    permit: LaunchPermit<'a>,
+    required: ResidentPermission,
+}
+
+impl ResidentLaunch<'_> {
+    fn current(&self, marker: &LaunchMarker) -> bool {
+        let expected = self.target;
+        let sid = &expected.session_id;
+        if confirm_execution_allowed(self.state, &self.project.id, self.storage, sid, self.required)
+            .is_none()
+        {
+            return false;
+        }
+        let Some(actual) =
+            find_scan_target_for_session(self.state, self.project, self.storage, sid, Some(marker))
+        else {
+            return false;
+        };
+        let same_session = actual.kind == expected.kind
+            && actual.epic_id == expected.epic_id
+            && actual.agent_slug == expected.agent_slug
+            && actual.approval_mode == expected.approval_mode
+            && actual.model_variant == expected.model_variant
+            && actual.external_session_id == expected.external_session_id;
+        let same_worktree = actual.worktree_path == expected.worktree_path
+            && actual.worktree_mode == expected.worktree_mode
+            && actual.worktree_branch == expected.worktree_branch
+            && actual.base_branch == expected.base_branch;
+        let same_pr = self.permit.selected.is_none_or(|s| {
+            s.candidate.action_kind != crate::chia::ChiaActionKind::AutoFixPr
+                || actual
+                    .open_prs
+                    .iter()
+                    .any(|(n, _)| Some(*n) == s.candidate.pr_number)
+        });
+        same_session
+            && same_worktree
+            && same_pr
+            && actual.stop_reason == expected.stop_reason
+            && self.permit.current(self.state, self.project)
+    }
+
+    fn start(&self, prompt: &str, marker: &LaunchMarker) -> Result<bool, String> {
+        let target = self.target;
+        if !self.current(marker) {
+            marker.restore(self.state, self.storage, &target.session_id)?;
+            return Ok(false);
+        }
+        let mut cancelled = false;
+        let result = self.state.spawn_direct_worktree_session_for_project(
+            self.storage,
+            self.project,
+            &target.session_id,
+            target.epic_id.as_deref(),
+            &target.title,
+            &target.base_branch,
+            parse_agent_kind(&target.agent_slug),
+            prompt,
+            target.model_variant.as_deref(),
+            target.approval_mode.as_deref(),
+            target.external_session_id.as_deref(),
+            HarnessMode::NativeFirst,
+            target.worktree_mode.as_deref(),
+            target.worktree_path.as_deref(),
+            || {
+                #[cfg(all(test, unix))]
+                tests::planned_launch::before_runner(self.state);
+                cancelled = !self.current(marker);
+                !cancelled
+            },
+        );
+        if cancelled || (result.is_err() && !self.permit.current(self.state, self.project)) {
+            marker.restore(self.state, self.storage, &target.session_id)?;
+            return Ok(false);
+        }
+        result.map(|_| true)
+    }
+}
+
 #[derive(Default)]
-struct ProjectTickContext {
+struct ProjectTickContext<'a> {
+    permit: LaunchPermit<'a>,
     action_summary: Option<String>,
     outcome_samples: Vec<ResidentOutcomeSample>,
     launched_run: Option<TrackedAutonomousRun>,
     finalized_outcomes: Vec<FinalizedOutcomeRecord>,
 }
 
+#[cfg(test)]
 fn evaluate_single_project(
     state: &DesktopAppState,
     proj: &ProjectRecord,
@@ -2056,7 +2297,7 @@ fn evaluate_single_project(
         now_epoch,
         prev_runtime,
         prev_pr_attention,
-        false,
+        None,
     );
     (rt, att, pr_att)
 }
@@ -2068,7 +2309,7 @@ fn evaluate_single_project_with_mode(
     now_epoch: u64,
     prev_runtime: &ResidentProjectPersisted,
     prev_pr_attention: &[ResidentAttentionItem],
-    collect_only: bool,
+    collection_generation: Option<u64>,
 ) -> (
     ResidentProjectPersisted,
     Vec<ResidentAttentionItem>,
@@ -2076,6 +2317,10 @@ fn evaluate_single_project_with_mode(
     Vec<ResidentOutcomeSample>,
     Vec<FinalizedOutcomeRecord>,
 ) {
+    let collect_only = collection_generation.is_some();
+    let generation = collection_generation.unwrap_or_else(|| {
+        lock_or_recover(&state.resident_agent).chia_pause_generation
+    });
     let mut next_rt = prev_runtime.clone();
     next_rt.last_tick_epoch = now_epoch;
 
@@ -2138,6 +2383,7 @@ fn evaluate_single_project_with_mode(
     let mut had_error = false;
     let mut last_err_msg: Option<String> = None;
     let mut tick_ctx = ProjectTickContext {
+        permit: LaunchPermit { generation, now_epoch, selected: None },
         outcome_samples: reconcile_samples,
         ..ProjectTickContext::default()
     };
@@ -2350,6 +2596,9 @@ fn process_target_session(
         let same_reason =
             !target.auto_resume_last_reason.is_empty() && target.auto_resume_last_reason == target.stop_reason;
         if target.auto_resume_escalated || count_today >= MAX_AUTO_RESUMES_PER_DAY || same_reason {
+            if !tick_ctx.permit.current(state, proj) {
+                return Ok(());
+            }
             patch_auto_resume_state(
                 state,
                 storage_root,
@@ -2411,7 +2660,10 @@ fn process_target_session(
             .snapshot(&target.session_id)
             .map_or(0, |s| s.turn_seq);
         let runner_id = state.runner.instance_id().to_string();
-        patch_auto_resume_state(
+        if !tick_ctx.permit.current(state, proj) {
+            return Ok(());
+        }
+        let marker = patch_auto_resume_state(
             state,
             storage_root,
             &target.session_id,
@@ -2428,23 +2680,19 @@ fn process_target_session(
         } else {
             "レート制限解除後に自動再開しました。前回の続きから作業を進めてください。"
         };
-        let agent = parse_agent_kind(&target.agent_slug);
-        if let Err(err) = state.spawn_direct_worktree_session_for_project(
-            storage_root,
-            &fresh_proj,
-            &target.session_id,
-            target.epic_id.as_deref(),
-            &target.title,
-            &target.base_branch,
-            agent,
-            prompt,
-            target.model_variant.as_deref(),
-            target.approval_mode.as_deref(),
-            target.external_session_id.as_deref(),
-            HarnessMode::NativeFirst,
-            target.worktree_mode.as_deref(),
-            target.worktree_path.as_deref(),
-        ) {
+        let launch = ResidentLaunch {
+            state,
+            project: &fresh_proj,
+            storage: storage_root,
+            target,
+            permit: tick_ctx.permit,
+            required: ResidentPermission::AutoResume,
+        };
+        let result = launch.start(prompt, &marker);
+        if matches!(result, Ok(false)) {
+            return Ok(());
+        }
+        if let Err(err) = result {
             let _ = patch_auto_resume_state(
                 state,
                 storage_root,
@@ -2548,6 +2796,16 @@ fn process_target_session(
     Ok(())
 }
 
+fn resident_pr_snapshot(state: &DesktopAppState, primary: &Path, pr_num: u64) -> Result<JsonValue, String> {
+    #[cfg(not(all(test, unix)))]
+    let _ = state;
+    #[cfg(all(test, unix))]
+    if let Some(snapshot) = tests::planned_launch::snapshot(state) {
+        return Ok(snapshot);
+    }
+    crate::server::pr_watch_routes::fetch_pr_snapshot_for_repo(primary, pr_num).map_err(|(_, msg)| msg)
+}
+
 #[expect(clippy::too_many_arguments, reason = "単一PRの同期・自動対応・要対応項目生成に全コンテキストが必要なため")]
 fn sync_single_pr_for_target(
     state: &DesktopAppState,
@@ -2563,11 +2821,12 @@ fn sync_single_pr_for_target(
     pr_attention_items: &mut Vec<ResidentAttentionItem>,
     tick_ctx: &mut ProjectTickContext,
 ) -> Result<(), String> {
-    let pr_json = crate::server::pr_watch_routes::fetch_pr_snapshot_for_repo(
-        Path::new(primary),
-        pr_num,
-    )
-    .map_err(|(_, msg)| msg)?;
+    let snapshot = resident_pr_snapshot(state, Path::new(primary), pr_num);
+    // GitHub 待ちの間に停止・判断変更が入ればエラーも結果も取り込まない。
+    if !tick_ctx.permit.current(state, proj) {
+        return Ok(());
+    }
+    let pr_json = snapshot?;
     let pr_state = pr_json.get("state").and_then(JsonValue::as_str).unwrap_or("OPEN");
     let pr_url = pr_json
         .get("url")
@@ -2696,6 +2955,9 @@ fn execute_resident_pr_plan(
     pr_attention_items: &mut Vec<ResidentAttentionItem>,
     tick_ctx: &mut ProjectTickContext,
 ) -> Result<(), String> {
+    if !tick_ctx.permit.current(state, proj) {
+        return Ok(());
+    }
     match plan {
         ResidentPrPlan::None { next_state, .. } => {
             if can_act {
@@ -2751,6 +3013,9 @@ fn execute_resident_pr_plan(
             )
             .is_none()
             {
+                if !tick_ctx.permit.current(state, proj) {
+                    return Ok(());
+                }
                 let _ = clear_pr_last_action_in_workspace(state, storage_root, &target.session_id);
                 pr_attention_items.push(make_pr_attention_item(
                     proj,
@@ -2765,20 +3030,18 @@ fn execute_resident_pr_plan(
                 ));
                 return Ok(());
             }
-            if !patch_pr_autopilot_state(
-                state,
-                storage_root,
-                &target.session_id,
-                &next_state,
-            )? {
+            if !tick_ctx.permit.current(state, proj) {
                 return Ok(());
             }
+            let Some(marker) = stage_pr_state(state, storage_root, &target.session_id, &next_state)? else {
+                return Ok(());
+            };
             if let (Some(wt), Some(br)) = (&target.worktree_path, &target.worktree_branch) {
                 let local_base = prev_pa
                     .last_action
                     .as_ref()
                     .and_then(|la| la.local_head_sha.as_deref());
-                let after = execute_resident_pr_push(
+                let Some(after) = execute_resident_pr_push_if_current(
                     Some(Path::new(primary)),
                     Path::new(wt),
                     br,
@@ -2786,7 +3049,22 @@ fn execute_resident_pr_plan(
                     local_base,
                     Some(verified_head_sha.as_str()),
                     &next_state,
-                );
+                    || {
+                        #[cfg(all(test, unix))]
+                        tests::planned_launch::before_push(state);
+                        confirm_execution_allowed(
+                            state,
+                            &proj.id,
+                            storage_root,
+                            &target.session_id,
+                            ResidentPermission::AutoFix,
+                        )
+                        .is_some() && tick_ctx.permit.current(state, proj)
+                    },
+                ) else {
+                    marker.restore(state, storage_root, &target.session_id)?;
+                    return Ok(());
+                };
                 let _ = patch_pr_autopilot_state(
                     state,
                     storage_root,
@@ -2968,6 +3246,9 @@ fn execute_resident_pr_fix_plan(
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .filter(|s| !s.is_empty())
     });
+    if !tick_ctx.permit.current(state, proj) {
+        return Ok(());
+    }
     let abort_reason = match pre_local_head.as_deref() {
         None => Some("ローカル HEAD を取得できないため自動修正・push を中止しました".to_string()),
         Some(_) if pr_head_sha.is_empty() => {
@@ -3009,26 +3290,25 @@ fn execute_resident_pr_fix_plan(
         la.turn_seq = Some(pre_turn_seq + 1);
         la.runner_instance_id = Some(runner_id.clone());
     }
-    if !patch_pr_autopilot_state(state, storage_root, &target.session_id, &next_state)? {
-        return Err("prAutopilot 状態の永続化に失敗したため修正起動を中止しました".to_string());
+    if !tick_ctx.permit.current(state, proj) {
+        return Ok(());
     }
-    let agent = parse_agent_kind(&target.agent_slug);
-    if let Err(err) = state.spawn_direct_worktree_session_for_project(
-        storage_root,
-        &fresh_proj,
-        &target.session_id,
-        target.epic_id.as_deref(),
-        &target.title,
-        &target.base_branch,
-        agent,
-        prompt,
-        target.model_variant.as_deref(),
-        target.approval_mode.as_deref(),
-        target.external_session_id.as_deref(),
-        HarnessMode::NativeFirst,
-        target.worktree_mode.as_deref(),
-        target.worktree_path.as_deref(),
-    ) {
+    let Some(marker) = stage_pr_state(state, storage_root, &target.session_id, &next_state)? else {
+        return Err("prAutopilot 状態の永続化に失敗したため修正起動を中止しました".to_string());
+    };
+    let launch = ResidentLaunch {
+        state,
+        project: &fresh_proj,
+        storage: storage_root,
+        target,
+        permit: tick_ctx.permit,
+        required: ResidentPermission::AutoFix,
+    };
+    let result = launch.start(prompt, &marker);
+    if matches!(result, Ok(false)) {
+        return Ok(());
+    }
+    if let Err(err) = result {
         let mut rollback = next_state;
         rollback.last_action = None;
         rollback.status = format!("修正起動失敗: {err}");
@@ -3122,6 +3402,7 @@ fn update_attention_wait_timings(
     resolved
 }
 
+#[cfg(test)]
 fn run_resident_project_tick(
     state: &DesktopAppState,
     proj: &ProjectRecord,
@@ -3139,7 +3420,7 @@ fn run_resident_project_tick(
         now_epoch,
         prev_rt,
         prev_pr_att,
-        false,
+        None,
     );
 }
 
@@ -3178,8 +3459,8 @@ fn run_resident_project_tick_with_mode(
     now_epoch: u64,
     prev_rt: &ResidentProjectPersisted,
     prev_pr_att: &[ResidentAttentionItem],
-    collect_only: bool,
-) {
+    collection_generation: Option<u64>,
+) -> bool {
     let (next_rt, mut attention, mut next_pr_att, outcome_samples, finalized_outcomes) =
         evaluate_single_project_with_mode(
             state,
@@ -3188,12 +3469,22 @@ fn run_resident_project_tick_with_mode(
             now_epoch,
             prev_rt,
             prev_pr_att,
-            collect_only,
+            collection_generation,
         );
+    let collected = next_rt.last_error.is_none() && now_epoch >= next_rt.next_allowed_tick_epoch;
     let all_projects = lock_or_recover(&state.project_registry).projects.clone();
     let real_harness_lessons = state.count_real_harness_lessons(&all_projects);
     let mut mgr = lock_or_recover(&state.resident_agent);
     mgr.collecting_projects.remove(&proj.id);
+    if collection_generation.is_some_and(|g| mgr.runtime.global_paused || mgr.chia_pause_generation != g) {
+        // 既に開始済みの push の結果だけは破棄しない。古い候補や実行権は渡さない。
+        if !finalized_outcomes.is_empty() {
+            record_finalized_outcomes(&mut mgr, proj, &finalized_outcomes, now_epoch);
+            apply_outcome_samples_to_growth(&mut mgr.chia.growth, &outcome_samples);
+            let _ = mgr.chia.save(chiasma_home);
+        }
+        return false;
+    }
     let resolved_waits = update_attention_wait_timings(
         &mut mgr.runtime.attention_wait_started_at,
         &proj.id,
@@ -3250,12 +3541,13 @@ fn run_resident_project_tick_with_mode(
         paused,
         now_epoch,
     );
-    if !collect_only && !paused {
+    if collection_generation.is_none() && !paused {
         let cands = mgr.chia.candidates.clone();
         mgr.chia.record_human_prompt_episodes(&cands);
     }
     let _ = mgr.runtime.save(chiasma_home);
     let _ = mgr.chia.save(chiasma_home);
+    collected
 }
 
 #[derive(Debug, Clone)]
@@ -3269,8 +3561,66 @@ struct ChiaDelegationContext {
 }
 
 enum ChiaActivityFlag {
-    Evaluating,
+    Evaluating(u64),
     Delegating(ChiaDelegationContext),
+}
+
+/// 一度ロックを離した後は、全体停止・個別停止と実行記録をすべて照合する。
+pub(crate) struct ChiaTaskTurn {
+    pub(crate) task: crate::chia_bots::ChiaBotTask,
+    turn: chiasma_agent_core::orchestration::Turn,
+    worker_generation: u64,
+    attempt_id: Option<String>,
+}
+
+impl ChiaTaskTurn {
+    pub(crate) fn capture(
+        mgr: &ResidentAgentManager,
+        task: crate::chia_bots::ChiaBotTask,
+    ) -> Option<Self> {
+        let turn = chiasma_agent_core::orchestration::Turn::begin(
+            mgr.chia_pause_generation,
+            mgr.runtime.global_paused,
+            true,
+        )
+        .ok()?;
+        Some(Self {
+            worker_generation: mgr.chia.bots.control_generation(&task.bot_id),
+            attempt_id: mgr.chia.bots.attempt_id(&task).map(str::to_owned),
+            turn,
+            task,
+        })
+    }
+
+    pub(crate) fn current(&self, mgr: &ResidentAgentManager) -> bool {
+        self.turn.accepts(
+            mgr.chia_pause_generation,
+            mgr.runtime.global_paused,
+            self.worker_generation == mgr.chia.bots.control_generation(&self.task.bot_id),
+        ) && mgr.chia.bots.tasks.contains(&self.task)
+            && self.attempt_id.as_deref() == mgr.chia.bots.attempt_id(&self.task)
+    }
+
+    fn can_write(&self, project: &ProjectRecord) -> bool {
+        // 待機中に対象の権限が昇格しても、委任時の権限を上限とする。
+        self.task.required_permission.allows_auto_fix()
+            && project.resident_agent.permission.allows_auto_fix()
+    }
+
+    fn permitted(&self, project: &ProjectRecord) -> bool {
+        let permission = project.resident_agent.permission;
+        !project.archived
+            && project.resident_agent.enabled
+            && permission_allows(permission, self.task.required_permission)
+            && (self.task.role != crate::chia_bots::ChiaBotRole::Developer
+                || self.can_write(project))
+    }
+
+    fn matches_execution(&self, snap: &agent_kanban_core::runner::SessionStreamSnapshot) -> bool {
+        self.task.execution_session_id.as_ref() == Some(&snap.session_id)
+            && self.task.turn_seq == Some(snap.turn_seq)
+            && self.task.execution_pid == snap.pid
+    }
 }
 
 struct ChiaActivityFlagGuard<'a> {
@@ -3285,7 +3635,15 @@ impl<'a> ChiaActivityFlagGuard<'a> {
         {
             let mut mgr = lock_or_recover(&state.resident_agent);
             match &flag {
-                ChiaActivityFlag::Evaluating => mgr.chia_evaluating = true,
+                ChiaActivityFlag::Evaluating(generation) => {
+                    if mgr.chia_evaluation_generation != *generation {
+                        return Self {
+                            state,
+                            flag,
+                            delegation_id,
+                        };
+                    }
+                }
                 ChiaActivityFlag::Delegating(ctx) => {
                     mgr.next_delegation_token = mgr.next_delegation_token.wrapping_add(1).max(1);
                     let id = mgr.next_delegation_token;
@@ -3304,7 +3662,7 @@ impl<'a> ChiaActivityFlagGuard<'a> {
             }
         }
         let phase = match flag {
-            ChiaActivityFlag::Evaluating => "judging",
+            ChiaActivityFlag::Evaluating(_) => "judging",
             ChiaActivityFlag::Delegating(_) => "delegating",
         };
         state.emit_chia_activity_update(phase);
@@ -3321,7 +3679,10 @@ impl Drop for ChiaActivityFlagGuard<'_> {
         let emit_phase = {
             let mut mgr = lock_or_recover(&self.state.resident_agent);
             match self.flag {
-                ChiaActivityFlag::Evaluating => {
+                ChiaActivityFlag::Evaluating(generation) => {
+                    if mgr.chia_evaluation_generation != generation {
+                        return;
+                    }
                     mgr.chia_evaluating = false;
                     "settled"
                 }
@@ -3397,7 +3758,7 @@ impl DesktopAppState {
         (model, effort)
     }
 
-    fn chia_effective_provider_context(&self) -> (String, String, String, String) {
+    pub(crate) fn chia_effective_provider_context(&self) -> ChiaProviderContext {
         let (model_id, effort) = self.chia_effective_model_and_effort();
         let raw_model = model_id.split('@').next().unwrap_or(&model_id).trim();
         let provider = Self::oneshot_toolchain_id(raw_model).to_string();
@@ -3514,6 +3875,8 @@ impl DesktopAppState {
         worktree_path: Option<&str>,
         parent_depth: u8,
     ) -> Result<(String, Vec<crate::chia_bots::ChiaBotTask>), String> {
+        use chiasma_agent_core::orchestration::{check_plan, planning_prompt, Turn};
+
         // 再帰委任や不明な明示指定は依頼内容をモデルへ渡す前に打ち切る。
         crate::chia_bots::validate_parent_depth(parent_depth)?;
         crate::chia_bots::validate_agent_override(agent_override)?;
@@ -3537,34 +3900,40 @@ impl DesktopAppState {
                 .join(" / ");
             (kh, gd)
         };
-        let system_prompt = "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
-        let prompt = format!(
-            "次の依頼を解釈し、必要な派生 Bot タスク計画を JSON のみで返してください。\n\
-             プロジェクト: {}\n\
-             許可権限: {}\n\
-             対象セッション: {}\n\
-             カルテ指針: {}\n\
-             成長ポリシー: {}\n\
-             依頼内容: {}\n\n\
-             制約:\n\
-             - role は researcher / developer / qa / coordinator のいずれか\n\
-             - 許可権限が observe または auto_resume の場合、developer は絶対に計画しないこと\n\
-             - dependsOnIndices は自分より小さいインデックスの配列（例: [0]）\n\
-             出力JSON例:\n\
-             {{\"intentSummary\":\"要約\",\"tasks\":[{{\"role\":\"researcher\",\"objective\":\"原因調査\",\"dependsOnIndices\":[]}}]}}",
+        let system_prompt =
+            "あなたは Chiasma の統括 Bot Chia です。必ず指定された JSON 形式のみを出力してください。";
+        let context = format!(
+            "プロジェクト: {}\n許可権限: {}\n対象セッション: {}\nカルテ指針: {}\n成長ポリシー: {}",
             proj.name,
             proj.resident_agent.permission.as_str(),
             session_id,
             karte_hint,
-            growth_desc,
-            objective
+            growth_desc
         );
-        let start_pause_gen = {
+        let roles: &[&str] = if proj.resident_agent.permission.allows_auto_fix() {
+            &["researcher", "developer", "qa", "coordinator"]
+        } else {
+            &["researcher", "qa", "coordinator"]
+        };
+        let prompt = planning_prompt(objective, &context, roles, "担当の権限を超える作業は禁止です。")
+            .map_err(|_| "委任する目標と担当の設定を確認してください".to_owned())?;
+        let authorized = || {
+            lock_or_recover(&self.project_registry).projects.iter().any(|p| {
+                p.id == proj.id
+                    && p.space_id == proj.space_id
+                    && p.primary_repo_path == proj.primary_repo_path
+                    && p.linked_repo_paths == proj.linked_repo_paths
+                    && !p.archived
+                    && p.resident_agent.enabled
+                    && p.resident_agent.permission == proj.resident_agent.permission
+            })
+        };
+        let provider = self.chia_effective_provider_context();
+        let turn = {
+            let permitted = authorized();
             let mgr = lock_or_recover(&self.resident_agent);
-            if mgr.runtime.global_paused {
-                return Err("Chia が一時停止中のため委任できません".to_string());
-            }
-            mgr.chia_pause_generation
+            Turn::begin(mgr.chia_pause_generation, mgr.runtime.global_paused, permitted)
+                .map_err(|_| "一時停止または権限変更のため委任できません".to_owned())?
         };
         let now_epoch = crate::now_epoch_secs();
         if let Some(blocked) = self.check_or_clear_chia_llm_block(false, now_epoch) {
@@ -3577,25 +3946,35 @@ impl DesktopAppState {
                 project_name: Some(proj.name.clone()),
                 session_id: session_id.to_string(),
                 title: Some(objective.to_string()),
-                rationale: Some(format!("委任計画を作成中: {}", objective)),
-                work_summary: format!("{} の委任計画を作成中", objective),
+                rationale: Some(format!("委任計画を作成中: {objective}")),
+                work_summary: format!("{objective} の委任計画を作成中"),
             }),
         );
         let chiasma_home = self.chiasma_home_dir();
+        let still_authorized = || authorized() && provider == self.chia_effective_provider_context();
+        let stale = "一時停止または対象の変更により委任を破棄しました";
+        let ensure_current = || {
+            let permitted = still_authorized();
+            let mgr = lock_or_recover(&self.resident_agent);
+            if turn.accepts(mgr.chia_pause_generation, mgr.runtime.global_paused, permitted) {
+                Ok(())
+            } else {
+                Err(stale.to_owned())
+            }
+        };
+        ensure_current()?;
         let raw = match self.invoke_chia_llm_detailed(&prompt, system_prompt) {
             Ok(raw) => {
-                let mgr = lock_or_recover(&self.resident_agent);
-                if mgr.runtime.global_paused || mgr.chia_pause_generation != start_pause_gen {
-                    return Err("Chia が一時停止されたため委任を破棄しました".to_string());
-                }
+                ensure_current()?;
                 raw
             }
             Err(info) => {
                 let err_msg = crate::chia::ChiaCoordinator::format_llm_error_reason(&info);
                 {
+                    let permitted = still_authorized();
                     let mut mgr = lock_or_recover(&self.resident_agent);
-                    if mgr.runtime.global_paused || mgr.chia_pause_generation != start_pause_gen {
-                        return Err("Chia が一時停止されたため委任を破棄しました".to_string());
+                    if !turn.accepts(mgr.chia_pause_generation, mgr.runtime.global_paused, permitted) {
+                        return Err(stale.to_owned());
                     }
                     mgr.chia.record_llm_error_transition(
                         *info,
@@ -3613,14 +3992,16 @@ impl DesktopAppState {
                 return Err(err_msg);
             }
         };
-        let plan = crate::chia_bots::parse_and_validate_delegation_plan(
-            &raw,
-            proj.resident_agent.permission,
-        )?;
+        let plan =
+            crate::chia_bots::parse_and_validate_delegation_plan(&raw, proj.resident_agent.permission)?;
+        check_plan(&plan, roles, |role| role.as_str())
+            .map_err(|_| "現在の権限ではこの委任計画を実行できません".to_owned())?;
+        self.validate_chia_delegation_target(proj, session_id)?;
         let created_ids: Vec<String> = {
+            let permitted = still_authorized();
             let mut mgr = lock_or_recover(&self.resident_agent);
-            if mgr.runtime.global_paused || mgr.chia_pause_generation != start_pause_gen {
-                return Err("Chia が一時停止されたため委任を破棄しました".to_string());
+            if !turn.accepts(mgr.chia_pause_generation, mgr.runtime.global_paused, permitted) {
+                return Err(stale.to_owned());
             }
             mgr.chia.last_llm_error = None;
             let tasks = mgr.chia.bots.auto_delegate_with_plan(
@@ -3667,55 +4048,53 @@ impl DesktopAppState {
     }
 
     pub fn evaluate_chia_with_llm(&self, force: bool) -> String {
+        use chiasma_agent_core::orchestration::Turn;
+
         self.reconcile_and_dispatch_chia_bots();
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
         let all_projects = lock_or_recover(&self.project_registry).projects.clone();
         let real_harness_lessons = self.count_real_harness_lessons(&all_projects);
-        let (effective_provider, effective_account, effective_model, _) =
-            self.chia_effective_provider_context();
+        let environment = self.chia_effective_provider_context();
         if let Some(blocked) = self.check_or_clear_chia_llm_block(force, now_epoch) {
             let mut mgr = lock_or_recover(&self.resident_agent);
             let paused = mgr.runtime.global_paused;
-            if paused {
-                return mgr.chia.build_status_json(true);
+            if mgr.chia.last_llm_error.as_ref() != Some(&blocked)
+                || (mgr.chia_evaluating && !paused)
+            {
+                return mgr.chia.build_status_json(paused);
             }
-            if blocked.auth_required {
-                for c in &mut mgr.chia.candidates {
-                    c.executable_autonomously = false;
+            mgr.invalidate_chia_evaluation();
+            let chia = &mut mgr.chia;
+            if paused {
+                chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
+            } else if blocked.auth_required {
+                for c in chia
+                    .candidates
+                    .iter_mut()
+                    .chain(chia.decision.top_candidate.iter_mut())
+                {
                     c.action_kind = crate::chia::ChiaActionKind::EscalateAttention;
                 }
-                mgr.chia.decision.state = crate::chia::ChiaLifecycleState::WaitingHuman;
-                mgr.chia.last_llm_fingerprint = None;
-                let _ = mgr.chia.save(&chiasma_home);
+                chia.decision.state = crate::chia::ChiaLifecycleState::WaitingHuman;
             }
-            return mgr.chia.build_status_json(false);
+            let _ = chia.save(&chiasma_home);
+            return chia.build_status_json(paused);
         }
-        let (
-            runtime_projects,
-            in_flight_snapshot,
-            paused,
-            fp,
-            candidates,
-            prev_fp,
-            karte_guides,
-            growth_summary,
-        ) = {
+        let (generation, turn, fp, candidates, karte_guides, growth_summary) = {
             let mut mgr = lock_or_recover(&self.resident_agent);
+            // 定期評価から手動評価を追い越さない。手動の再評価は前の応答を失効させる。
+            if !force
+                && mgr.chia_evaluating
+                && !mgr.runtime.global_paused
+                && mgr.chia_evaluation_context.as_ref() == Some(&environment)
+            {
+                return mgr.chia.build_status_json(false);
+            }
             let rt = mgr.runtime.projects.clone();
             let att = mgr.attention_by_project.clone();
             let inf = mgr.in_flight_projects.clone();
             let paused = mgr.runtime.global_paused;
-            if paused {
-                for c in &mut mgr.chia.candidates {
-                    c.executable_autonomously = false;
-                }
-                mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
-                mgr.chia.decision.evaluated_at_epoch = now_epoch;
-                let _ = mgr.chia.save(&chiasma_home);
-                return mgr.chia.build_status_json(true);
-            }
-            let prev_fp = mgr.chia.last_llm_fingerprint.clone();
             let snap = mgr.chia.collect_llm_evaluation_snapshot(
                 &all_projects,
                 &rt,
@@ -3726,7 +4105,19 @@ impl DesktopAppState {
                 now_epoch,
             );
             let Some((fp, candidates)) = snap else {
+                mgr.invalidate_chia_evaluation();
                 let _ = mgr.chia.save(&chiasma_home);
+                return mgr.chia.build_status_json(paused);
+            };
+            if !force
+                && mgr.chia_evaluation_current(mgr.chia_evaluation_generation, &environment)
+                && mgr.chia.last_llm_fingerprint.as_deref() == Some(fp.as_str())
+            {
+                return mgr.chia.build_status_json(paused);
+            }
+            let Ok(turn) = Turn::begin(mgr.chia_pause_generation, paused, !candidates.is_empty())
+            else {
+                mgr.invalidate_chia_evaluation();
                 return mgr.chia.build_status_json(paused);
             };
             let guides = mgr.chia.karte.abstracted_guidance_for_llm(5);
@@ -3736,12 +4127,11 @@ impl DesktopAppState {
                 guides.join(" / ")
             };
             let gs = mgr.chia.growth.format_summary_for_llm();
-            (rt, inf, paused, fp, candidates, prev_fp, kh, gs)
+            let generation = mgr.begin_chia_evaluation(&environment);
+            (generation, turn, fp, candidates, kh, gs)
         };
-        if !force && prev_fp.as_deref() == Some(fp.as_str()) {
-            let mgr = lock_or_recover(&self.resident_agent);
-            return mgr.chia.build_status_json(paused);
-        }
+        let evaluating =
+            ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Evaluating(generation));
         let cand_lines: Vec<String> = candidates
             .iter()
             .map(|c| {
@@ -3777,33 +4167,70 @@ impl DesktopAppState {
              {{\"summary\":\"要約\",\"selectedCandidateKey\":\"proj:s1:0:disconnected\",\"selectedSessionId\":\"s1\",\"actionKind\":\"escalate_attention\",\"reason\":\"判断理由\",\"orderedCandidateKeys\":[\"proj:s1:0:disconnected\"],\"orderedSessionIds\":[\"s1\"]}}",
             cand_lines.join("\n")
         );
-        let start_pause_gen = {
+        // 送信直前と応答時に権限、アカウント、候補一覧、停止と再開の有無を照合する。
+        let accepts =
+            |mgr: &ResidentAgentManager, projects: &[ProjectRecord], same_context: bool| {
+                let authorized = same_context
+                    && crate::chia::evaluation_is_current(
+                        projects,
+                        &mgr.runtime.projects,
+                        &mgr.attention_by_project,
+                        &candidates,
+                    );
+                turn.accepts(
+                    mgr.chia_pause_generation,
+                    mgr.runtime.global_paused,
+                    authorized,
+                )
+            };
+        {
+            let projects = lock_or_recover(&self.project_registry).projects.clone();
+            let same_context = environment == self.chia_effective_provider_context();
             let mut mgr = lock_or_recover(&self.resident_agent);
-            if mgr.runtime.global_paused {
-                for c in &mut mgr.chia.candidates {
-                    c.executable_autonomously = false;
-                }
-                mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
-                let _ = mgr.chia.save(&chiasma_home);
-                return mgr.chia.build_status_json(true);
+            if mgr.chia_evaluation_generation != generation {
+                return mgr.chia.build_status_json(mgr.runtime.global_paused);
             }
-            mgr.chia_pause_generation
-        };
-        let llm_res = {
-            let _evaluating_guard = ChiaActivityFlagGuard::enter(self, ChiaActivityFlag::Evaluating);
-            self.invoke_chia_llm_detailed(&prompt, system_prompt)
-        };
+            if !accepts(&mgr, &projects, same_context) {
+                mgr.chia.revoke_cached_evaluation();
+                if mgr.runtime.global_paused {
+                    mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
+                }
+                let _ = mgr.chia.save(&chiasma_home);
+                return mgr.chia.build_status_json(mgr.runtime.global_paused);
+            }
+        }
+        let llm_res = self.invoke_chia_llm_detailed(&prompt, system_prompt);
+        // 推論の応答を待つ間に停止・権限変更・対象の解消があり得る。
+        // プロジェクトのロックを解放してから監視状態を取得する。
+        let all_projects = lock_or_recover(&self.project_registry).projects.clone();
+        let same_context = environment == self.chia_effective_provider_context();
+        let (effective_provider, effective_account, effective_model, _) = environment;
         let mut mgr = lock_or_recover(&self.resident_agent);
         let live_paused = mgr.runtime.global_paused;
-        if live_paused || mgr.chia_pause_generation != start_pause_gen {
+        // 旧応答は成功・失敗や権限照合の結果にかかわらず、新しい判断を変更しない。
+        if mgr.chia_evaluation_generation != generation {
+            return mgr.chia.build_status_json(live_paused);
+        }
+        let runtime_projects = mgr.runtime.projects.clone();
+        let in_flight_snapshot = mgr.in_flight_projects.clone();
+        if !accepts(&mgr, &all_projects, same_context) {
+            mgr.chia.revoke_cached_evaluation();
             if live_paused {
-                for c in &mut mgr.chia.candidates {
-                    c.executable_autonomously = false;
-                }
                 mgr.chia.decision.state = crate::chia::ChiaLifecycleState::Paused;
                 mgr.chia.decision.evaluated_at_epoch = now_epoch;
-                let _ = mgr.chia.save(&chiasma_home);
+            } else if turn.accepts(mgr.chia_pause_generation, live_paused, same_context) {
+                let attention = mgr.attention_by_project.clone();
+                mgr.chia.evaluate_cross_project_with_lessons(
+                    &all_projects,
+                    &runtime_projects,
+                    &attention,
+                    &in_flight_snapshot,
+                    real_harness_lessons,
+                    false,
+                    now_epoch,
+                );
             }
+            let _ = mgr.chia.save(&chiasma_home);
             return mgr.chia.build_status_json(live_paused);
         }
         match llm_res {
@@ -3827,7 +4254,9 @@ impl DesktopAppState {
                         account_id: effective_account.clone(),
                         model_id: effective_model.clone(),
                         reason: err,
-                        recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください".to_string(),
+                        recovery_action:
+                            "Chia の設定またはプロバイダー状態を確認して「再試行」してください"
+                                .to_string(),
                         auth_required: false,
                         occurred_at_epoch: now_epoch,
                         source: "evaluation".to_string(),
@@ -3859,6 +4288,7 @@ impl DesktopAppState {
         }
         let _ = mgr.chia.save(&chiasma_home);
         drop(mgr);
+        drop(evaluating);
         self.emit_chia_activity_update("evaluated");
         let mgr = lock_or_recover(&self.resident_agent);
         mgr.chia.build_status_json(live_paused)
@@ -3870,18 +4300,59 @@ impl DesktopAppState {
         session_id: &str,
         plan_key: &str,
     ) {
-        let (should_run, start_pause_gen, task_lines, failed_count, total_count, first_objective) = {
-            let mgr = lock_or_recover(&self.resident_agent);
-            if mgr.runtime.global_paused {
-                return;
+        use chiasma_agent_core::execution::Status;
+        use chiasma_agent_core::orchestration::{
+            synthesis_prompt, synthesize, Report, Turn, REASON, SUMMARY,
+        };
+
+        struct InFlight<'a> {
+            state: &'a DesktopAppState,
+            key: &'a str,
+        }
+
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                lock_or_recover(&self.state.resident_agent)
+                    .synthesizing_plan_keys
+                    .remove(self.key);
             }
+        }
+
+        #[derive(PartialEq, Eq)]
+        struct Part {
+            id: String,
+            role: &'static str,
+            objective: String,
+            output: String,
+            success: bool,
+        }
+
+        let live_project = || {
+            lock_or_recover(&self.project_registry)
+                .projects
+                .iter()
+                .find(|p| p.id == project_id && !p.archived && p.resident_agent.enabled)
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        p.resident_agent.permission,
+                        p.space_id.clone(),
+                        p.primary_repo_path.clone(),
+                        p.linked_repo_paths.clone(),
+                    )
+                })
+        };
+        let Some(project) = live_project() else {
+            return;
+        };
+        let (ref name, permission, ..) = project;
+        let snapshot = |mgr: &ResidentAgentManager| {
             if mgr.chia.integrated_session_keys.contains(plan_key)
                 || mgr.chia.bots.synthesis_blocked(plan_key)
             {
-                return;
+                return None;
             }
-            let related: Vec<&crate::chia_bots::ChiaBotTask> = mgr
-                .chia
+            mgr.chia
                 .bots
                 .tasks
                 .iter()
@@ -3890,50 +4361,74 @@ impl DesktopAppState {
                         && t.session_id == session_id
                         && t.effective_plan_key() == plan_key
                 })
-                .collect();
-            if related.is_empty()
-                || related
-                    .iter()
-                    .any(|t| !matches!(t.status.as_str(), "completed" | "failed"))
-            {
-                return;
-            }
-            let failed = related.iter().filter(|t| t.status == "failed").count();
-            let total = related.len();
-            let first_obj = related.first().map(|t| t.objective.clone());
-            let lines: Vec<String> = related
-                .iter()
                 .map(|t| {
-                    let out = t
+                    let status = Status::from_key(&t.status)?;
+                    if !status.finished() || !permission_allows(permission, t.required_permission) {
+                        return None;
+                    }
+                    let output = t
                         .result_summary
                         .as_deref()
                         .or(t.error_message.as_deref())
+                        .filter(|text| !text.trim().is_empty())
                         .unwrap_or("(要約なし)");
-                    format!(
-                        "- role={} status={} objective={} output={}",
-                        t.role.as_str(),
-                        t.status,
-                        t.objective,
-                        out
-                    )
+                    Some(Part {
+                        id: t.id.clone(),
+                        role: t.role.as_str(),
+                        objective: t.objective.clone(),
+                        output: output.to_owned(),
+                        success: status == Status::Completed,
+                    })
                 })
-                .collect();
-            (true, mgr.chia_pause_generation, lines, failed, total, first_obj)
+                .collect::<Option<Vec<_>>>()
         };
-        if !should_run {
-            return;
-        }
-        let now_epoch = crate::now_epoch_secs();
-        if self.check_or_clear_chia_llm_block(false, now_epoch).is_some() {
-            return;
-        }
-        let (effective_provider, effective_account, effective_model, _) =
-            self.chia_effective_provider_context();
-        let project_name = lock_or_recover(&self.project_registry)
-            .projects
+        let (turn, tasks, _reservation) = {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            let Some(tasks) = snapshot(&mgr) else {
+                return;
+            };
+            let Ok(turn) = Turn::begin(
+                mgr.chia_pause_generation,
+                mgr.runtime.global_paused,
+                !tasks.is_empty(),
+            ) else {
+                return;
+            };
+            if !mgr.synthesizing_plan_keys.insert(plan_key.to_owned()) {
+                return;
+            }
+            (
+                turn,
+                tasks,
+                InFlight {
+                    state: self,
+                    key: plan_key,
+                },
+            )
+        };
+        let reports: Vec<_> = tasks
             .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| p.name.clone());
+            .map(|task| Report {
+                role: task.role,
+                objective: &task.objective,
+                output: &task.output,
+                success: task.success,
+            })
+            .collect();
+        let context = format!("対象セッション: {session_id} (計画ID: {plan_key})");
+        let Ok(prompt) = synthesis_prompt(&context, &reports) else {
+            return;
+        };
+        if self
+            .check_or_clear_chia_llm_block(false, crate::now_epoch_secs())
+            .is_some()
+        {
+            return;
+        }
+        let total_count = tasks.len();
+        let first_objective = tasks.first().map(|t| t.objective.clone());
+        let project_name = Some(name.clone());
+        let provider = self.chia_effective_provider_context();
         let _delegating_guard = ChiaActivityFlagGuard::enter(
             self,
             ChiaActivityFlag::Delegating(ChiaDelegationContext {
@@ -3941,17 +4436,21 @@ impl DesktopAppState {
                 project_name: project_name.clone(),
                 session_id: session_id.to_string(),
                 title: first_objective.clone(),
-                rationale: Some(format!("派生 Bot {} 件の実行結果を統合中", total_count)),
-                work_summary: format!("派生 Bot の実行結果を統合中 ({}件)", total_count),
+                rationale: Some(format!("派生 Bot {total_count} 件の実行結果を統合中")),
+                work_summary: format!("派生 Bot の実行結果を統合中 ({total_count}件)"),
             }),
         );
-        let prompt = format!(
-            "派生 Bot の実行結果を統合し、最終要約と判断理由を JSON のみで返してください。\n\
-             対象セッション: {session_id} (計画ID: {plan_key})\n\
-             各Botの結果:\n{}\n\
-             出力JSON例: {{\"summary\":\"統合要約\",\"reason\":\"次の判断・推奨事項\"}}",
-            task_lines.join("\n")
-        );
+        let still_authorized = || {
+            live_project().as_ref() == Some(&project) && self.chia_effective_provider_context() == provider
+        };
+        let current = |mgr: &ResidentAgentManager, permitted| {
+            turn.accepts(mgr.chia_pause_generation, mgr.runtime.global_paused, permitted)
+                && snapshot(mgr).as_ref() == Some(&tasks)
+        };
+        let permitted = still_authorized();
+        if !current(&lock_or_recover(&self.resident_agent), permitted) {
+            return;
+        }
         let llm_res = self.invoke_chia_llm_detailed(
             &prompt,
             "あなたは Chiasma の統括 Bot Chia です。必ず JSON のみを出力してください。",
@@ -3959,16 +4458,18 @@ impl DesktopAppState {
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
         let parsed_res = llm_res.and_then(|raw| {
-            let json = crate::chia::extract_json_object_from_text(&raw).ok_or_else(|| {
+            let (effective_provider, effective_account, effective_model, _) = &provider;
+            let parse_error = |reason: &str| {
                 Box::new(crate::chia::ChiaLlmErrorInfo {
                     code: "exit_failure".to_string(),
                     kind_label: "LLM 出力解析エラー".to_string(),
                     provider: effective_provider.clone(),
-                    provider_label: provider_display_label(&effective_provider).to_string(),
+                    provider_label: provider_display_label(effective_provider).to_string(),
                     account_id: effective_account.clone(),
                     model_id: effective_model.clone(),
-                    reason: "統合判断 JSON を抽出できませんでした".to_string(),
-                    recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください".to_string(),
+                    reason: reason.to_owned(),
+                    recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください"
+                        .to_string(),
                     auth_required: false,
                     occurred_at_epoch: now_epoch,
                     source: "synthesis".to_string(),
@@ -3977,68 +4478,30 @@ impl DesktopAppState {
                     target_session_id: Some(session_id.to_string()),
                     target_title: first_objective.clone(),
                 })
-            })?;
-            let summary = json
-                .get("summary")
-                .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    Box::new(crate::chia::ChiaLlmErrorInfo {
-                        code: "exit_failure".to_string(),
-                        kind_label: "LLM 出力解析エラー".to_string(),
-                        provider: effective_provider.clone(),
-                        provider_label: provider_display_label(&effective_provider).to_string(),
-                        account_id: effective_account.clone(),
-                        model_id: effective_model.clone(),
-                        reason: "統合判断に summary がありません".to_string(),
-                        recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください".to_string(),
-                        auth_required: false,
-                        occurred_at_epoch: now_epoch,
-                        source: "synthesis".to_string(),
-                        target_project_id: Some(project_id.to_string()),
-                        target_project_name: project_name.clone(),
-                        target_session_id: Some(session_id.to_string()),
-                        target_title: first_objective.clone(),
-                    })
-                })?
-                .to_string();
-            let reason = json
-                .get("reason")
-                .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("全派生Botの結果を統合しました")
-                .to_string();
-            Ok((summary, reason))
+            };
+            let json = crate::chia::extract_json_object_from_text(&raw)
+                .ok_or_else(|| parse_error("統合判断 JSON を抽出できませんでした"))?;
+            let summary = json.get(SUMMARY).and_then(JsonValue::as_str).unwrap_or("");
+            let reason = json.get(REASON).and_then(JsonValue::as_str).unwrap_or("");
+            synthesize(&reports, summary, reason)
+                .map_err(|_| parse_error("統合判断に有効な summary がありません"))
         });
+        // モデル応答中に権限や対象が変わった場合と、同じ計画が先に統合された場合は破棄する。
+        let permitted = still_authorized();
         let emit_phase = {
             let mut mgr = lock_or_recover(&self.resident_agent);
-            if mgr.runtime.global_paused || mgr.chia_pause_generation != start_pause_gen {
+            if !current(&mgr, permitted) {
                 return;
             }
             match parsed_res {
-                Ok((summary, reason)) => {
-                    // Mark integrated ONLY on successful synthesis so failures remain retryable and restarts dedup.
-                    mgr.chia
-                        .integrated_session_keys
-                        .insert(plan_key.to_string());
+                Ok(result) => {
+                    // 解析失敗は再試行可能なままにし、統合済みの計画だけを再起動後も除外する。
+                    mgr.chia.integrated_session_keys.insert(plan_key.to_owned());
                     mgr.chia.last_llm_error = None;
-                    let plan_outcome = if failed_count == 0 {
-                        "ok"
-                    } else if failed_count >= total_count {
-                        "failed"
-                    } else {
-                        "partial_failure"
-                    };
-                    let effective_summary = if failed_count == 0 {
-                        summary.clone()
-                    } else if failed_count >= total_count {
-                        format!("派生Bot全{total_count}件が失敗: {summary}")
-                    } else {
-                        format!("派生Bot {failed_count}/{total_count}件が失敗: {summary}")
-                    };
-                    mgr.chia.decision.summary = effective_summary.clone();
+                    let plan_outcome = result.outcome.as_str();
+                    let effective_summary = result.summary;
+                    let reason = result.reason;
+                    mgr.chia.decision.summary.clone_from(&effective_summary);
                     mgr.chia.push_history(
                         now_epoch,
                         "synthesis",
@@ -4055,7 +4518,7 @@ impl DesktopAppState {
                 Err(info) => {
                     let mut info = *info;
                     info.source = "synthesis".to_string();
-                    info.target_title = first_objective.clone();
+                    info.target_title.clone_from(&first_objective);
                     let live_paused = mgr.runtime.global_paused;
                     mgr.chia.record_llm_error_transition(
                         info,
@@ -4167,49 +4630,83 @@ impl DesktopAppState {
         Err("指定されたセッションが対象プロジェクト内に見つかりません".to_string())
     }
 
-    pub(crate) fn cancel_chia_bot_processes(&self, bot_id_filter: Option<&str>) {
-        let exec_sids: Vec<String> = {
-            let mgr = lock_or_recover(&self.resident_agent);
-            mgr.chia
-                .bots
-                .tasks
-                .iter()
-                .filter(|t| {
-                    matches!(t.status.as_str(), "running" | "awaiting_approval")
-                        && bot_id_filter.is_none_or(|bid| t.bot_id == bid)
-                })
-                .filter_map(|t| t.execution_session_id.clone())
-                .collect()
-        };
-        for esid in exec_sids {
-            let _ = self.runner.cancel_or_kill_session(&esid);
+    pub(crate) fn cancel_chia_bot_processes(&self, sessions: &[(String, String)]) {
+        if sessions.is_empty() {
+            return;
         }
+        for (_, sid) in sessions {
+            let _ = self.runner.cancel_or_kill_session(sid);
+        }
+        lock_or_recover(&self.resident_agent)
+            .chia
+            .bots
+            .end_cancellation(sessions);
     }
 
     pub(crate) fn verify_real_completion_allowed(
         &self,
-        task_id: &str,
+        run: &ChiaTaskTurn,
     ) -> Result<String, String> {
-        let mgr = lock_or_recover(&self.resident_agent);
-        let Some(task) = mgr.chia.bots.tasks.iter().find(|t| t.id == task_id) else {
-            return Err(format!("派生Botタスクが見つかりません: {task_id}"));
-        };
-        if task.status == "completed" {
-            return Ok(task.result_summary.clone().unwrap_or_else(|| "完了".to_string()));
-        }
-        let Some(ref exec_sid) = task.execution_session_id else {
+        let Some(ref exec_sid) = run.task.execution_session_id else {
             return Err("実プロセスの起動記録がないため完了扱いにできません".to_string());
         };
         let Some(snap) = self.runner.snapshot(exec_sid) else {
             return Err("実行スナップショットが見つからないため完了扱いにできません".to_string());
         };
+        if !run.matches_execution(&snap) {
+            return Err("現在の実行と一致しないため完了扱いにできません".to_string());
+        }
         if snap.status != SessionStatus::Completed {
             return Err("実行中のプロセスがまだ完了していません".to_string());
         }
         if let Some(err) = last_turn_failed_reason(&snap.events) {
-            return Err(format!("実行ターンが失敗したため完了扱いにできません: {err}"));
+            return Err(format!(
+                "実行ターンが失敗したため完了扱いにできません: {err}"
+            ));
         }
         Ok(extract_last_reply_summary(&snap.events))
+    }
+
+    // プロジェクト一覧と実行状態は別のロックで管理している。外部操作中はどちらも保持しない。
+    pub(crate) fn guard_chia_task(
+        &self,
+        run: &ChiaTaskTurn,
+        expected: Option<&ProjectRecord>,
+        now_epoch: u64,
+    ) -> Option<std::sync::MutexGuard<'_, ResidentAgentManager>> {
+        let permitted = lock_or_recover(&self.project_registry)
+            .find_by_id(&run.task.project_id)
+            .is_some_and(|project| {
+                run.permitted(project)
+                    && expected.is_none_or(|start| {
+                        start.primary_repo_path == project.primary_repo_path
+                            && start.linked_repo_paths == project.linked_repo_paths
+                            && start.default_agent == project.default_agent
+                            && start.default_model == project.default_model
+                            && start.default_approval_mode == project.default_approval_mode
+                            && start.resident_agent.permission == project.resident_agent.permission
+                    })
+            });
+        let mut mgr = lock_or_recover(&self.resident_agent);
+        if !run.current(&mgr) {
+            return None;
+        }
+        if permitted {
+            return Some(mgr);
+        }
+        let sessions = if run.task.occupies_worker() {
+            mgr.chia.bots.begin_cancellation(Some(&run.task.bot_id))
+        } else {
+            Vec::new()
+        };
+        mgr.chia.bots.mark_task_rejected(
+            &run.task.id,
+            "対象プロジェクトの変更・無効化または権限不足により停止しました",
+            now_epoch,
+        );
+        drop(mgr);
+        self.cancel_chia_bot_processes(&sessions);
+        None
     }
 
     pub(crate) fn reconcile_and_dispatch_chia_bots(&self) {
@@ -4230,127 +4727,101 @@ impl DesktopAppState {
 
         let now_epoch = crate::now_epoch_secs();
         let chiasma_home = self.chiasma_home_dir();
-        let all_projects = lock_or_recover(&self.project_registry).projects.clone();
-        self.reconcile_running_chia_tasks(&all_projects, now_epoch);
-        self.dispatch_runnable_chia_tasks(&all_projects, &chiasma_home, now_epoch);
+        self.reconcile_running_chia_tasks(now_epoch);
+        self.dispatch_runnable_chia_tasks(&chiasma_home, now_epoch);
         let mgr = lock_or_recover(&self.resident_agent);
         let _ = mgr.chia.save(&chiasma_home);
     }
 
-    fn reconcile_running_chia_tasks(&self, all_projects: &[ProjectRecord], now_epoch: u64) {
-        let active_tasks: Vec<crate::chia_bots::ChiaBotTask> = {
-            let mgr = lock_or_recover(&self.resident_agent);
+    fn reconcile_running_chia_tasks(&self, now_epoch: u64) {
+        let active = {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            if mgr.runtime.global_paused {
+                let sessions = mgr.chia.bots.begin_cancellation(None);
+                mgr.chia.bots.pause_all_running(now_epoch);
+                drop(mgr);
+                self.cancel_chia_bot_processes(&sessions);
+                return;
+            }
             mgr.chia
                 .bots
                 .tasks
                 .iter()
-                .filter(|t| matches!(t.status.as_str(), "running" | "awaiting_approval"))
-                .cloned()
-                .collect()
+                .filter(|task| task.occupies_worker())
+                .filter_map(|task| ChiaTaskTurn::capture(&mgr, task.clone()))
+                .collect::<Vec<_>>()
         };
-        let mut finished_plans: Vec<(String, String, String)> = Vec::new();
-        for task in active_tasks {
-            let Some(ref exec_sid) = task.execution_session_id else {
-                let mut mgr = lock_or_recover(&self.resident_agent);
-                let _ = mgr.chia.bots.complete_task(
-                    &task.id,
-                    false,
-                    "起動記録がないため失敗として処理しました",
-                    now_epoch,
-                );
-                continue;
-            };
-            let proj_opt = all_projects.iter().find(|p| p.id == task.project_id);
-            let global_paused = lock_or_recover(&self.resident_agent).runtime.global_paused;
-            let perm_ok = proj_opt.is_some_and(|p| {
-                !p.archived
-                    && p.resident_agent.enabled
-                    && permission_allows(p.resident_agent.permission, task.required_permission)
+        for run in active {
+            self.reconcile_chia_task(&run, now_epoch);
+        }
+        // 起動失敗や再起動時の中断も含め、未報告の計画を毎回照合する。
+        self.synthesize_finished_chia_plans(Vec::new());
+    }
+
+    fn reconcile_chia_task(&self, run: &ChiaTaskTurn, now_epoch: u64) {
+        let task = &run.task;
+        let snapshot = task
+            .execution_session_id
+            .as_deref()
+            .and_then(|sid| self.runner.snapshot(sid));
+        let outcome = match snapshot {
+            Some(snap) if !run.matches_execution(&snap) => {
+                if let Some(mut mgr) = self.guard_chia_task(run, None, now_epoch) {
+                    mgr.chia.bots.mark_task_rejected(
+                        &task.id,
+                        "実行記録が一致しないため処理を中止しました",
+                        now_epoch,
+                    );
+                }
+                return;
+            }
+            Some(snap) if snap.status == SessionStatus::Running => {
+                return self.sync_chia_task_status(run, false, now_epoch);
+            }
+            Some(snap) if snap.status == SessionStatus::AwaitingApproval => {
+                return self.sync_chia_task_status(run, true, now_epoch);
+            }
+            Some(snap) if snap.status == SessionStatus::Completed => {
+                if let Some(err) = last_turn_failed_reason(&snap.events) {
+                    Err(err)
+                } else {
+                    Ok(extract_last_reply_summary(&snap.events))
+                }
+            }
+            Some(_) => Err("実行プロセスが失敗またはキャンセルされました".to_owned()),
+            None => Err("実行プロセスが存在しないため終了しました".to_owned()),
+        };
+        let head_sha = task
+            .worktree_path
+            .as_deref()
+            .filter(|_| outcome.is_ok())
+            .and_then(|wt| {
+                let out = WorktreeManager::run_git(Path::new(wt), &["rev-parse", "HEAD"]).ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
             });
-            if global_paused {
-                self.pause_task_for_global_pause(&task.id, exec_sid, now_epoch);
-                continue;
+        let Some(mut mgr) = self.guard_chia_task(run, None, now_epoch) else {
+            return;
+        };
+        match outcome {
+            Ok(summary) => {
+                if let Some(t) = mgr.chia.bots.tasks.iter_mut().find(|t| t.id == task.id) {
+                    t.commit_sha = head_sha;
+                }
+                let _ = mgr
+                    .chia
+                    .bots
+                    .complete_task(&task.id, true, &summary, now_epoch);
             }
-            if !perm_ok {
-                let _ = self.runner.cancel_or_kill_session(exec_sid);
-                let mut mgr = lock_or_recover(&self.resident_agent);
-                let _ = mgr.chia.bots.complete_task(
-                    &task.id,
-                    false,
-                    "権限引き下げまたは無効化により停止しました",
-                    now_epoch,
-                );
-                continue;
-            }
-            match self.runner.snapshot(exec_sid) {
-                Some(snap) if snap.status == SessionStatus::Running => {
-                    self.sync_chia_task_status(&task.id, "running", "bot_resumed", now_epoch);
-                }
-                Some(snap) if snap.status == SessionStatus::AwaitingApproval => {
-                    self.sync_chia_task_status(
-                        &task.id,
-                        "awaiting_approval",
-                        "bot_awaiting_approval",
-                        now_epoch,
-                    );
-                }
-                Some(snap) if snap.status == SessionStatus::Completed => {
-                    let head_sha = task.worktree_path.as_deref().and_then(|wt| {
-                        let out = WorktreeManager::run_git(Path::new(wt), &["rev-parse", "HEAD"]).ok()?;
-                        out.status
-                            .success()
-                            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    });
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    if let Some(sha) = head_sha {
-                        if let Some(t) = mgr.chia.bots.tasks.iter_mut().find(|t| t.id == task.id) {
-                            t.commit_sha = Some(sha);
-                        }
-                    }
-                    if let Some(err) = last_turn_failed_reason(&snap.events) {
-                        let _ = mgr.chia.bots.complete_task(&task.id, false, &err, now_epoch);
-                    } else {
-                        let summary = extract_last_reply_summary(&snap.events);
-                        let _ = mgr.chia.bots.complete_task(&task.id, true, &summary, now_epoch);
-                    }
-                    finished_plans.push((
-                        task.project_id.clone(),
-                        task.session_id.clone(),
-                        task.effective_plan_key(),
-                    ));
-                }
-                Some(_) => {
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    let _ = mgr.chia.bots.complete_task(
-                        &task.id,
-                        false,
-                        "実行プロセスが失敗またはキャンセルされました",
-                        now_epoch,
-                    );
-                    finished_plans.push((
-                        task.project_id.clone(),
-                        task.session_id.clone(),
-                        task.effective_plan_key(),
-                    ));
-                }
-                None => {
-                    let mut mgr = lock_or_recover(&self.resident_agent);
-                    let _ = mgr.chia.bots.complete_task(
-                        &task.id,
-                        false,
-                        "実行プロセスが存在しないため終了しました",
-                        now_epoch,
-                    );
-                    finished_plans.push((
-                        task.project_id.clone(),
-                        task.session_id.clone(),
-                        task.effective_plan_key(),
-                    ));
-                }
+            Err(err) => {
+                let _ = mgr
+                    .chia
+                    .bots
+                    .complete_task(&task.id, false, &err, now_epoch);
             }
         }
-        self.synthesize_finished_chia_plans(finished_plans);
     }
 
     fn synthesize_finished_chia_plans(
@@ -4381,45 +4852,22 @@ impl DesktopAppState {
         }
     }
 
-    fn sync_chia_task_status(
-        &self,
-        task_id: &str,
-        target_status: &str,
-        event_reason: &str,
-        now_epoch: u64,
-    ) {
-        let changed = {
-            let mut mgr = lock_or_recover(&self.resident_agent);
-            if let Some(t) = mgr.chia.bots.tasks.iter_mut().find(|t| t.id == task_id) {
-                if t.status != target_status {
-                    t.status = target_status.to_string();
-                    t.updated_at_epoch = now_epoch;
-                    let _ = mgr.chia.save(&self.chiasma_home_dir());
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
+    fn sync_chia_task_status(&self, run: &ChiaTaskTurn, waiting: bool, now_epoch: u64) {
+        let Some(mut mgr) = self.guard_chia_task(run, None, now_epoch) else {
+            return;
         };
-        if changed {
-            self.emit_chia_activity_update(event_reason);
-        }
-    }
-
-    fn pause_task_for_global_pause(&self, task_id: &str, exec_sid: &str, now_epoch: u64) {
-        let _ = self.runner.cancel_or_kill_session(exec_sid);
-        let mut mgr = lock_or_recover(&self.resident_agent);
-        mgr.chia.bots.pause_all_running(now_epoch);
-        if let Some(t) = mgr.chia.bots.tasks.iter_mut().find(|t| t.id == task_id) {
-            if matches!(t.status.as_str(), "running" | "awaiting_approval") {
-                t.status = "paused".to_string();
-                t.paused_by_global = true;
-                t.execution_session_id = None;
-                t.execution_pid = None;
-                t.updated_at_epoch = now_epoch;
-            }
+        if mgr
+            .chia
+            .bots
+            .sync_approval(&run.task.id, waiting, now_epoch)
+        {
+            let _ = mgr.chia.save(&self.chiasma_home_dir());
+            drop(mgr);
+            self.emit_chia_activity_update(if waiting {
+                "bot_awaiting_approval"
+            } else {
+                "bot_resumed"
+            });
         }
     }
 
@@ -4465,81 +4913,58 @@ impl DesktopAppState {
         (notes, wt_out, br_out)
     }
 
-    fn dispatch_runnable_chia_tasks(
-        &self,
-        _all_projects: &[ProjectRecord],
-        chiasma_home: &Path,
-        now_epoch: u64,
-    ) {
+    fn dispatch_runnable_chia_tasks(&self, chiasma_home: &Path, now_epoch: u64) {
         let runnable = {
             let mgr = lock_or_recover(&self.resident_agent);
             if mgr.runtime.global_paused {
                 return;
             }
-            mgr.chia.bots.runnable_queued_tasks()
+            mgr.chia
+                .bots
+                .runnable_queued_tasks()
+                .into_iter()
+                .filter_map(|task| ChiaTaskTurn::capture(&mgr, task))
+                .collect::<Vec<_>>()
         };
-        for task in runnable {
-            if lock_or_recover(&self.resident_agent).runtime.global_paused {
-                break;
+        for run in runnable {
+            if let Some(project) = self.chia_launch_target(&run, now_epoch) {
+                self.dispatch_single_chia_task(&run, &project, chiasma_home, now_epoch);
             }
-            self.dispatch_single_chia_task(&task, chiasma_home, now_epoch);
         }
     }
 
-    fn dispatch_single_chia_task(
-        &self,
-        task: &crate::chia_bots::ChiaBotTask,
-        chiasma_home: &Path,
-        now_epoch: u64,
-    ) {
+    fn chia_launch_target(&self, run: &ChiaTaskTurn, now_epoch: u64) -> Option<ProjectRecord> {
+        let task = &run.task;
+        let project = lock_or_recover(&self.project_registry)
+            .find_by_id(&task.project_id)
+            .cloned();
         {
-            let mut mgr = lock_or_recover(&self.resident_agent);
-            let still_queued = mgr
-                .chia
-                .bots
-                .tasks
-                .iter()
-                .any(|t| t.id == task.id && t.status == "queued");
-            if !still_queued || !mgr.chia.bots.bot_accepts_dispatch(&task.bot_id) {
-                return;
+            let mut mgr = self.guard_chia_task(run, project.as_ref(), now_epoch)?;
+            if !mgr.chia.bots.can_launch(task) {
+                return None;
             }
             if crate::chia_bots::validate_agent_override(task.agent_override.as_deref()).is_err() {
                 mgr.chia.bots.reject_invalid_agent(task, now_epoch);
-                return;
+                return None;
             }
         }
-        let latest_projects = lock_or_recover(&self.project_registry).projects.clone();
-        let Some(proj) = latest_projects.iter().find(|p| p.id == task.project_id) else {
-            let mut mgr = lock_or_recover(&self.resident_agent);
-            mgr.chia
-                .bots
-                .mark_task_rejected(&task.id, "対象プロジェクトが見つかりません", now_epoch);
-            return;
-        };
-        if proj.archived
-            || !proj.resident_agent.enabled
-            || !permission_allows(proj.resident_agent.permission, task.required_permission)
-            || (!proj.resident_agent.permission.allows_auto_fix()
-                && task.role == crate::chia_bots::ChiaBotRole::Developer)
-        {
-            let mut mgr = lock_or_recover(&self.resident_agent);
-            mgr.chia.bots.mark_task_rejected(
-                &task.id,
-                "プロジェクトが無効または権限不足です",
-                now_epoch,
-            );
-            return;
-        }
-        if let Err(err) = self.validate_chia_delegation_target(proj, &task.session_id) {
-            let mut mgr = lock_or_recover(&self.resident_agent);
+        let project = project?;
+        if let Err(err) = self.validate_chia_delegation_target(&project, &task.session_id) {
+            let mut mgr = self.guard_chia_task(run, Some(&project), now_epoch)?;
             mgr.chia.bots.mark_task_rejected(&task.id, &err, now_epoch);
-            return;
+            return None;
         }
-        let resolved_role = self.resolve_role_spec(
-            task.role.model_role(),
-            proj.default_agent.as_deref(),
-        );
-        let (agent_slug, effective_model_variant) = match task.agent_override.as_deref() {
+        Some(project)
+    }
+
+    fn chia_task_agent(
+        &self,
+        task: &crate::chia_bots::ChiaBotTask,
+        proj: &ProjectRecord,
+    ) -> (String, Option<String>) {
+        let resolved_role =
+            self.resolve_role_spec(task.role.model_role(), proj.default_agent.as_deref());
+        match task.agent_override.as_deref() {
             Some(ov) => {
                 let mv = if ov == resolved_role.agent {
                     resolved_role.model_variant()
@@ -4548,33 +4973,27 @@ impl DesktopAppState {
                 };
                 (ov.to_string(), mv)
             }
-            None => (
-                resolved_role.agent.clone(),
-                resolved_role.model_variant(),
-            ),
-        };
-        {
-            let mut mgr = lock_or_recover(&self.resident_agent);
-            if let Some(bot) = mgr.chia.bots.bots.iter_mut().find(|b| b.id == task.bot_id) {
-                bot.agent = agent_slug.clone();
-            }
+            None => (resolved_role.agent.clone(), resolved_role.model_variant()),
         }
+    }
+
+    fn dispatch_single_chia_task(
+        &self,
+        run: &ChiaTaskTurn,
+        proj: &ProjectRecord,
+        chiasma_home: &Path,
+        now_epoch: u64,
+    ) {
+        let task = &run.task;
+        let (agent_slug, effective_model_variant) = self.chia_task_agent(task, proj);
         let agent = parse_agent_kind(&agent_slug);
         let storage_root = ProjectRegistryStore::storage_root_for_project(chiasma_home, proj);
         let exec_sid = format!("{}--{}", task.session_id, task.id);
-        let is_read_only = task.required_permission == ResidentPermission::Observe
-            || !proj.resident_agent.permission.allows_auto_fix();
+        let is_read_only = !run.can_write(proj);
         let (handoff_notes, inherited_wt, inherited_branch) =
             self.collect_task_handoff_context(&task.effective_plan_key(), &task.depends_on);
         let effective_wt = task.worktree_path.as_deref().or(inherited_wt.as_deref());
-        let wt_mode = if effective_wt.is_some() {
-            None
-        } else if is_read_only {
-            Some("current_branch")
-        } else {
-            None
-        };
-        let harness_mode = HarnessMode::NativeFirst;
+        let wt_mode = (effective_wt.is_none() && is_read_only).then_some("current_branch");
         let approval_mode = if is_read_only {
             Some("plan_only")
         } else {
@@ -4583,7 +5002,10 @@ impl DesktopAppState {
         let handoff_section = if handoff_notes.is_empty() {
             String::new()
         } else {
-            format!("\n【先行Botからの引き継ぎ成果】\n{}\n", handoff_notes.join("\n"))
+            format!(
+                "\n【先行Botからの引き継ぎ成果】\n{}\n",
+                handoff_notes.join("\n")
+            )
         };
         let _delegating_guard = ChiaActivityFlagGuard::enter(
             self,
@@ -4592,7 +5014,11 @@ impl DesktopAppState {
                 project_name: Some(proj.name.clone()),
                 session_id: task.session_id.clone(),
                 title: Some(task.objective.clone()),
-                rationale: Some(format!("{} Bot を起動中: {}", task.role.label_ja(), task.objective)),
+                rationale: Some(format!(
+                    "{} Bot を起動中: {}",
+                    task.role.label_ja(),
+                    task.objective
+                )),
                 work_summary: format!("{} Bot を起動中: {}", task.role.label_ja(), task.objective),
             }),
         );
@@ -4603,7 +5029,18 @@ impl DesktopAppState {
             task.objective,
             handoff_section
         );
-        match self.spawn_direct_worktree_session_for_project(
+        {
+            let Some(mut mgr) = self.guard_chia_task(run, Some(proj), now_epoch) else {
+                return;
+            };
+            if !mgr.chia.bots.can_launch(task) {
+                return;
+            }
+            if let Some(bot) = mgr.chia.bots.bots.iter_mut().find(|b| b.id == task.bot_id) {
+                bot.agent = agent_slug;
+            }
+        }
+        let result = self.spawn_direct_worktree_session_for_project(
             &storage_root,
             proj,
             &exec_sid,
@@ -4615,26 +5052,54 @@ impl DesktopAppState {
             effective_model_variant.as_deref(),
             approval_mode,
             None,
-            harness_mode,
+            HarnessMode::NativeFirst,
             wt_mode,
             effective_wt,
-        ) {
-            Ok((actual_sid, pid, wt_info)) => {
-                let turn_seq = self.runner.snapshot(&actual_sid).map(|s| s.turn_seq).unwrap_or(1);
-                let mut mgr = lock_or_recover(&self.resident_agent);
-                mgr.chia.bots.mark_task_launched(
-                    &task.id,
-                    &actual_sid,
-                    pid,
-                    &wt_info.path,
-                    &wt_info.branch,
-                    turn_seq,
-                    now_epoch,
-                );
+            || self.guard_chia_task(run, Some(proj), now_epoch)
+                .is_some_and(|mgr| mgr.chia.bots.can_launch(task)),
+        );
+        self.record_chia_launch(run, proj, result, now_epoch);
+    }
+
+    fn record_chia_launch(
+        &self,
+        run: &ChiaTaskTurn,
+        proj: &ProjectRecord,
+        result: Result<(String, u32, agent_kanban_core::models::WorktreeInfo), String>,
+        now_epoch: u64,
+    ) {
+        let task = &run.task;
+        match result {
+            Ok((sid, pid, wt)) => {
+                let Some(snap) = self.runner.snapshot(&sid).filter(|s| s.pid == Some(pid)) else {
+                    if let Some(mut mgr) = self.guard_chia_task(run, Some(proj), now_epoch) {
+                        mgr.chia.bots.mark_task_rejected(
+                            &task.id,
+                            "起動後の実行記録を確認できないため中止しました",
+                            now_epoch,
+                        );
+                    }
+                    return;
+                };
+                let turn_seq = snap.turn_seq;
+                let accepted = self
+                    .guard_chia_task(run, Some(proj), now_epoch)
+                    .is_some_and(|mut mgr| {
+                        mgr.chia.bots.mark_task_launched(
+                            &task.id, &sid, pid, &wt.path, &wt.branch, turn_seq, now_epoch,
+                        )
+                    });
+                if !accepted {
+                    // 起動中に停止・再開された場合は、古い実プロセスだけを終了する。
+                    let _ = self.runner.cancel_or_kill_session(&sid);
+                }
             }
             Err(err) => {
-                let mut mgr = lock_or_recover(&self.resident_agent);
-                mgr.chia.bots.mark_task_launch_failed(&task.id, &err, now_epoch);
+                if let Some(mut mgr) = self.guard_chia_task(run, Some(proj), now_epoch) {
+                    mgr.chia
+                        .bots
+                        .mark_task_launch_failed(&task.id, &err, now_epoch);
+                }
             }
         }
     }
@@ -4894,7 +5359,7 @@ impl DesktopAppState {
             .collect();
         let enabled_ids: HashSet<String> =
             enabled_projects.iter().map(|(p, _)| p.id.clone()).collect();
-        let is_paused = {
+        let generation = {
             let mut mgr = lock_or_recover(&self.resident_agent);
             mgr.attention_by_project
                 .retain(|pid, _| enabled_ids.contains(pid));
@@ -4922,22 +5387,24 @@ impl DesktopAppState {
                 let _ = mgr.chia.save(&chiasma_home);
                 return;
             }
-            mgr.runtime.global_paused
+            mgr.chia_pause_generation
         };
-        if is_paused {
-            return;
-        }
 
         // Phase 1: Candidate collection only (no autonomous launches yet)
-        let mut any_collected = false;
+        let mut collected = HashSet::new();
         for (proj, storage_root) in &enabled_projects {
             let (prev_rt, prev_pr_att) = {
                 let mut mgr = lock_or_recover(&self.resident_agent);
                 let rt = mgr.runtime.projects.get(&proj.id).cloned().unwrap_or_default();
-                if now_epoch.saturating_sub(rt.last_tick_epoch) < DEFAULT_TICK_INTERVAL_SECS {
-                    continue;
+                if mgr.runtime.global_paused || mgr.chia_pause_generation != generation {
+                    return;
                 }
-                if rt.next_allowed_tick_epoch > now_epoch {
+                if !chiasma_agent_core::cycle::due(
+                    now_epoch,
+                    rt.last_tick_epoch,
+                    DEFAULT_TICK_INTERVAL_SECS,
+                    rt.next_allowed_tick_epoch,
+                ) {
                     continue;
                 }
                 if !mgr.collecting_projects.insert(proj.id.clone()) {
@@ -4950,8 +5417,7 @@ impl DesktopAppState {
                     .unwrap_or_default();
                 (rt, pr_att)
             };
-            any_collected = true;
-            run_resident_project_tick_with_mode(
+            if run_resident_project_tick_with_mode(
                 self,
                 proj,
                 storage_root,
@@ -4959,11 +5425,13 @@ impl DesktopAppState {
                 now_epoch,
                 &prev_rt,
                 &prev_pr_att,
-                true,
-            );
+                Some(generation),
+            ) {
+                collected.insert(proj.id.clone());
+            }
         }
 
-        if !any_collected {
+        if collected.is_empty() {
             return;
         }
 
@@ -4971,7 +5439,7 @@ impl DesktopAppState {
         let _ = self.evaluate_chia_with_llm(false);
 
         // Phase 3 & 4: Re-verify permissions and execute in exact LLM-selected order
-        execute_chia_planned_actions(self, &chiasma_home, now_epoch);
+        execute_chia_planned_actions(self, &chiasma_home, now_epoch, generation, &collected);
     }
 }
 
@@ -4979,95 +5447,100 @@ fn execute_chia_planned_actions(
     state: &DesktopAppState,
     chiasma_home: &Path,
     now_epoch: u64,
+    generation: u64,
+    collected: &HashSet<String>,
 ) {
-    let (paused, decision_state, has_llm_fp, planned_candidates) = {
+    use chiasma_agent_core::cycle::{Cycle, Selected};
+    use chiasma_agent_core::decision::Disposition;
+
+    let (cycle, fingerprint, actions, evaluation) = {
         let mgr = lock_or_recover(&state.resident_agent);
-        (
-            mgr.runtime.global_paused,
+        let Some(fingerprint) = mgr.chia.last_llm_fingerprint.clone() else {
+            return;
+        };
+        let Some(cycle) = Cycle::begin(
+            generation,
             mgr.chia.decision.state,
-            mgr.chia.last_llm_fingerprint.is_some(),
+            !mgr.runtime.global_paused && generation == mgr.chia_pause_generation,
+            mgr.chia.candidates.len(),
+        ) else {
+            return;
+        };
+        (
+            cycle,
+            fingerprint,
             mgr.chia.candidates.clone(),
+            mgr.chia_evaluation_generation,
         )
     };
-    if paused
-        || !has_llm_fp
-        || matches!(
-            decision_state,
-            crate::chia::ChiaLifecycleState::Paused
-                | crate::chia::ChiaLifecycleState::Disabled
-                | crate::chia::ChiaLifecycleState::WaitingHuman
-                | crate::chia::ChiaLifecycleState::Monitoring
-                | crate::chia::ChiaLifecycleState::Idle
-        )
-    {
-        return;
-    }
 
-    let today = utc_date_key(now_epoch);
-    for cand in planned_candidates {
-        if !cand.executable_autonomously {
-            continue;
-        }
-        let Some(proj) = lock_or_recover(&state.project_registry)
-            .projects
-            .iter()
-            .find(|p| p.id == cand.project_id)
-            .cloned()
-        else {
-            continue;
-        };
-        let storage_root = ProjectRegistryStore::storage_root_for_project(chiasma_home, &proj);
-        match cand.action_kind {
-            crate::chia::ChiaActionKind::AutoResume => {
-                if confirm_execution_allowed(
-                    state,
-                    &proj.id,
-                    &storage_root,
-                    &cand.session_id,
-                    ResidentPermission::AutoResume,
-                )
-                .is_none()
-                {
-                    continue;
-                }
-                execute_planned_auto_resume(
-                    state,
-                    &proj,
-                    &storage_root,
-                    chiasma_home,
-                    &cand.session_id,
-                    &today,
-                    now_epoch,
-                );
-            }
-            crate::chia::ChiaActionKind::AutoFixPr => {
-                if confirm_execution_allowed(
-                    state,
-                    &proj.id,
-                    &storage_root,
-                    &cand.session_id,
-                    ResidentPermission::AutoFix,
-                )
-                .is_none()
-                {
-                    continue;
-                }
-                if let Some(pr_num) = cand.pr_number {
-                    execute_planned_pr_fix(
-                        state,
-                        &proj,
-                        &storage_root,
-                        chiasma_home,
-                        &cand.session_id,
-                        pr_num,
-                        &today,
-                        now_epoch,
-                    );
-                }
-            }
-            _ => {}
-        }
+    // 別のプロジェクトが監視時刻を迎えても、前回の候補には起動権を与えない。
+    let selected = actions
+        .iter()
+        .filter(|c| collected.contains(&c.project_id))
+        .map(|candidate| Selected {
+            key: (&candidate.project_id, &candidate.session_id),
+            disposition: if candidate.executable_autonomously {
+                Disposition::Run
+            } else {
+                Disposition::Suggest
+            },
+            action: SelectedAction {
+                candidate,
+                fingerprint: &fingerprint,
+                evaluation,
+            },
+        });
+    cycle.dispatch(
+        selected,
+        |action| refresh_chia_launch(state, chiasma_home, *action, generation, now_epoch),
+        |action, (proj, storage_root)| {
+            let permit = LaunchPermit {
+                generation,
+                now_epoch,
+                selected: Some(action),
+            };
+            execute_planned_action(state, &proj, &storage_root, chiasma_home, permit);
+        },
+    );
+}
+
+fn refresh_chia_launch(
+    state: &DesktopAppState,
+    home: &Path,
+    action: SelectedAction<'_>,
+    generation: u64,
+    now_epoch: u64,
+) -> Option<chiasma_agent_core::cycle::Current<(ProjectRecord, String)>> {
+    let cand = action.candidate;
+    let required = match cand.action_kind {
+        crate::chia::ChiaActionKind::AutoResume => ResidentPermission::AutoResume,
+        crate::chia::ChiaActionKind::AutoFixPr if cand.pr_number.is_some() => ResidentPermission::AutoFix,
+        _ => return None,
+    };
+    let storage = {
+        let registry = lock_or_recover(&state.project_registry);
+        let project = registry.find_by_id(&cand.project_id)?;
+        ProjectRegistryStore::storage_root_for_project(home, project)
+    };
+    let current = confirm_execution_allowed(state, &cand.project_id, &storage, &cand.session_id, required)?;
+    if ProjectRegistryStore::storage_root_for_project(home, &current) != storage {
+        return None;
     }
+    let permit = LaunchPermit {
+        generation,
+        now_epoch,
+        selected: Some(action),
+    };
+    if !permit.current(state, &current) {
+        return None;
+    }
+    let mgr = lock_or_recover(&state.resident_agent);
+    Some(chiasma_agent_core::cycle::Current {
+        generation: mgr.chia_pause_generation,
+        paused: mgr.runtime.global_paused,
+        permit: (current, storage),
+    })
 }
 
 fn find_scan_target_for_session(
@@ -5075,6 +5548,7 @@ fn find_scan_target_for_session(
     proj: &ProjectRecord,
     storage_root: &str,
     session_id: &str,
+    marker: Option<&LaunchMarker>,
 ) -> Option<SessionScanTarget> {
     let mut parsed = {
         let io_guard = lock_or_recover(&state.state_io_lock);
@@ -5083,11 +5557,15 @@ fn find_scan_target_for_session(
             .ok()??
             .1
     };
+    if let Some(staged) = marker {
+        let session = find_session_in_workspace(&parsed, session_id)?.as_object()?;
+        if !staged.matches(session) {
+            return None;
+        }
+    }
     DesktopAppState::hydrate_session_logs_value(storage_root, &mut parsed, false);
     let scan = scan_project_workspace_state(proj, &parsed);
-    scan.targets
-        .into_iter()
-        .find(|t| t.session_id == session_id)
+    scan.targets.into_iter().find(|t| t.session_id == session_id)
 }
 
 fn apply_outcome_samples_to_growth(
@@ -5179,162 +5657,117 @@ fn record_planned_execution_outcome(
     let _ = mgr.chia.save(chiasma_home);
 }
 
-fn execute_planned_auto_resume(
+fn execute_planned_action(
     state: &DesktopAppState,
     proj: &ProjectRecord,
     storage_root: &str,
     chiasma_home: &Path,
-    session_id: &str,
-    today: &str,
-    now_epoch: u64,
+    permit: LaunchPermit<'_>,
 ) {
-    let Some(target) = find_scan_target_for_session(state, proj, storage_root, session_id) else {
+    let Some(SelectedAction { candidate, .. }) = permit.selected else {
         return;
     };
-    if target.has_queued_turn || is_session_busy_in_app(state, &target.session_id) {
+    let session_id = &candidate.session_id;
+    let now_epoch = permit.now_epoch;
+    let Some(target) = find_scan_target_for_session(state, proj, storage_root, session_id, None) else {
+        return;
+    };
+    if target.kind != candidate.kind
+        || target.epic_id != candidate.epic_id
+        || target.has_queued_turn
+        || is_session_busy_in_app(state, session_id)
+        || !permit.current(state, proj)
+    {
         return;
     }
-    let mut att = Vec::new();
-    let mut pr_att = Vec::new();
-    let mut tick_ctx = ProjectTickContext::default();
-    let res = process_target_session(
-        state,
-        proj,
-        storage_root,
-        &target,
-        today,
-        now_epoch,
-        false,
-        false,
-        &mut att,
-        &mut pr_att,
-        &mut tick_ctx,
-    );
-    match res {
-        Ok(()) => {
-            if tick_ctx.action_summary.is_some()
-                || !tick_ctx.outcome_samples.is_empty()
-                || tick_ctx.launched_run.is_some()
-                || !tick_ctx.finalized_outcomes.is_empty()
-            {
-                record_planned_execution_outcome(
-                    state,
-                    proj,
-                    chiasma_home,
-                    session_id,
-                    "auto_resume",
-                    tick_ctx.action_summary.as_deref(),
-                    &tick_ctx.outcome_samples,
-                    tick_ctx.launched_run.take(),
-                    &tick_ctx.finalized_outcomes,
-                    now_epoch,
-                    false,
-                );
-            }
-        }
-        Err(err) => {
-            if !att.is_empty() {
-                let mut mgr = lock_or_recover(&state.resident_agent);
-                mgr.attention_by_project
-                    .entry(proj.id.clone())
-                    .or_default()
-                    .extend(att);
-            }
-            record_planned_execution_outcome(
+    let mut attention = Vec::new();
+    let mut pr_attention = Vec::new();
+    let mut tick = ProjectTickContext {
+        permit,
+        ..ProjectTickContext::default()
+    };
+    let today = utc_date_key(now_epoch);
+    let result = match candidate.action_kind {
+        crate::chia::ChiaActionKind::AutoResume if target.stop_reason == candidate.stop_reason => {
+            process_target_session(
                 state,
                 proj,
-                chiasma_home,
-                session_id,
-                "auto_resume",
-                Some(&err),
-                &tick_ctx.outcome_samples,
-                None,
-                &[],
+                storage_root,
+                &target,
+                &today,
                 now_epoch,
-                true,
-            );
+                false,
+                false,
+                &mut attention,
+                &mut pr_attention,
+                &mut tick,
+            )
+        }
+        crate::chia::ChiaActionKind::AutoFixPr => {
+            let (Some(primary), Some(pr_num)) = (&proj.primary_repo_path, candidate.pr_number) else {
+                return;
+            };
+            let Some((_, url)) = target.open_prs.iter().find(|(n, _)| *n == pr_num) else {
+                return;
+            };
+            sync_single_pr_for_target(
+                state,
+                proj,
+                storage_root,
+                primary,
+                &target,
+                pr_num,
+                url.as_deref(),
+                &today,
+                now_epoch,
+                false,
+                &mut pr_attention,
+                &mut tick,
+            )
+        }
+        _ => return,
+    };
+    if result.is_err() {
+        if !permit.current(state, proj) {
+            return;
+        }
+        if !attention.is_empty() {
+            lock_or_recover(&state.resident_agent)
+                .attention_by_project
+                .entry(proj.id.clone())
+                .or_default()
+                .extend(attention);
         }
     }
+    tick.record_action(state, proj, chiasma_home, result.err().as_deref());
 }
 
-#[expect(clippy::too_many_arguments, reason = "LLM判断後のPR修正起動に必要な識別子と時刻を渡すため")]
-fn execute_planned_pr_fix(
-    state: &DesktopAppState,
-    proj: &ProjectRecord,
-    storage_root: &str,
-    chiasma_home: &Path,
-    session_id: &str,
-    pr_num: u64,
-    today: &str,
-    now_epoch: u64,
-) {
-    let Some(ref primary) = proj.primary_repo_path else {
-        return;
-    };
-    let Some(target) = find_scan_target_for_session(state, proj, storage_root, session_id) else {
-        return;
-    };
-    if target.has_queued_turn || is_session_busy_in_app(state, &target.session_id) {
-        return;
-    }
-    let pr_url_hint = target
-        .open_prs
-        .iter()
-        .find(|(n, _)| *n == pr_num)
-        .and_then(|(_, u)| u.as_deref());
-    let mut pr_att = Vec::new();
-    let mut tick_ctx = ProjectTickContext::default();
-    let res = sync_single_pr_for_target(
-        state,
-        proj,
-        storage_root,
-        primary,
-        &target,
-        pr_num,
-        pr_url_hint,
-        today,
-        now_epoch,
-        false,
-        &mut pr_att,
-        &mut tick_ctx,
-    );
-    match res {
-        Ok(()) => {
-            if tick_ctx.action_summary.is_some()
-                || !tick_ctx.outcome_samples.is_empty()
-                || tick_ctx.launched_run.is_some()
-                || !tick_ctx.finalized_outcomes.is_empty()
-            {
-                record_planned_execution_outcome(
-                    state,
-                    proj,
-                    chiasma_home,
-                    session_id,
-                    "auto_fix_pr",
-                    tick_ctx.action_summary.as_deref(),
-                    &tick_ctx.outcome_samples,
-                    tick_ctx.launched_run.take(),
-                    &tick_ctx.finalized_outcomes,
-                    now_epoch,
-                    false,
-                );
-            }
+impl ProjectTickContext<'_> {
+    fn record_action(self, state: &DesktopAppState, proj: &ProjectRecord, home: &Path, error: Option<&str>) {
+        let Some(action) = self.permit.selected else {
+            return;
+        };
+        if error.is_none()
+            && self.action_summary.is_none()
+            && self.outcome_samples.is_empty()
+            && self.launched_run.is_none()
+            && self.finalized_outcomes.is_empty()
+        {
+            return;
         }
-        Err(err) => {
-            record_planned_execution_outcome(
-                state,
-                proj,
-                chiasma_home,
-                session_id,
-                "auto_fix_pr",
-                Some(&err),
-                &tick_ctx.outcome_samples,
-                None,
-                &[],
-                now_epoch,
-                true,
-            );
-        }
+        record_planned_execution_outcome(
+            state,
+            proj,
+            home,
+            &action.candidate.session_id,
+            action.candidate.action_kind.as_str(),
+            error.or(self.action_summary.as_deref()),
+            &self.outcome_samples,
+            self.launched_run,
+            &self.finalized_outcomes,
+            self.permit.now_epoch,
+            error.is_some(),
+        );
     }
 }
 
@@ -5417,6 +5850,8 @@ fn build_chia_llm_error_info(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    pub(super) mod planned_launch;
     use super::*;
     use crate::projects::{ProjectRecord, ResidentAgentConfig, ResidentPermission};
     use crate::server::LocalBridgeServer;
@@ -5428,6 +5863,82 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn chia_discard_old_dispatch_and_runner_notifications_after_resume() {
+        let root = make_temp_dir("chia-stale-dispatch");
+        let state = DesktopAppState::with_workspace_override(&root.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        let project = {
+            let mut reg = lock_or_recover(&state.project_registry);
+            let project = reg.find_by_id_mut(&pid).expect("プロジェクト");
+            project.resident_agent.enabled = true;
+            project.resident_agent.permission = ResidentPermission::Observe;
+            project.clone()
+        };
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        let tasks = mgr
+            .chia
+            .bots
+            .auto_delegate(&project, "s", "調査", "direct", None, None, 0, 1)
+            .expect("委任");
+        let task = &tasks[0];
+        let queued = ChiaTaskTurn::capture(&mgr, task.clone()).expect("起動前");
+        mgr.set_global_paused(true);
+        mgr.set_global_paused(false);
+        drop(mgr);
+        let stale_failure = JsonObjectBuilder::new()
+            .str("taskId", &task.id)
+            .bool_val("success", false)
+            .build_string();
+        let response = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/bots/complete",
+            &stale_failure,
+        );
+        let response = JsonValue::parse(&response).expect("完了通知への応答");
+        assert_eq!(
+            response.get("status").and_then(JsonValue::as_str),
+            Some("error")
+        );
+        assert!(state.chia_launch_target(&queued, 1).is_none());
+        state.record_chia_launch(&queued, &project, Err("古い起動失敗".to_string()), 1);
+        let mut mgr = lock_or_recover(&state.resident_agent);
+        assert_eq!(mgr.chia.bots.tasks[0], *task);
+        assert!(mgr
+            .chia
+            .bots
+            .mark_task_launched(&task.id, "sid", 123, "wt", "main", 1, 1));
+        let active = ChiaTaskTurn::capture(&mgr, mgr.chia.bots.tasks[0].clone()).expect("実行中");
+        mgr.chia
+            .bots
+            .control_bot(&task.bot_id, "pause", 1)
+            .expect("停止");
+        mgr.chia
+            .bots
+            .control_bot(&task.bot_id, "resume", 1)
+            .expect("再開");
+        assert!(mgr
+            .chia
+            .bots
+            .mark_task_launched(&task.id, "sid", 123, "wt", "main", 1, 1));
+        let fresh = ChiaTaskTurn::capture(&mgr, mgr.chia.bots.tasks[0].clone()).expect("再起動後");
+        drop(mgr);
+        state.sync_chia_task_status(&active, true, 1);
+        state.reconcile_chia_task(&active, 1);
+        assert!(fresh.current(&lock_or_recover(&state.resident_agent)));
+        lock_or_recover(&state.project_registry)
+            .find_by_id_mut(&pid)
+            .expect("プロジェクト")
+            .resident_agent
+            .enabled = false;
+        state.sync_chia_task_status(&fresh, true, 2);
+        let rejected = lock_or_recover(&state.resident_agent).chia.bots.tasks[0].clone();
+        assert_eq!(rejected.status, "failed");
+        assert_eq!(rejected.retry_count, 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -10776,25 +11287,27 @@ mod tests {
                 paused_by_global: false,
                 updated_at_epoch: 110,
             });
-        run_inflight_synthesis_pause_case(
-            &state,
-            &started_flag,
-            &release_flag,
-            &mode_file,
-            "synth_ok",
-        );
-        run_inflight_synthesis_pause_case(
-            &state,
-            &started_flag,
-            &release_flag,
-            &mode_file,
-            "oauth",
-        );
+        for mode in ["synth_ok", "oauth"] {
+            run_inflight_synthesis_cancel_case(&state, &root, mode, |s| {
+                lock_or_recover(&s.resident_agent).runtime.global_paused = true;
+            });
+        }
+        // 依頼後に監視が無効化された場合も、その時点の処理結果を反映しない。
+        run_inflight_synthesis_cancel_case(&state, &root, "synth_ok", |s| {
+            lock_or_recover(&s.project_registry).projects[0].resident_agent.enabled = false;
+        });
+        lock_or_recover(&state.project_registry).projects[0].resident_agent.enabled = true;
 
         // 3. Resume -> synthesis runs exactly once
         let _ = fs::remove_file(&started_flag);
         fs::write(&mode_file, "synth_ok").expect("mode synth_ok");
         lock_or_recover(&state.resident_agent).runtime.global_paused = false;
+        assert_resumed_chia_plans(&state);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn assert_resumed_chia_plans(state: &DesktopAppState) {
         state.synthesize_finished_chia_plans(Vec::new());
         state.synthesize_finished_chia_plans(Vec::new());
         {
@@ -10811,18 +11324,42 @@ mod tests {
             );
         }
 
-        let _ = fs::remove_dir_all(&root);
+        // 同じセッションの別計画は独立して統合し、成功を返すモデルでも失敗を残す。
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            let mut completed = mgr.chia.bots.tasks[0].clone();
+            completed.plan_id = "plan-sync-2".to_owned();
+            completed.id = "t-sync-2".to_owned();
+            let mut failed = completed.clone();
+            failed.id = "t-sync-3".to_owned();
+            failed.status = "failed".to_owned();
+            failed.result_summary = None;
+            failed.error_message = Some("検証失敗".to_owned());
+            mgr.chia.bots.tasks.extend([completed, failed]);
+        }
+        state.synthesize_finished_chia_plans(Vec::new());
+        state.synthesize_finished_chia_plans(Vec::new());
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia.integrated_session_keys.contains("plan-sync-2"));
+            let history = &mgr.chia.history;
+            assert_eq!(history.iter().filter(|h| h.event_type == "synthesis").count(), 2);
+            assert_eq!(history[0].outcome, "partial_failure");
+            assert_eq!(history[0].summary, "派生Bot 1/2件が失敗: 統合済み");
+        }
     }
 
-    fn run_inflight_synthesis_pause_case(
+    #[cfg(unix)]
+    fn run_inflight_synthesis_cancel_case(
         state: &std::sync::Arc<DesktopAppState>,
-        started_flag: &Path,
-        release_flag: &Path,
-        mode_file: &Path,
+        root: &Path,
         mode: &str,
+        cancel: impl FnOnce(&DesktopAppState),
     ) {
-        let _ = fs::remove_file(started_flag);
-        let _ = fs::remove_file(release_flag);
+        let started_flag = root.join("started");
+        let release_flag = root.join("release");
+        let _ = fs::remove_file(&started_flag);
+        let _ = fs::remove_file(&release_flag);
         {
             let mut mgr = lock_or_recover(&state.resident_agent);
             mgr.runtime.global_paused = false;
@@ -10830,16 +11367,30 @@ mod tests {
             mgr.chia.last_llm_error = None;
             mgr.chia.history.clear();
         }
-        fs::write(mode_file, mode).expect("write mode");
+        fs::write(root.join("mode"), mode).expect("write mode");
         let s = std::sync::Arc::clone(state);
         let h = std::thread::spawn(move || {
             s.try_synthesize_completed_chia_plan("proj-p", "s-1", "plan-sync-1");
         });
-        crate::tests::wait_for_file(started_flag, std::time::Duration::from_secs(10));
-        lock_or_recover(&state.resident_agent).runtime.global_paused = true;
+        crate::tests::wait_for_file(&started_flag, std::time::Duration::from_secs(10));
+        // タスク完了通知と定期監視が競合しても、同じ計画の二度目の問い合わせは待たずに抜ける。
+        let log = root.join("calls.log");
+        let count = fs::metadata(&log).expect("first invocation").len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let concurrent = std::sync::Arc::clone(state);
+        let second = std::thread::spawn(move || {
+            concurrent.synthesize_finished_chia_plans(Vec::new());
+            let _ = tx.send(());
+        });
+        let skipped = rx.recv_timeout(std::time::Duration::from_secs(3));
+        cancel(state);
         fs::write(release_flag, "go").expect("release");
         h.join().expect("join synthesis");
+        second.join().expect("join concurrent synthesis");
+        assert!(skipped.is_ok(), "duplicate synthesis waited for the provider");
+        assert_eq!(fs::metadata(log).expect("invocations").len(), count);
         let mgr = lock_or_recover(&state.resident_agent);
+        assert!(mgr.synthesizing_plan_keys.is_empty());
         assert!(!mgr.chia.integrated_session_keys.contains("plan-sync-1"));
         assert_eq!(mgr.chia.decision.summary, "初期サマリー");
         assert!(mgr.chia.last_llm_error.is_none());

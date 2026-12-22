@@ -10,15 +10,18 @@ fn handle_pause_toggle(state: &DesktopAppState, body: &str) -> String {
     let Some(paused) = parsed.get("paused").and_then(JsonValue::as_bool) else {
         return r#"{"status":"error","error":"paused (boolean) が必要です"}"#.to_string();
     };
-    if paused {
-        state.cancel_chia_bot_processes(None);
-    }
     let chiasma_home = state.chiasma_home_dir();
     let now_epoch = crate::now_epoch_secs();
     let all_projects = lock_or_recover(&state.project_registry).projects.clone();
     let real_harness_lessons = state.count_real_harness_lessons(&all_projects);
     let mut mgr = lock_or_recover(&state.resident_agent);
     let changed = mgr.set_global_paused(paused);
+    // 実行記録の取得と停止を同じロックの下で確定し、実プロセスの終了は解放後に待つ。
+    let sessions = if paused {
+        mgr.chia.bots.begin_cancellation(None)
+    } else {
+        Vec::new()
+    };
     if changed {
         mgr.chia.record_pause_change(paused, now_epoch);
     }
@@ -34,14 +37,13 @@ fn handle_pause_toggle(state: &DesktopAppState, body: &str) -> String {
         paused,
         now_epoch,
     );
-    if let Err(e) = mgr.runtime.save(&chiasma_home) {
-        return JsonObjectBuilder::new()
-            .str("status", "error")
-            .str("error", &e)
-            .build_string();
-    }
+    let saved = mgr.runtime.save(&chiasma_home);
     let _ = mgr.chia.save(&chiasma_home);
     drop(mgr);
+    state.cancel_chia_bot_processes(&sessions);
+    if let Err(e) = saved {
+        return json_err(&e);
+    }
     if !paused {
         state.reconcile_and_dispatch_chia_bots();
     }
@@ -237,10 +239,13 @@ fn handle_bots_delegate(state: &DesktopAppState, body: &str) -> String {
         parent_depth,
     ) {
         Ok((intent_summary, tasks)) => {
-            let arr = tasks
-                .iter()
-                .map(crate::chia_bots::ChiaBotTask::to_json_value)
-                .collect();
+            let arr = {
+                let mgr = lock_or_recover(&state.resident_agent);
+                tasks
+                    .iter()
+                    .map(|t| mgr.chia.bots.task_response(t))
+                    .collect()
+            };
             JsonObjectBuilder::new()
                 .str("status", "ok")
                 .str("intentSummary", &intent_summary)
@@ -249,6 +254,39 @@ fn handle_bots_delegate(state: &DesktopAppState, body: &str) -> String {
         }
         Err(e) => json_err(&e),
     }
+}
+
+fn bot_task_response(
+    pool: &crate::chia_bots::ChiaBotPool,
+    task: &crate::chia_bots::ChiaBotTask,
+) -> String {
+    let agg = pool.aggregated_summary_for_session(&task.project_id, &task.session_id);
+    JsonObjectBuilder::new()
+        .str("status", "ok")
+        .val("task", pool.task_response(task))
+        .str("aggregatedSummary", &agg)
+        .build_string()
+}
+
+fn requested_bot_attempt(
+    state: &DesktopAppState,
+    task_id: &str,
+    success: bool,
+    attempt: Option<&JsonValue>,
+) -> Option<crate::resident_agent::ChiaTaskTurn> {
+    let mgr = lock_or_recover(&state.resident_agent);
+    let pool = &mgr.chia.bots;
+    let task = pool
+        .tasks
+        .iter()
+        .find(|t| t.id == task_id && t.occupies_worker())?;
+    // 旧クライアントからの成功通知も実プロセスで照合する。中断は同じ試行に限る。
+    match attempt {
+        None if success => {}
+        Some(token) if pool.attempt_id(task) == Some(token.as_str()?) => {}
+        _ => return None,
+    }
+    crate::resident_agent::ChiaTaskTurn::capture(&mgr, task.clone())
 }
 
 fn handle_bots_complete(state: &DesktopAppState, body: &str) -> String {
@@ -265,92 +303,68 @@ fn handle_bots_complete(state: &DesktopAppState, body: &str) -> String {
         .and_then(JsonValue::as_str)
         .unwrap_or("");
 
-    state.reconcile_and_dispatch_chia_bots();
-
-    {
-        let mgr = lock_or_recover(&state.resident_agent);
-        if let Some(existing) = mgr.chia.bots.tasks.iter().find(|t| t.id == task_id) {
-            if existing.status == "failed" && success {
-                return json_err("失敗済みの派生Botタスクは完了扱いにできません");
-            }
-            if matches!(existing.status.as_str(), "completed" | "failed") {
-                let agg = mgr
-                    .chia
-                    .bots
-                    .aggregated_summary_for_session(&existing.project_id, &existing.session_id);
-                return JsonObjectBuilder::new()
-                    .str("status", "ok")
-                    .val("task", existing.to_json_value())
-                    .str("aggregatedSummary", &agg)
-                    .build_string();
-            }
-        }
+    // 照合が別の試行を起動することがある。通知を受け取った時点の実行にだけ適用する。
+    let requested = requested_bot_attempt(state, task_id, success, parsed.get("attemptId"));
+    if requested.is_some() {
+        state.reconcile_and_dispatch_chia_bots();
     }
+    let run = {
+        let mgr = lock_or_recover(&state.resident_agent);
+        let Some(existing) = mgr.chia.bots.tasks.iter().find(|t| t.id == task_id) else {
+            return json_err("派生Botタスクが見つかりません");
+        };
+        if existing.status == "failed" && success {
+            return json_err("失敗済みの派生Botタスクは完了扱いにできません");
+        }
+        if matches!(existing.status.as_str(), "completed" | "failed") {
+            return bot_task_response(&mgr.chia.bots, existing);
+        }
+        let Some(run) = requested.filter(|run| run.current(&mgr)) else {
+            return json_err("試行IDまたは実行状態が一致しません。タスク一覧を更新してください");
+        };
+        run
+    };
 
     let chiasma_home = state.chiasma_home_dir();
     let now_epoch = crate::now_epoch_secs();
     let effective_summary = if success {
-        match state.verify_real_completion_allowed(task_id) {
-            Ok(verified_summary) => {
-                if !verified_summary.trim().is_empty() {
-                    verified_summary
-                } else {
-                    requested_summary.to_string()
-                }
-            }
+        match state.verify_real_completion_allowed(&run) {
+            Ok(summary) if summary.trim().is_empty() => requested_summary.to_string(),
+            Ok(summary) => summary,
             Err(e) => return json_err(&e),
         }
     } else {
-        let exec_sid_opt = {
-            let mgr = lock_or_recover(&state.resident_agent);
-            mgr.chia
-                .bots
-                .tasks
-                .iter()
-                .find(|t| t.id == task_id)
-                .and_then(|t| t.execution_session_id.clone())
-        };
-        if let Some(esid) = exec_sid_opt {
-            let _ = state.runner.cancel_or_kill_session(&esid);
-        }
         requested_summary.to_string()
     };
 
-    let result_json = {
-        let mut mgr = lock_or_recover(&state.resident_agent);
-        match mgr
-            .chia
-            .bots
-            .complete_task(task_id, success, &effective_summary, now_epoch)
-        {
-            Ok(task) => {
-                let agg = mgr
-                    .chia
-                    .bots
-                    .aggregated_summary_for_session(&task.project_id, &task.session_id);
-                if let Err(e) = mgr.chia.save(&chiasma_home) {
-                    return json_err(&e);
-                }
-                JsonObjectBuilder::new()
-                    .str("status", "ok")
-                    .val("task", task.to_json_value())
-                    .str("aggregatedSummary", &agg)
-                    .build_string()
-            }
-            Err(e) => return json_err(&e),
-        }
+    let Some(mut mgr) = state.guard_chia_task(&run, None, now_epoch) else {
+        return json_err("実行状態が変わったため古い通知を破棄しました");
     };
-    state.reconcile_and_dispatch_chia_bots();
-    let task_meta = lock_or_recover(&state.resident_agent)
+    let sessions = if success {
+        Vec::new()
+    } else {
+        mgr.chia.bots.begin_cancellation(Some(&run.task.bot_id))
+    };
+    let response = mgr
         .chia
         .bots
-        .tasks
-        .iter()
-        .find(|t| t.id == task_id)
-        .map(|t| (t.project_id.clone(), t.session_id.clone(), t.effective_plan_key()));
-    if let Some((pid, sid, plan_key)) = task_meta {
-        state.try_synthesize_completed_chia_plan(&pid, &sid, &plan_key);
-    }
+        .complete_task(task_id, success, &effective_summary, now_epoch)
+        .and_then(|task| {
+            mgr.chia.save(&chiasma_home)?;
+            Ok(bot_task_response(&mgr.chia.bots, &task))
+        });
+    drop(mgr);
+    state.cancel_chia_bot_processes(&sessions);
+    let result_json = match response {
+        Ok(json) => json,
+        Err(err) => return json_err(&err),
+    };
+    state.reconcile_and_dispatch_chia_bots();
+    state.try_synthesize_completed_chia_plan(
+        &run.task.project_id,
+        &run.task.session_id,
+        &run.task.effective_plan_key(),
+    );
     result_json
 }
 
@@ -362,25 +376,30 @@ fn handle_bots_control(state: &DesktopAppState, body: &str) -> String {
     let Some(action) = parsed.get("action").and_then(JsonValue::as_str) else {
         return json_err("action が必要です");
     };
-    if matches!(action, "pause" | "retire") {
-        state.cancel_chia_bot_processes(Some(bot_id));
-    }
     let chiasma_home = state.chiasma_home_dir();
     let now_epoch = crate::now_epoch_secs();
-    let resp = {
-        let mut mgr = lock_or_recover(&state.resident_agent);
-        match mgr.chia.bots.control_bot(bot_id, action, now_epoch) {
-            Ok(bot) => {
-                if let Err(e) = mgr.chia.bots.save(&chiasma_home) {
-                    return json_err(&e);
-                }
-                JsonObjectBuilder::new()
-                    .str("status", "ok")
-                    .val("bot", bot.to_json_value())
-                    .build_string()
-            }
-            Err(e) => return json_err(&e),
-        }
+    let mut mgr = lock_or_recover(&state.resident_agent);
+    let sessions = if matches!(action, "pause" | "retire") {
+        mgr.chia.bots.begin_cancellation(Some(bot_id))
+    } else {
+        Vec::new()
+    };
+    let result = mgr
+        .chia
+        .bots
+        .control_bot(bot_id, action, now_epoch)
+        .and_then(|bot| {
+            mgr.chia.bots.save(&chiasma_home)?;
+            Ok(bot)
+        });
+    drop(mgr);
+    state.cancel_chia_bot_processes(&sessions);
+    let resp = match result {
+        Ok(bot) => JsonObjectBuilder::new()
+            .str("status", "ok")
+            .val("bot", bot.to_json_value())
+            .build_string(),
+        Err(e) => return json_err(&e),
     };
     if action == "resume" {
         state.reconcile_and_dispatch_chia_bots();
