@@ -234,39 +234,37 @@ impl LocalBridgeServer {
         )
     }
 
+    fn serialize_model_entry_json(
+        e: &agent_kanban_core::runner::MasterModelCatalogEntry,
+    ) -> String {
+        let quote_all = |values: &[String]| -> String {
+            let quoted: Vec<String> = values
+                .iter()
+                .map(|v| format!("\"{}\"", escape_json_str(v)))
+                .collect();
+            quoted.join(",")
+        };
+        format!(
+            r#"{{"id":"{}","label":"{}","shortLabel":"{}","agent":"{}","providerBadge":"{}","resolvedCliModel":"{}","aliases":[{}],"efforts":[{}],"defaultEffort":"{}","supportedInEnv":{},"detectionSource":"{}","source":"{}","requiresCliUpdate":{}}}"#,
+            escape_json_str(&e.id),
+            escape_json_str(&e.label),
+            escape_json_str(&e.short_label),
+            escape_json_str(&e.agent),
+            escape_json_str(&e.tier),
+            escape_json_str(&e.resolved_cli_model),
+            quote_all(&e.aliases),
+            quote_all(&e.supported_efforts),
+            escape_json_str(&e.default_effort),
+            e.supported_in_env,
+            escape_json_str(&e.detected_source),
+            escape_json_str(&e.source),
+            e.requires_cli_update
+        )
+    }
+
     pub(super) fn build_model_catalog_json(state: &DesktopAppState) -> String {
         let (entries, ignored) = state.get_environment_model_catalog();
-        let items: Vec<String> = entries
-            .iter()
-            .map(|e| {
-                let efforts: Vec<String> = e
-                    .supported_efforts
-                    .iter()
-                    .map(|eff| format!("\"{}\"", escape_json_str(eff)))
-                    .collect();
-                let aliases: Vec<String> = e
-                    .aliases
-                    .iter()
-                    .map(|al| format!("\"{}\"", escape_json_str(al)))
-                    .collect();
-                format!(
-                    r#"{{"id":"{}","label":"{}","shortLabel":"{}","agent":"{}","providerBadge":"{}","resolvedCliModel":"{}","aliases":[{}],"efforts":[{}],"defaultEffort":"{}","supportedInEnv":{},"detectionSource":"{}","source":"{}","requiresCliUpdate":{}}}"#,
-                    escape_json_str(&e.id),
-                    escape_json_str(&e.label),
-                    escape_json_str(&e.short_label),
-                    escape_json_str(&e.agent),
-                    escape_json_str(&e.tier),
-                    escape_json_str(&e.resolved_cli_model),
-                    aliases.join(","),
-                    efforts.join(","),
-                    escape_json_str(&e.default_effort),
-                    e.supported_in_env,
-                    escape_json_str(&e.detected_source),
-                    escape_json_str(&e.source),
-                    e.requires_cli_update
-                )
-            })
-            .collect();
+        let items: Vec<String> = entries.iter().map(Self::serialize_model_entry_json).collect();
         let ignored_json: Vec<String> = ignored
             .iter()
             .map(|m| format!("\"{}\"", escape_json_str(m)))
@@ -394,31 +392,8 @@ impl LocalBridgeServer {
             })
             .collect();
         let (model_entries, ignored_models) = state.get_environment_model_catalog();
-        let model_items: Vec<String> = model_entries
-            .iter()
-            .map(|e| {
-                let efforts: Vec<String> = e
-                    .supported_efforts
-                    .iter()
-                    .map(|eff| format!("\"{}\"", escape_json_str(eff)))
-                    .collect();
-                format!(
-                    r#"{{"id":"{}","label":"{}","shortLabel":"{}","agent":"{}","providerBadge":"{}","resolvedCliModel":"{}","efforts":[{}],"defaultEffort":"{}","supportedInEnv":{},"detectionSource":"{}","source":"{}","requiresCliUpdate":{}}}"#,
-                    escape_json_str(&e.id),
-                    escape_json_str(&e.label),
-                    escape_json_str(&e.short_label),
-                    escape_json_str(&e.agent),
-                    escape_json_str(&e.tier),
-                    escape_json_str(&e.resolved_cli_model),
-                    efforts.join(","),
-                    escape_json_str(&e.default_effort),
-                    e.supported_in_env,
-                    escape_json_str(&e.detected_source),
-                    escape_json_str(&e.source),
-                    e.requires_cli_update
-                )
-            })
-            .collect();
+        let model_items: Vec<String> =
+            model_entries.iter().map(Self::serialize_model_entry_json).collect();
         let ignored_json: Vec<String> = ignored_models
             .iter()
             .map(|m| format!("\"{}\"", escape_json_str(m)))

@@ -263,3 +263,35 @@ test("syncEnvironmentModelCatalog preserves requiresCliUpdate for remote-only mo
   expect(opus56?.source).toBe("remote");
   expect(opus56?.requiresCliUpdate).toBe(true);
 });
+
+test("IDs merged into one row still resolve to that row", () => {
+  setCustomModelIdsForCatalog([]);
+  syncEnvironmentModelCatalog([
+    { id: "claude-opus-5-5", agent: "claude_code", aliases: ["claude-opus-5-5", "opus"] },
+    {
+      id: "claude-fable-5-1",
+      agent: "claude_code",
+      aliases: ["claude-fable-5-1", "claude-fable-5", "fable"],
+    },
+    {
+      id: "claude-opus-5-5-high",
+      label: "Claude Opus 5.5 (Antigravity)",
+      agent: "antigravity",
+      efforts: ["low", "medium", "high"],
+      defaultEffort: "high",
+      aliases: ["claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high"],
+      source: "local",
+    },
+  ]);
+
+  expect(getModelSpecById("claude-fable-5").id).toBe("claude-fable-5-1");
+  expect(getModelSpecById("claude-opus-5-5").agent).toBe("claude_code");
+  const viaAgy = getModelSpecById("claude-opus-5-5-low");
+  expect(viaAgy.id).toBe("claude-opus-5-5-high");
+  expect(viaAgy.agent).toBe("antigravity");
+  expect(viaAgy.effortOptions.map((o) => o.cliFlagPreview)).toContain(
+    "--model claude-opus-5-5-low --effort low"
+  );
+  const labels = UNIFIED_MODEL_CATALOG.filter((m) => m.source !== "custom").map((m) => m.label);
+  expect(new Set(labels).size).toBe(labels.length);
+});
