@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod adapters;
+pub mod cli_update;
 mod codex_subagents;
 pub mod context_spine;
 pub mod env_config;
@@ -8,6 +9,7 @@ pub mod json;
 pub mod mcp;
 pub mod models;
 pub mod pipeline;
+pub mod remote_models;
 pub mod runner;
 pub mod worktree;
 

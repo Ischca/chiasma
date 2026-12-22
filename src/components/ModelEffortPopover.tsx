@@ -65,6 +65,8 @@ export interface ModelEffortPopoverProps {
   fallbackAgent?: AgentKind | undefined;
   providerStatuses?: ProviderAuthQuotaStatus[] | undefined;
   onSelectModel: (modelId: string, effort?: ReasoningEffort) => void;
+  onSelectCustomModelId?: ((modelId: string, agentHint?: AgentKind) => void) | undefined;
+  onRequestCliUpdate?: ((agent: AgentKind) => void) | undefined;
   onSelectEffort?: ((effort: ReasoningEffort) => void) | undefined;
   onClose: () => void;
   onOpenUsageSettings?: (() => void) | undefined;
@@ -259,6 +261,8 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
   fallbackAgent,
   providerStatuses,
   onSelectModel,
+  onSelectCustomModelId,
+  onRequestCliUpdate,
   onClose,
   onOpenUsageSettings,
   onRefreshProviders,
@@ -1055,7 +1059,30 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
         )}
 
         {visibleModels.length === 0 ? (
-          <div className="codex-model-list-empty">一致するモデルなし</div>
+          modelSearchQuery.trim() ? (
+            <div className="codex-model-row">
+              <button
+                type="button"
+                data-testid="model-popover-use-custom-id"
+                className="codex-model-row-main"
+                onClick={() => {
+                  const customId = modelSearchQuery.trim();
+                  const hint = providerFilter !== "all" ? providerFilter : undefined;
+                  if (onSelectCustomModelId) {
+                    onSelectCustomModelId(customId, hint);
+                  } else {
+                    onSelectModel(customId);
+                  }
+                  onClose();
+                }}
+              >
+                <span className="codex-model-row-name">この ID を使う</span>
+                <span className="codex-model-row-meta">{modelSearchQuery.trim()}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="codex-model-list-empty">一致するモデルなし</div>
+          )
         ) : (
           (() => {
             const nowSec = Math.floor(Date.now() / 1000);
@@ -1074,15 +1101,16 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
             const providerStatus = providerStatuses?.find((p) => p.id === m.agent);
             const health = getProviderHealth(providerStatus, m.id, nowSec);
             const showInlineStatus = health.state === "cooldown" || health.state === "low";
+            const requiresCliUpdate = m.requiresCliUpdate === true;
 
             return (
               <div
                 key={m.id}
                 className={`codex-model-row${isSelected ? " active" : ""}${
                   isFlyoutOpen ? " is-flyout-open" : ""
-                }`}
+                }${requiresCliUpdate ? " is-disabled" : ""}`}
                 onMouseEnter={
-                  hasMultipleEfforts
+                  hasMultipleEfforts && !requiresCliUpdate
                     ? (e) =>
                         scheduleFlyoutOpen(
                           { kind: "model_effort", modelId: m.id },
@@ -1091,19 +1119,24 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
                     : undefined
                 }
                 onMouseLeave={
-                  hasMultipleEfforts ? scheduleFlyoutClose : undefined
+                  hasMultipleEfforts && !requiresCliUpdate ? scheduleFlyoutClose : undefined
                 }
               >
                 <button
                   type="button"
+                  disabled={requiresCliUpdate}
+                  aria-disabled={requiresCliUpdate}
                   data-flyout-kind={
-                    hasMultipleEfforts ? "model_effort" : undefined
+                    hasMultipleEfforts && !requiresCliUpdate ? "model_effort" : undefined
                   }
-                  data-flyout-model={hasMultipleEfforts ? m.id : undefined}
+                  data-flyout-model={
+                    hasMultipleEfforts && !requiresCliUpdate ? m.id : undefined
+                  }
                   aria-pressed={isSelected}
-                  aria-expanded={hasMultipleEfforts ? isFlyoutOpen : undefined}
+                  aria-expanded={hasMultipleEfforts && !requiresCliUpdate ? isFlyoutOpen : undefined}
                   className="codex-model-row-main"
                   onClick={() => {
+                    if (requiresCliUpdate) return;
                     if (isSelected && hasMultipleEfforts) {
                       setView({ kind: "model_effort", modelId: m.id });
                       return;
@@ -1115,10 +1148,10 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
                   <span className="codex-model-row-name">{m.label}</span>
                   <span
                     className={`codex-model-row-meta${
-                      hasMultipleEfforts ? " is-interactive" : ""
+                      hasMultipleEfforts && !requiresCliUpdate ? " is-interactive" : ""
                     }`}
                     onClick={
-                      hasMultipleEfforts
+                      hasMultipleEfforts && !requiresCliUpdate
                         ? (e) => {
                             e.stopPropagation();
                             setView({ kind: "model_effort", modelId: m.id });
@@ -1138,12 +1171,29 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
                   )}
                 </button>
                 <div className="codex-model-row-actions">
+                  {requiresCliUpdate && (
+                    <button
+                      type="button"
+                      className="codex-model-row-pill is-warn"
+                      data-testid="model-requires-cli-update-badge"
+                      style={onRequestCliUpdate ? { cursor: "pointer" } : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (onRequestCliUpdate) {
+                          onRequestCliUpdate(m.agent);
+                          onClose();
+                        }
+                      }}
+                    >
+                      CLI の更新が必要
+                    </button>
+                  )}
                   {isSelected && (
                     <span className="codex-model-row-check">
                       <IconCheck />
                     </span>
                   )}
-                  {hasMultipleEfforts && (
+                  {hasMultipleEfforts && !requiresCliUpdate && (
                     <button
                       type="button"
                       className="codex-model-row-chevron"

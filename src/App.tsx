@@ -139,7 +139,9 @@ import {
   normalizeEffortForSpec,
   normalizeExecutionConfig,
   normalizeModelSelection,
+  registerCustomModelId,
   resolveExecutionConfigFromWorkspaceState,
+  setCustomModelIdsForCatalog,
   syncEnvironmentModelCatalog,
 } from "./lib/modelCatalog";
 import {
@@ -571,6 +573,7 @@ export function App() {
     useState<ReasoningEffort>("low");
   const [autoLightweightSummarize, setAutoLightweightSummarize] =
     useState<boolean>(true);
+  const [customModelIds, setCustomModelIds] = useState<string[]>([]);
   // Display-only reply polishing (static hooks + optional lightweight-model rewrite)
   const [replyPolishSettings, setReplyPolishSettings] =
     useState<ReplyPolishSettings>(DEFAULT_REPLY_POLISH_SETTINGS);
@@ -2317,6 +2320,14 @@ export function App() {
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   ) => {
     if (!data) return;
+    if (Array.isArray(data.customModelIds)) {
+      const normalizedCustomIds = data.customModelIds.filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0
+      );
+      setCustomModelIds(normalizedCustomIds);
+      setCustomModelIdsForCatalog(normalizedCustomIds);
+      setModelCatalogSyncVersion((version) => version + 1);
+    }
     const roleEfforts = extractRoleEfforts(data);
     const composer = isJsonRecord(data.composerState) ? data.composerState : null;
 
@@ -3476,6 +3487,7 @@ export function App() {
       browserHistoryItems,
       browserSitePermissions,
       replyPolish: replyPolishSettings,
+      customModelIds,
       composerState: {
         executionConfig: globalConfig,
         executionConfigVersion: globalExecutionSettings.executionConfigVersion,
@@ -5466,7 +5478,21 @@ export function App() {
       providerStatuses={providerStatuses}
       onRefreshProviders={() => refreshProviderStatuses(true)}
       onClearCooldown={handleClearProviderCooldown}
+      onSelectCustomModelId={(customId, agentHint) => {
+        const spec = registerCustomModelId(customId, agentHint);
+        if (!spec) return;
+        setCustomModelIds((prev) =>
+          prev.includes(spec.id) ? prev : [...prev, spec.id]
+        );
+        setModelCatalogSyncVersion((version) => version + 1);
+        params.onSelectModel(spec.id, spec.defaultEffort);
+      }}
       onOpenUsageSettings={() => {
+        params.onClose();
+        setSettingsTab("agents");
+        setIsSettingsOpen(true);
+      }}
+      onRequestCliUpdate={() => {
         params.onClose();
         setSettingsTab("agents");
         setIsSettingsOpen(true);

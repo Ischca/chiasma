@@ -72,6 +72,18 @@ pub fn chiasma_home_dir() -> Option<String> {
     read_env_non_empty("CHIASMA_HOME_DIR")
 }
 
+/// `ANTHROPIC_API_KEY` を返す（未設定・空時は `None`）。
+#[must_use]
+pub fn anthropic_api_key() -> Option<String> {
+    read_env_non_empty("ANTHROPIC_API_KEY")
+}
+
+/// `OPENAI_API_KEY` を返す（未設定・空時は `None`）。
+#[must_use]
+pub fn openai_api_key() -> Option<String> {
+    read_env_non_empty("OPENAI_API_KEY")
+}
+
 /// `CARGO_TARGET_DIR` が空でない値で明示設定されているかを返す。
 #[must_use]
 pub fn has_explicit_cargo_target_dir() -> bool {

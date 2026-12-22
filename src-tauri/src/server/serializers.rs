@@ -250,7 +250,7 @@ impl LocalBridgeServer {
                     .map(|al| format!("\"{}\"", escape_json_str(al)))
                     .collect();
                 format!(
-                    r#"{{"id":"{}","label":"{}","shortLabel":"{}","agent":"{}","providerBadge":"{}","resolvedCliModel":"{}","aliases":[{}],"efforts":[{}],"defaultEffort":"{}","supportedInEnv":{},"detectionSource":"{}"}}"#,
+                    r#"{{"id":"{}","label":"{}","shortLabel":"{}","agent":"{}","providerBadge":"{}","resolvedCliModel":"{}","aliases":[{}],"efforts":[{}],"defaultEffort":"{}","supportedInEnv":{},"detectionSource":"{}","source":"{}","requiresCliUpdate":{}}}"#,
                     escape_json_str(&e.id),
                     escape_json_str(&e.label),
                     escape_json_str(&e.short_label),
@@ -261,7 +261,9 @@ impl LocalBridgeServer {
                     efforts.join(","),
                     escape_json_str(&e.default_effort),
                     e.supported_in_env,
-                    escape_json_str(&e.detected_source)
+                    escape_json_str(&e.detected_source),
+                    escape_json_str(&e.source),
+                    e.requires_cli_update
                 )
             })
             .collect();
@@ -269,24 +271,53 @@ impl LocalBridgeServer {
             .iter()
             .map(|m| format!("\"{}\"", escape_json_str(m)))
             .collect();
+        let remote = agent_kanban_core::remote_models::get_cached_remote_snapshot();
         let tc_json: Vec<String> = state
             .get_toolchains()
             .iter()
-            .map(|tc| {
-                format!(
-                    r#"{{"id":"{}","available":{},"binaryPath":"{}","version":"{}"}}"#,
-                    escape_json_str(&tc.id),
-                    tc.available,
-                    escape_json_str(tc.binary_path.as_deref().unwrap_or("")),
-                    escape_json_str(tc.version.as_deref().unwrap_or(""))
-                )
-            })
+            .map(|tc| Self::serialize_toolchain_status_json(tc, &remote))
             .collect();
         format!(
             r#"{{"status":"ok","models":[{}],"ignoredUnknownModels":[{}],"toolchains":[{}]}}"#,
             items.join(","),
             ignored_json.join(","),
             tc_json.join(",")
+        )
+    }
+
+    pub(super) fn serialize_toolchain_status_json(
+        tc: &agent_kanban_core::runner::ToolchainStatus,
+        remote: &agent_kanban_core::remote_models::RemoteModelSnapshot,
+    ) -> String {
+        let plan = agent_kanban_core::cli_update::build_cli_update_plan(
+            &tc.id,
+            tc.binary_path.as_deref(),
+        );
+        let latest_version: Option<&str> = match tc.id.as_str() {
+            "claude_code" => remote.latest_claude_cli_version.as_deref(),
+            "codex" => remote.latest_codex_cli_version.as_deref(),
+            _ => None,
+        };
+        let update_available = agent_kanban_core::cli_update::is_cli_version_outdated(
+            tc.version.as_deref(),
+            latest_version,
+        );
+        let latest_json = latest_version
+            .map(|v| format!("\"{}\"", escape_json_str(v)))
+            .unwrap_or_else(|| "null".to_string());
+        format!(
+            r#"{{"id":"{}","display_name":"{}","available":{},"binaryPath":"{}","binary_path":"{}","version":"{}","latestVersion":{},"updateAvailable":{},"installMethod":"{}","updateCommand":"{}","requiresSudo":{}}}"#,
+            escape_json_str(&tc.id),
+            escape_json_str(&tc.display_name),
+            tc.available,
+            escape_json_str(tc.binary_path.as_deref().unwrap_or("")),
+            escape_json_str(tc.binary_path.as_deref().unwrap_or("")),
+            escape_json_str(tc.version.as_deref().unwrap_or("")),
+            latest_json,
+            update_available,
+            escape_json_str(plan.install_method.as_str()),
+            escape_json_str(&plan.command),
+            plan.requires_sudo
         )
     }
 
@@ -372,7 +403,7 @@ impl LocalBridgeServer {
                     .map(|eff| format!("\"{}\"", escape_json_str(eff)))
                     .collect();
                 format!(
-                    r#"{{"id":"{}","label":"{}","shortLabel":"{}","agent":"{}","providerBadge":"{}","resolvedCliModel":"{}","efforts":[{}],"defaultEffort":"{}","supportedInEnv":{},"detectionSource":"{}"}}"#,
+                    r#"{{"id":"{}","label":"{}","shortLabel":"{}","agent":"{}","providerBadge":"{}","resolvedCliModel":"{}","efforts":[{}],"defaultEffort":"{}","supportedInEnv":{},"detectionSource":"{}","source":"{}","requiresCliUpdate":{}}}"#,
                     escape_json_str(&e.id),
                     escape_json_str(&e.label),
                     escape_json_str(&e.short_label),
@@ -382,7 +413,9 @@ impl LocalBridgeServer {
                     efforts.join(","),
                     escape_json_str(&e.default_effort),
                     e.supported_in_env,
-                    escape_json_str(&e.detected_source)
+                    escape_json_str(&e.detected_source),
+                    escape_json_str(&e.source),
+                    e.requires_cli_update
                 )
             })
             .collect();

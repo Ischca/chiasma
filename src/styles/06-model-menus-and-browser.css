@@ -531,6 +531,18 @@
   background: rgba(255, 255, 255, 0.065);
 }
 
+.codex-model-row.is-disabled {
+  opacity: 0.58;
+}
+
+.codex-model-row.is-disabled:hover {
+  background: transparent;
+}
+
+.codex-model-row.is-disabled .codex-model-row-main {
+  cursor: not-allowed;
+}
+
 .codex-model-row-main {
   flex: 1 1 auto;
   min-width: 0;
