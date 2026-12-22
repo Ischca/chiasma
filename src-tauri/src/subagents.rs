@@ -29,7 +29,7 @@ fn value<'a>(body: &'a JsonValue, key: &str) -> &'a str {
 }
 
 pub(crate) fn supported_agent(agent: &str) -> bool {
-    matches!(agent, "codex" | "claude_code" | "antigravity")
+    chiasma_agent_core::provider::Provider::from_key(agent).is_some()
 }
 
 impl SubagentOverrides {

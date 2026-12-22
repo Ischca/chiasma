@@ -1,3 +1,4 @@
+use chiasma_agent_core::provider::Provider;
 use crate::acp::{self, AcpIncomingMessage, AcpPendingPermission, AcpPromptConfig};
 use crate::adapters::{
     antigravity::AntigravityAdapter,
@@ -143,38 +144,33 @@ impl AgentToolchainProbe {
         let home_local_cua_driver = format!("{}/.local/bin/cua-driver", home);
         let (claude_tc, codex_tc, agy_tc) = if let Some(bin_dir) = agent_bin_dir {
             (
-                Self::probe_pinned_agent_binary(
-                    "claude_code",
-                    "Claude Code CLI",
-                    bin_dir,
-                    "claude",
-                ),
-                Self::probe_pinned_agent_binary("codex", "OpenAI Codex CLI", bin_dir, "codex"),
-                Self::probe_pinned_agent_binary("antigravity", "Antigravity IDE", bin_dir, "agy"),
+                Self::probe_pinned_agent_binary(Provider::ClaudeCode, "Claude Code CLI", bin_dir),
+                Self::probe_pinned_agent_binary(Provider::Codex, "OpenAI Codex CLI", bin_dir),
+                Self::probe_pinned_agent_binary(Provider::Antigravity, "Antigravity IDE", bin_dir),
             )
         } else {
             (
                 Self::probe_binary(
-                    "claude_code",
+                    Provider::ClaudeCode.key(),
                     "Claude Code CLI",
                     &[
                         &home_local_claude,
                         &home_claude_local,
                         "/opt/homebrew/bin/claude",
                         "/usr/local/bin/claude",
-                        "claude",
+                        Provider::ClaudeCode.executable(),
                     ],
                     "--version",
                 ),
                 Self::probe_codex(),
                 Self::probe_binary(
-                    "antigravity",
+                    Provider::Antigravity.key(),
                     "Antigravity IDE",
                     &[
                         &home_local_agy,
                         "/opt/homebrew/bin/agy",
                         "/usr/local/bin/agy",
-                        "agy",
+                        Provider::Antigravity.executable(),
                         "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide",
                     ],
                     "--version",
@@ -213,12 +209,12 @@ impl AgentToolchainProbe {
     }
 
     fn probe_pinned_agent_binary(
-        id: &str,
+        provider: Provider,
         display_name: &str,
         bin_dir: &Path,
-        bin_name: &str,
     ) -> ToolchainStatus {
-        let candidate = bin_dir.join(bin_name);
+        let id = provider.key();
+        let candidate = bin_dir.join(provider.executable());
         if candidate.is_file() {
             let resolved = candidate.to_string_lossy().into_owned();
             let mut cmd = Command::new(&resolved);
@@ -265,7 +261,7 @@ impl AgentToolchainProbe {
 
     fn probe_codex() -> ToolchainStatus {
         let candidates = [
-            "codex",
+            Provider::Codex.executable(),
             "/opt/homebrew/bin/codex",
             "/usr/local/bin/codex",
             "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
@@ -276,7 +272,7 @@ impl AgentToolchainProbe {
         for candidate in candidates {
             let Some(path) = Self::resolve_on_path(candidate) else { continue };
             if !seen.insert(path.clone()) { continue; }
-            let status = Self::probe_binary("codex", "OpenAI Codex CLI", &[&path], "--version");
+            let status = Self::probe_binary(Provider::Codex.key(), "OpenAI Codex CLI", &[&path], "--version");
             if !status.available { continue; }
             let version = Self::codex_version_key(status.version.as_deref().unwrap_or_default());
             if best.as_ref().is_none_or(|(current, _)| version > *current) {
@@ -284,7 +280,7 @@ impl AgentToolchainProbe {
             }
         }
         best.map(|(_, status)| status).unwrap_or_else(||
-            Self::probe_binary("codex", "OpenAI Codex CLI", &["codex"], "--version")
+            Self::probe_binary(Provider::Codex.key(), "OpenAI Codex CLI", &[Provider::Codex.executable()], "--version")
         )
     }
 
