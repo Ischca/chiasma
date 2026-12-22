@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod browser_routes;
+mod github_pr_merge_routes;
 mod harness_routes;
 mod missing_worktree;
 pub(crate) mod pr_watch_routes;

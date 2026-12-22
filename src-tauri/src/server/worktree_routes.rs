@@ -26,7 +26,7 @@ impl Default for PrLookup {
 }
 
 impl LocalBridgeServer {
-    fn resolve_allowed_repo_dir(state: &DesktopAppState, requested: Option<&str>) -> String {
+    pub(super) fn resolve_allowed_repo_dir(state: &DesktopAppState, requested: Option<&str>) -> String {
         let storage_root = state.current_repo_path();
         let Some(req_repo) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
             return storage_root;
@@ -228,7 +228,7 @@ impl LocalBridgeServer {
         }
     }
 
-    fn delete_pr_remote_branch_safely(
+    pub(super) fn delete_pr_remote_branch_safely(
         repo_dir: &str,
         number: u64,
     ) -> agent_kanban_core::adapters::github_actions::BranchDeleteOutcome {
@@ -252,11 +252,38 @@ impl LocalBridgeServer {
                         )
                         .map(|_| ())
                         .map_err(|(_, msg)| msg);
-                        ga::classify_branch_delete_result(del_res)
+                        Self::confirm_branch_delete_outcome(
+                            repo_dir,
+                            &branch,
+                            ga::classify_branch_delete_result(del_res),
+                        )
                     }
                     Err(msg) => ga::BranchDeleteOutcome::Failed(msg),
                 }
             }
+        }
+    }
+
+    /// A failed DELETE may race GitHub's own "delete head branch on merge"; re-check the ref so a
+    /// branch that is already gone is not reported as a failure.
+    fn confirm_branch_delete_outcome(
+        repo_dir: &str,
+        branch: &str,
+        outcome: agent_kanban_core::adapters::github_actions::BranchDeleteOutcome,
+    ) -> agent_kanban_core::adapters::github_actions::BranchDeleteOutcome {
+        use agent_kanban_core::adapters::github_actions::BranchDeleteOutcome;
+        use agent_kanban_core::adapters::github_pr_merge as merge;
+        if !matches!(outcome, BranchDeleteOutcome::Failed(_)) {
+            return outcome;
+        }
+        let lookup =
+            Self::run_gh_capture(repo_dir, &merge::build_remote_branch_ref_api_args(branch));
+        if merge::remote_branch_lookup_says_gone(
+            lookup.as_ref().map(String::as_str).map_err(String::as_str),
+        ) {
+            BranchDeleteOutcome::AlreadyGone
+        } else {
+            outcome
         }
     }
 
@@ -2325,48 +2352,7 @@ impl LocalBridgeServer {
                 })();
                 Self::gh_pr_action_result_json(res)
             }
-            ("POST", "/api/github/pr/merge") => {
-                use agent_kanban_core::adapters::github_actions as ga;
-                let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
-                let repo_dir = Self::resolve_allowed_repo_dir(
-                    state,
-                    parsed.get("repo_path").and_then(JsonValue::as_str),
-                );
-                let res = (|| -> Result<Option<ga::BranchDeleteOutcome>, (bool, String)> {
-                    let num = ga::validate_positive_number(
-                        parsed.get("number").and_then(JsonValue::as_u64),
-                        "PR",
-                    )
-                    .map_err(|e| (true, e))?;
-                    let method = parsed
-                        .get("method")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("squash");
-                    let delete_branch = parsed
-                        .get("deleteBranch")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false);
-                    let args = ga::build_pr_merge_api_args(
-                        num,
-                        method,
-                        parsed.get("sha").and_then(JsonValue::as_str),
-                    )
-                    .map_err(|e| (true, e))?;
-                    Self::run_gh_mutation_checked(
-                        &repo_dir,
-                        &args,
-                        None,
-                        "PR のマージに失敗しました",
-                    )?;
-                    let outcome = if delete_branch {
-                        Some(Self::delete_pr_remote_branch_safely(&repo_dir, num))
-                    } else {
-                        None
-                    };
-                    Ok(outcome)
-                })();
-                Self::gh_pr_action_result_json(res)
-            }
+            ("POST", "/api/github/pr/merge") => Self::handle_github_pr_merge(state, body),
             ("POST", "/api/github/pr/ready") => {
                 use agent_kanban_core::adapters::github_actions as ga;
                 let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);

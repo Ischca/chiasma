@@ -885,7 +885,8 @@ describe("Session PR & Issue linking helpers", () => {
       failedRes.branchDeleteMessage
     );
     expect(failedNotice?.tone).toBe("error");
-    expect(failedNotice?.text).toContain("HTTP 403");
+    expect(failedNotice?.text).not.toContain("HTTP 403");
+    expect(failedNotice?.detail).toBe("HTTP 403");
 
     expect(formatBranchDeleteNotice("deleted")?.tone).toBe("info");
     expect(formatBranchDeleteNotice("already_gone")?.tone).toBe("info");
