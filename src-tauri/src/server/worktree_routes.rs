@@ -344,6 +344,19 @@ impl LocalBridgeServer {
     }
 
     fn handle_github_metadata_get(repo_dir: &str, force_refresh: bool) -> String {
+        Self::handle_github_metadata_get_with(repo_dir, force_refresh, |args| {
+            Self::run_gh_mutation_checked(repo_dir, args, None, "")
+        })
+    }
+
+    fn handle_github_metadata_get_with<F>(
+        repo_dir: &str,
+        force_refresh: bool,
+        run_gh: F,
+    ) -> String
+    where
+        F: Fn(&[String]) -> Result<String, (bool, String)> + Sync,
+    {
         use agent_kanban_core::adapters::github_actions as ga;
         let cache_key = format!("metadata:{repo_dir}");
         if !force_refresh {
@@ -351,72 +364,78 @@ impl LocalBridgeServer {
                 return cached;
             }
         }
-        let (viewer_login, labels, milestones, assignees, (owner, projects, projects_scope_missing)) =
-            std::thread::scope(|s| {
-                let viewer_h = s.spawn(|| {
-                    Self::run_gh_mutation_checked(
-                        repo_dir,
-                        &ga::build_current_user_api_args(),
-                        None,
-                        "",
-                    )
-                    .ok()
-                    .and_then(|raw| ga::parse_user_login_json(&raw))
-                    .unwrap_or_default()
-                });
-                let labels_h = s.spawn(|| {
-                    Self::run_gh_mutation_checked(repo_dir, &ga::build_label_list_args(), None, "")
-                        .map(|raw| ga::parse_labels_json(&raw))
-                        .unwrap_or_default()
-                });
-                let milestones_h = s.spawn(|| {
-                    Self::run_gh_mutation_checked(
-                        repo_dir,
-                        &ga::build_milestones_api_args(),
-                        None,
-                        "",
-                    )
-                    .map(|raw| ga::parse_milestones_json(&raw))
-                    .unwrap_or_default()
-                });
-                let assignees_h = s.spawn(|| {
-                    Self::run_gh_mutation_checked(
-                        repo_dir,
-                        &ga::build_assignees_api_args(),
-                        None,
-                        "",
-                    )
-                    .map(|raw| ga::parse_assignees_json(&raw))
-                    .unwrap_or_default()
-                });
-                let projects_h = s.spawn(|| {
-                    let owner = Self::resolve_repo_owner_for_projects(repo_dir).unwrap_or_default();
-                    if owner.is_empty() {
-                        return (owner, Vec::new(), false);
-                    }
-                    let Ok(p_args) = ga::build_project_list_args(&owner) else {
-                        return (owner, Vec::new(), false);
-                    };
-                    match Self::run_gh_mutation_checked(repo_dir, &p_args, None, "") {
-                        Ok(raw) => (owner, ga::parse_projects_json(&raw), false),
-                        Err((_, msg)) => {
-                            (owner, Vec::new(), msg.contains("gh auth refresh -s project"))
-                        }
-                    }
-                });
-                (
-                    viewer_h.join().unwrap_or_default(),
-                    labels_h.join().unwrap_or_default(),
-                    milestones_h.join().unwrap_or_default(),
-                    assignees_h.join().unwrap_or_default(),
-                    projects_h
-                        .join()
-                        .unwrap_or_else(|_| (String::new(), Vec::new(), false)),
-                )
+        let (
+            (viewer_ok, viewer_login),
+            (labels_ok, labels),
+            (milestones_ok, milestones),
+            (assignees_ok, assignees),
+            (projects_ok, owner, projects, projects_scope_missing),
+        ) = std::thread::scope(|s| {
+            let viewer_h = s.spawn(|| {
+                match run_gh(&ga::build_current_user_api_args()) {
+                    Ok(raw) => match ga::parse_user_login_json(&raw) {
+                        Some(login) => (true, login),
+                        None => (false, String::new()),
+                    },
+                    Err(_) => (false, String::new()),
+                }
             });
+            let labels_h = s.spawn(|| {
+                match run_gh(&ga::build_label_list_args()) {
+                    Ok(raw) => (true, ga::parse_labels_json(&raw)),
+                    Err(_) => (false, Vec::new()),
+                }
+            });
+            let milestones_h = s.spawn(|| {
+                match run_gh(&ga::build_milestones_api_args()) {
+                    Ok(raw) => (true, ga::parse_milestones_json(&raw)),
+                    Err(_) => (false, Vec::new()),
+                }
+            });
+            let assignees_h = s.spawn(|| {
+                match run_gh(&ga::build_assignees_api_args()) {
+                    Ok(raw) => (true, ga::parse_assignees_json(&raw)),
+                    Err(_) => (false, Vec::new()),
+                }
+            });
+            let projects_h = s.spawn(|| {
+                let owner = Self::resolve_repo_owner_for_projects(repo_dir).unwrap_or_default();
+                if owner.is_empty() {
+                    return (true, owner, Vec::new(), false);
+                }
+                let Ok(p_args) = ga::build_project_list_args(&owner) else {
+                    return (false, owner, Vec::new(), false);
+                };
+                match run_gh(&p_args) {
+                    Ok(raw) => (true, owner, ga::parse_projects_json(&raw), false),
+                    Err((_, msg)) => (
+                        false,
+                        owner,
+                        Vec::new(),
+                        msg.contains("gh auth refresh -s project"),
+                    ),
+                }
+            });
+            (
+                viewer_h.join().unwrap_or_else(|_| (false, String::new())),
+                labels_h.join().unwrap_or_else(|_| (false, Vec::new())),
+                milestones_h.join().unwrap_or_else(|_| (false, Vec::new())),
+                assignees_h.join().unwrap_or_else(|_| (false, Vec::new())),
+                projects_h
+                    .join()
+                    .unwrap_or_else(|_| (false, String::new(), Vec::new(), false)),
+            )
+        });
+        let metadata_complete = viewer_ok
+            && labels_ok
+            && milestones_ok
+            && assignees_ok
+            && projects_ok
+            && !projects_scope_missing;
         let payload = JsonObjectBuilder::new()
             .str("status", "ok")
             .bool_val("ghAvailable", true)
+            .bool_val("metadataComplete", metadata_complete)
             .str("viewerLogin", &viewer_login)
             .str("owner", &owner)
             .val("labels", JsonValue::Array(labels))
@@ -425,7 +444,9 @@ impl LocalBridgeServer {
             .val("projects", JsonValue::Array(projects))
             .bool_val("projectsScopeMissing", projects_scope_missing)
             .build_string();
-        github_cache::put_cached(repo_dir, cache_key, payload.clone(), github_cache::METADATA_TTL);
+        if metadata_complete {
+            github_cache::put_cached(repo_dir, cache_key, payload.clone(), github_cache::METADATA_TTL);
+        }
         payload
     }
 
@@ -502,6 +523,26 @@ impl LocalBridgeServer {
     }
 
     fn handle_github_issues_get(repo_dir: &str, raw_target: &str) -> String {
+        Self::handle_github_issues_get_with(
+            repo_dir,
+            raw_target,
+            |state_filter, label, search, limit| {
+                Self::fetch_github_issues_entries(repo_dir, state_filter, label, search, limit)
+            },
+            || Self::fetch_github_issue_counts(repo_dir),
+        )
+    }
+
+    fn handle_github_issues_get_with<FList, FCounts>(
+        repo_dir: &str,
+        raw_target: &str,
+        fetch_entries: FList,
+        fetch_counts: FCounts,
+    ) -> String
+    where
+        FList: Fn(&str, Option<&str>, Option<&str>, u32) -> Result<Vec<(u64, String, String)>, (bool, String)> + Sync,
+        FCounts: Fn() -> Option<(u64, u64)> + Sync,
+    {
         let force_refresh = Self::is_refresh_requested(raw_target);
         let req_state = Self::extract_query_param(raw_target, "state");
         let state_filter = GitHubIssuesAdapter::normalize_issue_state(req_state.as_deref());
@@ -529,16 +570,14 @@ impl LocalBridgeServer {
         let need_counts_fetch = cached_counts.is_none() && !can_derive_counts;
         let (entries_res, fetched_counts) = std::thread::scope(|s| {
             let entries_h = s.spawn(|| {
-                Self::fetch_github_issues_entries(
-                    repo_dir,
+                fetch_entries(
                     state_filter,
                     label.as_deref(),
                     search.as_deref(),
                     limit,
                 )
             });
-            let counts_h = need_counts_fetch
-                .then(|| s.spawn(|| Self::fetch_github_issue_counts(repo_dir)));
+            let counts_h = need_counts_fetch.then(|| s.spawn(&fetch_counts));
             let entries_res = entries_h
                 .join()
                 .unwrap_or_else(|_| Err((true, "Issue 一覧取得スレッドが異常終了しました".to_string())));
@@ -549,13 +588,13 @@ impl LocalBridgeServer {
             Ok(entries) => {
                 let derived_counts = (can_derive_counts && entries.len() < limit as usize)
                     .then(|| Self::count_issue_states(&entries));
-                let counts = cached_counts
-                    .or(fetched_counts)
+                let fresh_counts = fetched_counts
                     .or(derived_counts)
-                    .or_else(|| can_derive_counts.then(|| Self::fetch_github_issue_counts(repo_dir)).flatten());
-                if let Some(c) = counts {
+                    .or_else(|| can_derive_counts.then(&fetch_counts).flatten());
+                if let Some(c) = fresh_counts {
                     github_cache::put_cached_counts(repo_dir, c);
                 }
+                let counts = cached_counts.or(fresh_counts);
                 let issues_json: Vec<String> =
                     entries.into_iter().map(|(_, _, json)| json).collect();
                 let counts_field = counts.map_or_else(String::new, |(open_cnt, closed_cnt)| {
@@ -2836,5 +2875,95 @@ mod tests {
         let err = LocalBridgeServer::evaluate_gh_pr_diff_output(&auth_out, 25)
             .expect_err("unauthenticated error must return gh_available=false");
         assert!(!err.0);
+    }
+
+    #[test]
+    fn test_metadata_get_skips_server_cache_when_incomplete_or_scope_missing() {
+        use super::super::github_cache;
+        use agent_kanban_core::json::JsonValue;
+
+        let repo_partial = "/tmp/test-metadata-partial";
+        github_cache::invalidate_repo(repo_partial);
+
+        // One gh command fails -> metadataComplete must be false and not cached
+        let resp_partial = LocalBridgeServer::handle_github_metadata_get_with(
+            repo_partial,
+            false,
+            |args| {
+                if args.first().is_some_and(|a| a == "label") {
+                    Err((true, "rate limited".to_string()))
+                } else if args.iter().any(|a| a == "user") {
+                    Ok(r#"{"login":"alice"}"#.to_string())
+                } else {
+                    Ok("[]".to_string())
+                }
+            },
+        );
+        let json_partial = JsonValue::parse(&resp_partial).expect("valid json");
+        assert_eq!(
+            json_partial.get("metadataComplete").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            github_cache::get_cached(&format!("metadata:{repo_partial}")),
+            None
+        );
+
+        // All gh commands succeed -> metadataComplete must be true and cached
+        let resp_ok = LocalBridgeServer::handle_github_metadata_get_with(
+            repo_partial,
+            false,
+            |args| {
+                if args.iter().any(|a| a == "user") {
+                    Ok(r#"{"login":"alice"}"#.to_string())
+                } else {
+                    Ok("[]".to_string())
+                }
+            },
+        );
+        let json_ok = JsonValue::parse(&resp_ok).expect("valid json");
+        assert_eq!(
+            json_ok.get("metadataComplete").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert!(github_cache::get_cached(&format!("metadata:{repo_partial}")).is_some());
+        github_cache::invalidate_repo(repo_partial);
+    }
+
+    #[test]
+    fn test_issues_get_does_not_refresh_cached_counts_expiry_on_cache_read() {
+        use super::super::github_cache;
+
+        let repo = "/tmp/test-issues-counts-no-refresh";
+        github_cache::invalidate_repo(repo);
+
+        // First call (state=open) fetches counts -> stores counts in cache
+        let _ = LocalBridgeServer::handle_github_issues_get_with(
+            repo,
+            "/api/github/issues?state=open&limit=50",
+            |_, _, _, _| Ok(vec![(1, "OPEN".to_string(), r#"{"number":1}"#.to_string())]),
+            || Some((10, 5)),
+        );
+        let first_expiry = github_cache::get_cached_counts_expires_at_for_test(repo)
+            .expect("counts should be cached after first fetch");
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        // Second call with different filter (state=closed) reads cached_counts without re-fetching;
+        // it must NOT call put_cached_counts (expiry must remain identical).
+        let resp_closed = LocalBridgeServer::handle_github_issues_get_with(
+            repo,
+            "/api/github/issues?state=closed&limit=50",
+            |_, _, _, _| Ok(vec![(2, "CLOSED".to_string(), r#"{"number":2}"#.to_string())]),
+            || panic!("fetch_counts must not be called when cached_counts exists"),
+        );
+        assert!(resp_closed.contains(r#""counts":{"open":10,"closed":5}"#));
+        let second_expiry = github_cache::get_cached_counts_expires_at_for_test(repo)
+            .expect("counts should still be cached");
+        assert_eq!(
+            first_expiry, second_expiry,
+            "reading cached counts must not extend its TTL"
+        );
+        github_cache::invalidate_repo(repo);
     }
 }

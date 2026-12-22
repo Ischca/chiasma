@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { parseGitHubMetadataResponse } from "../src/lib/githubIssues";
 import {
   GITHUB_DETAIL_STALE_MS,
   GITHUB_LIST_STALE_MS,
@@ -146,5 +147,46 @@ describe("githubViewCache", () => {
 
     expect(isCacheFresh(1000, GITHUB_LIST_STALE_MS, 1000 + GITHUB_LIST_STALE_MS - 1)).toBe(true);
     expect(isCacheFresh(1000, GITHUB_DETAIL_STALE_MS, 1000 + GITHUB_DETAIL_STALE_MS)).toBe(false);
+  });
+
+  test("marks metadata incomplete when metadataComplete is false or projectsScopeMissing is true", () => {
+    const partial = parseGitHubMetadataResponse({
+      ghAvailable: true,
+      metadataComplete: false,
+      viewerLogin: "alice",
+      owner: "acme",
+      labels: [],
+      milestones: [],
+      assignees: [],
+      projects: [],
+      projectsScopeMissing: false,
+    });
+    expect(partial.metadataComplete).toBe(false);
+
+    const scopeMissing = parseGitHubMetadataResponse({
+      ghAvailable: true,
+      metadataComplete: true,
+      viewerLogin: "alice",
+      owner: "acme",
+      labels: [],
+      milestones: [],
+      assignees: [],
+      projects: [],
+      projectsScopeMissing: true,
+    });
+    expect(scopeMissing.metadataComplete).toBe(false);
+
+    const complete = parseGitHubMetadataResponse({
+      ghAvailable: true,
+      metadataComplete: true,
+      viewerLogin: "alice",
+      owner: "acme",
+      labels: [],
+      milestones: [],
+      assignees: [],
+      projects: [],
+      projectsScopeMissing: false,
+    });
+    expect(complete.metadataComplete).toBe(true);
   });
 });

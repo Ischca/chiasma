@@ -116,6 +116,12 @@ pub(crate) fn invalidate_repo(repo_dir: &str) {
 }
 
 #[cfg(test)]
+pub(crate) fn get_cached_counts_expires_at_for_test(repo_dir: &str) -> Option<Instant> {
+    let guard = lock_or_recover(store());
+    guard.counts.get(repo_dir).map(|entry| entry.expires_at)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

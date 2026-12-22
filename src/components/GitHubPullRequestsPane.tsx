@@ -302,8 +302,24 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
   const listSeqRef = useRef(0);
   const onSyncLinkedPrRef = useRef(props.onSyncLinkedPr);
   onSyncLinkedPrRef.current = props.onSyncLinkedPr;
+  const onNavigateToEpicItemRef = useRef(props.onNavigateToEpicItem);
+  onNavigateToEpicItemRef.current = props.onNavigateToEpicItem;
+  const onNavigateToQuickSessionRef = useRef(props.onNavigateToQuickSession);
+  onNavigateToQuickSessionRef.current = props.onNavigateToQuickSession;
+  const stableNavigateToEpicItem = useCallback((epicId: string, itemId: string) => {
+    onNavigateToEpicItemRef.current(epicId, itemId);
+  }, []);
+  const stableNavigateToQuickSession = useCallback((quickId: string) => {
+    onNavigateToQuickSessionRef.current(quickId);
+  }, []);
+  const forceRefreshPrNumberRef = useRef<number | null>(null);
+  const syncAfterRefreshPrNumberRef = useRef<number | null>(null);
 
   const refreshPrDetail = useCallback(() => {
+    if (selectedNumber) {
+      forceRefreshPrNumberRef.current = selectedNumber;
+      syncAfterRefreshPrNumberRef.current = selectedNumber;
+    }
     invalidateGitHubPrCache(props.repoPath, selectedNumber ?? undefined);
     setDetailRefreshSeq((seq) => seq + 1);
   }, [props.repoPath, selectedNumber]);
@@ -360,6 +376,7 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
       if (forceRefresh) {
         invalidateGitHubPrCache(props.repoPath);
       } else if (applyCachedPrsIfAny(cacheKey)) {
+        ++listSeqRef.current;
         return;
       }
 
@@ -422,7 +439,11 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
       setDetailLoading(false);
       return;
     }
-    const cached = detailRefreshSeq === 0 ? getCachedPrDetail(props.repoPath, selectedNumber) : undefined;
+    const forceRefresh = forceRefreshPrNumberRef.current === selectedNumber;
+    if (forceRefresh) {
+      forceRefreshPrNumberRef.current = null;
+    }
+    const cached = forceRefresh ? undefined : getCachedPrDetail(props.repoPath, selectedNumber);
     if (cached) {
       setDetailGhAvailable(cached.ghAvailable);
       setDetail(cached.pr);
@@ -436,7 +457,6 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
       setDetailLoading(true);
     }
     const controller = new AbortController();
-    const forceRefresh = detailRefreshSeq > 0;
     const delayMs = cached || forceRefresh ? 0 : 60;
     const timer = window.setTimeout(() => {
       void (async () => {
@@ -458,6 +478,10 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
               error: null,
               fetchedAt: Date.now(),
             });
+            if (syncAfterRefreshPrNumberRef.current === selectedNumber) {
+              syncAfterRefreshPrNumberRef.current = null;
+              onSyncLinkedPrRef.current?.(res.pr);
+            }
           }
         } catch {
           if (!controller.signal.aborted && !cached) {
@@ -473,12 +497,6 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
       controller.abort();
     };
   }, [props.repoPath, selectedNumber, detailRefreshSeq]);
-
-  useEffect(() => {
-    if (detail && detailRefreshSeq > 0) {
-      onSyncLinkedPrRef.current?.(detail);
-    }
-  }, [detail, detailRefreshSeq]);
 
   const refreshPrListAndDetail = useCallback(async () => {
     refreshPrDetail();
@@ -570,8 +588,8 @@ export const GitHubPullRequestsPane: React.FC<GitHubPullRequestsPaneProps> = (pr
             selectedNumber={selectedNumber}
             onSelect={setSelectedNumber}
             onRetry={() => void fetchPrs({ forceRefresh: true })}
-            onNavigateToEpicItem={props.onNavigateToEpicItem}
-            onNavigateToQuickSession={props.onNavigateToQuickSession}
+            onNavigateToEpicItem={stableNavigateToEpicItem}
+            onNavigateToQuickSession={stableNavigateToQuickSession}
           />
         </div>
       </aside>

@@ -488,8 +488,24 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
   );
   const onSyncLinkedIssueRef = useRef(props.onSyncLinkedIssue);
   onSyncLinkedIssueRef.current = props.onSyncLinkedIssue;
+  const onNavigateToEpicItemRef = useRef(props.onNavigateToEpicItem);
+  onNavigateToEpicItemRef.current = props.onNavigateToEpicItem;
+  const onNavigateToQuickSessionRef = useRef(props.onNavigateToQuickSession);
+  onNavigateToQuickSessionRef.current = props.onNavigateToQuickSession;
+  const stableNavigateToEpicItem = useCallback((epicId: string, itemId: string) => {
+    onNavigateToEpicItemRef.current(epicId, itemId);
+  }, []);
+  const stableNavigateToQuickSession = useCallback((quickId: string) => {
+    onNavigateToQuickSessionRef.current(quickId);
+  }, []);
+  const forceRefreshIssueNumberRef = useRef<number | null>(null);
+  const syncAfterRefreshIssueNumberRef = useRef<number | null>(null);
 
   const refreshIssueDetail = useCallback(() => {
+    if (selectedNumber) {
+      forceRefreshIssueNumberRef.current = selectedNumber;
+      syncAfterRefreshIssueNumberRef.current = selectedNumber;
+    }
     invalidateGitHubIssueCache(props.repoPath, selectedNumber ?? undefined);
     setDetailRefreshSeq((seq) => seq + 1);
   }, [props.repoPath, selectedNumber]);
@@ -600,6 +616,7 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
       if (forceRefresh) {
         invalidateGitHubIssueCache(props.repoPath);
       } else if (applyCachedIssuesIfAny(cacheKey)) {
+        ++listSeqRef.current;
         return;
       }
 
@@ -659,7 +676,9 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
         if (controller.signal.aborted) return;
         const parsed = parseGitHubMetadataResponse(data);
         setMetadata(parsed);
-        setCachedMetadata(props.repoPath, { metadata: parsed, fetchedAt: Date.now() });
+        if (parsed.ghAvailable && parsed.metadataComplete && !parsed.projectsScopeMissing) {
+          setCachedMetadata(props.repoPath, { metadata: parsed, fetchedAt: Date.now() });
+        }
       } catch {
         // Metadata fetch is non-fatal; sidebar falls back to empty state
       }
@@ -681,7 +700,11 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
       setDetailLoading(false);
       return;
     }
-    const cached = detailRefreshSeq === 0 ? getCachedIssueDetail(props.repoPath, selectedNumber) : undefined;
+    const forceRefresh = forceRefreshIssueNumberRef.current === selectedNumber;
+    if (forceRefresh) {
+      forceRefreshIssueNumberRef.current = null;
+    }
+    const cached = forceRefresh ? undefined : getCachedIssueDetail(props.repoPath, selectedNumber);
     if (cached) {
       setDetailGhAvailable(cached.ghAvailable);
       setDetail(cached.issue);
@@ -695,7 +718,6 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
       setDetailLoading(true);
     }
     const controller = new AbortController();
-    const forceRefresh = detailRefreshSeq > 0;
     const delayMs = cached || forceRefresh ? 0 : 60;
     const timer = window.setTimeout(() => {
       void (async () => {
@@ -717,6 +739,10 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
               error: null,
               fetchedAt: Date.now(),
             });
+            if (syncAfterRefreshIssueNumberRef.current === selectedNumber) {
+              syncAfterRefreshIssueNumberRef.current = null;
+              onSyncLinkedIssueRef.current?.(res.issue);
+            }
           }
         } catch {
           if (!controller.signal.aborted && !cached) {
@@ -732,12 +758,6 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
       controller.abort();
     };
   }, [props.repoPath, selectedNumber, detailRefreshSeq]);
-
-  useEffect(() => {
-    if (detail && detailRefreshSeq > 0) {
-      onSyncLinkedIssueRef.current?.(detail);
-    }
-  }, [detail, detailRefreshSeq]);
 
   const refreshIssueListAndDetail = useCallback(async () => {
     refreshIssueDetail();
@@ -783,8 +803,8 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
             props.onUnlinkPrFromSession?.(target, prNumber)
           }
           onSyncLinkedPr={props.onSyncLinkedPr}
-          onNavigateToEpicItem={props.onNavigateToEpicItem}
-          onNavigateToQuickSession={props.onNavigateToQuickSession}
+          onNavigateToEpicItem={stableNavigateToEpicItem}
+          onNavigateToQuickSession={stableNavigateToQuickSession}
           onOpenClosingIssue={(issueNum) => {
             setActiveTab("issues");
             setStateFilter("all");
@@ -851,8 +871,8 @@ export const GitHubIssuesView: React.FC<GitHubIssuesViewProps> = (props) => {
           <div className="gh-issues-list-scroll" tabIndex={0} onKeyDown={handleListKeyDown}>
             <IssueListScrollContent
               sessionIndex={issueSessionIndex}
-              onNavigateToEpicItem={props.onNavigateToEpicItem}
-              onNavigateToQuickSession={props.onNavigateToQuickSession}
+              onNavigateToEpicItem={stableNavigateToEpicItem}
+              onNavigateToQuickSession={stableNavigateToQuickSession}
               listLoading={listLoading}
               listError={listError}
               ghAvailable={ghAvailable}
