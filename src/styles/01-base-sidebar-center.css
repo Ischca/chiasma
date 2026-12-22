@@ -1551,10 +1551,11 @@ body {
   }
 }
 
+/* 横の余白は付けない。セッションの行と行末の状態表示の位置を揃えるため */
 .chia-resident-dock-wrap {
   position: relative;
   flex-shrink: 0;
-  padding: 6px 8px 4px;
+  padding: 6px 0 4px;
 }
 
 .codex-inline-popover.chia-resident-popover {
