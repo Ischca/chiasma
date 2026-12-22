@@ -275,6 +275,8 @@ export interface ChiaBotInstance {
 
 export interface ChiaBotTask {
   id: string;
+  /** 実行中または承認待ちの試行を識別する。再開時は新しいIDに切り替わる。 */
+  attemptId?: string | undefined;
   planId?: string | undefined;
   botId: string;
   projectId: string;
@@ -1713,6 +1715,7 @@ function parseBotTask(raw: unknown): ChiaBotTask | null {
     : [];
   return {
     id,
+    attemptId: typeof raw["attemptId"] === "string" ? raw["attemptId"] : undefined,
     planId: typeof raw["planId"] === "string" ? raw["planId"] : undefined,
     botId,
     projectId,
@@ -1753,6 +1756,8 @@ export async function delegateChiaBots(payload: {
   projectId: string;
   sessionId: string;
   objective: string;
+  /** false の場合は個別に再開するまで担当を起動しない。 */
+  autoExecute?: boolean;
   engineKind?: string;
   agent?: string;
   worktreePath?: string;
@@ -1784,11 +1789,16 @@ export async function delegateChiaBots(payload: {
   }
 }
 
-export async function completeChiaBotTask(payload: {
-  taskId: string;
-  success: boolean;
-  summary: string;
-}): Promise<{ task: ChiaBotTask; aggregatedSummary: string } | null> {
+type BotCompletion = { taskId: string; summary: string } & (
+  | { success: true; attemptId?: string | undefined }
+  | { success: false; attemptId: string }
+);
+
+export async function completeChiaBotTask(
+  payload: BotCompletion
+): Promise<{ task: ChiaBotTask; aggregatedSummary: string } | null> {
+  // 一覧を取り直して中断対象をすり替えない。操作時に表示していた試行だけを渡す。
+  if (!payload.success && !strOr(payload, "attemptId").trim()) return null;
   const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/bots/complete`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

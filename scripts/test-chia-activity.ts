@@ -1,7 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { chiaActivityPhaseToMood } from "../src/components/ChiaAvatar";
 import {
+  completeChiaBotTask,
   deriveChiaActivityState,
+  fetchChiaBots,
   formatLlmErrorTargetLabel,
   type ChiaBotsResponse,
   type ChiaStatusResponse,
@@ -84,6 +86,29 @@ const RUNNING_BOTS: ChiaBotsResponse = {
     },
   ],
 };
+
+test("中断対象は表示した試行に固定し、試行IDがなければ送信しない", async () => {
+  const task = { ...RUNNING_BOTS.tasks[0], attemptId: "run-1" };
+  const request = spyOn(globalThis, "fetch");
+  try {
+    request.mockResolvedValueOnce(Response.json({ ...RUNNING_BOTS, tasks: [task] }));
+    request.mockResolvedValueOnce(Response.json({ status: "ok", task }));
+    const displayed = (await fetchChiaBots())?.tasks[0];
+    if (!displayed?.attemptId) throw new Error("試行IDを取得できませんでした");
+    const payload: Parameters<typeof completeChiaBotTask>[0] = {
+      taskId: displayed.id,
+      attemptId: displayed.attemptId,
+      success: false,
+      summary: "中断",
+    };
+    expect((await completeChiaBotTask(payload))?.task.attemptId).toBe("run-1");
+    expect(request.mock.calls[1]?.[1]?.body).toBe(JSON.stringify(payload));
+    expect(await completeChiaBotTask({ ...payload, attemptId: "" })).toBeNull();
+    expect(request.mock.calls).toHaveLength(2);
+  } finally {
+    request.mockRestore();
+  }
+});
 
 describe("deriveChiaActivityState", () => {
   test("never misreports active when disconnected, paused, or disabled", () => {

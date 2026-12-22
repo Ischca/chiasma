@@ -1781,7 +1781,16 @@ impl DesktopAppState {
         harness_mode: HarnessMode,
         worktree_mode: Option<&str>,
         requested_worktree_path: Option<&str>,
+        before_launch: impl FnOnce() -> bool,
     ) -> Result<(String, u32, WorktreeInfo), String> {
+        // 作業ツリー・プロバイダーの準備中にも常駐処理を停止できる。
+        let confirm_launch = || {
+            if before_launch() {
+                Ok(())
+            } else {
+                Err("停止または実行対象の変更により起動を取り消しました".to_owned())
+            }
+        };
         let project_repos = proj.all_repos();
         let active_repo = projects::resolve_run_repo(
             storage_root,
@@ -1944,6 +1953,7 @@ impl DesktopAppState {
                     harness_mode,
                     unattended: effective_approval.is_some_and(acp::is_unattended_approval),
                 };
+                confirm_launch()?;
                 let (pid, _acp_sid, _reused) =
                     self.runner.run_acp_turn(session_id, &launch_cmd, &acp_cfg)?;
                 self.set_direct_turn_id(
@@ -2009,6 +2019,7 @@ impl DesktopAppState {
             launch_cmd.program = bin_path;
         }
 
+        confirm_launch()?;
         let pid = self.runner.spawn_session_process_with_origin_and_env(
             session_id,
             agent,
