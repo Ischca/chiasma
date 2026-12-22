@@ -1,0 +1,172 @@
+import { describeExecutionError } from "../executionError";
+import { AGENT_LABELS } from "../modelCatalog";
+import {
+  findLatestErrorSinceLastUser,
+  resolveManagedStatusForSession,
+  resolveQuickSessionPlacement,
+  resolveSubItemPlacement,
+  type BoardPlacementResult,
+} from "../sessionStatus";
+import { resolveSessionStatusIndicator } from "../sessionStatusIndicator";
+import type {
+  ConversationSource,
+  WorkEntity,
+  WorkEntityAction,
+  WorkEntityApproval,
+  WorkEntityFailure,
+  WorkEntityRef,
+  WorkEntityStatus,
+} from "../workEntity";
+import type {
+  AgentKind,
+  EpicGroup,
+  EpicSubItem,
+  QuickStandaloneSession,
+  SessionLogEntry,
+} from "../../types/kanban";
+
+const EMPTY_LOGS: readonly SessionLogEntry[] = [];
+
+function toEpochSeconds(epochMs: number | undefined): number | undefined {
+  return epochMs === undefined ? undefined : Math.floor(epochMs / 1000);
+}
+
+/** 失敗バナー（`SessionFailureBanner`）と同じ分類で、最新ターンの失敗を写す。 */
+export function resolveSessionFailure(
+  logs: SessionLogEntry[] | undefined,
+  agent: AgentKind
+): WorkEntityFailure | undefined {
+  const entry = findLatestErrorSinceLastUser(logs);
+  if (!entry?.content.trim()) return undefined;
+  const desc = describeExecutionError(entry.content);
+  return {
+    kindLabel: desc.title,
+    providerLabel: AGENT_LABELS[agent].short || agent,
+    reason: desc.message,
+    recoveryAction: desc.nextAction,
+    authRequired: desc.kind === "auth",
+    retryable: desc.action === "retry",
+  };
+}
+
+function toSessionStatus(
+  placement: BoardPlacementResult,
+  detail: string | undefined,
+  session: { sessionLogs?: SessionLogEntry[] | undefined; lastAgentEventAt?: number | undefined },
+  agent: AgentKind
+): WorkEntityStatus {
+  const indicator = resolveSessionStatusIndicator(placement);
+  return {
+    tone: indicator.tone,
+    label: indicator.label,
+    stopReason: placement.badge.stopReason,
+    detail: detail || undefined,
+    failure: resolveSessionFailure(session.sessionLogs, agent),
+    updatedAtEpoch: toEpochSeconds(session.lastAgentEventAt),
+  };
+}
+
+function toSessionApprovals(
+  sessionId: string,
+  session: QuickStandaloneSession | EpicSubItem
+): readonly WorkEntityApproval[] {
+  const approval = session.pendingApproval;
+  if (!approval || approval.resolved) return [];
+  return [{ kind: "session_tool", sessionId, approval }];
+}
+
+function buildSessionActions(params: {
+  isRunning: boolean;
+  pinned: boolean | undefined;
+}): readonly WorkEntityAction[] {
+  const actions: WorkEntityAction[] = [
+    { request: { id: "open" }, label: "開く", scope: "entity" },
+    { request: { id: "rename" }, label: "名前を変更", scope: "entity" },
+  ];
+  if (params.pinned !== undefined) {
+    actions.push({
+      request: { id: "pin" },
+      label: params.pinned ? "ピン留めを外す" : "ピン留め",
+      scope: "entity",
+    });
+  }
+  actions.push({ request: { id: "archive" }, label: "アーカイブ", scope: "entity" });
+  if (params.isRunning) {
+    actions.push({ request: { id: "stop_session" }, label: "停止", scope: "entity", tone: "danger" });
+  }
+  return actions;
+}
+
+export interface SessionAdapterContext {
+  projectId?: string | undefined;
+  managedRunStates?: Record<string, string> | undefined;
+}
+
+export function fromQuickSession(
+  session: QuickStandaloneSession,
+  context: SessionAdapterContext = {}
+): WorkEntity {
+  const managedStatus = resolveManagedStatusForSession(session.id, context.managedRunStates);
+  const placement = resolveQuickSessionPlacement(session, managedStatus);
+  const pinned = Boolean(session.pinned);
+  return {
+    ref: { kind: "quick_session", sessionId: session.id, projectId: context.projectId },
+    title: session.title,
+    agent: session.agent,
+    status: toSessionStatus(placement, session.summary, session, session.agent),
+    actions: buildSessionActions({ isRunning: placement.badge.isRunning, pinned }),
+    approvals: toSessionApprovals(session.id, session),
+    extension: { kind: "quick_session", session, pinned },
+  };
+}
+
+export function fromEpicSubItem(
+  item: EpicSubItem,
+  epic: EpicGroup,
+  context: SessionAdapterContext = {}
+): WorkEntity {
+  const managedStatus = resolveManagedStatusForSession(item.id, context.managedRunStates);
+  const placement = resolveSubItemPlacement(item, managedStatus);
+  return {
+    ref: { kind: "epic_sub_item", sessionId: item.id, epicId: epic.id, projectId: context.projectId },
+    title: item.title,
+    agent: item.assignedAgent,
+    status: toSessionStatus(placement, item.stateSummary, item, item.assignedAgent),
+    actions: buildSessionActions({ isRunning: placement.badge.isRunning, pinned: undefined }),
+    approvals: toSessionApprovals(item.id, item),
+    extension: { kind: "epic_sub_item", item, epicName: epic.name },
+  };
+}
+
+/**
+ * セッションの会話。重いセッションは `logsLoaded: false` のスタブで保存されるので、
+ * App の遅延読込と同じ条件（外部化されたログがある）のときだけ未読込として扱う。
+ */
+export function toSessionConversation(
+  session: QuickStandaloneSession | EpicSubItem,
+  load: () => Promise<void>,
+  loading: boolean
+): ConversationSource {
+  const sessionId = session.id;
+  const needsHydration = session.logsLoaded === false && (session.externalizedLogCount ?? 0) > 0;
+  if (!needsHydration) {
+    return { kind: "session_logs", sessionId, source: { state: "ready", items: session.sessionLogs ?? EMPTY_LOGS } };
+  }
+  return {
+    kind: "session_logs",
+    sessionId,
+    source: loading ? { state: "loading" } : { state: "not_loaded", load },
+  };
+}
+
+/** `ChiaBotTask.sessionId`（依頼元）から親の参照を引くための索引。 */
+export function buildSessionRefIndex(
+  entities: readonly WorkEntity[]
+): ReadonlyMap<string, WorkEntityRef> {
+  const index = new Map<string, WorkEntityRef>();
+  for (const entity of entities) {
+    const { ref } = entity;
+    if (ref.kind === "quick_session" || ref.kind === "epic_sub_item") index.set(ref.sessionId, ref);
+  }
+  return index;
+}
