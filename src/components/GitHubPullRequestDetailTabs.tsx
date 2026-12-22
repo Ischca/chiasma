@@ -4,6 +4,12 @@ import {
   extractFileDiffFromUnifiedDiff,
   parseGitHubPrDiffResponse,
 } from "../lib/githubPullRequests";
+import {
+  GITHUB_DIFF_STALE_MS,
+  getCachedPrDiff,
+  isCacheFresh,
+  setCachedPrDiff,
+} from "../lib/githubViewCache";
 import { readJsonRecord } from "../lib/workspaceGuards";
 import type { GitHubPrDetail } from "../types/kanban";
 import { IconExternalIde } from "./Icons";
@@ -157,6 +163,7 @@ const PrSelectedFileDiffView: React.FC<{
     () => (diffEntry?.diff ? extractFileDiffFromUnifiedDiff(diffEntry.diff, selectedFile) : ""),
     [diffEntry, selectedFile]
   );
+  const diffLines = useMemo(() => (fileDiff ? fileDiff.split("\n") : []), [fileDiff]);
 
   if (loading) {
     return <div className="gh-issue-comments-empty">差分を読み込み中...</div>;
@@ -186,7 +193,7 @@ const PrSelectedFileDiffView: React.FC<{
       )}
       {fileDiff ? (
         <pre className="diff-code-pre">
-          {fileDiff.split("\n").map((line, idx) => (
+          {diffLines.map((line, idx) => (
             <div key={idx} className={classifyDiffLineClass(line)}>
               {line}
             </div>
@@ -213,9 +220,10 @@ const PrFilesTab: React.FC<{ detail: GitHubPrDetail; repoPath: string }> = ({
 
   useEffect(() => {
     setSelectedFile(null);
-    setDiffEntry(null);
+    const cached = getCachedPrDiff(repoPath, detail.number);
+    setDiffEntry(cached ?? null);
     setDiffLoading(false);
-  }, [detail.number]);
+  }, [repoPath, detail.number]);
 
   const handleSelectFile = async (path: string) => {
     if (selectedFile === path) {
@@ -223,18 +231,32 @@ const PrFilesTab: React.FC<{ detail: GitHubPrDetail; repoPath: string }> = ({
       return;
     }
     setSelectedFile(path);
-    if (diffEntry && diffEntry.prNumber === detail.number) return;
+    const cached = getCachedPrDiff(repoPath, detail.number);
+    if (cached && isCacheFresh(cached.fetchedAt, GITHUB_DIFF_STALE_MS)) {
+      setDiffEntry(cached);
+      return;
+    }
+    if (diffEntry && diffEntry.prNumber === detail.number && cached && isCacheFresh(cached.fetchedAt, GITHUB_DIFF_STALE_MS)) {
+      return;
+    }
     setDiffLoading(true);
     try {
       const res = await apiFetch(buildPrDiffUrl(repoPath, detail.number));
       const data = await readJsonRecord(res);
       const parsed = parseGitHubPrDiffResponse(data);
-      setDiffEntry({
+      const nextEntry = {
         prNumber: detail.number,
         diff: parsed.diff,
         truncated: parsed.truncated,
         ...(parsed.error ? { error: parsed.error } : {}),
-      });
+      };
+      setDiffEntry(nextEntry);
+      if (!parsed.error) {
+        setCachedPrDiff(repoPath, detail.number, {
+          ...nextEntry,
+          fetchedAt: Date.now(),
+        });
+      }
     } catch {
       setDiffEntry({
         prNumber: detail.number,

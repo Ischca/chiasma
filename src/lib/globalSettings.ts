@@ -82,6 +82,7 @@ export interface GlobalSettingsPayload {
   browserHistoryItems?: BrowserHistoryEntry[] | undefined;
   browserSitePermissions?: BrowserSitePermissionEntry[] | undefined;
   replyPolish?: ReplyPolishSettings | undefined;
+  customModelIds?: string[] | undefined;
   composerState?: ComposerGlobalState | undefined;
   layoutState?: LayoutGlobalState | undefined;
 }
@@ -127,6 +128,7 @@ const TOP_LEVEL_SCALAR_GLOBAL_KEYS = [
   "browserHistoryItems",
   "browserSitePermissions",
   "replyPolish",
+  "customModelIds",
 ] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -135,6 +137,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  return items;
 }
 
 function asBoolean(value: unknown): boolean | undefined {
@@ -322,6 +330,7 @@ function pickTopLevelGlobalSettings(source: Record<string, unknown>): GlobalSett
   assignIfDefined(out, "browserHistoryItems", asBrowserHistoryItems(source["browserHistoryItems"]));
   assignIfDefined(out, "browserSitePermissions", asBrowserSitePermissions(source["browserSitePermissions"]));
   assignIfDefined(out, "replyPolish", parseReplyPolishSettings(source["replyPolish"]));
+  assignIfDefined(out, "customModelIds", asStringArray(source["customModelIds"]));
   return out;
 }
 

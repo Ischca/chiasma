@@ -4,6 +4,7 @@ import type {
   ExecutionConfig,
   ExecutionMode,
   HarnessComponentItem,
+  ModelCatalogSource,
   ModelEffortConfig,
   ModelEffortOption,
   ReasoningEffort,
@@ -554,7 +555,10 @@ function isExcludedCatalogModelId(id: string): boolean {
 }
 
 export const UNIFIED_MODEL_CATALOG: AgentModelSpec[] = [
-  ...MASTER_MODEL_CATALOG.filter((m) => !DEPRECATED_MODEL_IDS.has(m.id)),
+  ...MASTER_MODEL_CATALOG.filter((m) => !DEPRECATED_MODEL_IDS.has(m.id)).map((m) => ({
+    ...m,
+    source: "master" as const,
+  })),
 ];
 
 export interface EnvModelInput {
@@ -566,17 +570,29 @@ export interface EnvModelInput {
   defaultEffort?: string;
   supportedInEnv?: boolean;
   resolvedCliModel?: string | undefined;
+  aliases?: string[] | undefined;
   detectionSource?: string | undefined;
+  source?: string | undefined;
+  requiresCliUpdate?: boolean | undefined;
 }
 
 interface EnvModelStatus {
   supportedInEnv: boolean;
   resolvedCliModel?: string | undefined;
+  aliases: string[];
   detectionSource?: string | undefined;
+  source?: ModelCatalogSource | undefined;
+  requiresCliUpdate?: boolean | undefined;
 }
+
+let customCatalogModelIds: string[] = [];
 
 function isAgentKind(value: unknown): value is AgentKind {
   return value === "claude_code" || value === "codex" || value === "antigravity";
+}
+
+export function isModelCatalogSource(value: unknown): value is ModelCatalogSource {
+  return value === "master" || value === "local" || value === "custom" || value === "remote";
 }
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
@@ -597,6 +613,12 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   }
 }
 
+function readAliases(item: EnvModelInput): string[] {
+  return Array.isArray(item.aliases)
+    ? item.aliases.filter((alias) => typeof alias === "string" && alias !== item.id)
+    : [];
+}
+
 function buildEnvStatusMap(envModels: EnvModelInput[]): Map<string, EnvModelStatus> {
   const envMap = new Map<string, EnvModelStatus>();
   for (const item of envModels) {
@@ -604,7 +626,10 @@ function buildEnvStatusMap(envModels: EnvModelInput[]): Map<string, EnvModelStat
     envMap.set(item.id, {
       supportedInEnv: item.supportedInEnv !== false,
       resolvedCliModel: item.resolvedCliModel,
+      aliases: readAliases(item),
       detectionSource: item.detectionSource,
+      source: isModelCatalogSource(item.source) ? item.source : undefined,
+      requiresCliUpdate: item.requiresCliUpdate === true,
     });
   }
   return envMap;
@@ -616,15 +641,138 @@ function resolveEffortMechanismLabel(agent: AgentKind, label: string): string {
   return "Claude Reasoning Effort (--effort)";
 }
 
+function titleCaseSegment(segment: string): string {
+  if (!segment) return "";
+  return `${segment.charAt(0).toUpperCase()}${segment.slice(1)}`;
+}
+
+export interface InferredModelSpecFields {
+  agent: AgentKind;
+  label: string;
+  shortLabel: string;
+  tier: "flagship" | "balanced" | "lightweight";
+  efforts: ReasoningEffort[];
+  defaultEffort: ReasoningEffort;
+}
+
+function inferClaudeModelSpec(
+  id: string,
+  agentHint?: AgentKind
+): InferredModelSpecFields {
+  const rest = id.slice("claude-".length);
+  const parts = rest.split("-");
+  const family = (parts[0] ?? "model").toLowerCase();
+  const version = parts.slice(1).join(".");
+  const label = version ? `${titleCaseSegment(family)} ${version}` : titleCaseSegment(family);
+  const tier: InferredModelSpecFields["tier"] =
+    family === "opus" ? "flagship" : family === "haiku" ? "lightweight" : "balanced";
+  return {
+    agent: agentHint ?? "claude_code",
+    label,
+    shortLabel: label,
+    tier,
+    efforts: ["low", "medium", "high", "xhigh", "max"],
+    defaultEffort: tier === "lightweight" ? "medium" : "high",
+  };
+}
+
+function inferCodexTier(lower: string): InferredModelSpecFields["tier"] {
+  if (lower.includes("mini") || lower.includes("nano") || lower.includes("luna")) {
+    return "lightweight";
+  }
+  if (lower.includes("astra") || lower.includes("pro") || lower.includes("max")) {
+    return "flagship";
+  }
+  return "balanced";
+}
+
+function inferCodexModelSpec(
+  id: string,
+  lower: string,
+  agentHint?: AgentKind
+): InferredModelSpecFields {
+  const rest = id.slice("gpt-".length);
+  const [version = "", ...suffix] = rest.split("-");
+  const label =
+    suffix.length > 0
+      ? `GPT-${version} ${suffix.map(titleCaseSegment).join(" ")}`
+      : `GPT-${version}`;
+  const tier = inferCodexTier(lower);
+  return {
+    agent: agentHint ?? "codex",
+    label,
+    shortLabel: label,
+    tier,
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    defaultEffort: tier === "flagship" ? "xhigh" : "high",
+  };
+}
+
+function inferGeminiTier(lower: string): InferredModelSpecFields["tier"] {
+  if (lower.includes("lite") || lower.includes("flash")) return "lightweight";
+  if (lower.includes("pro") || lower.includes("ultra")) return "flagship";
+  return "balanced";
+}
+
+function inferGeminiModelSpec(
+  id: string,
+  lower: string,
+  agentHint?: AgentKind
+): InferredModelSpecFields {
+  const label = id.split("-").map(titleCaseSegment).join(" ");
+  const tier = inferGeminiTier(lower);
+  return {
+    agent: agentHint ?? "antigravity",
+    label,
+    shortLabel: label,
+    tier,
+    efforts: tier === "flagship" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"],
+    defaultEffort: tier === "lightweight" ? "medium" : "high",
+  };
+}
+
+function defaultEffortsForAgent(agent: AgentKind): ReasoningEffort[] {
+  if (agent === "codex") return ["low", "medium", "high", "xhigh", "max", "ultra"];
+  if (agent === "claude_code") return ["low", "medium", "high", "xhigh", "max"];
+  return ["low", "medium", "high"];
+}
+
+export function inferModelSpecFromId(
+  rawId: string,
+  agentHint?: AgentKind
+): InferredModelSpecFields {
+  const id = rawId.trim();
+  const lower = id.toLowerCase();
+  if (lower.startsWith("claude-")) return inferClaudeModelSpec(id, agentHint);
+  if (lower.startsWith("gpt-")) return inferCodexModelSpec(id, lower, agentHint);
+  if (lower.startsWith("gemini-") || lower.startsWith("agy-")) {
+    return inferGeminiModelSpec(id, lower, agentHint);
+  }
+  const fallbackAgent = agentHint ?? "claude_code";
+  return {
+    agent: fallbackAgent,
+    label: id,
+    shortLabel: id,
+    tier: "balanced",
+    efforts: defaultEffortsForAgent(fallbackAgent),
+    defaultEffort: "high",
+  };
+}
+
+function pickNonEmptyString(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim() ? value : fallback;
+}
+
 function buildDynamicEffortOptions(
   agent: AgentKind,
   normalizedId: string,
   efforts: ReasoningEffort[],
   defEff: ReasoningEffort
 ) {
+  const baseId = normalizedId.replace(/-(low|medium|high|xhigh)$/, "");
   const options =
     agent === "antigravity"
-      ? buildGeminiEfforts(normalizedId, efforts, defEff, false)
+      ? buildGeminiEfforts(baseId, efforts, defEff, baseId !== normalizedId)
       : buildFiveStepEfforts(
           agent === "codex" ? "codex" : "claude",
           defEff,
@@ -636,44 +784,108 @@ function buildDynamicEffortOptions(
     : buildGeminiEfforts(normalizedId, efforts, defEff, false);
 }
 
-function toDynamicModelSpec(item: EnvModelInput, normalizedId: string): AgentModelSpec | undefined {
-  if (
-    item.supportedInEnv === false ||
-    typeof item.label !== "string" ||
-    !isAgentKind(item.agent)
-  ) {
+export function toDynamicModelSpec(
+  item: EnvModelInput,
+  normalizedId: string
+): AgentModelSpec | undefined {
+  if (item.supportedInEnv === false || !normalizedId.trim()) {
     return undefined;
   }
-  const agent = item.agent;
+  const agentHint = isAgentKind(item.agent) ? item.agent : undefined;
+  const inferred = inferModelSpecFromId(normalizedId, agentHint);
+  const agent = agentHint ?? inferred.agent;
+  const label = pickNonEmptyString(item.label, inferred.label);
+  const shortLabel = pickNonEmptyString(item.shortLabel, label);
   const parsedEfforts = Array.isArray(item.efforts)
     ? item.efforts.filter(isReasoningEffort)
     : [];
-  const efforts: ReasoningEffort[] =
-    parsedEfforts.length > 0 ? parsedEfforts : ["low", "medium", "high"];
-  const defEff: ReasoningEffort = isReasoningEffort(item.defaultEffort)
+  const efforts = parsedEfforts.length > 0 ? parsedEfforts : inferred.efforts;
+  const defEff = isReasoningEffort(item.defaultEffort)
     ? item.defaultEffort
-    : efforts[0] ?? "medium";
+    : inferred.defaultEffort;
+  const source: ModelCatalogSource = isModelCatalogSource(item.source)
+    ? item.source
+    : "local";
   return {
     id: normalizedId,
     agent,
-    label: item.label,
-    shortLabel: item.shortLabel || item.label,
-    tier: "balanced",
+    label,
+    shortLabel,
+    tier: inferred.tier,
     isOrchestrator: normalizedId.includes("orchestrator"),
-    effortMechanismLabel: resolveEffortMechanismLabel(agent, item.label),
+    effortMechanismLabel: resolveEffortMechanismLabel(agent, label),
     defaultEffort: defEff,
     supportedEfforts: efforts,
     effortOptions: buildDynamicEffortOptions(agent, normalizedId, efforts, defEff),
     description: item.resolvedCliModel
-      ? `${item.label} [CLI: ${item.resolvedCliModel}]`
-      : item.label,
+      ? `${label} [CLI: ${item.resolvedCliModel}]`
+      : label,
+    aliases: readAliases(item),
+    source,
+    ...(item.requiresCliUpdate === true ? { requiresCliUpdate: true } : {}),
   };
+}
+
+function appendCustomModelsToList(list: AgentModelSpec[]): void {
+  const seen = new Set(list.map((m) => m.id));
+  for (const rawId of customCatalogModelIds) {
+    const id = rawId.trim();
+    if (!id || seen.has(id)) continue;
+    const spec = toDynamicModelSpec(
+      { id, source: "custom", supportedInEnv: true },
+      id
+    );
+    if (spec) {
+      seen.add(id);
+      list.push(spec);
+    }
+  }
+}
+
+export function setCustomModelIdsForCatalog(ids: string[]): void {
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of ids) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  customCatalogModelIds = normalized;
+  appendCustomModelsToList(UNIFIED_MODEL_CATALOG);
+}
+
+export function registerCustomModelId(
+  modelId: string,
+  agentHint?: AgentKind
+): AgentModelSpec | undefined {
+  const id = modelId.trim();
+  if (!id) return undefined;
+  const existing = UNIFIED_MODEL_CATALOG.find((m) => m.id === id);
+  if (existing) return existing;
+  if (!customCatalogModelIds.includes(id)) {
+    customCatalogModelIds = [...customCatalogModelIds, id];
+  }
+  const spec = toDynamicModelSpec(
+    {
+      id,
+      ...(agentHint ? { agent: agentHint } : {}),
+      source: "custom",
+      supportedInEnv: true,
+    },
+    id
+  );
+  if (spec) {
+    UNIFIED_MODEL_CATALOG.push(spec);
+  }
+  return spec;
 }
 
 export function syncEnvironmentModelCatalog(
   envModels?: EnvModelInput[]
 ): number {
   if (!Array.isArray(envModels) || envModels.length === 0) {
+    appendCustomModelsToList(UNIFIED_MODEL_CATALOG);
     return UNIFIED_MODEL_CATALOG.length;
   }
   const envMap = buildEnvStatusMap(envModels);
@@ -685,13 +897,24 @@ export function syncEnvironmentModelCatalog(
     return envMap.get(m.id)?.supportedInEnv === true;
   }).map((m) => {
     const status = envMap.get(m.id);
+    const source: ModelCatalogSource = status?.source ?? "master";
+    const requiresCliUpdate = status?.requiresCliUpdate === true;
+    const aliases = status?.aliases ?? [];
     if (status?.resolvedCliModel && status.resolvedCliModel !== m.id) {
       return {
         ...m,
         description: `${m.description} [CLI: ${status.resolvedCliModel}]`,
+        aliases,
+        source,
+        ...(requiresCliUpdate ? { requiresCliUpdate: true } : {}),
       };
     }
-    return m;
+    return {
+      ...m,
+      aliases,
+      source,
+      ...(requiresCliUpdate ? { requiresCliUpdate: true } : {}),
+    };
   });
 
   const seenIds = new Set(filtered.map((m) => m.id));
@@ -710,6 +933,8 @@ export function syncEnvironmentModelCatalog(
     seenIds.add(rawId);
     filtered.push(spec);
   }
+
+  appendCustomModelsToList(filtered);
 
   if (filtered.length > 0) {
     UNIFIED_MODEL_CATALOG.splice(0, UNIFIED_MODEL_CATALOG.length, ...filtered);
@@ -746,6 +971,14 @@ export const LEGACY_MODEL_ID_MAP: Record<string, string> = {
   "gemini-3.1-flash-lite": "gemini-3.8-flash",
 };
 
+function findSpecByCanonicalIdOrAlias(modelId: string): AgentModelSpec | undefined {
+  const normalizedId = normalizeCatalogModelId(modelId);
+  return (
+    UNIFIED_MODEL_CATALOG.find((m) => m.id === normalizedId) ??
+    UNIFIED_MODEL_CATALOG.find((m) => m.aliases?.includes(modelId))
+  );
+}
+
 export function getModelSpecById(
   modelId?: string,
   fallbackAgent: AgentKind = "claude_code"
@@ -753,8 +986,7 @@ export function getModelSpecById(
   if (modelId) {
     const directFound = UNIFIED_MODEL_CATALOG.find((m) => m.id === modelId);
     if (directFound) return directFound;
-    const normalizedId = normalizeCatalogModelId(modelId);
-    const found = UNIFIED_MODEL_CATALOG.find((m) => m.id === normalizedId);
+    const found = findSpecByCanonicalIdOrAlias(modelId);
     if (found) return found;
   }
   const fallback =
@@ -767,10 +999,9 @@ export function getModelSpecById(
   return fallback;
 }
 
-/** Spec for an ID in the current catalog (legacy IDs are mapped forward), or undefined. Unlike getModelSpecById, never substitutes another model. */
+/** Spec for an ID in the current catalog (legacy IDs and aliases are mapped forward), or undefined. Unlike getModelSpecById, never substitutes another model. */
 export function findCatalogModelSpec(modelId: string): AgentModelSpec | undefined {
-  const normalizedId = normalizeCatalogModelId(modelId);
-  return UNIFIED_MODEL_CATALOG.find((m) => m.id === normalizedId);
+  return findSpecByCanonicalIdOrAlias(modelId);
 }
 
 export function getEffortShortLabel(

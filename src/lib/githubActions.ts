@@ -1,5 +1,9 @@
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
-import { parseGitHubActionResponse, type BranchDeleteStatus } from "./githubIssues";
+import {
+  parseGitHubActionResponse,
+  type BranchDeleteStatus,
+  type MergeConfirmedBy,
+} from "./githubIssues";
 import {
   resolveLinkedIssues,
   resolveLinkedPrs,
@@ -8,7 +12,7 @@ import {
   type SessionLinkFields,
 } from "./sessionLinks";
 import { settleEpicItemOnLinkedWork, settleQuickOnLinkedWork } from "./sessionStatus";
-import { readJsonRecord } from "./workspaceGuards";
+import { parseJsonRecord } from "./workspaceGuards";
 import type {
   EpicGroup,
   GitHubIssueDetail,
@@ -19,13 +23,19 @@ import type {
 export interface GitHubActionCallResult {
   ok: boolean;
   error?: string | undefined;
+  /** Raw gh / bridge output behind `error`; render it collapsed, never as the headline. */
+  errorDetail?: string | undefined;
+  /** The bridge reply was empty or unreadable, so the action may or may not have happened. */
+  outcomeUnknown?: boolean | undefined;
   branchDeleteStatus?: BranchDeleteStatus | undefined;
   branchDeleteMessage?: string | undefined;
+  confirmedBy?: MergeConfirmedBy | undefined;
 }
 
 export interface BranchDeleteNotice {
   tone: "info" | "warn" | "error";
   text: string;
+  detail?: string | undefined;
 }
 
 export function formatBranchDeleteNotice(
@@ -45,30 +55,80 @@ export function formatBranchDeleteNotice(
     case "failed":
       return {
         tone: "error",
-        text: message
-          ? `リモートブランチの削除に失敗しました: ${message}`
-          : "リモートブランチの削除に失敗しました。",
+        text: "リモートブランチを削除できませんでした。必要なら GitHub の PR 画面からブランチを削除してください。",
+        ...(message ? { detail: message } : {}),
       };
+    case "not_requested":
     case undefined:
       return null;
   }
+}
+
+const MERGE_CONFIRMED_BY_STATE_TEXT =
+  "GitHub からの応答は不完全でしたが、PR がマージされたことを確認しました。";
+
+/** Notice shown after a successful merge: branch deletion result, plus a note when the merge was confirmed indirectly. */
+export function formatMergeResultNotice(res: GitHubActionCallResult): BranchDeleteNotice | null {
+  const branch = formatBranchDeleteNotice(res.branchDeleteStatus, res.branchDeleteMessage);
+  if (res.confirmedBy !== "state_check") return branch;
+  if (!branch) return { tone: "info", text: MERGE_CONFIRMED_BY_STATE_TEXT };
+  return { ...branch, text: `${MERGE_CONFIRMED_BY_STATE_TEXT}${branch.text}` };
+}
+
+const MAX_ERROR_DETAIL_CHARS = 2000;
+
+/**
+ * Turns a bridge reply body into a call result without assuming it is JSON.
+ * An empty or non-JSON body becomes a human message with the raw text kept as detail.
+ */
+export function parseGitHubActionReply(httpStatus: number, bodyText: string): GitHubActionCallResult {
+  const trimmed = bodyText.trim();
+  const statusLabel = `HTTP ${httpStatus}`;
+  if (!trimmed) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      error:
+        "Chiasma のブリッジから空の応答が返り、操作の結果を確認できませんでした。一覧を再読み込みして状態を確認してから、必要ならもう一度実行してください。",
+      errorDetail: `${statusLabel}（本文なし）`,
+    };
+  }
+  const data = parseJsonRecord(trimmed);
+  if (!data) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      error:
+        "Chiasma のブリッジの応答を読み取れず、操作の結果を確認できませんでした。一覧を再読み込みして状態を確認してから、必要ならもう一度実行してください。",
+      errorDetail: `${statusLabel}: ${trimmed.slice(0, MAX_ERROR_DETAIL_CHARS)}`,
+    };
+  }
+  const { ghAvailable: _ghAvailable, ...rest } = parseGitHubActionResponse(data);
+  return rest;
 }
 
 export async function postGitHubAction(
   path: string,
   payload: Record<string, unknown>
 ): Promise<GitHubActionCallResult> {
+  let res: Response;
   try {
-    const res = await apiFetch(`${BRIDGE_BASE_URL}${path}`, {
+    res = await apiFetch(`${BRIDGE_BASE_URL}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await readJsonRecord(res);
-    return parseGitHubActionResponse(data);
-  } catch {
-    return { ok: false, error: "API の呼び出しに失敗しました" };
+  } catch (err) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      error:
+        "Chiasma のブリッジに接続できませんでした。アプリが起動しているかを確認し、一覧を再読み込みしてからもう一度実行してください。",
+      errorDetail: err instanceof Error ? err.message : String(err),
+    };
   }
+  const bodyText = await res.text().catch(() => "");
+  return parseGitHubActionReply(res.status, bodyText);
 }
 
 export function isPrSelfAuthored(
@@ -85,6 +145,7 @@ const FAIL_CHECK_STATES = new Set(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED",
 
 export interface PrMergeReadiness {
   canMerge: boolean;
+  isConflicting: boolean;
   mergeableLabel: string;
   mergeableTone: "ok" | "warn" | "bad";
   checksLabel: string;
@@ -151,7 +212,14 @@ export function summarizePrMergeReadiness(detail: GitHubPrDetail): PrMergeReadin
   const canMerge =
     detail.state.toUpperCase() === "OPEN" && !detail.isDraft && !isConflicting;
 
-  return { canMerge, mergeableLabel, mergeableTone, checksLabel, checksTone };
+  return { canMerge, isConflicting, mergeableLabel, mergeableTone, checksLabel, checksTone };
+}
+
+export function isPrConflictResolvable(
+  detail: Pick<GitHubPrDetail, "state" | "mergeable">
+): boolean {
+  if (detail.state.toUpperCase() !== "OPEN") return false;
+  return summarizeMergeable(detail.mergeable || "").isConflicting;
 }
 
 export function applyIssueDetailToSessions(

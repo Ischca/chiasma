@@ -7,6 +7,7 @@ import {
   getModelSpecById,
 } from "../lib/modelCatalog";
 import { IconRefresh, IconSparkles } from "./Icons";
+import { CliUpdateStatusPanel, useCliUpdate } from "./CliUpdateControls";
 import { SettingsAgentCapabilitiesCard } from "./SettingsAgentCapabilitiesCard";
 import { SettingsProviderStatusCard } from "./SettingsProviderStatusCard";
 
@@ -117,6 +118,7 @@ export const SettingsAgentsTab = React.memo<SettingsAgentsTabProps>((props) => {
     updateStandardSelection,
     updateExecutionRoleSelection,
   } = props;
+  const cliUpdate = useCliUpdate(onRescanToolchains);
 
   return (
     <>
@@ -565,30 +567,63 @@ export const SettingsAgentsTab = React.memo<SettingsAgentsTabProps>((props) => {
                               available: true,
                             },
                           ]
-                      ).map((tc) => (
+                      ).map((tc) => {
+                        const isUpdatableCli =
+                          tc.id === "claude_code" || tc.id === "codex" || tc.id === "antigravity";
+                        const isUpdating = cliUpdate.updatingId === tc.id;
+                        return (
                         <div key={tc.id} className="settings-row">
                           <div>
                             <div className="settings-row-label">
                               {tc.display_name}
+                              {tc.updateAvailable && (
+                                <span
+                                  className="settings-scope-tag"
+                                  data-testid={`toolchain-outdated-${tc.id}`}
+                                  style={{
+                                    marginLeft: 8,
+                                    color: "#fbbf24",
+                                    background: "rgba(245, 158, 11, 0.14)",
+                                  }}
+                                >
+                                  古いバージョン{tc.latestVersion ? ` (最新: ${tc.latestVersion})` : ""}
+                                </span>
+                              )}
                             </div>
                             <div className="settings-row-desc">
                               <code>{tc.binary_path || tc.id}</code>
                               {tc.version ? ` · ${tc.version}` : ""}
                             </div>
                           </div>
-                          <span
-                            className="settings-scope-tag"
-                            style={{
-                              color: tc.available ? "#6ee7b7" : "#fca5a5",
-                              background: tc.available
-                                ? "rgba(16, 185, 129, 0.14)"
-                                : "rgba(239, 68, 68, 0.14)",
-                            }}
-                          >
-                            {tc.available ? "Ready" : "Not Found"}
-                          </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                            {isUpdatableCli && (
+                              <button
+                                type="button"
+                                className="settings-action-outline-btn"
+                                style={{ outline: "none", whiteSpace: "nowrap" }}
+                                data-testid={`toolchain-update-btn-${tc.id}`}
+                                disabled={cliUpdate.updatingId !== null}
+                                onClick={() => void cliUpdate.startUpdate(tc.id)}
+                              >
+                                {isUpdating ? "更新中..." : "更新"}
+                              </button>
+                            )}
+                            <span
+                              className="settings-scope-tag"
+                              style={{
+                                color: tc.available ? "#6ee7b7" : "#fca5a5",
+                                background: tc.available
+                                  ? "rgba(16, 185, 129, 0.14)"
+                                  : "rgba(239, 68, 68, 0.14)",
+                              }}
+                            >
+                              {tc.available ? "Ready" : "Not Found"}
+                            </span>
+                          </div>
                         </div>
-                      ))}
+                        );
+                      })}
+                      <CliUpdateStatusPanel state={cliUpdate} />
                       <div className="settings-row">
                         <div>
                           <div className="settings-row-label">

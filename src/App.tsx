@@ -107,6 +107,7 @@ import type {
   PastedImageAttachment,
   PrDetailsState,
   ProjectsPayload,
+  GitHubPrDetail,
   ProviderAuthQuotaStatus,
   PulseDigest,
   PrAutopilotMode,
@@ -139,7 +140,9 @@ import {
   normalizeEffortForSpec,
   normalizeExecutionConfig,
   normalizeModelSelection,
+  registerCustomModelId,
   resolveExecutionConfigFromWorkspaceState,
+  setCustomModelIdsForCatalog,
   syncEnvironmentModelCatalog,
 } from "./lib/modelCatalog";
 import {
@@ -233,6 +236,14 @@ import { EpicsOverviewBoard } from "./components/EpicsOverviewBoard";
 import { EpicDetailKanbanBoard } from "./components/EpicDetailKanbanBoard";
 import { GitHubIssuesView } from "./components/GitHubIssuesView";
 import { applyIssueDetailToSessions, applyPrDetailToSessions } from "./lib/githubActions";
+import {
+  fetchBaseForConflictFix,
+  patchSessionWithManualConflictFix,
+  resolveTargetSessionInfo,
+  validateSessionForPrConflictFix,
+  type SendPrConflictFixResult,
+} from "./lib/prConflictFix";
+import type { LinkedSessionTarget } from "./lib/sessionLinkDisplay";
 import { useSessionManualCompletion } from "./hooks/useSessionManualCompletion";
 import {
   parseManualCompletion,
@@ -571,6 +582,7 @@ export function App() {
     useState<ReasoningEffort>("low");
   const [autoLightweightSummarize, setAutoLightweightSummarize] =
     useState<boolean>(true);
+  const [customModelIds, setCustomModelIds] = useState<string[]>([]);
   // Display-only reply polishing (static hooks + optional lightweight-model rewrite)
   const [replyPolishSettings, setReplyPolishSettings] =
     useState<ReplyPolishSettings>(DEFAULT_REPLY_POLISH_SETTINGS);
@@ -2317,6 +2329,14 @@ export function App() {
   // eslint-disable-next-line complexity -- レガシー巨大ハンドラ・状態更新ロジックの段階的分割対象のため
   ) => {
     if (!data) return;
+    if (Array.isArray(data.customModelIds)) {
+      const normalizedCustomIds = data.customModelIds.filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0
+      );
+      setCustomModelIds(normalizedCustomIds);
+      setCustomModelIdsForCatalog(normalizedCustomIds);
+      setModelCatalogSyncVersion((version) => version + 1);
+    }
     const roleEfforts = extractRoleEfforts(data);
     const composer = isJsonRecord(data.composerState) ? data.composerState : null;
 
@@ -3476,6 +3496,7 @@ export function App() {
       browserHistoryItems,
       browserSitePermissions,
       replyPolish: replyPolishSettings,
+      customModelIds,
       composerState: {
         executionConfig: globalConfig,
         executionConfigVersion: globalExecutionSettings.executionConfigVersion,
@@ -5466,7 +5487,21 @@ export function App() {
       providerStatuses={providerStatuses}
       onRefreshProviders={() => refreshProviderStatuses(true)}
       onClearCooldown={handleClearProviderCooldown}
+      onSelectCustomModelId={(customId, agentHint) => {
+        const spec = registerCustomModelId(customId, agentHint);
+        if (!spec) return;
+        setCustomModelIds((prev) =>
+          prev.includes(spec.id) ? prev : [...prev, spec.id]
+        );
+        setModelCatalogSyncVersion((version) => version + 1);
+        params.onSelectModel(spec.id, spec.defaultEffort);
+      }}
       onOpenUsageSettings={() => {
+        params.onClose();
+        setSettingsTab("agents");
+        setIsSettingsOpen(true);
+      }}
+      onRequestCliUpdate={() => {
         params.onClose();
         setSettingsTab("agents");
         setIsSettingsOpen(true);
@@ -9223,6 +9258,57 @@ export function App() {
     }) => Promise<void>
   >(async () => {});
 
+  const handleSendPrConflictFix = useCallback(
+    async (
+      target: LinkedSessionTarget,
+      pr: GitHubPrDetail
+    ): Promise<SendPrConflictFixResult> => {
+      const { session, repoPath, sessionLabel } = resolveTargetSessionInfo({
+        epics,
+        quickSessions,
+        target,
+        fallbackRepoPath: workspaceInfo.repoPath,
+      });
+      const epicId = target.kind === "epic_sub_item" ? target.epicId : undefined;
+      const isRunning = session
+        ? isSessionRunningForQueue(session, epicId) ||
+          directTurnsInFlight.current.has(session.id) ||
+          activePollingSessionsRef.current.has(session.id)
+        : false;
+      const check = validateSessionForPrConflictFix({ session, pr, isRunning });
+      if (!check.ok || !session) {
+        return { ok: false, error: check.ok ? "送信先のセッションが見つかりません。" : check.error };
+      }
+      if (!repoPath) {
+        return { ok: false, error: "リポジトリパスを特定できませんでした。" };
+      }
+      const fetched = await fetchBaseForConflictFix({
+        repoPath,
+        worktreePath: session.worktreePath,
+        baseBranch: pr.baseRefName,
+      });
+      if (!fetched.ok) {
+        return {
+          ok: false,
+          error: `ベースの取得に失敗しました: ${fetched.error ?? "原因不明"}`,
+        };
+      }
+      const nowMs = Date.now();
+      const queuedWhileRunning =
+        isRunning || findNextQueuedTurnEntry(session.sessionLogs) !== undefined;
+      patchSessionWithManualConflictFix({
+        target,
+        pr,
+        isRunning,
+        nowMs,
+        setQuickSessions,
+        setEpics,
+      });
+      return { ok: true, target, sessionLabel, queuedWhileRunning };
+    },
+    [epics, quickSessions, workspaceInfo.repoPath]
+  );
+
   const {
     rescanningToolchains,
     handleRescanToolchains,
@@ -10815,6 +10901,7 @@ export function App() {
               onUnlinkIssueFromSession={handleUnlinkIssueFromSession}
               onLinkPrToSession={handleLinkPrToSession}
               onUnlinkPrFromSession={handleUnlinkPrFromSession}
+              onSendPrConflictFix={handleSendPrConflictFix}
               onSyncLinkedIssue={(issueDetail) => {
                 const synced = applyIssueDetailToSessions(epics, quickSessions, issueDetail);
                 if (synced.changed) {

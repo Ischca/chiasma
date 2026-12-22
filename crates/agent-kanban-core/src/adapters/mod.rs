@@ -4,6 +4,7 @@ pub mod claude;
 pub mod codex;
 pub mod github;
 pub mod github_actions;
+pub mod github_pr_merge;
 pub mod github_pr_watch;
 pub mod usage;
 

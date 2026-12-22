@@ -4757,6 +4757,44 @@ fn needs_verification_gate(state: &DesktopAppState, run: &OrchestratorRun) -> bo
         && has_verification_scripts(state)
 }
 
+const REVIEW_SKIP_MAX_SUBTASK_SUMMARY_CHARS: usize = 4000;
+
+fn append_formatted_subtask_summary(
+    lines: &mut Vec<String>,
+    title: &str,
+    status: &str,
+    raw_summary: &str,
+) {
+    let summary = raw_summary.trim();
+    if summary.is_empty() {
+        lines.push(format!("- **{title}** [{status}]"));
+        return;
+    }
+
+    let bounded: std::borrow::Cow<'_, str> =
+        if summary.chars().count() > REVIEW_SKIP_MAX_SUBTASK_SUMMARY_CHARS {
+            let prefix: String = summary
+                .chars()
+                .take(REVIEW_SKIP_MAX_SUBTASK_SUMMARY_CHARS)
+                .collect();
+            std::borrow::Cow::Owned(format!("{}…（続きは個別ログ）", prefix.trim_end()))
+        } else {
+            std::borrow::Cow::Borrowed(summary)
+        };
+
+    let mut summary_lines = bounded.lines();
+    if let Some(first_line) = summary_lines.next() {
+        lines.push(format!("- **{title}** [{status}]: {first_line}"));
+        for line in summary_lines {
+            if line.is_empty() {
+                lines.push(String::new());
+            } else {
+                lines.push(format!("  {line}"));
+            }
+        }
+    }
+}
+
 fn format_review_skip_summary(
     run: &OrchestratorRun,
     changed_files: usize,
@@ -4777,17 +4815,7 @@ fn format_review_skip_summary(
         "### サブタスク結果".to_string(),
     ];
     for task in &run.subtasks {
-        let summary = task.summary.trim();
-        if summary.is_empty() {
-            lines.push(format!("- **{}** [{}]", task.title, task.status));
-        } else {
-            lines.push(format!(
-                "- **{}** [{}]: {}",
-                task.title,
-                task.status,
-                truncate_utf8_bytes(summary, 240)
-            ));
-        }
+        append_formatted_subtask_summary(&mut lines, &task.title, &task.status, &task.summary);
     }
     lines.join("\n")
 }
@@ -12067,5 +12095,105 @@ else:
             "CODEX_RESIDENT_BENCH resident_spawns={resident_spawns} resident_3_turns_ms={resident_ms} oneshot_spawns={oneshot_spawns} oneshot_3_turns_ms={oneshot_ms}"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn format_review_skip_summary_preserves_long_japanese_preserves_multiline_and_caps_huge_summaries() {
+        let long_ja_summary = format!(
+            "{}。最後に、バックエンドの環境スキャンで拾った未知モデルを捨てずに動的登録する仕組みと、任意モデルIDを指定できる入力欄を併せて実装しました。",
+            "日本語の長い要約文をテストします。".repeat(25)
+        );
+        assert!(long_ja_summary.chars().count() >= 300);
+
+        let multiline_summary = "1行目の要約です。\n- 箇条書きA\n- 箇条書きB\n\n補足段落です。";
+        let huge_summary = "あ".repeat(REVIEW_SKIP_MAX_SUBTASK_SUMMARY_CHARS + 250);
+
+        let make_subtask = |id: &str, title: &str, summary: &str| OrchestratorSubtask {
+            id: id.into(),
+            title: title.into(),
+            role: "implementer".into(),
+            prompt: "テスト".into(),
+            status: "completed".into(),
+            summary: summary.into(),
+            source: Some(SubtaskSource::Plan),
+            context_from: None,
+            writes: Vec::new(),
+            reads: Vec::new(),
+            shared_resources: Vec::new(),
+            has_side_effects: false,
+        };
+
+        let run = OrchestratorRun {
+            id: "run-skip-report".into(),
+            session_id: "sess-skip-report".into(),
+            trigger_log_id: "t1".into(),
+            title: "skip report".into(),
+            objective: "要約表示".into(),
+            repo: ".".into(),
+            cwd: ".".into(),
+            branch: "main".into(),
+            orchestrator_agent: "codex".into(),
+            orchestrator_model: "gpt-6-astra@xhigh".into(),
+            worker_agent: "codex".into(),
+            worker_model: "gpt-6-luna@low".into(),
+            approval: "ask_permission".into(),
+            status: "complete".into(),
+            paused_status: String::new(),
+            plan_summary: String::new(),
+            subtasks: vec![
+                make_subtask("sub-1", "長い日本語要約", &long_ja_summary),
+                make_subtask("sub-2", "複数行要約", multiline_summary),
+                make_subtask("sub-3", "超長文要約", &huge_summary),
+                make_subtask("sub-4", "空要約", "   "),
+            ],
+            active_subtask_idx: 0,
+            review_summary: String::new(),
+            question: String::new(),
+            answer: String::new(),
+            last_answer_start: None,
+            last_error: String::new(),
+            requires_user_decision: false,
+            rounds: 0,
+            worker_pid: 0,
+            started_at: 0,
+            updated_at: 1,
+            managed_by: "orchestrator".into(),
+            harness_mode: "native_first".into(),
+            wait_for_direct_turn: false,
+            conversation_history: String::new(),
+            image_paths: Vec::new(),
+            proposed_session_titles: Vec::new(),
+            pending_separate_sessions: Vec::new(),
+            submissions: Vec::new(),
+            activity: Vec::new(),
+            parallel_workers: Vec::new(),
+            parallel_worktrees: std::collections::HashMap::new(),
+            consecutive_same_failures: 0,
+            last_failure_prefix: String::new(),
+            limit_policy: "stop".into(),
+            verification_gate_summary: "status=PASS cmd=cargo test".into(),
+            verification_gate_fingerprint: String::new(),
+            review_baseline_head: String::new(),
+            skip_review_on_pass: true,
+            skip_plan_when_simple: true,
+            plan_replaced_during_worker: false,
+            manual_review_requested: false,
+            recorded_spine_status: String::new(),
+            verifier_agent: String::new(),
+            verifier_model: String::new(),
+        };
+
+        let report = format_review_skip_summary(&run, 2, 18);
+        assert!(report.contains("### サブタスク結果"));
+        assert!(report.contains(&format!("- **長い日本語要約** [completed]: {long_ja_summary}")));
+        assert!(report.contains(
+            "- **複数行要約** [completed]: 1行目の要約です。\n  - 箇条書きA\n  - 箇条書きB\n\n  補足段落です。"
+        ));
+        assert!(report.contains(&format!(
+            "- **超長文要約** [completed]: {}…（続きは個別ログ）",
+            "あ".repeat(REVIEW_SKIP_MAX_SUBTASK_SUMMARY_CHARS)
+        )));
+        assert!(!report.contains(&"あ".repeat(REVIEW_SKIP_MAX_SUBTASK_SUMMARY_CHARS + 1)));
+        assert!(report.contains("- **空要約** [completed]"));
     }
 }

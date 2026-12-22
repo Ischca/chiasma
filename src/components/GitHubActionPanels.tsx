@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  formatBranchDeleteNotice,
+  formatMergeResultNotice,
+  isPrConflictResolvable,
   isPrSelfAuthored,
   postGitHubAction,
   summarizePrMergeReadiness,
@@ -8,8 +9,16 @@ import {
 } from "../lib/githubActions";
 import type { SessionLinkTarget } from "../lib/githubIssues";
 import { collectSessionLinkCandidates } from "../lib/githubPullRequests";
+import type { SendPrConflictFixResult } from "../lib/prConflictFix";
+import type { LinkedSessionTarget } from "../lib/sessionLinkDisplay";
 import type { EpicGroup, GitHubPrDetail, QuickStandaloneSession } from "../types/kanban";
+import { GitHubActionErrorMessage } from "./GitHubActionMessage";
 import { GitHubMarkdownComposer } from "./GitHubMarkdownComposer";
+import {
+  PrConflictResolveButton,
+  PrConflictResolveNotices,
+  usePrConflictResolve,
+} from "./PrConflictResolveControl";
 import {
   IconBranch,
   IconCheck,
@@ -184,15 +193,42 @@ export const GitHubUnifiedReviewPanel: React.FC<{
 export const GitHubUnifiedMergePanel: React.FC<{
   detail: GitHubPrDetail;
   repoPath: string;
+  epics?: EpicGroup[] | undefined;
+  quickSessions?: QuickStandaloneSession[] | undefined;
+  onSendPrConflictFix?:
+    | ((target: LinkedSessionTarget, pr: GitHubPrDetail) => Promise<SendPrConflictFixResult>)
+    | undefined;
+  onNavigateToEpicItem?: ((epicId: string, itemId: string) => void) | undefined;
+  onNavigateToQuickSession?: ((quickId: string) => void) | undefined;
   onRefreshAll: () => void | Promise<void>;
   onBranchDeleteNotice: (notice: BranchDeleteNotice | null) => void;
   onClose: () => void;
-}> = ({ detail, repoPath, onRefreshAll, onBranchDeleteNotice, onClose }) => {
+}> = ({
+  detail,
+  repoPath,
+  epics = [],
+  quickSessions = [],
+  onSendPrConflictFix,
+  onNavigateToEpicItem,
+  onNavigateToQuickSession,
+  onRefreshAll,
+  onBranchDeleteNotice,
+  onClose,
+}) => {
   const isFork = detail.isCrossRepository === true;
   const [method, setMethod] = useState<MergeMethod>("squash");
   const [deleteBranch, setDeleteBranch] = useState(!isFork);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; detail?: string | undefined } | null>(
+    null
+  );
+  const conflictResolve = usePrConflictResolve({
+    detail,
+    epics,
+    quickSessions,
+    disabled: busy,
+    onSendPrConflictFix,
+  });
 
   useEffect(() => {
     setDeleteBranch(!isFork);
@@ -203,6 +239,7 @@ export const GitHubUnifiedMergePanel: React.FC<{
   }
 
   const readiness = summarizePrMergeReadiness(detail);
+  const showConflictResolve = isPrConflictResolvable(detail);
 
   const handleMerge = async () => {
     setBusy(true);
@@ -216,12 +253,12 @@ export const GitHubUnifiedMergePanel: React.FC<{
     });
     setBusy(false);
     if (!res.ok) {
-      setError(res.error || "PR のマージに失敗しました");
+      setError({ message: res.error || "PR のマージに失敗しました", detail: res.errorDetail });
+      // The bridge reply was lost, so only a fresh PR state tells whether the merge landed.
+      if (res.outcomeUnknown) void onRefreshAll();
       return;
     }
-    onBranchDeleteNotice(
-      formatBranchDeleteNotice(res.branchDeleteStatus, res.branchDeleteMessage)
-    );
+    onBranchDeleteNotice(formatMergeResultNotice(res));
     onClose();
     await onRefreshAll();
   };
@@ -232,6 +269,7 @@ export const GitHubUnifiedMergePanel: React.FC<{
         <span className={`gh-pr-readiness-pill ${readiness.mergeableTone}`}>
           {readiness.mergeableLabel}
         </span>
+        <PrConflictResolveButton show={showConflictResolve} state={conflictResolve} disabled={busy} />
         <span className={`gh-pr-readiness-pill ${readiness.checksTone}`}>
           {readiness.checksLabel}
         </span>
@@ -239,6 +277,13 @@ export const GitHubUnifiedMergePanel: React.FC<{
           <span className="gh-pr-readiness-pill warn">Draft のためマージ不可</span>
         )}
       </div>
+
+      <PrConflictResolveNotices
+        show={showConflictResolve}
+        state={conflictResolve}
+        onNavigateToEpicItem={onNavigateToEpicItem}
+        onNavigateToQuickSession={onNavigateToQuickSession}
+      />
 
       <div className="gh-pr-merge-controls">
         <div className="filter-pill-group" role="group" aria-label="マージ方式">
@@ -258,7 +303,7 @@ export const GitHubUnifiedMergePanel: React.FC<{
         <label className="gh-pr-delete-branch-label">
           <input
             type="checkbox"
-            checked={isFork ? false : deleteBranch}
+            checked={!isFork && deleteBranch}
             onChange={(e) => setDeleteBranch(e.target.checked)}
             disabled={busy || isFork}
           />
@@ -283,11 +328,7 @@ export const GitHubUnifiedMergePanel: React.FC<{
         </button>
       </div>
 
-      {error && (
-        <div className="gh-action-error" role="alert">
-          {error}
-        </div>
-      )}
+      {error && <GitHubActionErrorMessage message={error.message} detail={error.detail} />}
     </section>
   );
 };

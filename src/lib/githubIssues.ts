@@ -491,6 +491,7 @@ export function parseGitHubMetadataResponse(
   if (!data) {
     return {
       ghAvailable: false,
+      metadataComplete: false,
       viewerLogin: "",
       owner: "",
       labels: [],
@@ -526,53 +527,82 @@ export function parseGitHubMetadataResponse(
           id: asString(p["id"], ""),
         }))
     : [];
+  const projectsScopeMissing = data["projectsScopeMissing"] === true;
+  const metadataComplete =
+    data["metadataComplete"] === undefined
+      ? data["ghAvailable"] === true && !projectsScopeMissing
+      : data["metadataComplete"] === true && !projectsScopeMissing;
   return {
     ghAvailable: data["ghAvailable"] === true,
+    metadataComplete,
     viewerLogin: asString(data["viewerLogin"], ""),
     owner: asString(data["owner"], ""),
     labels,
     milestones,
     assignees,
     projects,
-    projectsScopeMissing: data["projectsScopeMissing"] === true,
+    projectsScopeMissing,
   };
 }
 
-export type BranchDeleteStatus = "deleted" | "skipped_fork" | "already_gone" | "failed";
+export type BranchDeleteStatus =
+  | "deleted"
+  | "skipped_fork"
+  | "already_gone"
+  | "failed"
+  | "not_requested";
+
+const BRANCH_DELETE_STATUSES: readonly BranchDeleteStatus[] = [
+  "deleted",
+  "skipped_fork",
+  "already_gone",
+  "failed",
+  "not_requested",
+];
 
 function parseBranchDeleteStatus(raw: unknown): BranchDeleteStatus | undefined {
-  if (raw === "deleted" || raw === "skipped_fork" || raw === "already_gone" || raw === "failed") {
-    return raw;
-  }
-  return undefined;
+  return BRANCH_DELETE_STATUSES.find((status) => status === raw);
 }
 
-export function parseGitHubActionResponse(data: Record<string, unknown> | null): {
+function trimmedString(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
+/** How the bridge confirmed a merge: the merge API itself, or a PR state re-read after an unclear reply. */
+export type MergeConfirmedBy = "api" | "state_check";
+
+export interface GitHubActionResponse {
   ok: boolean;
   ghAvailable: boolean;
   error?: string | undefined;
+  /** Raw gh output behind `error`, shown collapsed under the human-readable message. */
+  errorDetail?: string | undefined;
   branchDeleteStatus?: BranchDeleteStatus | undefined;
   branchDeleteMessage?: string | undefined;
-} {
+  confirmedBy?: MergeConfirmedBy | undefined;
+}
+
+export function parseGitHubActionResponse(data: Record<string, unknown> | null): GitHubActionResponse {
   if (!data) return { ok: false, ghAvailable: false, error: "通信に失敗しました" };
   const ghAvailable = data["ghAvailable"] !== false;
   if (data["status"] === "ok") {
     const branchDeleteStatus = parseBranchDeleteStatus(data["branchDeleteStatus"]);
-    const branchDeleteMessage =
-      typeof data["branchDeleteMessage"] === "string" && data["branchDeleteMessage"].trim()
-        ? data["branchDeleteMessage"].trim()
+    const branchDeleteMessage = trimmedString(data["branchDeleteMessage"]);
+    const confirmedBy =
+      data["confirmedBy"] === "api" || data["confirmedBy"] === "state_check"
+        ? data["confirmedBy"]
         : undefined;
     return {
       ok: true,
       ghAvailable,
       ...(branchDeleteStatus ? { branchDeleteStatus } : {}),
       ...(branchDeleteMessage ? { branchDeleteMessage } : {}),
+      ...(confirmedBy ? { confirmedBy } : {}),
     };
   }
-  const err = typeof data["error"] === "string" && data["error"].trim()
-    ? data["error"].trim()
-    : "操作に失敗しました";
-  return { ok: false, ghAvailable, error: err };
+  const err = trimmedString(data["error"]) ?? "操作に失敗しました";
+  const errorDetail = trimmedString(data["errorDetail"]);
+  return { ok: false, ghAvailable, error: err, ...(errorDetail ? { errorDetail } : {}) };
 }
 
 export function parseImageUrlMap(raw: unknown): Record<string, string> | undefined {

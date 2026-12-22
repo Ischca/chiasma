@@ -8,6 +8,93 @@ use agent_kanban_core::{
 use std::path::{Component, Path, PathBuf};
 
 impl LocalBridgeServer {
+    fn handle_toolchain_update(state: &DesktopAppState, body: &str) -> String {
+        let parsed = JsonValue::parse(body).unwrap_or(JsonValue::Null);
+        let toolchain_id = parsed
+            .get("toolchainId")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .trim();
+        let force = parsed
+            .get("force")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        if toolchain_id.is_empty() {
+            return r#"{"status":"error","error":"toolchainId is required"}"#.to_string();
+        }
+        let toolchains = state.get_toolchains();
+        let tc = toolchains.iter().find(|t| t.id == toolchain_id);
+        let plan = agent_kanban_core::cli_update::build_cli_update_plan(
+            toolchain_id,
+            tc.and_then(|t| t.binary_path.as_deref()),
+        );
+        if plan.command.is_empty() {
+            return format!(
+                r#"{{"status":"error","error":"{}"}}"#,
+                escape_json_str(&plan.reason)
+            );
+        }
+        let active_sessions: usize = state
+            .get_board()
+            .cards
+            .iter()
+            .flat_map(|c| c.sessions.iter())
+            .filter(|s| {
+                let agent_id = match s.agent {
+                    agent_kanban_core::models::AgentKind::ClaudeCode => "claude_code",
+                    agent_kanban_core::models::AgentKind::Codex => "codex",
+                    agent_kanban_core::models::AgentKind::Antigravity => "antigravity",
+                    agent_kanban_core::models::AgentKind::Custom(ref name) => name.as_str(),
+                };
+                agent_id == toolchain_id
+                    && matches!(
+                        s.status,
+                        agent_kanban_core::models::SessionStatus::Running
+                            | agent_kanban_core::models::SessionStatus::AwaitingApproval
+                    )
+            })
+            .count();
+        if active_sessions > 0 && !force {
+            return format!(
+                r#"{{"status":"warning","warning":"active_sessions","activeSessionCount":{},"command":"{}","installMethod":"{}","requiresSudo":{}}}"#,
+                active_sessions,
+                escape_json_str(&plan.command),
+                escape_json_str(plan.install_method.as_str()),
+                plan.requires_sudo
+            );
+        }
+        if plan.requires_sudo {
+            return format!(
+                r#"{{"status":"requires_sudo","requiresSudo":true,"command":"{}","installMethod":"{}","reason":"{}"}}"#,
+                escape_json_str(&plan.command),
+                escape_json_str(plan.install_method.as_str()),
+                escape_json_str(&plan.reason)
+            );
+        }
+        let cwd = state.current_repo_path();
+        let pty_cwd = if Path::new(&cwd).is_dir() {
+            cwd
+        } else {
+            "/tmp".to_string()
+        };
+        match state
+            .pty_manager
+            .create_session(&pty_cwd, 120, 32, Some(&plan.command))
+        {
+            Ok((pty_id, _pid)) => format!(
+                r#"{{"status":"ok","ptyId":"{}","command":"{}","installMethod":"{}","reason":"{}"}}"#,
+                escape_json_str(&pty_id),
+                escape_json_str(&plan.command),
+                escape_json_str(plan.install_method.as_str()),
+                escape_json_str(&plan.reason)
+            ),
+            Err(err) => format!(
+                r#"{{"status":"error","error":"{}"}}"#,
+                escape_json_str(&err)
+            ),
+        }
+    }
+
     fn path_contains_git_component(path: &Path) -> bool {
         path.components().any(|c| match c {
             Component::Normal(os) => os.to_string_lossy().eq_ignore_ascii_case(".git"),
@@ -27,31 +114,21 @@ impl LocalBridgeServer {
     ) -> Option<String> {
         Some(match (method, path) {
             ("GET", "/api/toolchains") => {
+                let remote = agent_kanban_core::remote_models::get_cached_remote_snapshot();
                 let items: Vec<String> = state
                     .get_toolchains()
                     .iter()
-                    .map(|t| {
-                        format!(
-                            r#"{{"id":"{}","display_name":"{}","binary_path":{},"version":{},"available":{}}}"#,
-                            escape_json_str(&t.id),
-                            escape_json_str(&t.display_name),
-                            t.binary_path
-                                .as_ref()
-                                .map(|p| format!("\"{}\"", escape_json_str(p)))
-                                .unwrap_or_else(|| "null".to_string()),
-                            t.version
-                                .as_ref()
-                                .map(|v| format!("\"{}\"", escape_json_str(v)))
-                                .unwrap_or_else(|| "null".to_string()),
-                            t.available
-                        )
-                    })
+                    .map(|t| Self::serialize_toolchain_status_json(t, &remote))
                     .collect();
                 format!(r#"{{"toolchains":[{}]}}"#, items.join(","))
             }
             ("POST", "/api/toolchains/rescan") => {
+                agent_kanban_core::remote_models::invalidate_remote_snapshot_cache();
                 state.refresh_toolchains();
                 Self::build_model_catalog_json(state)
+            }
+            ("POST", "/api/toolchains/update") => {
+                Self::handle_toolchain_update(state, body)
             }
             ("GET", "/api/providers/status") => {
                 let providers = state.get_provider_statuses(false);

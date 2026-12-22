@@ -17,85 +17,24 @@ const CHIA_STATE_FILE: &str = "chia-state.json";
 const MAX_HISTORY_ENTRIES: usize = 50;
 const MAX_CANDIDATES_IN_STATUS: usize = 20;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChiaLifecycleState {
-    Disabled,
-    Paused,
-    Idle,
-    Monitoring,
-    Acting,
-    WaitingHuman,
+use chiasma_agent_core::decision::{
+    self, feedback,
+    resident::{self, ActionError, Activity, Observation},
+    selection::{self, Choice, Preference, SelectionError, Target},
+};
+pub use chiasma_agent_core::decision::{
+    resident::{Action as ChiaActionKind, Lifecycle as ChiaLifecycleState},
+    PriorityFactors as ChiaPriorityFactors,
+};
+
+/// 保存形式をアプリ側で維持する。共通判定は JSON 実装に依存しない。
+pub trait PriorityFactorsJson {
+    fn to_json_value(&self) -> JsonValue;
+    fn from_json_value(v: &JsonValue) -> Self;
 }
 
-impl ChiaLifecycleState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Paused => "paused",
-            Self::Idle => "idle",
-            Self::Monitoring => "monitoring",
-            Self::Acting => "acting",
-            Self::WaitingHuman => "waiting_human",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw {
-            "paused" => Self::Paused,
-            "idle" => Self::Idle,
-            "monitoring" => Self::Monitoring,
-            "acting" => Self::Acting,
-            "waiting_human" => Self::WaitingHuman,
-            _ => Self::Disabled,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChiaActionKind {
-    AutoFixPr,
-    AutoResume,
-    ConfirmNearCompletion,
-    EscalateAttention,
-    Monitor,
-    None,
-}
-
-impl ChiaActionKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AutoFixPr => "auto_fix_pr",
-            Self::AutoResume => "auto_resume",
-            Self::ConfirmNearCompletion => "confirm_near_completion",
-            Self::EscalateAttention => "escalate_attention",
-            Self::Monitor => "monitor",
-            Self::None => "none",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw {
-            "auto_fix_pr" => Self::AutoFixPr,
-            "auto_resume" => Self::AutoResume,
-            "confirm_near_completion" => Self::ConfirmNearCompletion,
-            "escalate_attention" => Self::EscalateAttention,
-            "monitor" => Self::Monitor,
-            _ => Self::None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ChiaPriorityFactors {
-    pub progress_score: u64,
-    pub stall_score: u64,
-    pub dependency_score: u64,
-    pub near_completion_score: u64,
-    pub total_score: u64,
-}
-
-impl ChiaPriorityFactors {
-    pub fn to_json_value(&self) -> JsonValue {
+impl PriorityFactorsJson for ChiaPriorityFactors {
+    fn to_json_value(&self) -> JsonValue {
         JsonObjectBuilder::new()
             .num_u64("progressScore", self.progress_score)
             .num_u64("stallScore", self.stall_score)
@@ -105,7 +44,7 @@ impl ChiaPriorityFactors {
             .build()
     }
 
-    pub fn from_json_value(v: &JsonValue) -> Self {
+    fn from_json_value(v: &JsonValue) -> Self {
         Self {
             progress_score: v.get("progressScore").and_then(JsonValue::as_u64).unwrap_or(0),
             stall_score: v.get("stallScore").and_then(JsonValue::as_u64).unwrap_or(0),
@@ -144,13 +83,13 @@ pub struct ChiaCandidate {
 }
 
 impl ChiaCandidate {
+    #[must_use]
     pub fn candidate_key(&self) -> String {
-        format!(
-            "{}:{}:{}:{}",
-            self.project_id,
-            self.session_id,
-            self.pr_number.unwrap_or(0),
-            self.stop_reason
+        candidate_key(
+            &self.project_id,
+            &self.session_id,
+            self.pr_number,
+            &self.stop_reason,
         )
     }
 
@@ -763,7 +702,7 @@ impl ChiaCoordinator {
                     .collect()
             })
             .unwrap_or_default();
-        Self {
+        let mut restored = Self {
             decision,
             candidates,
             history,
@@ -779,7 +718,10 @@ impl ChiaCoordinator {
             active_prompt_episodes,
             next_prompt_episode_seq,
             recorded_history_keys,
-        }
+        };
+        // ディスクには表示用の前回判断も残る。再起動時の実行許可には使わない。
+        restored.revoke_cached_evaluation();
+        restored
     }
 
     pub fn save(&self, chiasma_home: &Path) -> Result<(), String> {
@@ -863,8 +805,27 @@ impl ChiaCoordinator {
         }
     }
 
+    /// 一時停止や権限変更の後に、以前の実行許可を再利用させない。
+    pub(crate) fn revoke_cached_evaluation(&mut self) {
+        self.last_llm_fingerprint = None;
+        let mut revoked = false;
+        for c in self
+            .candidates
+            .iter_mut()
+            .chain(self.decision.top_candidate.iter_mut())
+        {
+            revoked |= c.executable_autonomously;
+            c.executable_autonomously = false;
+        }
+        if revoked && self.decision.state == ChiaLifecycleState::Acting {
+            self.decision.state = ChiaLifecycleState::Monitoring;
+            self.decision.summary = "対象の状態と実行権限を再確認します。".to_string();
+        }
+    }
+
     pub fn record_pause_change(&mut self, paused: bool, now_epoch: u64) {
         if paused {
+            self.revoke_cached_evaluation();
             self.bots.pause_all_running(now_epoch);
             self.decision.state = ChiaLifecycleState::Paused;
             self.decision.summary = "Chia は手動で一時停止中です。".to_string();
@@ -895,6 +856,28 @@ impl ChiaCoordinator {
         }
     }
 
+    fn evaluation_fingerprint(&self, candidates: &[ChiaCandidate]) -> String {
+        // 一覧の順番が変わっても同じ観測は再利用し、識別子内の区切り文字は区別する。
+        let mut parts: Vec<_> = candidates
+            .iter()
+            .map(|c| {
+                (
+                    candidate_scope(c),
+                    c.waiting_ms / 60_000,
+                    c.blocked_work_count,
+                    c.factors.total_score,
+                )
+            })
+            .collect();
+        parts.sort_unstable();
+        let active_policies = self.growth.policies.iter().filter(|p| p.active).count();
+        format!(
+            "karte={}|wait={}|pol={active_policies}|{parts:?}",
+            self.karte.updated_at_epoch,
+            self.growth.metrics.max_wait_ms / 60_000,
+        )
+    }
+
     pub fn collect_llm_evaluation_snapshot(
         &mut self,
         projects: &[ProjectRecord],
@@ -906,9 +889,7 @@ impl ChiaCoordinator {
         now_epoch: u64,
     ) -> Option<(String, Vec<ChiaCandidate>)> {
         if global_paused {
-            for c in &mut self.candidates {
-                c.executable_autonomously = false;
-            }
+            self.revoke_cached_evaluation();
             self.decision.state = ChiaLifecycleState::Paused;
             self.decision.evaluated_at_epoch = now_epoch;
             return None;
@@ -930,26 +911,14 @@ impl ChiaCoordinator {
             self.last_llm_fingerprint = None;
             return None;
         }
-        let mut candidates = Vec::new();
-        for proj in &permitted {
-            let rt = runtime_projects.get(&proj.id);
-            let items = attention_by_project
-                .get(&proj.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            for item in items {
-                candidates.push(score_attention_candidate(proj, item, rt));
-            }
-            if items.is_empty() {
-                if let Some(proj_candidate) = score_project_momentum_candidate(proj, rt) {
-                    candidates.push(proj_candidate);
-                }
-            }
-        }
+        let mut candidates = rank_candidates(
+            &permitted,
+            runtime_projects,
+            attention_by_project,
+            global_paused,
+        );
         if candidates.is_empty() {
-            if !global_paused {
-                self.record_human_prompt_episodes(&[]);
-            }
+            self.record_human_prompt_episodes(&[]);
             let state = determine_lifecycle_state(
                 global_paused,
                 &permitted,
@@ -970,39 +939,24 @@ impl ChiaCoordinator {
             self.last_llm_fingerprint = None;
             return None;
         }
-        if !global_paused {
-            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
-            self.apply_growth_and_boost(&mut candidates, real_harness_lesson_count, now_epoch);
+        self.apply_growth_and_boost(&mut candidates, real_harness_lesson_count, now_epoch);
+        let fp = self.evaluation_fingerprint(&candidates);
+        if self
+            .last_llm_fingerprint
+            .as_ref()
+            .is_some_and(|prior| prior != &fp)
+        {
+            self.revoke_cached_evaluation();
         }
-        let mut parts: Vec<String> = candidates
-            .iter()
-            .map(|c| {
-                format!(
-                    "{}:{}:{}:{}:{}:{}:{}",
-                    c.project_id,
-                    c.session_id,
-                    c.kind,
-                    c.stop_reason,
-                    c.permission,
-                    c.pr_number.unwrap_or(0),
-                    c.waiting_ms / 60_000
-                )
-            })
-            .collect();
-        parts.sort();
-        let active_policies = self.growth.policies.iter().filter(|p| p.active).count();
-        let fp = format!(
-            "paused={}|karte={}|wait={}|pol={}|{}",
-            global_paused,
-            self.karte.updated_at_epoch,
-            self.growth.metrics.max_wait_ms / 60_000,
-            active_policies,
-            parts.join(";")
-        );
         Some((fp, candidates))
     }
 
-    #[expect(clippy::too_many_arguments, reason = "LLM評価結果・実績成長・安全検証文脈を受け取るため")]
+    /// # Errors
+    /// 停止中、推論の形式不正、候補や権限と一致しない実行指示を拒否する。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "LLM評価結果・実績成長・安全検証文脈を受け取るため"
+    )]
     pub fn apply_llm_evaluation(
         &mut self,
         raw_llm_output: &str,
@@ -1015,6 +969,11 @@ impl ChiaCoordinator {
         global_paused: bool,
         now_epoch: u64,
     ) -> Result<(), String> {
+        // 不正な応答で検証が中断しても、古い実行判断だけが残らないようにする。
+        self.revoke_cached_evaluation();
+        if global_paused {
+            return Err(choice_error(SelectionError::Paused));
+        }
         let json = extract_json_object_from_text(raw_llm_output)
             .ok_or_else(|| "Chia 評価の構造化 JSON を抽出できませんでした".to_string())?;
         let summary = json
@@ -1024,61 +983,21 @@ impl ChiaCoordinator {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Chia 評価に summary が含まれていません".to_string())?
             .to_string();
-        let selected_key = json
-            .get("selectedCandidateKey")
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let selected_sid = json
-            .get("selectedSessionId")
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Chia 評価に selectedSessionId が含まれていません".to_string())?;
-        let action_str = json
-            .get("actionKind")
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .ok_or_else(|| "Chia 評価に actionKind が含まれていません".to_string())?;
-        let action_kind = parse_action_kind(action_str)
-            .ok_or_else(|| "Chia 評価に不正な actionKind が指定されました".to_string())?;
         let reason = json
             .get("reason")
             .and_then(JsonValue::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Chia 評価に reason が含まれていません".to_string())?
-            .to_string();
+            .ok_or_else(|| "Chia 評価に reason が含まれていません".to_string())?;
+        candidates = select_candidates(&json, candidates, projects, global_paused)?;
 
-        for c in &mut candidates {
-            c.executable_autonomously = false;
-        }
-        let selected_idx = resolve_candidate_index(&candidates, selected_key, selected_sid)?;
-        let chosen_key = candidates[selected_idx].candidate_key();
-        validate_action_for_candidate(&candidates[selected_idx], action_kind)?;
-
-        let explicit_actions =
-            parse_explicit_actions(&json, &candidates, &chosen_key, action_kind)?;
-        apply_candidate_order_and_actions(
+        self.record_human_prompt_episodes(&candidates);
+        self.apply_growth_and_boost_inner(
             &mut candidates,
-            &json,
-            selected_idx,
-            &chosen_key,
-            action_kind,
-            &reason,
-            &explicit_actions,
+            real_harness_lesson_count,
+            now_epoch,
+            false,
         );
-
-        if !global_paused {
-            self.record_human_prompt_episodes(&candidates);
-            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
-            self.apply_growth_and_boost_inner(
-                &mut candidates,
-                real_harness_lesson_count,
-                now_epoch,
-                false,
-            );
-        }
 
         let permitted: Vec<&ProjectRecord> = projects
             .iter()
@@ -1111,8 +1030,7 @@ impl ChiaCoordinator {
             top.as_ref().map(|c| c.session_id.as_str()).unwrap_or(""),
             top.as_ref().map(|c| c.action_kind.as_str()).unwrap_or("")
         );
-        if !global_paused && self.last_recorded_signature.as_deref() != Some(sig.as_str()) {
-            self.last_recorded_signature = Some(sig);
+        if feedback::should_record(&mut self.last_recorded_signature, sig, global_paused) {
             if let Some(ref c) = top {
                 let outcome = if c.executable_autonomously {
                     "planned"
@@ -1127,7 +1045,7 @@ impl ChiaCoordinator {
                     Some(&c.session_id),
                     c.action_kind.as_str(),
                     &summary,
-                    &reason,
+                    reason,
                     outcome,
                 );
             }
@@ -1412,6 +1330,9 @@ impl ChiaCoordinator {
             .filter(|p| !p.archived && p.resident_agent.enabled)
             .collect();
 
+        if global_paused || permitted.is_empty() {
+            self.revoke_cached_evaluation();
+        }
         if permitted.is_empty() {
             self.candidates.clear();
             self.decision = ChiaDecision {
@@ -1425,53 +1346,39 @@ impl ChiaCoordinator {
             return;
         }
 
-        let mut candidates = Vec::new();
-        for proj in &permitted {
-            let rt = runtime_projects.get(&proj.id);
-            let items = attention_by_project
-                .get(&proj.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            for item in items {
-                candidates.push(score_attention_candidate(proj, item, rt));
-            }
-            if items.is_empty() {
-                if let Some(proj_candidate) = score_project_momentum_candidate(proj, rt) {
-                    candidates.push(proj_candidate);
-                }
-            }
-        }
-
+        let mut candidates = rank_candidates(
+            &permitted,
+            runtime_projects,
+            attention_by_project,
+            global_paused,
+        );
         if self.last_llm_error.is_some() {
             self.preserve_llm_error_candidates(candidates, permitted.len(), global_paused);
             return;
         }
 
-        if self.last_llm_fingerprint.is_some()
+        let reuse = self.last_llm_fingerprint.is_some()
             && self.decision.top_candidate.is_some()
-            && !self.candidates.is_empty()
-        {
-            self.sync_candidates_preserving_llm_order(
-                candidates,
-                &permitted,
-                real_harness_lesson_count,
-                global_paused,
-                now_epoch,
-            );
-            return;
+            && align_snapshot(&mut candidates, &self.candidates);
+        if reuse {
+            for (current, previous) in candidates.iter_mut().zip(&self.candidates) {
+                current.action_kind = previous.action_kind;
+                current.executable_autonomously = previous.executable_autonomously;
+                current.reason.clone_from(&previous.reason);
+            }
+        } else {
+            self.last_llm_fingerprint = None;
         }
-
-        candidates.sort_by(|a, b| {
-            b.factors
-                .total_score
-                .cmp(&a.factors.total_score)
-                .then_with(|| a.project_id.cmp(&b.project_id))
-                .then_with(|| a.session_id.cmp(&b.session_id))
-        });
-
         if !global_paused {
-            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
-            self.apply_growth_and_boost(&mut candidates, real_harness_lesson_count, now_epoch);
+            if candidates.is_empty() {
+                self.record_human_prompt_episodes(&[]);
+            }
+            self.apply_growth_and_boost_inner(
+                &mut candidates,
+                real_harness_lesson_count,
+                now_epoch,
+                !reuse,
+            );
         }
         let top = candidates.first().cloned();
         let state = determine_lifecycle_state(
@@ -1481,6 +1388,15 @@ impl ChiaCoordinator {
             in_flight_projects,
             &candidates,
         );
+        if reuse {
+            self.decision.top_candidate = top;
+            self.decision.state = state;
+            self.decision.candidate_count = candidates.len();
+            self.decision.permitted_project_count = permitted.len();
+            self.decision.evaluated_at_epoch = now_epoch;
+            self.candidates = candidates;
+            return;
+        }
         let mut summary = build_decision_summary(state, &permitted, &candidates, runtime_projects);
         if matches!(
             state,
@@ -1514,8 +1430,7 @@ impl ChiaCoordinator {
             top.as_ref().map(|c| c.project_id.as_str()).unwrap_or(""),
             top.as_ref().map(|c| c.session_id.as_str()).unwrap_or("")
         );
-        if !global_paused && self.last_recorded_signature.as_deref() != Some(sig.as_str()) {
-            self.last_recorded_signature = Some(sig);
+        if feedback::should_record(&mut self.last_recorded_signature, sig, global_paused) {
             if let Some(ref c) = top {
                 // Pre-execution decisions are recorded as "planned" or "waiting_human", never "acted".
                 let outcome = if c.executable_autonomously {
@@ -1538,49 +1453,6 @@ impl ChiaCoordinator {
         }
     }
 
-    fn sync_candidates_preserving_llm_order(
-        &mut self,
-        mut candidates: Vec<ChiaCandidate>,
-        permitted: &[&ProjectRecord],
-        real_harness_lesson_count: usize,
-        global_paused: bool,
-        now_epoch: u64,
-    ) {
-        let prev_order = self.candidates.clone();
-        candidates.sort_by_key(|c| {
-            let ck = c.candidate_key();
-            prev_order
-                .iter()
-                .position(|p| p.candidate_key() == ck)
-                .unwrap_or(usize::MAX)
-        });
-        for c in &mut candidates {
-            let ck = c.candidate_key();
-            if let Some(prev) = prev_order
-                .iter()
-                .find(|p| p.candidate_key() == ck && p.permission == c.permission && p.stop_reason == c.stop_reason)
-            {
-                c.action_kind = prev.action_kind;
-                c.executable_autonomously = prev.executable_autonomously;
-                c.reason = prev.reason.clone();
-            }
-        }
-        if !global_paused {
-            if candidates.is_empty() {
-                self.record_human_prompt_episodes(&[]);
-            }
-            observe_karte_from_evaluation(&mut self.karte, &candidates, now_epoch);
-            self.apply_growth_and_boost_inner(&mut candidates, real_harness_lesson_count, now_epoch, false);
-        }
-        self.candidates = candidates;
-        self.decision.candidate_count = self.candidates.len();
-        self.decision.permitted_project_count = permitted.len();
-        self.decision.evaluated_at_epoch = now_epoch;
-        if global_paused {
-            self.decision.state = ChiaLifecycleState::Paused;
-        }
-    }
-
     fn apply_growth_and_boost(
         &mut self,
         candidates: &mut [ChiaCandidate],
@@ -1591,35 +1463,23 @@ impl ChiaCoordinator {
     }
 
     pub(crate) fn record_human_prompt_episodes(&mut self, candidates: &[ChiaCandidate]) {
-        let mut active_base_keys = HashSet::new();
-        let mut prompt_keys = Vec::new();
-        for c in candidates.iter().filter(|c| {
-            !c.executable_autonomously
-                && matches!(
-                    c.action_kind,
-                    ChiaActionKind::ConfirmNearCompletion | ChiaActionKind::EscalateAttention
+        let active = candidates
+            .iter()
+            .filter(|c| !c.executable_autonomously && c.action_kind.needs_human())
+            .map(|c| {
+                format!(
+                    "{}:{}:{}:pr{}",
+                    c.project_id,
+                    c.session_id,
+                    c.stop_reason,
+                    c.pr_number.unwrap_or(0)
                 )
-        }) {
-            let base_key = format!(
-                "{}:{}:{}:pr{}",
-                c.project_id,
-                c.session_id,
-                c.stop_reason,
-                c.pr_number.unwrap_or(0)
-            );
-            active_base_keys.insert(base_key.clone());
-            let ep_seq = if let Some(&existing_seq) = self.active_prompt_episodes.get(&base_key) {
-                existing_seq
-            } else {
-                self.next_prompt_episode_seq = self.next_prompt_episode_seq.saturating_add(1);
-                let seq = self.next_prompt_episode_seq;
-                self.active_prompt_episodes.insert(base_key.clone(), seq);
-                seq
-            };
-            prompt_keys.push(format!("prompt:{base_key}:ep{ep_seq}"));
-        }
-        self.active_prompt_episodes
-            .retain(|k, _| active_base_keys.contains(k));
+            });
+        let prompt_keys = feedback::prompt_episodes(
+            &mut self.active_prompt_episodes,
+            &mut self.next_prompt_episode_seq,
+            active,
+        );
         self.growth.record_unique_human_prompts(&prompt_keys);
     }
 
@@ -1631,25 +1491,14 @@ impl ChiaCoordinator {
         resort: bool,
     ) {
         let human_prompt_count = self.growth.metrics.human_prompt_count;
-        let stalled_count = candidates
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.action_kind,
-                    ChiaActionKind::EscalateAttention | ChiaActionKind::AutoResume
-                )
-            })
-            .count() as u64;
-        let wait_samples: Vec<u64> = candidates
-            .iter()
-            .filter(|c| c.waiting_ms > 0)
-            .map(|c| c.waiting_ms)
-            .collect();
-        self.growth.update_wait_metrics(&wait_samples);
+        let observations =
+            feedback::observe(candidates.iter().map(|c| (c.action_kind, c.waiting_ms)));
+        observe_karte_from_evaluation(&mut self.karte, candidates, observations.pattern, now_epoch);
+        self.growth.update_wait_metrics(&observations.wait_samples);
         self.growth.update_metrics_from_observations(
             &self.bots.tasks,
             human_prompt_count,
-            stalled_count,
+            observations.stalled_count,
             None,
         );
         self.karte.learn_from_real_outcomes(
@@ -1670,26 +1519,25 @@ impl ChiaCoordinator {
                 "rolled_back",
             );
         }
-        self.growth
-            .synthesize_policy_from_signals(&self.karte, real_harness_lesson_count, now_epoch);
+        self.growth.synthesize_policy_from_signals(
+            &self.karte,
+            real_harness_lesson_count,
+            now_epoch,
+        );
         let boost = self.growth.active_near_completion_boost();
-        if boost == 0 {
-            return;
-        }
         for c in candidates.iter_mut() {
-            if c.action_kind == ChiaActionKind::ConfirmNearCompletion {
-                c.factors.near_completion_score += boost;
-                c.factors.total_score += boost;
+            if matches!(c.stop_reason.as_str(), "pr_merged" | "no_diff_confirm") {
+                let amount = if c.action_kind == ChiaActionKind::ConfirmNearCompletion {
+                    boost
+                } else {
+                    0
+                };
+                c.factors
+                    .set_completion_boost(c.stop_reason == "pr_merged", amount);
             }
         }
-        if resort {
-            candidates.sort_by(|a, b| {
-                b.factors
-                    .total_score
-                    .cmp(&a.factors.total_score)
-                    .then_with(|| a.project_id.cmp(&b.project_id))
-                    .then_with(|| a.session_id.cmp(&b.session_id))
-            });
+        if resort && boost > 0 {
+            candidates.sort_by_key(|c| std::cmp::Reverse(c.factors.total_score));
         }
     }
 
@@ -2379,9 +2227,12 @@ impl ChiaCoordinator {
 fn observe_karte_from_evaluation(
     karte: &mut crate::chia_karte::ChiaKarteStore,
     candidates: &[ChiaCandidate],
+    pattern: Option<feedback::Pattern>,
     now_epoch: u64,
 ) {
-    use crate::chia_karte::KarteCategory;
+    let Some(pattern) = pattern else {
+        return;
+    };
     let mut keys: Vec<String> = candidates
         .iter()
         .map(|c| {
@@ -2397,50 +2248,11 @@ fn observe_karte_from_evaluation(
         .collect();
     keys.sort();
     let evidence_key = keys.join("|");
-    let stalled_count = candidates
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.action_kind,
-                ChiaActionKind::EscalateAttention | ChiaActionKind::AutoResume
-            )
-        })
-        .count();
-    let long_wait_stalled = candidates
-        .iter()
-        .any(|c| c.waiting_ms >= 180_000 && c.action_kind != ChiaActionKind::Monitor);
-    if stalled_count >= 3 || (stalled_count >= 1 && long_wait_stalled) {
-        karte.learn_inferred_with_key(
-            KarteCategory::ImprovableHabit,
-            "parallel_task_load",
-            "",
-            "",
-            "",
-            &evidence_key,
-            now_epoch,
-        );
-    } else if stalled_count == 0
-        && candidates
-            .iter()
-            .any(|c| c.action_kind == ChiaActionKind::ConfirmNearCompletion)
-    {
-        karte.record_counter_evidence_with_key(
-            KarteCategory::ImprovableHabit,
-            "parallel_task_load",
-            "停滞を増やさず完了間近の作業へ収束できた",
-            &evidence_key,
-            now_epoch,
-        );
-        karte.learn_inferred_with_key(
-            KarteCategory::GoodHabit,
-            "steady_completion",
-            "",
-            "",
-            "",
-            &evidence_key,
-            now_epoch,
-        );
+    if let Some((category, topic, reason)) = pattern.counter_evidence() {
+        karte.record_counter_evidence_with_key(category, topic, reason, &evidence_key, now_epoch);
     }
+    let (category, topic) = pattern.topic();
+    karte.learn_inferred_with_key(category, topic, "", "", "", &evidence_key, now_epoch);
 }
 
 fn parse_json_object_slice(s: &str) -> Option<JsonValue> {
@@ -2480,159 +2292,222 @@ pub fn extract_json_object_from_text(raw: &str) -> Option<JsonValue> {
     None
 }
 
+#[must_use]
 pub fn parse_action_kind(s: &str) -> Option<ChiaActionKind> {
-    match s.trim() {
-        "auto_fix_pr" => Some(ChiaActionKind::AutoFixPr),
-        "auto_resume" => Some(ChiaActionKind::AutoResume),
-        "confirm_near_completion" => Some(ChiaActionKind::ConfirmNearCompletion),
-        "escalate_attention" => Some(ChiaActionKind::EscalateAttention),
-        "monitor" => Some(ChiaActionKind::Monitor),
-        "none" => Some(ChiaActionKind::None),
-        _ => None,
-    }
+    ChiaActionKind::from_key(s.trim())
 }
 
-fn score_attention_candidate(
-    proj: &ProjectRecord,
-    item: &ResidentAttentionItem,
-    rt: Option<&ResidentProjectPersisted>,
-) -> ChiaCandidate {
-    let perm = proj.resident_agent.permission;
-    let is_merged_pr = item.stop_reason == "pr_merged";
-    let is_near_completion_confirm =
-        matches!(item.stop_reason.as_str(), "pr_merged" | "no_diff_confirm");
-    let is_fixable_pr = matches!(
-        item.stop_reason.as_str(),
-        "ci_or_conflict" | "ci_failed" | "review_requested" | "pr_ci_failed" | "pr_review_comments"
-    );
-    let is_resumable = matches!(item.stop_reason.as_str(), "disconnected" | "rate_limit");
+fn candidate_key(project: &str, session: &str, pr: Option<u64>, stop: &str) -> String {
+    format!("{project}:{session}:{}:{stop}", pr.unwrap_or(0))
+}
 
-    let (action_kind, rule_suggests_autonomous) = if is_near_completion_confirm {
-        (ChiaActionKind::ConfirmNearCompletion, false)
-    } else if is_fixable_pr && perm.allows_auto_fix() {
-        (ChiaActionKind::AutoFixPr, true)
-    } else if is_resumable && perm.allows_auto_resume() {
-        (ChiaActionKind::AutoResume, true)
-    } else {
-        (ChiaActionKind::EscalateAttention, false)
-    };
+struct WorkSource<'a> {
+    project: &'a ProjectRecord,
+    item: Option<&'a ResidentAttentionItem>,
+    activity: Activity,
+    key: String,
+}
 
-    let progress_score = if item.pr_number.is_some() { 30 } else { 15 }
-        + rt.map(|r| (r.watched_pr_count as u64) * 5).unwrap_or(0);
-    let wait_mins = item.waiting_ms / 60_000;
-    let stall_score = wait_mins.min(120)
-        + if matches!(
-            item.stop_reason.as_str(),
-            "needs_input"
-                | "auth_required"
-                | "disconnected"
-                | "ci_or_conflict"
-                | "ci_failed"
-                | "pr_ci_failed"
-        ) {
-            40
-        } else {
-            15
+impl<'a> WorkSource<'a> {
+    fn attention(
+        project: &'a ProjectRecord,
+        item: &'a ResidentAttentionItem,
+        activity: Activity,
+    ) -> Self {
+        Self {
+            project,
+            item: Some(item),
+            activity,
+            key: candidate_key(
+                &project.id,
+                &item.session_id,
+                item.pr_number,
+                &item.stop_reason,
+            ),
         }
-        + rt.map(|r| (r.consecutive_failures as u64).min(5) * 10)
-            .unwrap_or(0);
-    let dependency_score = (item.blocked_work_count as u64).min(20) * 15;
-    let near_completion_score = if is_merged_pr {
-        120
-    } else if item.stop_reason == "no_diff_confirm" {
-        105
-    } else if item.pr_number.is_some() {
-        60
-    } else {
-        10
-    };
-    let total_score =
-        progress_score + stall_score + dependency_score + near_completion_score;
+    }
 
-    let reason = build_candidate_reason(
-        proj,
-        item,
-        action_kind,
-        rule_suggests_autonomous,
-        near_completion_score,
-    );
+    fn observation(&self, item: &'a ResidentAttentionItem) -> Observation<'a> {
+        Observation {
+            permission: self.project.resident_agent.permission.as_str(),
+            stop_reason: &item.stop_reason,
+            pr_number: item.pr_number,
+        }
+    }
 
-    ChiaCandidate {
-        project_id: proj.id.clone(),
-        project_name: proj.name.clone(),
-        session_id: item.session_id.clone(),
-        kind: item.kind.clone(),
-        epic_id: item.epic_id.clone(),
-        epic_name: item.epic_name.clone(),
-        title: item.title.clone(),
-        permission: perm.as_str().to_string(),
-        action_kind,
-        executable_autonomously: false,
-        reason,
-        factors: ChiaPriorityFactors {
-            progress_score,
-            stall_score,
-            dependency_score,
-            near_completion_score,
-            total_score,
-        },
-        pr_number: item.pr_number,
-        pr_url: item.pr_url.clone(),
-        stop_reason: item.stop_reason.clone(),
-        waiting_ms: item.waiting_ms,
-        blocked_work_count: item.blocked_work_count,
+    fn input(&self) -> Option<decision::Candidate<'_>> {
+        let Some(item) = self.item else {
+            return self.activity.monitoring(&self.key);
+        };
+        if item.project_id != self.project.id || item.session_id.trim().is_empty() {
+            return None;
+        }
+        Some(self.activity.attention(
+            &self.key,
+            self.observation(item),
+            item.waiting_ms,
+            item.blocked_work_count,
+        ))
+    }
+
+    fn materialize(&self, selection: decision::Decision) -> ChiaCandidate {
+        let project = self.project;
+        let (action_kind, reason) = if let Some(item) = self.item {
+            let action = self.observation(item).recommended(selection.disposition);
+            let reason = build_candidate_reason(
+                project,
+                item,
+                action,
+                action.is_automatic(),
+                selection.factors.near_completion_score,
+            );
+            (action, reason)
+        } else {
+            let a = self.activity;
+            let reason = format!(
+                "{}: 監視PR {}件 / 監視Issue {}件 / 未完了 {}件 を継続監視中",
+                project.name, a.watched_pr_count, a.watched_issue_count, a.incomplete_count,
+            );
+            (ChiaActionKind::Monitor, reason)
+        };
+        ChiaCandidate {
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            session_id: self.item.map_or_else(
+                || format!("project:{}", project.id),
+                |i| i.session_id.clone(),
+            ),
+            kind: self
+                .item
+                .map_or_else(|| "project".into(), |i| i.kind.clone()),
+            epic_id: self.item.and_then(|i| i.epic_id.clone()),
+            epic_name: self.item.and_then(|i| i.epic_name.clone()),
+            title: self
+                .item
+                .map_or_else(|| project.name.clone(), |i| i.title.clone()),
+            permission: project.resident_agent.permission.as_str().to_string(),
+            action_kind,
+            // 推奨と実行を分ける。モデルで選択した後、権限を検証するまで起動しない。
+            executable_autonomously: false,
+            reason,
+            factors: selection.factors,
+            pr_number: self.item.and_then(|i| i.pr_number),
+            pr_url: self.item.and_then(|i| i.pr_url.clone()),
+            stop_reason: self
+                .item
+                .map_or_else(|| "none".into(), |i| i.stop_reason.clone()),
+            waiting_ms: self.item.map_or(0, |i| i.waiting_ms),
+            blocked_work_count: self
+                .item
+                .map_or(self.activity.incomplete_count, |i| i.blocked_work_count),
+        }
     }
 }
 
-fn score_project_momentum_candidate(
-    proj: &ProjectRecord,
-    rt: Option<&ResidentProjectPersisted>,
-) -> Option<ChiaCandidate> {
-    let rt = rt?;
-    if rt.watched_pr_count == 0
-        && rt.watched_issue_count == 0
-        && rt.incomplete_count == 0
-        && rt.interrupted_count == 0
-    {
-        return None;
-    }
-    let progress_score =
-        (rt.watched_pr_count as u64) * 20 + (rt.watched_issue_count as u64) * 10;
-    let stall_score = (rt.interrupted_count as u64) * 25
-        + (rt.consecutive_failures as u64).min(5) * 10;
-    let dependency_score = (rt.incomplete_count as u64).min(10) * 5;
-    let near_completion_score = if rt.watched_pr_count > 0 { 40 } else { 5 };
-    let total_score =
-        progress_score + stall_score + dependency_score + near_completion_score;
-    let reason = format!(
-        "{}: 監視PR {}件 / 監視Issue {}件 / 未完了 {}件 を継続監視中",
-        proj.name, rt.watched_pr_count, rt.watched_issue_count, rt.incomplete_count
-    );
-    Some(ChiaCandidate {
-        project_id: proj.id.clone(),
-        project_name: proj.name.clone(),
-        session_id: format!("project:{}", proj.id),
-        kind: "project".to_string(),
-        epic_id: None,
-        epic_name: None,
-        title: proj.name.clone(),
-        permission: proj.resident_agent.permission.as_str().to_string(),
-        action_kind: ChiaActionKind::Monitor,
-        executable_autonomously: false,
-        reason,
-        factors: ChiaPriorityFactors {
-            progress_score,
-            stall_score,
-            dependency_score,
-            near_completion_score,
-            total_score,
-        },
-        pr_number: None,
-        pr_url: None,
-        stop_reason: "none".to_string(),
-        waiting_ms: 0,
-        blocked_work_count: rt.incomplete_count,
+fn activity_for(runtime: Option<&ResidentProjectPersisted>) -> Activity {
+    runtime.map_or_else(Activity::default, |rt| Activity {
+        watched_pr_count: rt.watched_pr_count,
+        watched_issue_count: rt.watched_issue_count,
+        incomplete_count: rt.incomplete_count,
+        interrupted_count: rt.interrupted_count,
+        consecutive_failures: rt.consecutive_failures,
     })
+}
+
+fn rank_candidates(
+    permitted: &[&ProjectRecord],
+    runtime: &BTreeMap<String, ResidentProjectPersisted>,
+    attention: &BTreeMap<String, Vec<ResidentAttentionItem>>,
+    paused: bool,
+) -> Vec<ChiaCandidate> {
+    let mut sources = Vec::new();
+    for project in permitted {
+        let activity = activity_for(runtime.get(&project.id));
+        let items = attention.get(&project.id).map_or(&[][..], Vec::as_slice);
+        if items.is_empty() {
+            sources.push(WorkSource {
+                project,
+                item: None,
+                activity,
+                key: candidate_key(
+                    &project.id,
+                    &format!("project:{}", project.id),
+                    None,
+                    "none",
+                ),
+            });
+        } else {
+            sources.extend(
+                items
+                    .iter()
+                    .map(|item| WorkSource::attention(project, item, activity)),
+            );
+        }
+    }
+    let (eligible, inputs): (Vec<_>, Vec<_>) = sources
+        .iter()
+        .filter_map(|source| source.input().map(|input| (source, input)))
+        .unzip();
+    decision::rank(&inputs, paused)
+        .into_iter()
+        .map(|decision| eligible[decision.index].materialize(decision))
+        .collect()
+}
+
+/// 同じセッション ID が別のエピックに移った場合も改めて選択する。
+fn candidate_scope(c: &ChiaCandidate) -> (&str, &str, &str, Option<&str>, Option<u64>, &str, &str) {
+    (
+        &c.project_id,
+        &c.session_id,
+        &c.kind,
+        c.epic_id.as_deref(),
+        c.pr_number,
+        &c.stop_reason,
+        &c.permission,
+    )
+}
+
+/// 一覧が変化したら以前の選択を破棄する。文字列の連結でなく各項目を照合する。
+fn align_snapshot(current: &mut [ChiaCandidate], previous: &[ChiaCandidate]) -> bool {
+    if current.is_empty() || current.len() != previous.len() {
+        return false;
+    }
+    let order: BTreeMap<_, _> = previous
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (candidate_scope(c), i))
+        .collect();
+    if order.len() != previous.len()
+        || current.iter().any(|c| {
+            let Some(&index) = order.get(&candidate_scope(c)) else {
+                return true;
+            };
+            let prior = &previous[index];
+            prior.executable_autonomously
+                && (!c.action_kind.is_automatic() || c.action_kind != prior.action_kind)
+        })
+    {
+        return false;
+    }
+    current.sort_by_key(|c| order.get(&candidate_scope(c)).copied());
+    true
+}
+
+/// 推論中に対象・権限・中断理由が変わっていないか、最新の監視情報と照合する。
+pub(crate) fn evaluation_is_current(
+    projects: &[ProjectRecord],
+    runtime: &BTreeMap<String, ResidentProjectPersisted>,
+    attention: &BTreeMap<String, Vec<ResidentAttentionItem>>,
+    previous: &[ChiaCandidate],
+) -> bool {
+    let permitted: Vec<_> = projects
+        .iter()
+        .filter(|p| p.resident_agent.enabled && !p.archived)
+        .collect();
+    align_snapshot(
+        &mut rank_candidates(&permitted, runtime, attention, false),
+        previous,
+    )
 }
 
 fn build_candidate_reason(
@@ -2673,235 +2548,146 @@ fn build_candidate_reason(
     }
 }
 
-struct ExplicitPlannedAction {
-    candidate_key: String,
-    action_kind: ChiaActionKind,
-    reason: String,
+fn parse_choice<'a>(
+    item: &'a JsonValue,
+    key_field: &str,
+    session_field: &str,
+) -> Result<Choice<'a>, String> {
+    let key = item
+        .get(key_field)
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .ok_or("候補キーは文字列で指定してください")
+        })
+        .transpose()?;
+    let session = item
+        .get(session_field)
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Chia 評価に {session_field} が必要です"))?;
+    let action = item
+        .get("actionKind")
+        .and_then(JsonValue::as_str)
+        .and_then(parse_action_kind)
+        .ok_or_else(|| "Chia 評価に不正な actionKind が指定されました".to_string())?;
+    Ok(Choice {
+        key,
+        session,
+        action,
+    })
 }
 
-fn resolve_candidate_index(
-    candidates: &[ChiaCandidate],
-    key: Option<&str>,
-    sid: &str,
-) -> Result<usize, String> {
-    if let Some(k) = key {
-        let idx = candidates
-            .iter()
-            .position(|c| c.candidate_key() == k)
-            .ok_or_else(|| "実在しない候補キーが指定されました".to_string())?;
-        if candidates[idx].session_id != sid {
-            return Err("指定された候補キーと selectedSessionId が矛盾しています".to_string());
+fn choice_error(error: SelectionError) -> String {
+    match error {
+        SelectionError::Paused => "Chia は停止中のため新しい行動を選択できません",
+        SelectionError::Missing => "対象の候補が存在しないか許可されていません",
+        SelectionError::Ambiguous => "対象が一意に定まりません。candidateKey を確認してください",
+        SelectionError::Mismatch => "指定された候補キーと selectedSessionId が矛盾しています",
+        SelectionError::Duplicate => "actions に重複した candidateKey があります",
+        SelectionError::Contradiction => "選択した行動と actions 内の指定が矛盾しています",
+        SelectionError::Invalid(ActionError::Missing) => "actionKind 'none' は指定できません",
+        SelectionError::Invalid(ActionError::Permission) => {
+            "権限に対して許可されない行動が指定されました"
         }
-        return Ok(idx);
+        SelectionError::Invalid(ActionError::Condition) => {
+            "対象状態に対して指定の行動は実行できません"
+        }
     }
-    let mut matched = candidates
+    .to_string()
+}
+
+fn choice_targets<'a>(
+    candidates: &'a [ChiaCandidate],
+    keys: &'a [String],
+    projects: &[ProjectRecord],
+) -> Vec<Target<'a>> {
+    let permissions: BTreeMap<_, _> = projects
         .iter()
-        .enumerate()
-        .filter(|(_, c)| c.session_id == sid)
-        .map(|(i, _)| i);
-    let Some(first) = matched.next() else {
-        return Err("実在しない候補セッションが指定されました".to_string());
-    };
-    if matched.next().is_some() {
-        return Err("複数候補が存在するため candidateKey の指定が必要です".to_string());
-    }
-    Ok(first)
+        .filter(|p| !p.archived && p.resident_agent.enabled)
+        .map(|p| (p.id.as_str(), p.resident_agent.permission.as_str()))
+        .collect();
+    candidates
+        .iter()
+        .zip(keys)
+        .map(|(c, key)| Target {
+            key,
+            session: &c.session_id,
+            observed: Observation {
+                permission: &c.permission,
+                stop_reason: &c.stop_reason,
+                pr_number: c.pr_number,
+            },
+            current_permission: permissions.get(c.project_id.as_str()).copied(),
+        })
+        .collect()
 }
 
-fn validate_action_for_candidate(
-    cand: &ChiaCandidate,
-    action_kind: ChiaActionKind,
-) -> Result<(), String> {
-    let perm = cand.permission.as_str();
-    let stop = cand.stop_reason.as_str();
-    match action_kind {
-        ChiaActionKind::AutoFixPr => {
-            if perm != "auto_fix" {
-                return Err(format!(
-                    "権限 '{perm}' に対して許可されない行動 'auto_fix_pr' が指定されました"
-                ));
-            }
-            let fixable = cand.pr_number.is_some()
-                && matches!(
-                    stop,
-                    "ci_or_conflict"
-                        | "ci_failed"
-                        | "review_requested"
-                        | "pr_ci_failed"
-                        | "pr_review_comments"
-                );
-            if !fixable {
-                return Err(format!(
-                    "対象状態 '{stop}' (pr={:?}) に対して 'auto_fix_pr' は実行できません",
-                    cand.pr_number
-                ));
-            }
-        }
-        ChiaActionKind::AutoResume => {
-            if !matches!(perm, "auto_resume" | "auto_fix") {
-                return Err(format!(
-                    "権限 '{perm}' に対して許可されない行動 'auto_resume' が指定されました"
-                ));
-            }
-            if !matches!(stop, "disconnected" | "rate_limit") {
-                return Err(format!(
-                    "対象状態 '{stop}' に対して 'auto_resume' は実行できません"
-                ));
-            }
-        }
-        ChiaActionKind::ConfirmNearCompletion => {
-            if !matches!(stop, "pr_merged" | "no_diff_confirm") {
-                return Err(format!(
-                    "対象状態 '{stop}' に対して 'confirm_near_completion' は適合しません"
-                ));
-            }
-        }
-        ChiaActionKind::EscalateAttention | ChiaActionKind::Monitor => {}
-        ChiaActionKind::None => {
-            return Err("actionKind 'none' は指定できません".to_string());
-        }
-    }
-    Ok(())
-}
-
-fn parse_explicit_actions(
+fn select_candidates(
     json: &JsonValue,
-    candidates: &[ChiaCandidate],
-    chosen_key: &str,
-    top_action_kind: ChiaActionKind,
-) -> Result<Vec<ExplicitPlannedAction>, String> {
-    let Some(raw_actions) = json.get("actions").or_else(|| json.get("plannedActions")) else {
-        return Ok(Vec::new());
+    candidates: Vec<ChiaCandidate>,
+    projects: &[ProjectRecord],
+    paused: bool,
+) -> Result<Vec<ChiaCandidate>, String> {
+    let primary = parse_choice(json, "selectedCandidateKey", "selectedSessionId")?;
+    let items: &[JsonValue] = match json.get("actions").or_else(|| json.get("plannedActions")) {
+        None | Some(JsonValue::Null) => &[],
+        Some(other) => other
+            .as_array()
+            .ok_or("Chia 評価の actions は配列である必要があります")?,
     };
-    if matches!(raw_actions, JsonValue::Null) {
-        return Ok(Vec::new());
-    }
-    let items = raw_actions
-        .as_array()
-        .ok_or_else(|| "Chia 評価の actions は配列である必要があります".to_string())?;
-    let mut out = Vec::new();
-    let mut seen_keys = HashSet::new();
-    for item in items {
-        let key = item
-            .get("candidateKey")
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let sid = item
-            .get("sessionId")
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "actions 要素に sessionId が必要です".to_string())?;
-        let action_raw = item
-            .get("actionKind")
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .ok_or_else(|| "actions 要素に actionKind が必要です".to_string())?;
-        let action_kind = parse_action_kind(action_raw)
-            .ok_or_else(|| "actions 要素に不正な actionKind が指定されました".to_string())?;
-        let idx = resolve_candidate_index(candidates, key, sid)?;
-        validate_action_for_candidate(&candidates[idx], action_kind)?;
-        let ck = candidates[idx].candidate_key();
-        if ck == chosen_key && action_kind != top_action_kind {
-            return Err(format!(
-                "selectedCandidateKey ({chosen_key}) の actionKind ({}) と actions 内の actionKind ({}) が矛盾しています",
-                top_action_kind.as_str(),
-                action_kind.as_str()
-            ));
-        }
-        if !seen_keys.insert(ck.clone()) {
-            return Err(format!("actions に重複した candidateKey があります: {ck}"));
-        }
-        let reason = item
-            .get("reason")
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        out.push(ExplicitPlannedAction {
-            candidate_key: ck,
-            action_kind,
-            reason,
-        });
-    }
-    Ok(out)
-}
-
-fn apply_candidate_order_and_actions(
-    candidates: &mut Vec<ChiaCandidate>,
-    json: &JsonValue,
-    selected_idx: usize,
-    chosen_key: &str,
-    action_kind: ChiaActionKind,
-    reason: &str,
-    explicit_actions: &[ExplicitPlannedAction],
-) {
-    if !explicit_actions.is_empty() {
-        candidates.sort_by_key(|c| {
-            let ck = c.candidate_key();
-            explicit_actions
-                .iter()
-                .position(|a| a.candidate_key == ck)
-                .map_or(usize::MAX, |i| i + 1)
-        });
-        for c in candidates.iter_mut() {
-            let ck = c.candidate_key();
-            if let Some(act) = explicit_actions.iter().find(|a| a.candidate_key == ck) {
-                c.action_kind = act.action_kind;
-                if !act.reason.is_empty() {
-                    c.reason = act.reason.clone();
-                }
-                c.executable_autonomously = matches!(
-                    act.action_kind,
-                    ChiaActionKind::AutoFixPr | ChiaActionKind::AutoResume
-                );
-            }
-        }
-        return;
-    }
-
-    if let Some(order_keys) = json
+    let explicit = items
+        .iter()
+        .map(|item| parse_choice(item, "candidateKey", "sessionId"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let keys: Vec<_> = candidates
+        .iter()
+        .map(ChiaCandidate::candidate_key)
+        .collect();
+    let targets = choice_targets(&candidates, &keys, projects);
+    let key_order = json
         .get("orderedCandidateKeys")
-        .and_then(JsonValue::as_array)
-    {
-        let ordered: Vec<&str> = order_keys.iter().filter_map(JsonValue::as_str).collect();
-        candidates.sort_by_key(|c| {
-            let ck = c.candidate_key();
-            if ck == chosen_key {
-                0
-            } else {
-                ordered
-                    .iter()
-                    .position(|k| *k == ck)
-                    .map_or(usize::MAX, |i| i + 1)
-            }
-        });
-    } else if let Some(order_arr) = json.get("orderedSessionIds").and_then(JsonValue::as_array) {
-        let ordered_ids: Vec<&str> = order_arr.iter().filter_map(JsonValue::as_str).collect();
-        candidates.sort_by_key(|c| {
-            if c.candidate_key() == chosen_key {
-                0
-            } else {
-                ordered_ids
-                    .iter()
-                    .position(|id| *id == c.session_id)
-                    .map_or(usize::MAX, |i| i + 1)
-            }
-        });
-    } else if selected_idx > 0 {
-        let chosen = candidates.remove(selected_idx);
-        candidates.insert(0, chosen);
-    }
+        .and_then(JsonValue::as_array);
+    let hints: Vec<_> = key_order
+        .or_else(|| json.get("orderedSessionIds").and_then(JsonValue::as_array))
+        .into_iter()
+        .flatten()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    let order = if key_order.is_some() {
+        Preference::Keys(&hints)
+    } else {
+        Preference::Sessions(&hints)
+    };
+    let selected =
+        selection::select(&targets, primary, &explicit, order, paused).map_err(choice_error)?;
 
-    if let Some(top) = candidates.first_mut() {
-        top.action_kind = action_kind;
-        top.reason = reason.to_string();
-        top.executable_autonomously = matches!(
-            action_kind,
-            ChiaActionKind::AutoFixPr | ChiaActionKind::AutoResume
-        );
+    let mut slots: Vec<_> = candidates.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(slots.len());
+    for selection in selected {
+        let mut c = slots
+            .get_mut(selection.index)
+            .and_then(Option::take)
+            .ok_or_else(|| choice_error(SelectionError::Duplicate))?;
+        c.executable_autonomously = false;
+        if let Some(action) = selection.action {
+            c.action_kind = action;
+            c.executable_autonomously = action.is_automatic();
+            let instruction = selection.explicit_index.map_or(json, |n| &items[n]);
+            if let Some(reason) = instruction
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                c.reason = reason.to_string();
+            }
+        }
+        ordered.push(c);
     }
+    Ok(ordered)
 }
 
 fn determine_lifecycle_state(
@@ -2911,37 +2697,20 @@ fn determine_lifecycle_state(
     in_flight_projects: &HashSet<String>,
     candidates: &[ChiaCandidate],
 ) -> ChiaLifecycleState {
-    if global_paused {
-        return ChiaLifecycleState::Paused;
-    }
-    if permitted.is_empty() {
-        return ChiaLifecycleState::Disabled;
-    }
-    if !in_flight_projects.is_empty() || candidates.iter().any(|c| c.executable_autonomously) {
-        return ChiaLifecycleState::Acting;
-    }
-    if candidates
-        .iter()
-        .any(|c| matches!(c.action_kind, ChiaActionKind::ConfirmNearCompletion | ChiaActionKind::EscalateAttention))
-    {
-        return ChiaLifecycleState::WaitingHuman;
-    }
-    let has_activity = !candidates.is_empty()
-        || permitted.iter().any(|p| {
-            runtime_projects
-                .get(&p.id)
-                .map(|r| {
-                    r.watched_pr_count > 0
-                        || r.watched_issue_count > 0
-                        || r.incomplete_count > 0
-                })
-                .unwrap_or(false)
-        });
-    if has_activity {
-        ChiaLifecycleState::Monitoring
-    } else {
-        ChiaLifecycleState::Idle
-    }
+    let has_activity = permitted.iter().any(|p| {
+        runtime_projects.get(&p.id).is_some_and(|r| {
+            r.watched_pr_count > 0 || r.watched_issue_count > 0 || r.incomplete_count > 0
+        })
+    });
+    resident::lifecycle(
+        global_paused,
+        permitted.len(),
+        in_flight_projects.len(),
+        has_activity,
+        candidates
+            .iter()
+            .map(|c| (c.action_kind, c.executable_autonomously)),
+    )
 }
 
 fn build_decision_summary(
@@ -2996,6 +2765,16 @@ mod tests {
     use crate::server::LocalBridgeServer;
     use crate::DesktopAppState;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn score_attention_candidate(
+        project: &ProjectRecord,
+        item: &ResidentAttentionItem,
+        runtime: Option<&ResidentProjectPersisted>,
+    ) -> ChiaCandidate {
+        let source = WorkSource::attention(project, item, activity_for(runtime));
+        let input = source.input().expect("有効な観測");
+        source.materialize(decision::decide(&[input], false).expect("判断対象"))
+    }
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -3398,17 +3177,106 @@ mod tests {
         let _ = fs::remove_dir_all(&repo);
     }
 
+    // 失敗時にもモックの待機を解除する。
+    struct HoldMock(PathBuf);
+
+    impl HoldMock {
+        fn new(path: PathBuf) -> Self {
+            fs::write(&path, "hold").expect("モックの待機");
+            Self(path)
+        }
+    }
+
+    impl Drop for HoldMock {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn assert_abort_requires_a_running_attempt(state: &DesktopAppState, tasks: &[JsonValue]) {
+        // 実行中の調査だけ中断できる。依存先を待つ作業は完了通知でも中断通知でも変更しない。
+        for (index, t) in tasks.iter().enumerate() {
+            let active = index == 0;
+            assert_eq!(
+                t.get("status").and_then(JsonValue::as_str),
+                Some(if active { "running" } else { "queued" })
+            );
+            let tid = t.get("id").and_then(JsonValue::as_str).expect("tid");
+            let fake_ok = JsonObjectBuilder::new()
+                .str("taskId", tid)
+                .bool_val("success", true)
+                .str("summary", "完了")
+                .build_string();
+            let fc_raw = LocalBridgeServer::route_request(
+                state,
+                "POST",
+                "/api/chia/bots/complete",
+                &fake_ok,
+            );
+            assert_eq!(
+                JsonValue::parse(&fc_raw)
+                    .expect("fc")
+                    .get("status")
+                    .and_then(JsonValue::as_str),
+                Some("error"),
+                "tid={tid}, fc_raw={fc_raw}"
+            );
+            let attempt = t
+                .get("attemptId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            assert_eq!(!attempt.is_empty(), active);
+            let abort_body = JsonObjectBuilder::new()
+                .str("taskId", tid)
+                .str("attemptId", attempt)
+                .bool_val("success", false)
+                .str("summary", "中断")
+                .build_string();
+            let c_raw = LocalBridgeServer::route_request(
+                state,
+                "POST",
+                "/api/chia/bots/complete",
+                &abort_body,
+            );
+            assert_eq!(
+                JsonValue::parse(&c_raw)
+                    .expect("c")
+                    .get("status")
+                    .and_then(JsonValue::as_str),
+                Some(if active { "ok" } else { "error" }),
+                "tid={tid}, c_raw={c_raw}"
+            );
+            if !active {
+                let mgr = lock_or_recover(&state.resident_agent);
+                let task = mgr.chia.bots.tasks.iter().find(|task| task.id == tid);
+                assert_eq!(task.map(|task| task.status.as_str()), Some("queued"));
+            }
+        }
+    }
+
     #[test]
     fn test_chia_e2e_autonomous_delegation_karte_growth_and_boundaries() {
-        let repo_a = make_temp_dir("chia-e2e-a");
+        // 実行ワークツリーの作成に失敗して全件が待機のままでは、中断経路を試験できない。
+        let (mock_root, repo_a) =
+            crate::chia_bots::tests::init_git_repo_with_mock_codex("chia-e2e-llm");
         let repo_b = make_temp_dir("chia-e2e-b");
         fs::create_dir_all(repo_a.join(".chiasma")).expect("mkdir a");
         fs::create_dir_all(repo_b.join(".chiasma")).expect("mkdir b");
 
         let state = DesktopAppState::with_workspace_override(&repo_a.to_string_lossy(), true);
-        let _mock_llm = crate::chia_bots::tests::install_mock_chia_llm_for_test(&state, "chia-e2e-llm");
-        let hold_flag = _mock_llm.join("bin/hold.flag");
-        fs::write(&hold_flag, "hold").expect("hold");
+        {
+            let mut tools = lock_or_recover(&state.toolchains);
+            let codex = tools
+                .iter_mut()
+                .find(|t| t.id == "codex")
+                .expect("試験用のCLI");
+            codex.available = true;
+            codex.binary_path = Some(mock_root.join("bin/codex").to_string_lossy().into_owned());
+        }
+        state.save_global_settings_json(
+            r#"{"defaultConductorAgent":"codex","defaultConductorModelId":"gpt-6.3-astra","defaultConductorEffort":"high"}"#,
+        ).expect("試験用のモデル");
+        let hold = HoldMock::new(mock_root.join("bin/hold.flag"));
         let chiasma_home = state.chiasma_home_dir();
         {
             let mut reg = lock_or_recover(&state.project_registry);
@@ -3445,7 +3313,10 @@ mod tests {
             r#"{"projectId":"e2e-a","sessionId":"s-e2e-1","objective":"CI失敗を修正する"}"#,
         );
         let d_json = JsonValue::parse(&d_raw).expect("delegate");
-        let tasks = d_json.get("tasks").and_then(JsonValue::as_array).expect("tasks");
+        let tasks = d_json
+            .get("tasks")
+            .and_then(JsonValue::as_array)
+            .expect("tasks");
         assert_eq!(tasks.len(), 3);
 
         // 2. Duplicate delegation is prevented
@@ -3465,38 +3336,8 @@ mod tests {
             0
         );
 
-        // 3. Unverified complete without real process completion is rejected; aborting with success:false is allowed
-        for t in tasks {
-            let tid = t.get("id").and_then(JsonValue::as_str).expect("tid");
-            let fake_ok = JsonObjectBuilder::new()
-                .str("taskId", tid)
-                .bool_val("success", true)
-                .str("summary", "完了")
-                .build_string();
-            let fc_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &fake_ok);
-            assert_eq!(
-                JsonValue::parse(&fc_raw)
-                    .expect("fc")
-                    .get("status")
-                    .and_then(JsonValue::as_str),
-                Some("error"),
-                "tid={tid}, fc_raw={fc_raw}"
-            );
-            let abort_body = JsonObjectBuilder::new()
-                .str("taskId", tid)
-                .bool_val("success", false)
-                .str("summary", "中断")
-                .build_string();
-            let c_raw = LocalBridgeServer::route_request(&state, "POST", "/api/chia/bots/complete", &abort_body);
-            assert_eq!(
-                JsonValue::parse(&c_raw)
-                    .expect("c")
-                    .get("status")
-                    .and_then(JsonValue::as_str),
-                Some("ok")
-            );
-        }
-        let _ = fs::remove_file(&hold_flag);
+        assert_abort_requires_a_running_attempt(&state, tasks);
+        drop(hold);
 
         // 4. Permission downgrade on Project A (AutoFix -> Observe) restricts new delegation to read-only Researcher
         {
@@ -3542,9 +3383,15 @@ mod tests {
             r#"{"enabled":false}"#,
         );
         let del_body = JsonObjectBuilder::new().str("id", &kid).build_string();
-        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/chia/karte/delete", &del_body);
+        let _ =
+            LocalBridgeServer::route_request(&state, "POST", "/api/chia/karte/delete", &del_body);
 
-        let _ = LocalBridgeServer::route_request(&state, "POST", "/api/chia/pause", r#"{"paused":true}"#);
+        let _ = LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/pause",
+            r#"{"paused":true}"#,
+        );
         drop(state);
 
         // 6. Restart persistence check
@@ -3554,7 +3401,7 @@ mod tests {
         assert!(reloaded.chia.karte.entries.is_empty());
         assert!(!reloaded.chia.bots.tasks.is_empty());
 
-        let _ = fs::remove_dir_all(&repo_a);
+        let _ = fs::remove_dir_all(&mock_root);
         let _ = fs::remove_dir_all(&repo_b);
     }
 
@@ -3778,10 +3625,8 @@ mod tests {
         assert!(coord.candidates.iter().all(|c| !c.executable_autonomously));
     }
 
-    #[test]
-    fn test_rejects_contradictory_actions_and_invalid_actions_type() {
-        let proj = make_project("p1", "P1", Path::new("/tmp/p1"), true, ResidentPermission::AutoFix);
-        let item = ResidentAttentionItem {
+    fn disconnected_attention() -> ResidentAttentionItem {
+        ResidentAttentionItem {
             project_id: "p1".to_string(),
             project_name: "P1".to_string(),
             session_id: "s1".to_string(),
@@ -3799,7 +3644,318 @@ mod tests {
             waiting_ms: 1000,
             blocked_work_count: 0,
             priority_score: 100,
-        };
+        }
+    }
+
+    #[cfg(unix)]
+    fn concurrent_evaluation_state(root: &Path) -> Result<std::sync::Arc<DesktopAppState>, String> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(root.join(".chiasma")).map_err(|e| e.to_string())?;
+        let binary = root.join("claude");
+        // 先に始まった推論の返答だけを保留し、後から始める手動評価を先に確定する。
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+if mkdir "$dir/started" 2>/dev/null; then
+  while [ -f "$dir/hold" ]; do sleep 0.02; done
+  if [ -f "$dir/failure" ]; then
+    echo 'temporary failure' >&2
+    exit 1
+  fi
+  echo '{"summary":"old","selectedSessionId":"s1","actionKind":"auto_resume","reason":"old"}'
+elif [ -f "$dir/failure" ]; then
+  echo '{"summary":"new","selectedSessionId":"s1","actionKind":"auto_resume","reason":"new"}'
+else
+  echo '{"summary":"new","selectedSessionId":"s1","actionKind":"monitor","reason":"new"}'
+fi
+"#,
+        )
+        .map_err(|e| e.to_string())?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        let state = std::sync::Arc::new(DesktopAppState::with_workspace_override(
+            &root.to_string_lossy(),
+            true,
+        ));
+        {
+            let mut tools = lock_or_recover(&state.toolchains);
+            let tool = tools
+                .iter_mut()
+                .find(|t| t.id == "claude_code")
+                .ok_or("試験用のCLI")?;
+            tool.available = true;
+            tool.binary_path = Some(binary.to_string_lossy().into_owned());
+        }
+        state.save_global_settings_json(
+            r#"{"chiaModelMode":"custom","chiaAgent":"claude_code","chiaModelId":"claude-opus-5.5","chiaEffort":"high"}"#,
+        )?;
+        lock_or_recover(&state.project_registry).projects = vec![make_project(
+            "p1",
+            "P1",
+            root,
+            true,
+            ResidentPermission::AutoResume,
+        )];
+        lock_or_recover(&state.resident_agent)
+            .attention_by_project
+            .insert("p1".into(), vec![disconnected_attention()]);
+        Ok(state)
+    }
+
+    #[cfg(unix)]
+    fn run_overlapping_evaluations(old_fails: bool) -> Result<(), String> {
+        let root = make_temp_dir("chia-overlap");
+        let state = concurrent_evaluation_state(&root)?;
+        if old_fails {
+            fs::write(root.join("failure"), "fail").map_err(|e| e.to_string())?;
+        }
+        let hold = HoldMock::new(root.join("hold"));
+        let worker = std::sync::Arc::clone(&state);
+        let old = std::thread::spawn(move || worker.evaluate_chia_with_llm(false));
+        let start = std::time::Instant::now();
+        while !root.join("started").is_dir() {
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                return Err("先行する評価が開始されませんでした".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let fresh = JsonValue::parse(&state.evaluate_chia_now())?;
+        assert_eq!(
+            fresh
+                .pointer("/decision/summary")
+                .and_then(JsonValue::as_str),
+            Some("new")
+        );
+        let generation = lock_or_recover(&state.resident_agent).chia_evaluation_generation;
+        drop(hold);
+        old.join().map_err(|_| "先行評価の終了")?;
+        let context = state.chia_effective_provider_context();
+        {
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert!(mgr.chia_evaluation_current(generation, &context));
+            assert_eq!(mgr.chia.decision.summary, "new");
+            assert!(mgr.chia.last_llm_error.is_none());
+            assert!(mgr.chia.history.iter().all(|h| h.summary != "old"));
+            assert_eq!(mgr.chia.candidates[0].executable_autonomously, old_fails);
+        }
+        drop(state);
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_late_automatic_decision_cannot_replace_manual_monitor() -> Result<(), String> {
+        run_overlapping_evaluations(false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_late_failure_cannot_revoke_manual_success() -> Result<(), String> {
+        run_overlapping_evaluations(true)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_chia_cache_requires_unchanged_provider_account_model_and_effort() -> Result<(), String>
+    {
+        let root = make_temp_dir("chia-provider-cache");
+        let state = concurrent_evaluation_state(&root)?;
+        let _ = state.evaluate_chia_now();
+        let context = state.chia_effective_provider_context();
+        let mut generation = lock_or_recover(&state.resident_agent).chia_evaluation_generation;
+        let _ = state.evaluate_chia_with_llm(false);
+        assert!(
+            lock_or_recover(&state.resident_agent).chia_evaluation_current(generation, &context)
+        );
+        for changed in 0..4 {
+            let mut prior = context.clone();
+            let fields = [&mut prior.0, &mut prior.1, &mut prior.2, &mut prior.3];
+            fields[changed].push_str("-prior");
+            {
+                let mut mgr = lock_or_recover(&state.resident_agent);
+                mgr.chia_evaluation_context = Some(prior);
+                assert!(!mgr.chia_evaluation_current(generation, &context));
+            }
+            let _ = state.evaluate_chia_with_llm(false);
+            let mgr = lock_or_recover(&state.resident_agent);
+            assert_ne!(mgr.chia_evaluation_generation, generation);
+            generation = mgr.chia_evaluation_generation;
+            assert!(mgr.chia_evaluation_current(generation, &context));
+        }
+        drop(state);
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    fn selected_coordinator() -> Result<(ChiaCoordinator, ProjectRecord), String> {
+        let project = make_project(
+            "p1",
+            "P1",
+            Path::new("p1"),
+            true,
+            ResidentPermission::AutoResume,
+        );
+        let projects = std::slice::from_ref(&project);
+        let attention = BTreeMap::from([(project.id.clone(), vec![disconnected_attention()])]);
+        let runtime = BTreeMap::new();
+        let in_flight = HashSet::new();
+        let mut coord = ChiaCoordinator::default();
+        let (fp, candidates) = coord
+            .collect_llm_evaluation_snapshot(
+                projects, &runtime, &attention, &in_flight, 0, false, 100,
+            )
+            .ok_or("評価対象が見つかりません")?;
+        assert_eq!(candidates[0].action_kind, ChiaActionKind::AutoResume);
+        assert!(!candidates[0].executable_autonomously);
+        let raw = r#"{"summary":"再開を選択","selectedSessionId":"s1","actionKind":"auto_resume","reason":"切断"}"#;
+        coord.apply_llm_evaluation(
+            raw, projects, &runtime, &in_flight, candidates, fp, 0, false, 101,
+        )?;
+        assert_eq!(coord.decision.state, ChiaLifecycleState::Acting);
+        assert!(coord.candidates[0].executable_autonomously);
+        Ok((coord, project))
+    }
+
+    fn assert_selection_revoked(coord: &ChiaCoordinator) {
+        assert_eq!(coord.last_llm_fingerprint, None);
+        assert!(coord
+            .candidates
+            .iter()
+            .chain(coord.decision.top_candidate.iter())
+            .all(|c| !c.executable_autonomously));
+    }
+
+    #[test]
+    fn test_chia_revalidates_the_live_scope_before_reusing_any_action() -> Result<(), String> {
+        let (mut coord, mut project) = selected_coordinator()?;
+        let runtime = BTreeMap::new();
+        let in_flight = HashSet::new();
+        let mut item = disconnected_attention();
+        item.waiting_ms = 5_000;
+        let attention = BTreeMap::from([(project.id.clone(), vec![item.clone()])]);
+        let projects = std::slice::from_ref(&project);
+        assert!(evaluation_is_current(
+            projects,
+            &runtime,
+            &attention,
+            &coord.candidates
+        ));
+        coord.evaluate_cross_project(projects, &runtime, &attention, &in_flight, false, 102);
+        let top = coord.decision.top_candidate.as_ref().ok_or("優先候補")?;
+        assert!(top.executable_autonomously);
+        assert_eq!(top.waiting_ms, 5_000);
+        let mut removed = coord.clone();
+        removed.evaluate_cross_project(
+            projects,
+            &runtime,
+            &BTreeMap::new(),
+            &in_flight,
+            false,
+            103,
+        );
+        assert_selection_revoked(&removed);
+        assert!(removed.decision.top_candidate.is_none());
+        let mut moved = item.clone();
+        moved.epic_id = Some("other".into());
+        let moved = BTreeMap::from([(project.id.clone(), vec![moved])]);
+        assert!(!evaluation_is_current(projects, &runtime, &moved, &coord.candidates));
+        assert_ne!(
+            coord.evaluation_fingerprint(&coord.candidates),
+            coord.evaluation_fingerprint(&rank_candidates(&[&project], &runtime, &moved, false))
+        );
+        item.stop_reason = "auth_required".into();
+        let changed = BTreeMap::from([(project.id.clone(), vec![item])]);
+        assert!(!evaluation_is_current(
+            projects,
+            &runtime,
+            &changed,
+            &coord.candidates
+        ));
+        project.resident_agent.permission = ResidentPermission::Observe;
+        let projects = std::slice::from_ref(&project);
+        assert!(!evaluation_is_current(
+            projects,
+            &runtime,
+            &attention,
+            &coord.candidates
+        ));
+        coord.evaluate_cross_project(projects, &runtime, &attention, &in_flight, false, 103);
+        assert_selection_revoked(&coord);
+        assert_eq!(coord.decision.state, ChiaLifecycleState::WaitingHuman);
+        Ok(())
+    }
+
+    #[test]
+    fn test_chia_pause_and_resume_require_a_fresh_selection() -> Result<(), String> {
+        let (mut coord, project) = selected_coordinator()?;
+        coord.record_pause_change(true, 102);
+        assert_selection_revoked(&coord);
+        coord.record_pause_change(false, 103);
+        let attention = BTreeMap::from([(project.id.clone(), vec![disconnected_attention()])]);
+        coord.evaluate_cross_project(
+            &[project],
+            &BTreeMap::new(),
+            &attention,
+            &HashSet::new(),
+            false,
+            104,
+        );
+        assert_selection_revoked(&coord);
+        assert_eq!(coord.decision.state, ChiaLifecycleState::Monitoring);
+        Ok(())
+    }
+
+    #[test]
+    fn test_chia_restart_and_invalid_output_cannot_reuse_authorization() -> Result<(), String> {
+        let (mut coord, project) = selected_coordinator()?;
+        let root = make_temp_dir("chia-selection-restart");
+        coord.save(&root)?;
+        let restored = ChiaCoordinator::load(&root);
+        fs::remove_dir_all(root).map_err(|err| err.to_string())?;
+        assert_selection_revoked(&restored);
+        assert_eq!(restored.decision.state, ChiaLifecycleState::Monitoring);
+        assert_eq!(restored.candidates.len(), 1);
+        assert!(coord
+            .apply_llm_evaluation(
+                "{}",
+                &[project],
+                &BTreeMap::new(),
+                &HashSet::new(),
+                coord.candidates.clone(),
+                "invalid".into(),
+                0,
+                false,
+                104,
+            )
+            .is_err());
+        assert_selection_revoked(&coord);
+        Ok(())
+    }
+
+    #[test]
+    fn test_chia_rejects_ambiguous_or_foreign_work_and_malformed_keys() -> Result<(), String> {
+        let (coord, project) = selected_coordinator()?;
+        let mut foreign = disconnected_attention();
+        foreign.project_id = "p2".into();
+        let attention = BTreeMap::from([(
+            project.id.clone(),
+            vec![foreign, disconnected_attention(), disconnected_attention()],
+        )]);
+        assert_eq!(
+            rank_candidates(&[&project], &BTreeMap::new(), &attention, false).len(),
+            0
+        );
+        let bad_key = JsonValue::parse(
+            r#"{"selectedCandidateKey":7,"selectedSessionId":"s1","actionKind":"auto_resume"}"#,
+        )?;
+        assert!(select_candidates(&bad_key, coord.candidates, &[project], false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_rejects_contradictory_actions_and_invalid_actions_type() {
+        let proj = make_project("p1", "P1", Path::new("/tmp/p1"), true, ResidentPermission::AutoFix);
+        let item = disconnected_attention();
         let cand = score_attention_candidate(&proj, &item, None);
         let key = cand.candidate_key();
         let rt = BTreeMap::new();

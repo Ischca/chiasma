@@ -3,6 +3,7 @@ use crate::provider_accounts::{
 };
 use crate::provider_accounts_api::{assemble_provider_status, AccountProbe, ProviderAccountsInfo};
 use crate::DesktopAppState;
+use chiasma_agent_core::provider::Provider;
 use agent_kanban_core::{
     json::JsonValue as J,
     lock_or_recover,
@@ -133,12 +134,11 @@ pub const ANTIGRAVITY_LOGIN_COMMAND: &str = "agy";
 /// Maps a provider id to its fixed login command, so the frontend never sends a shell string.
 #[must_use]
 pub fn login_command_for_agent(agent: &str) -> Option<&'static str> {
-    match agent {
-        "codex" => Some(CODEX_LOGIN_COMMAND),
-        "claude_code" => Some(CLAUDE_LOGIN_COMMAND),
-        "antigravity" => Some(ANTIGRAVITY_LOGIN_COMMAND),
-        _ => None,
-    }
+    Some(match Provider::from_key(agent)? {
+        Provider::Codex => CODEX_LOGIN_COMMAND,
+        Provider::ClaudeCode => CLAUDE_LOGIN_COMMAND,
+        Provider::Antigravity => ANTIGRAVITY_LOGIN_COMMAND,
+    })
 }
 
 fn applescript_string_literal(raw: &str) -> String {
