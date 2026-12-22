@@ -14,7 +14,7 @@ import {
   deriveBotAvatarConfig,
   toBotRoleSafe,
 } from "./ChiaAvatar";
-import { formatEpochShort } from "./ChiaActivityPanel";
+import { formatEpochShort } from "../lib/epochFormat";
 import type { ChiaWorkspaceTab } from "./ChiaWorkspace";
 import { IconClose } from "./Icons";
 import { WorkEntityKindIcon, WorkEntityRow } from "./WorkEntityRow";

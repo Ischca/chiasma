@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   clearChiaChatHistory,
   fetchChiaChatHistory,
@@ -10,6 +10,7 @@ import {
   type ChiaChatMessage,
   type ChiaHistoryEntry,
   type ChiaKarteResponse,
+  type ChiaOperationRecord,
   type ChiaOperationsResponse,
   type ChiaRuntimeSummary,
   type ChiaStatusResponse,
@@ -17,14 +18,15 @@ import {
 import { isImeComposingEvent } from "../lib/ime";
 import type { ResidentPermission, ResidentStatusResponse } from "../lib/residentAgent";
 import { formatChiaOutcomeLabel } from "../lib/chiaLabels";
+import { formatEpochShort } from "../lib/epochFormat";
+import type { ActivityItem, ConversationItem } from "../lib/workEntity";
+import { CHIA_RESIDENT_TITLE } from "../lib/workEntityAdapters/chiaResident";
+import { toActivityItems, toConversationItem } from "../lib/workEntityAdapters/chiaHistory";
+import { ActivityList } from "./ActivityList";
+import { ConversationView, findPrecedingUserText } from "./ConversationView";
 import { WorkEntityKindIcon } from "./WorkEntityRow";
 import { useChiaResidentEntity, WorkEntityStatusPill } from "./WorkEntityStatusPill";
-import {
-  ChiaApprovalsPanel,
-  ChiaHistoryPanel,
-  ChiaProposalsPanel,
-  formatEpochShort,
-} from "./ChiaActivityPanel";
+import { ChiaApprovalsPanel, ChiaProposalsPanel } from "./ChiaActivityPanel";
 import { ChiaKarteSection, type CorrectChiaKarteHandler } from "./ChiaKarteSection";
 import { ChiaPermissionsPanel } from "./ChiaPermissionsPanel";
 
@@ -62,6 +64,8 @@ export interface ChiaWorkspaceProps {
   onDeleteChiaKarteEntry?: ((id: string) => void) | undefined;
 }
 
+const EMPTY_RECORDS: readonly ChiaOperationRecord[] = [];
+
 const BOT_ROLE_LABELS: Record<string, string> = {
   researcher: "調査",
   developer: "開発",
@@ -75,14 +79,10 @@ const QUICK_PROMPTS = [
   "止まっている作業を整理して",
 ];
 
-function findPrecedingUserMessage(messages: readonly ChiaChatMessage[], idx: number): string {
-  for (let i = idx - 1; i >= 0; i -= 1) {
-    const candidate = messages[i];
-    if (candidate && candidate.role === "user" && candidate.content.trim()) {
-      return candidate.content;
-    }
-  }
-  return "今何をしている？";
+const DEFAULT_RETRY_PROMPT = "今何をしている？";
+
+function copyText(text: string): void {
+  navigator.clipboard.writeText(text).catch(() => undefined);
 }
 
 function resolveInactiveActionFlags(
@@ -166,7 +166,7 @@ function ChiaInactiveBanner(props: {
 }
 
 function ChiaChatPanel(props: {
-  messages: readonly ChiaChatMessage[];
+  messages: readonly ConversationItem[];
   chiaBots: ChiaBotsResponse | null;
   loading: boolean;
   sending: boolean;
@@ -238,41 +238,14 @@ function ChiaChatPanel(props: {
             Chia に現在の稼働状況や動かない理由を尋ねたり、調査・整理の作業を依頼できます。
           </div>
         ) : (
-          messages.map((m, idx) => (
-            <div
-              key={m.id}
-              className={`chia-chat-bubble chia-chat-bubble--${m.role}`}
-              data-testid={`chia-chat-msg-${m.role}`}
-            >
-              <div className="chia-chat-meta">
-                <span>{m.role === "user" ? "あなた" : "Chia"}</span>
-                <span>{formatEpochShort(m.timestampEpoch)}</span>
-                {m.provider && <span className="chia-badge">{m.provider}</span>}
-              </div>
-              <div className="chia-chat-content">{m.content}</div>
-              {m.delegatedTasks.length > 0 && (
-                <div className="chia-chat-delegated">
-                  委任タスク: {m.delegatedTasks.join(", ")}
-                </div>
-              )}
-              {m.llmError && (
-                <div className="chia-chat-err-detail" data-testid="chia-chat-llm-error">
-                  <span>{m.llmError.kindLabel}: {m.llmError.reason}</span>
-                  {m.llmError.retryable && (
-                    <button
-                      type="button"
-                      style={{ outline: "none" }}
-                      className="chia-btn chia-btn--subtle"
-                      data-testid="chia-chat-retry-btn"
-                      onClick={() => onSend(findPrecedingUserMessage(messages, idx))}
-                    >
-                      再試行
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          ))
+          <ConversationView
+            items={messages}
+            userLabel="あなた"
+            assistantLabel={CHIA_RESIDENT_TITLE}
+            testIdPrefix="chia-chat"
+            onCopyText={copyText}
+            onRetry={(index) => onSend(findPrecedingUserText(messages, index) ?? DEFAULT_RETRY_PROMPT)}
+          />
         )}
       </div>
 
@@ -419,7 +392,7 @@ function ChiaKarteTabView(props: {
 
 function ChiaWorkspaceBody(props: {
   tab: ChiaWorkspaceTab;
-  messages: readonly ChiaChatMessage[];
+  messages: readonly ConversationItem[];
   chiaBots: ChiaBotsResponse | null;
   loading: boolean;
   sending: boolean;
@@ -428,7 +401,7 @@ function ChiaWorkspaceBody(props: {
   setDraft: React.Dispatch<React.SetStateAction<string>>;
   onSend: (text?: string) => void;
   onClear: () => void;
-  history: readonly ChiaHistoryEntry[];
+  activity: readonly ActivityItem[];
   ops: ChiaOperationsResponse | null;
   projects: readonly import("../lib/residentAgent").ResidentProjectStatus[];
   refreshEverything: () => Promise<void>;
@@ -457,7 +430,14 @@ function ChiaWorkspaceBody(props: {
     );
   }
   if (tab === "history") {
-    return <ChiaHistoryPanel history={props.history} records={props.ops?.records ?? []} />;
+    return (
+      <ActivityList
+        items={props.activity}
+        emptyText="活動履歴はまだありません。"
+        testId="chia-history-panel"
+        emptyTestId="chia-history-empty"
+      />
+    );
   }
   if (tab === "proposals") {
     return (
@@ -578,10 +558,14 @@ function useChiaWorkspaceData(params: {
     });
   };
 
+  const conversation = useMemo(() => messages.map(toConversationItem), [messages]);
+  const activity = useMemo(() => toActivityItems(history, ops?.records ?? EMPTY_RECORDS), [history, ops]);
+
   return {
     tab,
     setTab,
-    messages,
+    conversation,
+    activity,
     runtimeSummary,
     history,
     ops,
@@ -740,7 +724,7 @@ export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
       <div className="chia-ws-body">
         <ChiaWorkspaceBody
           tab={state.tab}
-          messages={state.messages}
+          messages={state.conversation}
           chiaBots={props.chiaBots}
           loading={state.loading}
           sending={state.sending}
@@ -749,7 +733,7 @@ export const ChiaWorkspace = React.memo<ChiaWorkspaceProps>((props) => {
           setDraft={state.setDraft}
           onSend={state.handleSend}
           onClear={state.handleClear}
-          history={state.history}
+          activity={state.activity}
           ops={state.ops}
           projects={projects}
           refreshEverything={state.refreshEverything}

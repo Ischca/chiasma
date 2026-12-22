@@ -233,59 +233,6 @@
   background: var(--surface-work);
 }
 
-.chia-chat-bubble {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 10px 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-composer);
-  max-width: 92%;
-}
-
-.chia-chat-bubble--user {
-  align-self: flex-end;
-  border-color: rgba(96, 165, 250, 0.35);
-}
-
-.chia-chat-bubble--assistant {
-  align-self: flex-start;
-}
-
-.chia-chat-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.chia-chat-content {
-  font-size: 13.5px;
-  line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.chia-chat-delegated {
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.chia-chat-err-detail {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 4px;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid rgba(248, 113, 113, 0.4);
-  background: rgba(248, 113, 113, 0.1);
-  font-size: 12px;
-}
-
 .chia-chat-composer {
   display: flex;
   align-items: center;
@@ -336,8 +283,7 @@
 }
 
 .chia-perm-panel,
-.chia-approvals-panel,
-.chia-history-panel {
+.chia-approvals-panel {
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -476,12 +422,6 @@
   flex-wrap: wrap;
 }
 
-.chia-history-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 .chia-history-row {
   display: flex;
   align-items: flex-start;
@@ -490,18 +430,6 @@
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--surface-work);
-}
-
-.chia-history-time {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.chia-history-body {
-  min-width: 0;
-  flex: 1;
 }
 
 .chia-history-summary {

@@ -5,29 +5,11 @@ import {
   rejectChiaOperation,
   startChiaProposal,
   type ChiaApprovalItem,
-  type ChiaHistoryEntry,
-  type ChiaOperationRecord,
   type ChiaTaskProposal,
 } from "../lib/chia";
 import { formatChiaOutcomeLabel } from "../lib/chiaLabels";
+import { formatEpochShort } from "../lib/epochFormat";
 import { isImeComposingEvent } from "../lib/ime";
-
-export function formatEpochShort(epoch?: number): string {
-  if (!epoch || epoch <= 0) return "未記録";
-  const d = new Date(epoch * 1000);
-  const now = new Date();
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const ss = String(d.getSeconds()).padStart(2, "0");
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return `${hh}:${mm}:${ss}`;
-  const mon = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${mon}/${day} ${hh}:${mm}`;
-}
 
 export const ChiaProposalsPanel = React.memo<{
   proposals: readonly ChiaTaskProposal[];
@@ -260,55 +242,6 @@ export const ChiaApprovalsPanel = React.memo<{
           ))}
         </div>
       )}
-    </div>
-  );
-});
-
-export const ChiaHistoryPanel = React.memo<{
-  history: readonly ChiaHistoryEntry[];
-  records: readonly ChiaOperationRecord[];
-}>((props) => {
-  const { history, records } = props;
-  if (history.length === 0 && records.length === 0) {
-    return <div className="chia-empty-state" data-testid="chia-history-empty">活動履歴はまだありません。</div>;
-  }
-  return (
-    <div className="chia-history-panel" data-testid="chia-history-panel">
-      {records.length > 0 && (
-        <div className="chia-history-group">
-          <div className="chia-perm-section-label">操作実行・却下の記録</div>
-          {records.map((rec) => (
-            <div key={rec.id} className="chia-history-row">
-              <span className="chia-history-time">{formatEpochShort(rec.timestampEpoch)}</span>
-              <span className={`chia-badge chia-badge--${rec.outcome}`}>{formatChiaOutcomeLabel(rec.outcome)}</span>
-              <div className="chia-history-body">
-                <div className="chia-history-summary">
-                  {rec.projectName} · {rec.operationLabel || rec.operation} ({rec.targetId})
-                </div>
-                <div className="chia-history-reason">{rec.reason}</div>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-      <div className="chia-history-group">
-        <div className="chia-perm-section-label">巡回・判断・見送りの履歴</div>
-        {history.map((h) => (
-          <div key={h.id} className="chia-history-row">
-            <span className="chia-history-time">
-              {formatEpochShort(h.lastTimestampEpoch ?? h.timestampEpoch)}
-            </span>
-            <span className="chia-badge">{formatChiaOutcomeLabel(h.eventType)}</span>
-            <div className="chia-history-body">
-              <div className="chia-history-summary">
-                {h.projectName ? `${h.projectName} · ` : ""}{h.summary}
-                {h.count && h.count > 1 ? ` (×${h.count})` : ""}
-              </div>
-              {h.reason && <div className="chia-history-reason">理由: {h.reason}</div>}
-            </div>
-          </div>
-        ))}
-      </div>
     </div>
   );
 });
