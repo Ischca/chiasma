@@ -70,7 +70,11 @@ Supported providers across all engines: `claude_code`, `codex`, `antigravity`.
 - `resident_agent.rs` と `chia_bots.rs` は `orchestration` で計画と結果統合を行い、`delegation` と `execution` で役割、依存順、実行状態、失敗伝播、再試行を管理する。モデルの指示で権限や担当範囲を広げない。未完了の担当や一部失敗を統合成功として扱わない。
 - `chia_karte.rs` は定型語彙、`cli_llm.rs` は失敗分類、`agent-kanban-core/src/runner.rs` はプロバイダー識別子を共通化する。L1 の認証・モデル設定、L2〜L4 の文脈、利用者への表示と保管はホストが扱う。
 
-## 5. Verification Commands
+## 5. Local Performance Metrics
+
+`crates/agent-kanban-core/src/metrics/` records spans/events to `<CHIASMA_HOME_DIR>/metrics/*.jsonl` (local only, async, bounded, type-enforced privacy). Instrumentation lives at the shared seams so every engine and provider is covered uniformly: `LiveProcessRunner` (`llm.turn` for Direct / Orchestrator / Goal / Subagent across `claude_code` / `codex` / `antigravity`), `OrchestratorStore` / `GoalStore` (`*.status` via `metrics::StatusClock`), `VerificationCoordinator` (`verification.run`), and `LocalBridgeServer::route_request` (`bridge.request`). See `docs/METRICS.md`.
+
+## 6. Verification Commands
 - `bun run check:wiring` — Runs `scripts/check-architecture-wiring.mjs` to verify:
   - `docs`: Required guardrail & architecture docs exist.
   - `mcp`: All MCP tools in `mcp.rs` have active handlers.

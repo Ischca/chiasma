@@ -6,7 +6,9 @@ pub mod github;
 pub mod github_actions;
 pub mod github_pr_merge;
 pub mod github_pr_watch;
+pub mod usage;
 
+use crate::metrics::UsageUpdate;
 use crate::models::{
     AgentKind, ColumnId, ExternalIssueLink, HarnessMode, SessionMode, StructuredSessionEvent,
     TaskCard,
@@ -55,6 +57,11 @@ pub trait AgentAdapter: Send + Sync {
     /// Adapters whose protocol emits multi-block messages (e.g. Claude `assistant` arrays) override this.
     fn parse_stream_events(&self, line: &str) -> Vec<StructuredSessionEvent> {
         self.parse_stream_line(line).into_iter().collect()
+    }
+
+    /// Extracts token usage when the line reports it. Providers that never report usage keep `None`.
+    fn parse_usage(&self, _line: &str) -> Option<UsageUpdate> {
+        None
     }
 }
 

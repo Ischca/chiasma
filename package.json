@@ -13,6 +13,7 @@
     "dev": "vite",
     "dev:preview": "./scripts/dev-preview.sh",
     "qa:bridge": "node scripts/isolated-ui-bridge.cjs",
+    "metrics": "cargo run -q -p agent-kanban-desktop -- --metrics",
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit",
     "desktop:build": "esbuild src/main.tsx --bundle --outfile=\"${CHIASMA_DIST_DIR:-dist}/bundle.js\" --jsx=automatic",

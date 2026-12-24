@@ -7,6 +7,7 @@ pub mod env_config;
 pub mod harness2;
 pub mod json;
 pub mod mcp;
+pub mod metrics;
 pub mod models;
 pub mod pipeline;
 pub mod remote_models;

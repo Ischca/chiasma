@@ -369,6 +369,10 @@ impl AgentAdapter for ClaudeCodeAdapter {
         AgentKind::ClaudeCode
     }
 
+    fn parse_usage(&self, line: &str) -> Option<crate::metrics::UsageUpdate> {
+        crate::adapters::usage::parse_claude_usage(line)
+    }
+
     fn build_launch_command(
         &self,
         worktree_path: &str,

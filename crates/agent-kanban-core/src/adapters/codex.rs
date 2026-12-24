@@ -1320,6 +1320,10 @@ impl AgentAdapter for CodexAdapter {
         AgentKind::Codex
     }
 
+    fn parse_usage(&self, line: &str) -> Option<crate::metrics::UsageUpdate> {
+        crate::adapters::usage::parse_codex_usage(line)
+    }
+
     fn build_launch_command(
         &self,
         worktree_path: &str,

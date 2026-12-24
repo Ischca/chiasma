@@ -12,6 +12,9 @@ use crate::adapters::{
 use crate::json::JsonValue;
 use crate::codex_subagents::CodexSubagentRollouts;
 use crate::lock_or_recover;
+use crate::metrics::{
+    Attrs as MetricAttrs, Key as MetricKey, Label as MetricLabel, TurnTracker, UsageUpdate,
+};
 use crate::models::{AgentKind, HarnessMode, SessionStatus, StructuredSessionEvent};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -1647,6 +1650,48 @@ struct ManagedProcess {
     pending_codex_rpc_ids: HashMap<String, CodexApprovalRpcInfo>,
     change_notifier: Arc<(Mutex<u64>, Condvar)>,
     finish_wakeup: Option<Arc<(Mutex<bool>, Condvar)>>,
+    /// Timing and token usage of the current turn, recorded once as `llm.turn` when it ends.
+    turn_metrics: TurnTracker,
+    metrics_session: MetricLabel,
+}
+
+/// Stable provider id used in metrics labels (`claude_code`, `codex`, `antigravity`).
+#[must_use]
+pub fn agent_metric_name(agent: &AgentKind) -> &str {
+    match agent {
+        AgentKind::ClaudeCode => "claude_code",
+        AgentKind::Codex => "codex",
+        AgentKind::Antigravity => "antigravity",
+        AgentKind::Custom(name) => name.as_str(),
+    }
+}
+
+fn origin_metric_name(origin: SessionOrigin) -> &'static str {
+    match origin {
+        SessionOrigin::Direct => "direct",
+        SessionOrigin::Managed => "managed",
+        SessionOrigin::OrchestratorWorker => "orchestrator_worker",
+    }
+}
+
+/// Model and effort named on the CLI command line (`--model`/`-m`, `--effort`, `-c model_reasoning_effort="x"`).
+fn launch_metric_labels(args: &[String]) -> (Option<MetricLabel>, Option<MetricLabel>) {
+    let mut model = None;
+    let mut effort = None;
+    for pair in args.windows(2) {
+        let [flag, value] = pair else { continue };
+        match flag.as_str() {
+            "--model" | "-m" => model = Some(MetricLabel::new(value)),
+            "--effort" => effort = Some(MetricLabel::new(value)),
+            "-c" | "--config" => {
+                if let Some(raw) = value.strip_prefix("model_reasoning_effort=") {
+                    effort = Some(MetricLabel::new(raw.trim_matches('"')));
+                }
+            }
+            _ => {}
+        }
+    }
+    (model, effort)
 }
 
 enum CodexHandshakeStage {
@@ -1715,7 +1760,27 @@ impl CodexAppServerHandshake {
 }
 
 impl ManagedProcess {
-    fn notify_change(&self) {
+    fn finish_turn_metrics(&mut self) {
+        let outcome = match self.status {
+            SessionStatus::Completed => "completed",
+            SessionStatus::Failed => "failed",
+            _ => return,
+        };
+        if self.turn_metrics.finished() || !crate::metrics::enabled() {
+            return;
+        }
+        let base = MetricAttrs::new()
+            .label(MetricKey::Agent, agent_metric_name(&self.agent))
+            .label(MetricKey::Origin, origin_metric_name(self.origin))
+            .with(MetricKey::Session, self.metrics_session.clone())
+            .with(MetricKey::Pid, self.pid);
+        if let Some(record) = self.turn_metrics.finish(base, outcome, self.system_model.as_deref()) {
+            crate::metrics::emit(record);
+        }
+    }
+
+    fn notify_change(&mut self) {
+        self.finish_turn_metrics();
         let (ref lock, ref cvar) = *self.change_notifier;
         let mut gen = lock_or_recover(lock);
         *gen = gen.saturating_add(1);
@@ -2418,6 +2483,7 @@ impl LiveProcessRunner {
         } else {
             None
         };
+        let (launch_model, launch_effort) = launch_metric_labels(&launch_cmd.args);
         let (codex_app_server_launch, codex_resident_state) = match codex_app_server_launch {
             Some((launch_cfg, resident_cfg)) => (Some(launch_cfg), resident_cfg),
             None => (None, None),
@@ -2461,6 +2527,8 @@ impl LiveProcessRunner {
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
             finish_wakeup: lock_or_recover(&self.inner.wakeup_notifier).clone(),
+            turn_metrics: TurnTracker::start(false, launch_model, launch_effort),
+            metrics_session: MetricLabel::hashed(session_id),
         }));
 
         {
@@ -2503,6 +2571,7 @@ impl LiveProcessRunner {
                                 continue;
                             }
                             let parsed_events = Self::parse_events_for_agent(&agent_clone, trimmed);
+                            let usage_update = Self::parse_usage_for_agent(&agent_clone, trimmed);
                             let codex_rpc_info = if agent_clone == AgentKind::Codex {
                                 CodexAdapter::extract_approval_rpc_info(trimmed)
                             } else {
@@ -2516,6 +2585,10 @@ impl LiveProcessRunner {
                             let mut close_app_server_stdin = false;
                             {
                                 let mut guard = lock_or_recover(&proc_ref);
+                                guard.turn_metrics.on_output();
+                                if let Some(update) = usage_update {
+                                    guard.turn_metrics.on_usage(update);
+                                }
                                 guard.push_raw_line(trimmed.to_string());
                                 if let Some(tid) =
                                     codex_handshake.as_ref().and_then(|hs| hs.thread_id.as_deref())
@@ -2779,6 +2852,7 @@ impl LiveProcessRunner {
                     guard.status = SessionStatus::Failed;
                     guard.finished_seq =
                         seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    guard.finish_turn_metrics();
                 }
             });
         }
@@ -3205,6 +3279,9 @@ impl LiveProcessRunner {
                         let mut outgoing_reply: Option<(Arc<Mutex<Option<ChildStdin>>>, String)> = None;
                         let sync_reply = {
                             let mut guard = lock_or_recover(&proc_ref);
+                            if matches!(msg, AcpIncomingMessage::SessionUpdate { .. }) {
+                                guard.turn_metrics.on_output();
+                            }
                             guard.push_raw_line(trimmed.to_string());
                             let mut pending_send = None;
                             match msg {
@@ -3498,6 +3575,11 @@ impl LiveProcessRunner {
                             acp::auto_allows_permissions(target_mode, config.unattended);
                     }
                     guard.status = SessionStatus::Running;
+                    guard.turn_metrics = TurnTracker::start(
+                        true,
+                        config.model_id.as_deref().map(MetricLabel::new),
+                        config.thought_level.as_deref().map(MetricLabel::new),
+                    );
                     guard.turn_seq = self
                         .inner
                         .seq_counter
@@ -3618,6 +3700,12 @@ impl LiveProcessRunner {
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
             finish_wakeup: lock_or_recover(&self.inner.wakeup_notifier).clone(),
+            turn_metrics: TurnTracker::start(
+                false,
+                config.model_id.as_deref().map(MetricLabel::new),
+                config.thought_level.as_deref().map(MetricLabel::new),
+            ),
+            metrics_session: MetricLabel::hashed(session_id),
             acp: Some(AcpRuntimeState {
                 cwd: config.cwd.clone(),
                 harness_mode: config.harness_mode,
@@ -3927,6 +4015,17 @@ impl LiveProcessRunner {
 
         Self::terminate_managed_process(&proc_arc);
         Ok(())
+    }
+
+    fn parse_usage_for_agent(agent: &AgentKind, line: &str) -> Option<UsageUpdate> {
+        if !crate::metrics::enabled() {
+            return None;
+        }
+        match agent {
+            AgentKind::ClaudeCode => ClaudeCodeAdapter.parse_usage(line),
+            AgentKind::Codex => CodexAdapter.parse_usage(line),
+            AgentKind::Antigravity | AgentKind::Custom(_) => AntigravityAdapter.parse_usage(line),
+        }
     }
 
     fn parse_events_for_agent(agent: &AgentKind, line: &str) -> Vec<StructuredSessionEvent> {
@@ -4453,6 +4552,61 @@ mod tests {
             .map(|e| e.id.as_str())
             .collect();
         assert_eq!(with_persistent, vec!["gpt-6.3-astra"]);
+    }
+
+    #[test]
+    fn finished_turn_is_recorded_once_with_usage_startup_and_launch_labels() {
+        let dir = std::env::temp_dir().join(format!("chiasma-runner-metrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(crate::metrics::init(&dir));
+        let runner = LiveProcessRunner::new();
+        let script = r#"echo '{"type":"system","subtype":"init","session_id":"ext-1","model":"claude-opus-5-5","cwd":"."}'; echo '{"type":"result","subtype":"success","result":"ok","usage":{"input_tokens":3,"cache_read_input_tokens":90,"cache_creation_input_tokens":7,"output_tokens":12}}'"#;
+        let cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string(), "--effort".to_string(), "low".to_string()],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+        runner
+            .spawn_session_process_with_stdin_mode("sess-metrics-turn", AgentKind::ClaudeCode, &cmd, &[], false)
+            .expect("spawn");
+        wait_for_snapshot(&runner, "sess-metrics-turn", |s| s.status == SessionStatus::Completed);
+        thread::sleep(Duration::from_millis(100));
+        assert!(crate::metrics::flush(Duration::from_secs(5)));
+        let session = MetricLabel::hashed("sess-metrics-turn");
+        let turns: Vec<JsonValue> = std::fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| JsonValue::parse(l).ok())
+            .filter(|v| v.get("name").and_then(JsonValue::as_str) == Some("llm.turn"))
+            .filter(|v| v.pointer("/attrs/session").and_then(JsonValue::as_str) == Some(session.as_str()))
+            .collect();
+        assert_eq!(turns.len(), 1, "{turns:?}");
+        let turn = turns.first().unwrap();
+        let attr = |k: &str| turn.pointer(&format!("/attrs/{k}")).cloned();
+        assert_eq!(attr("agent").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("claude_code"));
+        assert_eq!(attr("origin").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("direct"));
+        assert_eq!(attr("outcome").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("completed"));
+        assert_eq!(attr("model").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(attr("effort").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("low"));
+        assert_eq!(attr("input_tokens").and_then(|v| v.as_u64()), Some(100));
+        assert_eq!(attr("cached_input_tokens").and_then(|v| v.as_u64()), Some(90));
+        assert!(attr("startup_ms").and_then(|v| v.as_u64()).is_some());
+        let raw = std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(!raw.contains("result\":\"ok") && !raw.contains("/bin/sh"), "no stream text or paths");
+    }
+
+    #[test]
+    fn launch_metric_labels_read_model_and_effort_flags_for_each_cli() {
+        let to_args = |xs: &[&str]| xs.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let label = |l: Option<MetricLabel>| l.map(|l| l.as_str().to_string());
+        let (m, e) = launch_metric_labels(&to_args(&["-p", "--model", "claude-opus-5-5", "--effort", "low"]));
+        assert_eq!((label(m).as_deref(), label(e).as_deref()), (Some("claude-opus-5-5"), Some("low")));
+        let (m, e) = launch_metric_labels(&to_args(&[
+            "exec", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"xhigh\"", "--json",
+        ]));
+        assert_eq!((label(m).as_deref(), label(e).as_deref()), (Some("gpt-6.3-astra"), Some("xhigh")));
+        assert_eq!(launch_metric_labels(&to_args(&["-c", "sandbox=\"x\""])), (None, None));
     }
 
     #[test]
@@ -5213,6 +5367,8 @@ while True:
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
             finish_wakeup: None,
+            turn_metrics: TurnTracker::start(false, None, None),
+            metrics_session: MetricLabel::hashed("test"),
         }));
         {
             let mut g = lock_or_recover(&proc_arc);
@@ -5271,6 +5427,8 @@ while True:
                     pending_codex_rpc_ids: HashMap::new(),
                     change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
                     finish_wakeup: None,
+                    turn_metrics: TurnTracker::start(false, None, None),
+                    metrics_session: MetricLabel::hashed("test"),
                 }));
                 map.insert(format!("done-{}", i), p);
             }
@@ -5310,6 +5468,8 @@ while True:
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
             finish_wakeup: None,
+            turn_metrics: TurnTracker::start(false, None, None),
+            metrics_session: MetricLabel::hashed("test"),
         }));
         {
             let mut map = lock_or_recover(&runner.inner.processes);
@@ -5379,6 +5539,8 @@ while True:
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(0), Condvar::new())),
             finish_wakeup: None,
+            turn_metrics: TurnTracker::start(false, None, None),
+            metrics_session: MetricLabel::hashed("test"),
         };
         proc_state.push_event(StructuredSessionEvent::AgentMessage { text: "Hello".into() });
         proc_state.push_event(StructuredSessionEvent::AgentMessage { text: "Hello ".into() });

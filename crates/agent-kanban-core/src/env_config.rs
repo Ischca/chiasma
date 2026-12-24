@@ -154,6 +154,15 @@ pub fn is_dev_preview() -> bool {
     read_env_non_empty("CHIASMA_DEV_PREVIEW").as_deref() == Some("1")
 }
 
+/// `CHIASMA_METRICS=0`（または `off`）でローカル計測の記録を止めているかを返す。
+#[must_use]
+pub fn metrics_disabled() -> bool {
+    matches!(
+        read_env_non_empty("CHIASMA_METRICS").as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
 /// `CHIASMA_REMOTE_ACCESS=1` が有効かどうかを返す。
 #[must_use]
 pub fn is_remote_access_env() -> bool {
