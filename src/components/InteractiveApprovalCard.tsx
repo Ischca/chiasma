@@ -1,6 +1,13 @@
 import React from "react";
 import type { PendingApprovalItem } from "../types/kanban";
+import { ApprovalCardShell, type ApprovalCardShellClassNames } from "./ApprovalCardShell";
 import { IconApproval, IconCheck, IconClose, IconPlusCircle } from "./Icons";
+
+const SESSION_APPROVAL_CLASSES: ApprovalCardShellClassNames = {
+  root: "interactive-approval-card",
+  head: "interactive-approval-header",
+  actions: "interactive-approval-actions",
+};
 
 export interface InteractiveApprovalResponse {
   sessionId: string;
@@ -31,41 +38,48 @@ export const InteractiveApprovalCard = React.memo<InteractiveApprovalCardProps>(
         ...(persistRuleToHarness === undefined ? {} : { persistRuleToHarness }),
       });
     return (
-      <div className="interactive-approval-card" role="group" aria-label="実行承認リクエスト">
-        <div className="interactive-approval-header">
-          <span className="interactive-approval-badge">
-            <IconApproval /> 実行承認リクエスト (ask_permission)
-          </span>
-          <code className="interactive-approval-cmd">{approval.commandOrTool}</code>
-        </div>
+      <ApprovalCardShell
+        label="実行承認リクエスト"
+        classNames={SESSION_APPROVAL_CLASSES}
+        head={
+          <>
+            <span className="interactive-approval-badge">
+              <IconApproval /> 実行承認リクエスト (ask_permission)
+            </span>
+            <code className="interactive-approval-cmd">{approval.commandOrTool}</code>
+          </>
+        }
+        actions={
+          <>
+            <button
+              type="button"
+              className="interactive-approval-btn approve"
+              onClick={() => respond(true, false)}
+            >
+              <IconCheck />
+              <span>承認して実行</span>
+            </button>
+            <button
+              type="button"
+              className="interactive-approval-btn persist"
+              onClick={() => respond(true, true)}
+            >
+              <IconPlusCircle />
+              <span>承認＋Harness² Permissions恒久登録</span>
+            </button>
+            <button
+              type="button"
+              className="interactive-approval-btn reject"
+              onClick={() => respond(false)}
+            >
+              <IconClose />
+              <span>拒否</span>
+            </button>
+          </>
+        }
+      >
         <p className="interactive-approval-reason">{approval.reason}</p>
-        <div className="interactive-approval-actions">
-          <button
-            type="button"
-            className="interactive-approval-btn approve"
-            onClick={() => respond(true, false)}
-          >
-            <IconCheck />
-            <span>承認して実行</span>
-          </button>
-          <button
-            type="button"
-            className="interactive-approval-btn persist"
-            onClick={() => respond(true, true)}
-          >
-            <IconPlusCircle />
-            <span>承認＋Harness² Permissions恒久登録</span>
-          </button>
-          <button
-            type="button"
-            className="interactive-approval-btn reject"
-            onClick={() => respond(false)}
-          >
-            <IconClose />
-            <span>拒否</span>
-          </button>
-        </div>
-      </div>
+      </ApprovalCardShell>
     );
   }
 );
