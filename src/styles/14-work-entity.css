@@ -101,3 +101,133 @@
   background: rgba(239, 68, 68, 0.16);
   color: #fca5a5;
 }
+
+/* ================= 履歴（会話と活動）。会話の吹き出しは ChatTimeline と同じ .chat-msg-row を使う ================= */
+
+.conversation-user-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  max-width: 82%;
+}
+
+.conversation-user-stack .chat-user-bubble {
+  max-width: 100%;
+}
+
+.conversation-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #8e8e96;
+}
+
+.conversation-meta-time,
+.conversation-meta-provider {
+  font-weight: 400;
+  color: var(--text-dim);
+}
+
+.conversation-delegated {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.conversation-failure {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.1);
+  font-size: 12px;
+}
+
+.conversation-failure-retry {
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-main);
+  font: inherit;
+  cursor: pointer;
+  outline: none;
+}
+
+.activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.activity-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-work);
+}
+
+.activity-time {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.activity-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.activity-summary {
+  font-size: 13px;
+}
+
+.activity-reason {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ================= 操作（WorkEntityActionBar）。セッションのヘッダーに出す文字のボタン ================= */
+
+.work-entity-header-action {
+  background: #232323;
+  border: 1px solid #353535;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  outline: none;
+}
+
+.work-entity-header-action:hover:not(:disabled) {
+  color: var(--text-main);
+  background: #2c2c2c;
+}
+
+.work-entity-header-action[data-tone="danger"] {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.work-entity-header-action:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.chia-popover-action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
