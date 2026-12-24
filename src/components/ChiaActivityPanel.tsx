@@ -5,29 +5,18 @@ import {
   rejectChiaOperation,
   startChiaProposal,
   type ChiaApprovalItem,
-  type ChiaHistoryEntry,
-  type ChiaOperationRecord,
   type ChiaTaskProposal,
 } from "../lib/chia";
 import { formatChiaOutcomeLabel } from "../lib/chiaLabels";
+import { formatEpochShort } from "../lib/epochFormat";
 import { isImeComposingEvent } from "../lib/ime";
+import { ApprovalCardShell, type ApprovalCardShellClassNames } from "./ApprovalCardShell";
 
-export function formatEpochShort(epoch?: number): string {
-  if (!epoch || epoch <= 0) return "未記録";
-  const d = new Date(epoch * 1000);
-  const now = new Date();
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const ss = String(d.getSeconds()).padStart(2, "0");
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return `${hh}:${mm}:${ss}`;
-  const mon = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${mon}/${day} ${hh}:${mm}`;
-}
+const CHIA_APPROVAL_CLASSES: ApprovalCardShellClassNames = {
+  root: "chia-approval-card",
+  head: "chia-approval-head",
+  actions: "chia-approval-controls",
+};
 
 export const ChiaProposalsPanel = React.memo<{
   proposals: readonly ChiaTaskProposal[];
@@ -196,55 +185,62 @@ export const ChiaApprovalsPanel = React.memo<{
       ) : (
         <div className="chia-card-stack">
           {pending.map((item) => (
-            <div key={item.id} className="chia-approval-card" data-testid={`chia-approval-${item.id}`}>
-              <div className="chia-approval-head">
-                <span className="chia-badge chia-badge--warn">{item.operationLabel || item.operation}</span>
-                <span className="chia-approval-project">{item.projectName}</span>
-                <span className="chia-approval-time">{formatEpochShort(item.createdAtEpoch)}</span>
-              </div>
+            <ApprovalCardShell
+              key={item.id}
+              label={`承認待ち: ${item.operationLabel || item.operation}`}
+              classNames={CHIA_APPROVAL_CLASSES}
+              testId={`chia-approval-${item.id}`}
+              head={
+                <>
+                  <span className="chia-badge chia-badge--warn">{item.operationLabel || item.operation}</span>
+                  <span className="chia-approval-project">{item.projectName}</span>
+                  <span className="chia-approval-time">{formatEpochShort(item.createdAtEpoch)}</span>
+                </>
+              }
+              actions={
+                <>
+                  <input
+                    type="text"
+                    className="chia-input"
+                    placeholder="却下理由（任意）"
+                    value={rejectReason[item.id] ?? ""}
+                    onChange={(e) => setRejectReason((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                    onKeyDown={(e) => {
+                      if (isImeComposingEvent(e)) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleReject(item.id);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="chia-btn chia-btn--primary"
+                    data-testid={`chia-approve-btn-${item.id}`}
+                    disabled={busyId === item.id}
+                    onClick={() => void handleApprove(item.id)}
+                  >
+                    {busyId === item.id ? "処理中" : "承認して実行"}
+                  </button>
+                  <button
+                    type="button"
+                    className="chia-btn chia-btn--subtle"
+                    data-testid={`chia-reject-btn-${item.id}`}
+                    disabled={busyId === item.id}
+                    onClick={() => void handleReject(item.id)}
+                  >
+                    却下
+                  </button>
+                </>
+              }
+            >
               <div className="chia-approval-title">{item.title}</div>
               <div className="chia-approval-summary">{item.summary}</div>
               <div className="chia-approval-evidence">根拠: {item.evidence}</div>
               {item.deployCommand && (
                 <div className="chia-approval-cmd">実行コマンド: <code>{item.deployCommand}</code></div>
               )}
-              <div className="chia-approval-controls">
-                <input
-                  type="text"
-                  className="chia-input"
-                  placeholder="却下理由（任意）"
-                  value={rejectReason[item.id] ?? ""}
-                  onChange={(e) => setRejectReason((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                  onKeyDown={(e) => {
-                    if (isImeComposingEvent(e)) return;
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void handleReject(item.id);
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  style={{ outline: "none" }}
-                  className="chia-btn chia-btn--primary"
-                  data-testid={`chia-approve-btn-${item.id}`}
-                  disabled={busyId === item.id}
-                  onClick={() => void handleApprove(item.id)}
-                >
-                  {busyId === item.id ? "処理中" : "承認して実行"}
-                </button>
-                <button
-                  type="button"
-                  style={{ outline: "none" }}
-                  className="chia-btn chia-btn--subtle"
-                  data-testid={`chia-reject-btn-${item.id}`}
-                  disabled={busyId === item.id}
-                  onClick={() => void handleReject(item.id)}
-                >
-                  却下
-                </button>
-              </div>
-            </div>
+            </ApprovalCardShell>
           ))}
         </div>
       )}
@@ -260,55 +256,6 @@ export const ChiaApprovalsPanel = React.memo<{
           ))}
         </div>
       )}
-    </div>
-  );
-});
-
-export const ChiaHistoryPanel = React.memo<{
-  history: readonly ChiaHistoryEntry[];
-  records: readonly ChiaOperationRecord[];
-}>((props) => {
-  const { history, records } = props;
-  if (history.length === 0 && records.length === 0) {
-    return <div className="chia-empty-state" data-testid="chia-history-empty">活動履歴はまだありません。</div>;
-  }
-  return (
-    <div className="chia-history-panel" data-testid="chia-history-panel">
-      {records.length > 0 && (
-        <div className="chia-history-group">
-          <div className="chia-perm-section-label">操作実行・却下の記録</div>
-          {records.map((rec) => (
-            <div key={rec.id} className="chia-history-row">
-              <span className="chia-history-time">{formatEpochShort(rec.timestampEpoch)}</span>
-              <span className={`chia-badge chia-badge--${rec.outcome}`}>{formatChiaOutcomeLabel(rec.outcome)}</span>
-              <div className="chia-history-body">
-                <div className="chia-history-summary">
-                  {rec.projectName} · {rec.operationLabel || rec.operation} ({rec.targetId})
-                </div>
-                <div className="chia-history-reason">{rec.reason}</div>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-      <div className="chia-history-group">
-        <div className="chia-perm-section-label">巡回・判断・見送りの履歴</div>
-        {history.map((h) => (
-          <div key={h.id} className="chia-history-row">
-            <span className="chia-history-time">
-              {formatEpochShort(h.lastTimestampEpoch ?? h.timestampEpoch)}
-            </span>
-            <span className="chia-badge">{formatChiaOutcomeLabel(h.eventType)}</span>
-            <div className="chia-history-body">
-              <div className="chia-history-summary">
-                {h.projectName ? `${h.projectName} · ` : ""}{h.summary}
-                {h.count && h.count > 1 ? ` (×${h.count})` : ""}
-              </div>
-              {h.reason && <div className="chia-history-reason">理由: {h.reason}</div>}
-            </div>
-          </div>
-        ))}
-      </div>
     </div>
   );
 });

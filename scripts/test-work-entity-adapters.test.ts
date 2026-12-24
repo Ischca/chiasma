@@ -276,7 +276,7 @@ describe("fromQuickSession / fromEpicSubItem", () => {
     expect(entity.status.detail).toBe("実装中");
     expect(entity.status.updatedAtEpoch).toBe(1_700_000_000);
     expect(actionIds(entity)).toEqual(["open", "rename", "pin", "archive", "stop_session"]);
-    expect(entity.actions.find((a) => a.request.id === "pin")?.label).toBe("ピン留めを外す");
+    expect(entity.actions.find((a) => a.request.id === "pin")?.label).toBe("ピン留めを解除");
   });
 
   it("managedRunStates の実行中を反映する", () => {

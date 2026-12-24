@@ -1,3 +1,4 @@
+import type { WorkEntityRef, WorkEntitySection } from "./workEntity";
 import { AUTH_REQUIRED_MANAGED_STATUS, type ManagedRunFailureInfo } from "./providerAuth";
 import {
   resolveManagedStatusForSession,
@@ -68,6 +69,12 @@ export interface AttentionQueueItem {
   waitingMs: number;
   blockedWorkCount: number;
   priorityScore: number;
+  /**
+   * 開く先。Chia の承認待ちなどセッションではない項目は、読み込み時にここで決める（設計書 2.5節）。
+   * 省略した項目は `kind` と `id` のセッションを開く。
+   */
+  ref?: WorkEntityRef | undefined;
+  section?: WorkEntitySection | undefined;
 }
 
 export const MAX_AUTO_RESUMES_PER_DAY = 3;

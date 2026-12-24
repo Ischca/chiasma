@@ -1670,7 +1670,6 @@ button.codex-stage-toggle-btn:disabled {
   max-width: min(380px, calc(100vw - 32px));
 }
 
-
 /* ================= STATUS HIERARCHY, ERROR SUMMARY & QUEUE CONTROLS ================= */
 .chat-error-summary-grid {
   display: flex;
@@ -1816,19 +1815,6 @@ button.codex-stage-toggle-btn:disabled {
 }
 
 /* ================= BATCH A: SIDEBAR, CHAT, COMPOSER & NEW SESSION POLISH ================= */
-.chia-resident-dock.is-compact {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  min-height: 0;
-}
-
-.chia-resident-hero.is-compact {
-  width: 28px;
-  height: 28px;
-  flex-shrink: 0;
-}
 
 .sidebar-nav-btn,
 .sidebar-section-header-row {
@@ -2080,19 +2066,6 @@ button.codex-stage-toggle-btn:disabled {
 }
 
 /* ================= VISUAL QA FIXES (1024px RESPONSIVENESS) ================= */
-.chia-resident-dock.is-compact {
-  padding: var(--space-2);
-}
-
-.chia-resident-hero.is-compact,
-.chia-resident-hero.is-compact .chia-avatar,
-.chia-resident-hero.is-compact .chia-avatar svg {
-  width: 28px !important;
-  min-width: 28px !important;
-  height: 28px !important;
-  padding: 0 !important;
-  border: 0 !important;
-}
 
 .board-filter-bar,
 .filter-bar-left,

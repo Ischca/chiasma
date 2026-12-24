@@ -3,7 +3,7 @@
  * 保存データの形は変えず、既存の `QuickStandaloneSession` / `EpicSubItem` / Chia の API 応答から
  * `workEntityAdapters/` のアダプタで組み立てる。設計は `docs/CHIA_SESSION_UNIFIED_MODEL.md`。
  */
-import type { ChiaAppearanceConfig, ChiaApprovalItem, ChiaBotRole } from "./chia";
+import type { ChiaActivityPhase, ChiaAppearanceConfig, ChiaApprovalItem, ChiaBotRole } from "./chia";
 import type { SessionStopReason } from "./sessionStatus";
 import type {
   AgentKind,
@@ -177,7 +177,14 @@ export type WorkEntityActionRequest =
 export interface WorkEntityAction {
   request: WorkEntityActionRequest;
   label: string;
-  /** 押せない場合の理由。undefined なら押せる。 */
+  /** 読み上げ用の名前。対象の名前を含めたいときに使い、省略すると label を読む。 */
+  ariaLabel?: string | undefined;
+  /** 切り替え操作が今オンか（ピン留め済みなど）。 */
+  active?: boolean | undefined;
+  /**
+   * 一時的に押せない場合の理由。undefined なら押せる。
+   * その実体にそもそも無い操作（Chia の名前変更など）は一覧に入れず、ここは使わない。
+   */
   disabledReason?: string | undefined;
   /** 影響が個別の行にとどまらない操作（Chia 全体の一時停止など）。確認を挟む。 */
   scope: "entity" | "global";
@@ -194,8 +201,14 @@ export type WorkEntityApproval =
 // ---------------------------------------------------------------------------
 
 export type WorkEntityExtension =
-  | { kind: "chia_resident"; appearance: ChiaAppearanceConfig | undefined; activeBotCount: number }
-  | { kind: "chia_bot_task"; role: ChiaBotRole; objective: string }
+  | {
+      kind: "chia_resident";
+      appearance: ChiaAppearanceConfig | undefined;
+      activeBotCount: number;
+      /** アバターの表情を決める。状態の tone より細かい（判断中と実行中で顔が違う）。 */
+      phase: ChiaActivityPhase;
+    }
+  | { kind: "chia_bot_task"; role: ChiaBotRole; objective: string; taskStatus: string }
   | { kind: "quick_session"; session: QuickStandaloneSession; pinned: boolean }
   | { kind: "epic_sub_item"; item: EpicSubItem; epicName: string };
 
