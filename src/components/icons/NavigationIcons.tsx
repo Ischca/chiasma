@@ -278,6 +278,15 @@ export const IconStop: React.FC = () => (
   </svg>
 );
 
+/** 一時停止の状態表示。輪の中に2本線を引く。 */
+export const IconPause: React.FC = () => (
+  <svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+    <circle cx="5" cy="5" r="4.1" />
+    <path d="M4 3.4V6.6" />
+    <path d="M6 3.4V6.6" />
+  </svg>
+);
+
 export const IconCommit: React.FC = () => (
   <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
     <circle cx="8" cy="8" r="2.6" />

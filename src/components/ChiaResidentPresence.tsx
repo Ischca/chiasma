@@ -1,33 +1,35 @@
 import React, { useState } from "react";
+import { formatChiaTargetLabel, resolveVisibleChiaLlmError } from "../lib/chiaLabels";
+import type { WorkEntity } from "../lib/workEntity";
 import { formatHierarchicalStatus } from "../lib/statusHierarchy";
 import {
   formatLlmErrorTargetLabel,
   type ChiaActiveBotSummary,
   type ChiaActivityState,
-  type ChiaAppearanceConfig,
   type ChiaStatusResponse,
 } from "../lib/chia";
 import {
   ChiaAvatar,
   botTaskStatusToMood,
-  chiaActivityPhaseToMood,
   deriveBotAvatarConfig,
   toBotRoleSafe,
 } from "./ChiaAvatar";
-import { formatEpochShort } from "./ChiaActivityPanel";
-import type { ChiaWorkspaceTab } from "./ChiaWorkspace";
+import { formatEpochShort } from "../lib/epochFormat";
+import { FAILURE_ACTION_IDS, POPOVER_ACTION_IDS } from "../lib/workEntityActions";
+import { WorkEntityActionBar, type WorkEntityActionHandler } from "./WorkEntityActionBar";
 import { IconClose } from "./Icons";
+import { WorkEntityKindIcon, WorkEntityRow } from "./WorkEntityRow";
+import { useChiaResidentEntity, WorkEntityStatusPill } from "./WorkEntityStatusPill";
 
 export interface ChiaResidentPresenceProps {
   chiaStatus: ChiaStatusResponse | null;
   chiaActivity: ChiaActivityState;
-  onToggleResidentPause: () => void;
+  /** 開く・一時停止・再開・設定・再評価など、Chia の操作の実行口（セッションと共通）。 */
+  onWorkEntityAction: WorkEntityActionHandler;
   onOpenAttentionQueue: () => void;
-  onOpenChiaWorkspace?: ((tab?: ChiaWorkspaceTab) => void) | undefined;
-  onOpenChiaSettings?: (() => void) | undefined;
-  onOpenProviderLogin?: (() => void) | undefined;
-  onRetryChiaEvaluate?: (() => void) | undefined;
   compactHeader?: boolean | undefined;
+  /** Chia 画面を開いているとき。固定行を選択中の見た目にする。 */
+  selected?: boolean | undefined;
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -70,36 +72,13 @@ function resolvePopoverRationale(
   return matchesProject && matchesSession && topCand.reason ? topCand.reason : chiaActivity.workSummary;
 }
 
-function resolvePopoverLlmError(
-  chiaActivity: ChiaActivityState,
-  chiaStatus: ChiaStatusResponse | null
-) {
-  const pausedOrDisabled = chiaActivity.phase === "paused" || chiaActivity.phase === "disabled";
-  return pausedOrDisabled ? undefined : (chiaActivity.llmError ?? chiaStatus?.llmError);
-}
-
-function joinProjectAndSession(
-  projectLabel: string | undefined,
-  sessionLabel: string | undefined
-): string {
-  if (projectLabel && sessionLabel) return `${projectLabel} / ${sessionLabel}`;
-  return projectLabel ?? sessionLabel ?? "";
-}
-
-function formatChiaTargetLabel(chiaActivity: ChiaActivityState): string {
-  const projectLabel = chiaActivity.targetProjectName ?? chiaActivity.targetProjectId;
-  const sessionLabel = chiaActivity.targetTitle ?? chiaActivity.targetSessionId;
-  return joinProjectAndSession(projectLabel, sessionLabel);
-}
-
 function ChiaPopoverLlmError(props: {
+  entity: WorkEntity;
   chiaActivity: ChiaActivityState;
   chiaStatus: ChiaStatusResponse | null;
-  onClose: () => void;
-  onOpenProviderLogin?: (() => void) | undefined;
-  onRetryChiaEvaluate?: (() => void) | undefined;
+  onAction: WorkEntityActionHandler;
 }) {
-  const err = resolvePopoverLlmError(props.chiaActivity, props.chiaStatus);
+  const err = resolveVisibleChiaLlmError(props.chiaActivity, props.chiaStatus);
   if (!err) return null;
   const modelSuffix = err.modelId ? ` / ${err.modelId}` : "";
   const errorTargetLabel = formatLlmErrorTargetLabel(err, props.chiaStatus);
@@ -122,84 +101,46 @@ function ChiaPopoverLlmError(props: {
       <div className="chia-llm-error-reason">{err.reason}</div>
       {err.recoveryAction && <div className="chia-llm-error-recovery">{err.recoveryAction}</div>}
       <div className="chia-llm-error-actions">
-        {err.authRequired && props.onOpenProviderLogin && (
-          <button
-            type="button"
-            style={{ outline: "none" }}
-            className="chia-popover-action-btn is-primary"
-            onClick={() => {
-              props.onClose();
-              props.onOpenProviderLogin?.();
-            }}
-          >
-            認証設定を開く
-          </button>
-        )}
-        {props.onRetryChiaEvaluate && (
-          <button
-            type="button"
-            style={{ outline: "none" }}
-            className="chia-popover-action-btn"
-            onClick={() => props.onRetryChiaEvaluate?.()}
-          >
-            再評価
-          </button>
-        )}
+        <WorkEntityActionBar
+          entity={props.entity}
+          ids={FAILURE_ACTION_IDS}
+          mode="text"
+          onAction={props.onAction}
+          buttonClassName="chia-popover-action-btn"
+          primaryClassName="is-primary"
+        />
       </div>
     </div>
   );
 }
 
+const POPOVER_TEST_IDS = {
+  open: "chia-popover-open-workspace",
+  pause_resident: "chia-popover-pause",
+  resume_resident: "chia-popover-pause",
+  open_settings: "chia-popover-settings",
+} as const;
+
 function ChiaPopoverActionsBar(props: {
-  phase: ChiaActivityState["phase"];
+  entity: WorkEntity;
+  onAction: WorkEntityActionHandler;
   onClose: () => void;
-  onToggleResidentPause: () => void;
   onOpenAttentionQueue: () => void;
-  onOpenChiaWorkspace?: ((tab?: ChiaWorkspaceTab) => void) | undefined;
-  onOpenChiaSettings?: (() => void) | undefined;
 }) {
-  const { phase, onClose, onToggleResidentPause, onOpenAttentionQueue, onOpenChiaWorkspace, onOpenChiaSettings } = props;
+  const { onClose, onOpenAttentionQueue } = props;
   return (
     <div className="chia-popover-actions">
-      {onOpenChiaWorkspace && (
-        <button
-          type="button"
-          style={{ outline: "none" }}
-          className="chia-popover-action-btn is-primary"
-          data-testid="chia-popover-open-workspace"
-          onClick={() => {
-            onClose();
-            onOpenChiaWorkspace("chat");
-          }}
-        >
-          Chia を開く
-        </button>
-      )}
+      <WorkEntityActionBar
+        entity={props.entity}
+        ids={POPOVER_ACTION_IDS}
+        mode="text"
+        onAction={props.onAction}
+        buttonClassName="chia-popover-action-btn"
+        primaryClassName="is-primary"
+        testIds={POPOVER_TEST_IDS}
+      />
       <button
         type="button"
-        style={{ outline: "none" }}
-        className="chia-popover-action-btn"
-        onClick={onToggleResidentPause}
-      >
-        {phase === "paused" ? "再開" : "一時停止"}
-      </button>
-      {onOpenChiaSettings && (
-        <button
-          type="button"
-          style={{ outline: "none" }}
-          className="chia-popover-action-btn"
-          data-testid="chia-popover-settings"
-          onClick={() => {
-            onClose();
-            onOpenChiaSettings();
-          }}
-        >
-          設定
-        </button>
-      )}
-      <button
-        type="button"
-        style={{ outline: "none" }}
         className="chia-popover-action-btn"
         onClick={() => {
           onClose();
@@ -219,20 +160,17 @@ function resolvePopoverNextAction(chiaActivity: ChiaActivityState): string | und
 }
 
 function ChiaPopoverHeader(props: {
-  appearance: ChiaAppearanceConfig | undefined;
-  chiaActivity: ChiaActivityState;
+  entity: WorkEntity;
   targetLabel: string;
   onClose: () => void;
 }) {
-  const { appearance, chiaActivity, targetLabel, onClose } = props;
+  const { entity, targetLabel, onClose } = props;
   return (
     <div className="chia-popover-head">
       <div className="chia-popover-title-row">
-        <ChiaAvatar config={appearance} mood={chiaActivityPhaseToMood(chiaActivity.phase)} size={22} />
-        <span className="chia-popover-title">Chia</span>
-        <span className={`chia-phase-pill chia-phase-pill--${chiaActivity.phase}`}>
-          {chiaActivity.label}
-        </span>
+        <WorkEntityKindIcon entity={entity} size={22} />
+        <span className="chia-popover-title">{entity.title}</span>
+        <WorkEntityStatusPill entity={entity} />
       </div>
       <div className="chia-popover-head-right">
         {targetLabel && (
@@ -314,17 +252,19 @@ function ChiaPopoverBodyDetails(props: {
 }
 
 function ChiaPopoverContent(props: {
+  entity: WorkEntity;
   chiaActivity: ChiaActivityState;
   chiaStatus: ChiaStatusResponse | null;
   onClose: () => void;
-  onToggleResidentPause: () => void;
+  onWorkEntityAction: WorkEntityActionHandler;
   onOpenAttentionQueue: () => void;
-  onOpenChiaWorkspace?: ((tab?: ChiaWorkspaceTab) => void) | undefined;
-  onOpenChiaSettings?: (() => void) | undefined;
-  onOpenProviderLogin?: (() => void) | undefined;
-  onRetryChiaEvaluate?: (() => void) | undefined;
 }) {
-  const { chiaActivity, chiaStatus, onClose } = props;
+  const { chiaActivity, chiaStatus, onClose, onWorkEntityAction } = props;
+  // ポップオーバーから操作したら閉じる。一時停止などは確認の画面が前に出る。
+  const onAction: WorkEntityActionHandler = (entity, action, event) => {
+    onClose();
+    onWorkEntityAction(entity, action, event);
+  };
   const targetLabel = formatChiaTargetLabel(chiaActivity);
 
   return (
@@ -334,8 +274,7 @@ function ChiaPopoverContent(props: {
       onClick={(e) => e.stopPropagation()}
     >
       <ChiaPopoverHeader
-        appearance={chiaStatus?.appearance}
-        chiaActivity={chiaActivity}
+        entity={props.entity}
         targetLabel={targetLabel}
         onClose={onClose}
       />
@@ -347,88 +286,75 @@ function ChiaPopoverContent(props: {
       />
 
       <ChiaPopoverLlmError
+        entity={props.entity}
         chiaActivity={chiaActivity}
         chiaStatus={chiaStatus}
-        onClose={onClose}
-        onOpenProviderLogin={props.onOpenProviderLogin}
-        onRetryChiaEvaluate={props.onRetryChiaEvaluate}
+        onAction={onAction}
       />
 
       <ChiaPopoverBotList bots={chiaActivity.activeBots} />
 
       <ChiaPopoverActionsBar
-        phase={chiaActivity.phase}
+        entity={props.entity}
+        onAction={onAction}
         onClose={onClose}
-        onToggleResidentPause={props.onToggleResidentPause}
         onOpenAttentionQueue={props.onOpenAttentionQueue}
-        onOpenChiaWorkspace={props.onOpenChiaWorkspace}
-        onOpenChiaSettings={props.onOpenChiaSettings}
       />
     </div>
   );
 }
 
-function ChiaDockCard(props: {
-  appearance: ChiaAppearanceConfig | undefined;
+/** サイドバー上部に固定する Chia の行。セッションの行と同じ `WorkEntityRow` で描く。 */
+function ChiaPinnedRow(props: {
+  entity: WorkEntity;
   chiaActivity: ChiaActivityState;
   chiaStatus: ChiaStatusResponse | null;
+  selected: boolean;
   open: boolean;
   onToggleOpen: () => void;
 }) {
-  const { appearance, chiaActivity, chiaStatus, open, onToggleOpen } = props;
-  const mood = chiaActivityPhaseToMood(chiaActivity.phase);
-  const targetLabel = formatChiaTargetLabel(chiaActivity);
+  const { entity, chiaActivity, chiaStatus, open, onToggleOpen } = props;
   const summary = chiaStatus?.runtimeSummary;
   const lastPatrol = summary?.lastPatrolEpoch ? ` · ${formatEpochShort(summary.lastPatrolEpoch)}` : "";
-  const workText = targetLabel ? `${targetLabel} · ${chiaActivity.workSummary}` : chiaActivity.workSummary;
+  const workText = entity.status.detail ?? chiaActivity.workSummary;
 
   return (
-    <button
-      type="button"
-      style={{ outline: "none" }}
-      className={`chia-resident-dock chia-resident-dock--${chiaActivity.phase} is-compact`}
-      data-testid="chia-resident-dock"
-      aria-expanded={open}
-      onClick={onToggleOpen}
-    >
-      <div className="chia-resident-hero is-compact">
-        <ChiaAvatar config={appearance} mood={mood} size={28} testId="chia-dock-avatar" />
-      </div>
-      <div className="chia-resident-meta">
-        <div className="chia-resident-head">
-          <span className="chia-resident-name">Chia</span>
-          <span className={`chia-phase-pill chia-phase-pill--${chiaActivity.phase}`} data-testid="chia-dock-phase">
-            {chiaActivity.label}
+    <WorkEntityRow
+      entity={entity}
+      variant="pinned"
+      selected={props.selected}
+      icon={<WorkEntityKindIcon entity={entity} size={28} testId="chia-dock-avatar" />}
+      detail={
+        <>
+          <span className="work-entity-row-status-label" data-testid="chia-dock-phase">
+            {entity.status.label}
           </span>
-        </div>
-        <div className="chia-resident-work" data-testid="chia-dock-work" title={workText}>
-          {workText}{lastPatrol}
-        </div>
-      </div>
-    </button>
+          <span data-testid="chia-dock-work" title={workText}>
+            {workText}
+            {lastPatrol}
+          </span>
+        </>
+      }
+      triggerProps={{ "data-testid": "chia-resident-dock", "aria-expanded": open, onClick: onToggleOpen }}
+    />
   );
 }
 
 export const ChiaResidentPresence = React.memo<ChiaResidentPresenceProps>((props) => {
   const { chiaStatus, chiaActivity } = props;
   const [open, setOpen] = useState(false);
-
-  const appearance = chiaStatus?.appearance;
-  const mood = chiaActivityPhaseToMood(chiaActivity.phase);
+  const entity = useChiaResidentEntity(chiaActivity, chiaStatus);
 
   const popover = open && (
     <>
       <div className="popover-click-backdrop" onClick={() => setOpen(false)} />
       <ChiaPopoverContent
+        entity={entity}
         chiaActivity={chiaActivity}
         chiaStatus={chiaStatus}
         onClose={() => setOpen(false)}
-        onToggleResidentPause={props.onToggleResidentPause}
+        onWorkEntityAction={props.onWorkEntityAction}
         onOpenAttentionQueue={props.onOpenAttentionQueue}
-        onOpenChiaWorkspace={props.onOpenChiaWorkspace}
-        onOpenChiaSettings={props.onOpenChiaSettings}
-        onOpenProviderLogin={props.onOpenProviderLogin}
-        onRetryChiaEvaluate={props.onRetryChiaEvaluate}
       />
     </>
   );
@@ -442,18 +368,15 @@ export const ChiaResidentPresence = React.memo<ChiaResidentPresenceProps>((props
       <div className="chia-header-wrap">
         <button
           type="button"
-          style={{ outline: "none" }}
-          className={`chia-header-pill chia-header-pill--${chiaActivity.phase}`}
+          className="chia-header-pill"
           data-testid="chia-header-pill"
           aria-expanded={open}
           title={headerTitle}
           onClick={() => setOpen((v) => !v)}
         >
-          <ChiaAvatar config={appearance} mood={mood} size={20} testId="chia-header-avatar" />
-          <span className="chia-header-pill-name">Chia</span>
-          <span className={`chia-phase-pill chia-phase-pill--${chiaActivity.phase}`}>
-            {chiaActivity.label}
-          </span>
+          <WorkEntityKindIcon entity={entity} size={20} testId="chia-header-avatar" />
+          <span className="chia-header-pill-name">{entity.title}</span>
+          <WorkEntityStatusPill entity={entity} />
           {chiaActivity.activeBotCount > 0 && (
             <span className="chia-header-bot-count">+{chiaActivity.activeBotCount}</span>
           )}
@@ -465,10 +388,11 @@ export const ChiaResidentPresence = React.memo<ChiaResidentPresenceProps>((props
 
   return (
     <div className="chia-resident-dock-wrap" data-testid="chia-resident-dock-wrap">
-      <ChiaDockCard
-        appearance={appearance}
+      <ChiaPinnedRow
+        entity={entity}
         chiaActivity={chiaActivity}
         chiaStatus={chiaStatus}
+        selected={Boolean(props.selected)}
         open={open}
         onToggleOpen={() => setOpen((v) => !v)}
       />
