@@ -8,6 +8,11 @@ use crate::projects::{ChiaActionPermission, ChiaOperationKind, ProjectRecord};
 use crate::resident_agent::ResidentAttentionItem;
 use agent_kanban_core::adapters::{github_actions as ga, github_pr_merge as merge};
 use agent_kanban_core::json::{JsonObjectBuilder, JsonValue};
+use chiasma_agent_core::decision::Authority;
+use chiasma_agent_core::operation::{
+    ApprovalEntry, ApprovalStatus, AutoStartAttempt, AutoStartOutcome, GateDenied,
+    ValidateApprovalError,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
@@ -53,36 +58,7 @@ impl ChiaCommandRunner for RealChiaCommandRunner {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChiaApprovalStatus {
-    Pending,
-    Executed,
-    Rejected,
-    Invalidated,
-    Failed,
-}
-
-impl ChiaApprovalStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Executed => "executed",
-            Self::Rejected => "rejected",
-            Self::Invalidated => "invalidated",
-            Self::Failed => "failed",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim() {
-            "executed" => Self::Executed,
-            "rejected" => Self::Rejected,
-            "invalidated" => Self::Invalidated,
-            "failed" => Self::Failed,
-            _ => Self::Pending,
-        }
-    }
-}
+pub type ChiaApprovalStatus = ApprovalStatus;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChiaApprovalItem {
@@ -103,6 +79,32 @@ pub struct ChiaApprovalItem {
     pub created_at_epoch: u64,
     pub resolved_at_epoch: Option<u64>,
     pub resolution_reason: Option<String>,
+}
+
+impl ApprovalEntry for ChiaApprovalItem {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn snapshot_fingerprint(&self) -> &str {
+        &self.snapshot_fingerprint
+    }
+
+    fn status(&self) -> ApprovalStatus {
+        self.status
+    }
+
+    fn set_pending(&mut self, created_at_epoch: u64) {
+        self.status = ApprovalStatus::Pending;
+        self.created_at_epoch = created_at_epoch;
+    }
+
+    fn invalidate(&mut self, now_epoch: u64) {
+        self.status = ApprovalStatus::Invalidated;
+        self.resolved_at_epoch = Some(now_epoch);
+        self.resolution_reason =
+            Some("対象の状態が更新されたため承認待ちを失効しました".to_string());
+    }
 }
 
 impl ChiaApprovalItem {
@@ -446,28 +448,23 @@ impl ChiaOperationStore {
         dedup_key: &str,
         now_epoch: u64,
     ) -> bool {
-        let mut consecutive_failures = 0usize;
-        for rec in &self.records {
-            if rec.project_id != project_id
-                || rec.operation != ChiaOperationKind::AutoStartNewTask
-                || rec.target_id != dedup_key
-            {
-                continue;
-            }
-            if rec.outcome == "executed" {
-                break;
-            }
-            if rec.outcome == "failed" {
-                if consecutive_failures == 0 && now_epoch.saturating_sub(rec.timestamp_epoch) < 300 {
-                    return true;
-                }
-                consecutive_failures += 1;
-                if consecutive_failures >= 3 {
-                    return true;
-                }
-            }
-        }
-        false
+        let attempts = self
+            .records
+            .iter()
+            .filter(|rec| {
+                rec.project_id == project_id
+                    && rec.operation == ChiaOperationKind::AutoStartNewTask
+                    && rec.target_id == dedup_key
+            })
+            .map(|rec| AutoStartAttempt {
+                outcome: match rec.outcome.as_str() {
+                    "executed" => AutoStartOutcome::Executed,
+                    "failed" => AutoStartOutcome::Failed,
+                    _ => AutoStartOutcome::Other,
+                },
+                timestamp_epoch: rec.timestamp_epoch,
+            });
+        chiasma_agent_core::operation::auto_start_retry_blocked(attempts, now_epoch)
     }
 
     pub fn to_json_value(&self) -> JsonValue {
@@ -677,52 +674,24 @@ impl ChiaOperationStore {
     /// was already rejected, executed, or failed.
     pub fn enqueue_or_refresh_approval(
         &mut self,
-        mut item: ChiaApprovalItem,
+        item: ChiaApprovalItem,
         now_epoch: u64,
     ) -> Option<String> {
-        let already_settled = self.approvals.iter().any(|a| {
-            a.project_id == item.project_id
-                && a.operation == item.operation
-                && a.target_id == item.target_id
-                && matches!(
-                    a.status,
-                    ChiaApprovalStatus::Rejected
-                        | ChiaApprovalStatus::Executed
-                        | ChiaApprovalStatus::Failed
-                )
-                && a.snapshot_fingerprint == item.snapshot_fingerprint
-        });
-        if already_settled {
-            return None;
-        }
-        let mut exact_pending_id = None;
-        for existing in &mut self.approvals {
-            if existing.project_id == item.project_id
-                && existing.operation == item.operation
-                && existing.target_id == item.target_id
-                && existing.status == ChiaApprovalStatus::Pending
-            {
-                if existing.snapshot_fingerprint == item.snapshot_fingerprint {
-                    exact_pending_id = Some(existing.id.clone());
-                } else {
-                    existing.status = ChiaApprovalStatus::Invalidated;
-                    existing.resolved_at_epoch = Some(now_epoch);
-                    existing.resolution_reason =
-                        Some("対象の状態が更新されたため承認待ちを失効しました".to_string());
-                }
-            }
-        }
-        if let Some(id) = exact_pending_id {
-            return Some(id);
-        }
-        item.status = ChiaApprovalStatus::Pending;
-        item.created_at_epoch = now_epoch;
-        let id = item.id.clone();
-        self.approvals.insert(0, item);
-        if self.approvals.len() > MAX_APPROVAL_ITEMS {
-            self.approvals.truncate(MAX_APPROVAL_ITEMS);
-        }
-        Some(id)
+        let project_id = item.project_id.clone();
+        let operation = item.operation;
+        let target_id = item.target_id.clone();
+        chiasma_agent_core::operation::enqueue_or_refresh_approval(
+            &mut self.approvals,
+            item,
+            now_epoch,
+            MAX_APPROVAL_ITEMS,
+            |existing| {
+                existing.project_id == project_id
+                    && existing.operation == operation
+                    && existing.target_id == target_id
+            },
+        )
+        .into_id()
     }
 
     pub fn reject_approval(
@@ -761,25 +730,34 @@ impl ChiaOperationStore {
     }
 }
 
+const fn permission_to_authority(perm: ChiaActionPermission) -> Authority {
+    match perm {
+        ChiaActionPermission::Deny => Authority::Disabled,
+        ChiaActionPermission::Ask => Authority::Suggest,
+        ChiaActionPermission::Auto => Authority::Automatic,
+    }
+}
+
+const fn authority_to_permission(authority: Authority) -> ChiaActionPermission {
+    match authority {
+        Authority::Disabled => ChiaActionPermission::Deny,
+        Authority::Suggest => ChiaActionPermission::Ask,
+        Authority::Automatic => ChiaActionPermission::Auto,
+    }
+}
+
 /// Enforces the parent project's operation permission as a hard ceiling for derived bots.
 pub fn effective_bot_operation_permission(
     proj: &ProjectRecord,
     op: ChiaOperationKind,
     requested: ChiaActionPermission,
 ) -> ChiaActionPermission {
-    if !proj.resident_agent.enabled {
-        return ChiaActionPermission::Deny;
-    }
     let parent = proj.resident_agent.operation_permissions.get(op);
-    match (parent, requested) {
-        (ChiaActionPermission::Deny, _) | (_, ChiaActionPermission::Deny) => {
-            ChiaActionPermission::Deny
-        }
-        (ChiaActionPermission::Ask, _) | (_, ChiaActionPermission::Ask) => {
-            ChiaActionPermission::Ask
-        }
-        (ChiaActionPermission::Auto, ChiaActionPermission::Auto) => ChiaActionPermission::Auto,
-    }
+    authority_to_permission(chiasma_agent_core::operation::effective_authority(
+        proj.resident_agent.enabled,
+        permission_to_authority(parent),
+        permission_to_authority(requested),
+    ))
 }
 
 /// Verifies common Rust-side execution gates independent of LLM output.
@@ -789,21 +767,21 @@ pub fn check_operation_gate(
     global_paused: bool,
     from_explicit_approval: bool,
 ) -> Result<(), String> {
-    if global_paused {
-        return Err("Chia が一時停止中のため実行できません".to_string());
-    }
-    if !proj.resident_agent.enabled {
-        return Err("このプロジェクトの常駐エージェントが無効です".to_string());
-    }
-    match proj.resident_agent.operation_permissions.get(op) {
-        ChiaActionPermission::Deny => {
-            Err(format!("{} はこのプロジェクトで不許可に設定されています", op.label_ja()))
+    let perm = proj.resident_agent.operation_permissions.get(op);
+    chiasma_agent_core::operation::check_gate(
+        global_paused,
+        proj.resident_agent.enabled,
+        permission_to_authority(perm),
+        from_explicit_approval,
+    )
+    .map_err(|denied| match denied {
+        GateDenied::Paused => "Chia が一時停止中のため実行できません".to_string(),
+        GateDenied::Disabled => "このプロジェクトの常駐エージェントが無効です".to_string(),
+        GateDenied::Denied => {
+            format!("{} はこのプロジェクトで不許可に設定されています", op.label_ja())
         }
-        ChiaActionPermission::Ask if !from_explicit_approval => {
-            Err(format!("{} は毎回承認が必要です", op.label_ja()))
-        }
-        ChiaActionPermission::Ask | ChiaActionPermission::Auto => Ok(()),
-    }
+        GateDenied::ApprovalRequired => format!("{} は毎回承認が必要です", op.label_ja()),
+    })
 }
 
 fn check_rollup_passing(rollup: &[JsonValue]) -> Result<(), String> {
@@ -1359,32 +1337,35 @@ pub fn validate_approval_snapshot(
     current_snapshot_fingerprint: &str,
     now_epoch: u64,
 ) -> Result<ChiaApprovalItem, String> {
-    let Some(pos) = store
-        .approvals
-        .iter()
-        .position(|a| a.id == approval_id && a.status == ChiaApprovalStatus::Pending)
-    else {
-        return Err("対象の承認待ち項目が見つかりません".to_string());
-    };
-    if store.approvals[pos].snapshot_fingerprint != current_snapshot_fingerprint {
-        let reason = "承認後に対象の内容が変更されたため承認を無効化しました".to_string();
-        store.approvals[pos].status = ChiaApprovalStatus::Invalidated;
-        store.approvals[pos].resolved_at_epoch = Some(now_epoch);
-        store.approvals[pos].resolution_reason = Some(reason.clone());
-        let item = store.approvals[pos].clone();
-        store.push_record(
-            now_epoch,
-            &item.project_id,
-            &item.project_name,
-            item.operation,
-            &item.target_id,
-            "invalidated",
-            &reason,
-            None,
-        );
-        return Err(reason);
+    match chiasma_agent_core::operation::validate_approval_snapshot(
+        &mut store.approvals,
+        approval_id,
+        current_snapshot_fingerprint,
+        now_epoch,
+    ) {
+        Ok(pos) => Ok(store.approvals[pos].clone()),
+        Err(ValidateApprovalError::NotFound) => {
+            Err("対象の承認待ち項目が見つかりません".to_string())
+        }
+        Err(ValidateApprovalError::SnapshotMismatch) => {
+            let reason = "承認後に対象の内容が変更されたため承認を無効化しました".to_string();
+            if let Some(item) = store.approvals.iter_mut().find(|a| a.id == approval_id) {
+                item.resolution_reason = Some(reason.clone());
+                let cloned = item.clone();
+                store.push_record(
+                    now_epoch,
+                    &cloned.project_id,
+                    &cloned.project_name,
+                    cloned.operation,
+                    &cloned.target_id,
+                    "invalidated",
+                    &reason,
+                    None,
+                );
+            }
+            Err(reason)
+        }
     }
-    Ok(store.approvals[pos].clone())
 }
 
 pub fn mark_approval_outcome(
@@ -1471,155 +1452,6 @@ pub fn compute_current_snapshot_fingerprint(
         }
         ChiaOperationKind::ProposeNewTask | ChiaOperationKind::AutoStartNewTask => {
             Ok(item.snapshot_fingerprint.clone())
-        }
-    }
-}
-
-/// Approves and executes a pending Chia operation after verifying gates and snapshot integrity.
-pub fn approve_and_execute_operation(
-    store: &mut ChiaOperationStore,
-    proj: &ProjectRecord,
-    approval_id: &str,
-    global_paused: bool,
-    now_epoch: u64,
-    runner: &dyn ChiaCommandRunner,
-) -> Result<ChiaApprovalItem, String> {
-    let pending = store
-        .approvals
-        .iter()
-        .find(|a| a.id == approval_id && a.status == ChiaApprovalStatus::Pending)
-        .cloned()
-        .ok_or_else(|| "対象の承認待ち項目が見つかりません".to_string())?;
-    check_operation_gate(proj, pending.operation, global_paused, true)?;
-    let repo_dir = proj
-        .primary_repo_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "対象プロジェクトのプライマリリポジトリが未設定です".to_string())?;
-    let current_fp = compute_current_snapshot_fingerprint(&pending, proj, repo_dir, runner)?;
-    let validated = validate_approval_snapshot(store, approval_id, &current_fp, now_epoch)?;
-
-    let exec_res: Result<String, String> = match validated.operation {
-        ChiaOperationKind::PrMerge => {
-            let pr_num = validated
-                .pr_number
-                .ok_or_else(|| "PR 番号が記録されていません".to_string())?;
-            let expected_sha = validated
-                .snapshot_fingerprint
-                .rsplit(':')
-                .next()
-                .unwrap_or("");
-            execute_pr_merge_operation(
-                store,
-                proj,
-                repo_dir,
-                pr_num,
-                expected_sha,
-                None,
-                global_paused,
-                true,
-                now_epoch,
-                runner,
-            )
-            .map(|_| format!("PR #{pr_num} をマージしました"))
-        }
-        ChiaOperationKind::IssueClose => {
-            let pr_num = validated
-                .pr_number
-                .ok_or_else(|| "PR 番号が記録されていません".to_string())?;
-            let issue_num = validated
-                .issue_number
-                .ok_or_else(|| "Issue 番号が記録されていません".to_string())?;
-            execute_issue_close_operation(
-                store,
-                proj,
-                repo_dir,
-                pr_num,
-                issue_num,
-                true,
-                global_paused,
-                true,
-                now_epoch,
-                runner,
-            )
-            .map(|()| format!("Issue #{issue_num} をクローズしました"))
-        }
-        ChiaOperationKind::ProductionDeploy => execute_production_deploy_operation(
-            store,
-            proj,
-            repo_dir,
-            global_paused,
-            true,
-            now_epoch,
-            runner,
-        )
-        .map(|_| "本番反映コマンドを実行しました".to_string()),
-        ChiaOperationKind::ProposeNewTask => {
-            if !store
-                .proposals
-                .iter()
-                .any(|p| p.project_id == proj.id && p.dedup_key == validated.target_id)
-            {
-                store.proposals.insert(
-                    0,
-                    ChiaTaskProposal {
-                        id: format!("chia-prop-{}-{now_epoch}", proj.id),
-                        project_id: proj.id.clone(),
-                        project_name: proj.name.clone(),
-                        issue_number: validated.issue_number,
-                        title: validated.title.clone(),
-                        evidence: validated.evidence.clone(),
-                        dedup_key: validated.target_id.clone(),
-                        status: "proposed".to_string(),
-                        session_id: None,
-                        created_at_epoch: now_epoch,
-                    },
-                );
-                if store.proposals.len() > MAX_PROPOSAL_ITEMS {
-                    store.proposals.truncate(MAX_PROPOSAL_ITEMS);
-                }
-            }
-            store.push_record(
-                now_epoch,
-                &proj.id,
-                &proj.name,
-                ChiaOperationKind::ProposeNewTask,
-                &validated.target_id,
-                "executed",
-                &format!("承認された新規タスク提案を確定しました: {}", validated.title),
-                Some(&validated.evidence),
-            );
-            Ok("新規タスク提案を確定しました".to_string())
-        }
-        ChiaOperationKind::AutoStartNewTask => {
-            store.push_record(
-                now_epoch,
-                &proj.id,
-                &proj.name,
-                ChiaOperationKind::AutoStartNewTask,
-                &validated.target_id,
-                "executed",
-                &format!("承認された新規タスクの着手を許可しました: {}", validated.title),
-                Some(&validated.evidence),
-            );
-            Ok("新規タスクの着手を確定しました".to_string())
-        }
-    };
-
-    match exec_res {
-        Ok(msg) => {
-            mark_approval_outcome(store, approval_id, true, &msg, now_epoch);
-            store
-                .approvals
-                .iter()
-                .find(|a| a.id == approval_id)
-                .cloned()
-                .ok_or_else(|| "承認結果の取得に失敗しました".to_string())
-        }
-        Err(err) => {
-            mark_approval_outcome(store, approval_id, false, &err, now_epoch);
-            Err(err)
         }
     }
 }
@@ -2212,7 +2044,12 @@ mod tests {
             vec![Ok(r#"{"state":"OPEN","headRefOid":"sha-new"}"#.to_string())],
             Ok(String::new()),
         );
-        let err = approve_and_execute_operation(&mut store, &proj, &id, false, 110, &runner_changed);
+        let pending = store.approvals[0].clone();
+        check_operation_gate(&proj, pending.operation, false, true).expect("explicit approval allowed");
+        let current_fp =
+            compute_current_snapshot_fingerprint(&pending, &proj, "/tmp/repo", &runner_changed)
+                .expect("fingerprint");
+        let err = validate_approval_snapshot(&mut store, &id, &current_fp, 110);
         assert!(err.is_err());
         assert_eq!(store.approvals[0].status, ChiaApprovalStatus::Invalidated);
         assert_eq!(store.records[0].outcome, "invalidated");
