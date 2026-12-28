@@ -33,6 +33,7 @@ export {
   IconArchive,
   IconBolt,
   IconStop,
+  IconPause,
   IconCommit,
   IconMerge,
 } from "./icons/NavigationIcons";

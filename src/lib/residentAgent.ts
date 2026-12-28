@@ -1,6 +1,7 @@
 import { BRIDGE_BASE_URL, apiFetch } from "./api";
 import type { AttentionQueueItem, SupervisorStopReason } from "./sessionSupervisor";
 import { isJsonRecord, readJsonRecord } from "./workspaceGuards";
+import type { WorkEntityRef, WorkEntitySection } from "./workEntity";
 import type { AgentKind } from "../types/kanban";
 
 export type ResidentPermission = "observe" | "auto_resume" | "auto_fix";
@@ -228,6 +229,23 @@ function toSupervisorStopReason(raw: string): SupervisorStopReason {
   }
 }
 
+/**
+ * Chia が出す要対応（操作の承認待ち・本番反映の失敗）は、`id` がセッションではないので Chia の画面を開く。
+ * `stopReason` は `toSupervisorStopReason` で丸めると区別できなくなるため、丸める前の値で決める。
+ */
+export function resolveResidentAttentionTarget(
+  r: Pick<ResidentAttentionItem, "stopReason" | "kind" | "id" | "epicId" | "projectId">
+): { ref: WorkEntityRef; section?: WorkEntitySection | undefined } {
+  if (r.stopReason.startsWith("chia_approval_")) return { ref: { kind: "chia_resident" }, section: "approvals" };
+  if (r.stopReason === "chia_production_deploy_failed") {
+    return { ref: { kind: "chia_resident" }, section: "activity" };
+  }
+  if (r.kind === "epic_sub_item" && r.epicId) {
+    return { ref: { kind: "epic_sub_item", sessionId: r.id, epicId: r.epicId, projectId: r.projectId } };
+  }
+  return { ref: { kind: "quick_session", sessionId: r.id, projectId: r.projectId } };
+}
+
 function enrichExistingAttentionItem(
   existing: AttentionQueueItem,
   r: ResidentAttentionItem,
@@ -290,6 +308,7 @@ export function mergeResidentAttentionItems(
       waitingMs: r.waitingMs,
       blockedWorkCount: r.blockedWorkCount,
       priorityScore: r.priorityScore,
+      ...resolveResidentAttentionTarget(r),
     });
   }
   return merged.sort((a, b) => b.priorityScore - a.priorityScore);

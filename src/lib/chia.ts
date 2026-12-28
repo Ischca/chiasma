@@ -303,7 +303,10 @@ export interface ChiaBotTask {
   planId?: string | undefined;
   botId: string;
   projectId: string;
+  /** 依頼元のセッション。実在しない `chia-chat-<projectId>` や `chia-<projectId>` のこともある。 */
   sessionId: string;
+  /** 実際に動いているセッション（`<sessionId>--<id>`）。起動前は undefined。 */
+  executionSessionId?: string | undefined;
   role: ChiaBotRole;
   objective: string;
   dependsOn: string[];
@@ -688,7 +691,7 @@ function parseStatusResponse(data: Record<string, unknown> | null): ChiaStatusRe
   };
 }
 
-function isFailureOutcome(outcome: string | undefined): boolean {
+export function isFailureOutcome(outcome: string | undefined): boolean {
   return outcome === "failed" || outcome === "partial_failure" || outcome === "interrupted";
 }
 
@@ -1746,6 +1749,7 @@ function parseBotTask(raw: unknown): ChiaBotTask | null {
     botId,
     projectId,
     sessionId,
+    executionSessionId: optStr(raw, "executionSessionId"),
     role: toBotRole(raw["role"]),
     objective: strOr(raw, "objective"),
     dependsOn: deps,

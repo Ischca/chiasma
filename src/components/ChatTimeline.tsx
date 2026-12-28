@@ -29,7 +29,6 @@ import {
   IconAlertTriangle,
   IconChevronDown,
   IconClock,
-  IconCopy,
   IconDiff,
   IconInfo,
   IconLightbulb,
@@ -41,6 +40,7 @@ import {
 import { GoalPanel, type ContinuousGoal, type GoalSessionConfig } from "./GoalPanel";
 import { GoalApprovalCards } from "./GoalApprovalCards";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ConversationAssistantRow, ConversationCopyButton, ConversationUserBubble } from "./conversation/ConversationBubbles";
 import { ReplyPolishBadge } from "./ReplyPolishBadge";
 import { useReplyPolish } from "../hooks/useReplyPolish";
 import { ReplyTurnProvider } from "../lib/replyHooks/ReplyPolishContext";
@@ -324,50 +324,44 @@ const ResponseGroupAssistantRow: React.FC<{
 }> = ({ fullText, author, onCopyText, onFeedback, onA2UIAction, isRunning, live, batchKey }) => {
   const reply = useReplyPolish({ text: fullText, live, batchKey });
   return (
-  <div className="chat-msg-row assistant">
-    {author && <div className="chat-assistant-meta"><span>{author}</span></div>}
-    <div className="chat-assistant-body">
-      <MarkdownMessage
-        text={reply.displayText}
-        onA2UIAction={onA2UIAction}
-        isActionDisabled={isRunning}
-      />
-    </div>
-    <div className="chat-assistant-actions">
-      <button
-        type="button"
-        className="chat-action-icon-btn"
-        onClick={() => onCopyText(reply.displayText)}
-        title="コピー"
-        aria-label="応答をコピー"
-      >
-        <IconCopy />
-      </button>
-      {author && onFeedback && (
+    <ConversationAssistantRow
+      meta={author ? <span>{author}</span> : undefined}
+      body={
+        <MarkdownMessage
+          text={reply.displayText}
+          onA2UIAction={onA2UIAction}
+          isActionDisabled={isRunning}
+        />
+      }
+      actions={
         <>
-          <button
-            type="button"
-            className="chat-action-icon-btn"
-            onClick={() => onFeedback("up")}
-            title="良い応答"
-            aria-label="良い応答"
-          >
-            <IconThumbUp />
-          </button>
-          <button
-            type="button"
-            className="chat-action-icon-btn"
-            onClick={() => onFeedback("down")}
-            title="改善が必要"
-            aria-label="改善が必要"
-          >
-            <IconThumbDown />
-          </button>
+          <ConversationCopyButton onCopy={() => onCopyText(reply.displayText)} />
+          {author && onFeedback && (
+            <>
+              <button
+                type="button"
+                className="chat-action-icon-btn"
+                onClick={() => onFeedback("up")}
+                title="良い応答"
+                aria-label="良い応答"
+              >
+                <IconThumbUp />
+              </button>
+              <button
+                type="button"
+                className="chat-action-icon-btn"
+                onClick={() => onFeedback("down")}
+                title="改善が必要"
+                aria-label="改善が必要"
+              >
+                <IconThumbDown />
+              </button>
+            </>
+          )}
+          <ReplyPolishBadge view={reply} />
         </>
-      )}
-      <ReplyPolishBadge view={reply} />
-    </div>
-  </div>
+      }
+    />
   );
 };
 
@@ -715,38 +709,36 @@ const UserTurnBubble = React.memo<{
   onResendCancelled?: ((turnId: string) => void) | undefined;
   onPreviewImage: (img: { src: string; name: string }) => void;
 }>(({ turnKey, user, delivery, onSendQueuedNow, onResendCancelled, onPreviewImage }) => (
-  <div className="chat-msg-row user">
-    <div className="chat-user-bubble">
-      {user.images && user.images.length > 0 && (
-        <div className="codex-message-images">
-          {user.images.map((img) => {
-            const src = resolveChatImageSrc(img);
-            if (!src) return null;
-            return (
-              <button
-                key={img.id}
-                type="button"
-                className="chat-image-button"
-                aria-label={`${img.name}を拡大`}
-                onClick={() => onPreviewImage({ src, name: img.name })}
-              >
-                <img src={src} alt={img.name} />
-              </button>
-            );
-          })}
-        </div>
-      )}
-      <MarkdownMessage text={formatUserMessageContent(user.content, Boolean(user.images?.length))} />
-      <TurnDeliveryStatus
-        turnKey={turnKey}
-        queuedTurn={user.queuedTurn}
-        cancelledBeforeStart={user.cancelledBeforeStart}
-        onSendQueuedNow={onSendQueuedNow}
-        onResendCancelled={onResendCancelled}
-        delivery={delivery}
-      />
-    </div>
-  </div>
+  <ConversationUserBubble>
+    {user.images && user.images.length > 0 && (
+      <div className="codex-message-images">
+        {user.images.map((img) => {
+          const src = resolveChatImageSrc(img);
+          if (!src) return null;
+          return (
+            <button
+              key={img.id}
+              type="button"
+              className="chat-image-button"
+              aria-label={`${img.name}を拡大`}
+              onClick={() => onPreviewImage({ src, name: img.name })}
+            >
+              <img src={src} alt={img.name} />
+            </button>
+          );
+        })}
+      </div>
+    )}
+    <MarkdownMessage text={formatUserMessageContent(user.content, Boolean(user.images?.length))} />
+    <TurnDeliveryStatus
+      turnKey={turnKey}
+      queuedTurn={user.queuedTurn}
+      cancelledBeforeStart={user.cancelledBeforeStart}
+      onSendQueuedNow={onSendQueuedNow}
+      onResendCancelled={onResendCancelled}
+      delivery={delivery}
+    />
+  </ConversationUserBubble>
 ));
 
 const ChatTurnSection = React.memo<ChatTurnSectionProps>(({

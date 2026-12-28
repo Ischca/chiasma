@@ -2,7 +2,9 @@ import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
 import type { ChiaActivityState, ChiaStatusResponse } from "../lib/chia";
 import { ChiaResidentPresence } from "./ChiaResidentPresence";
-import type { ChiaWorkspaceTab } from "./ChiaWorkspace";
+import type { WorkEntity } from "../lib/workEntity";
+import { HEADER_ACTION_IDS } from "../lib/workEntityActions";
+import { WorkEntityActionBar, type WorkEntityActionHandler } from "./WorkEntityActionBar";
 import type {
   CenterMode,
   EpicGroup,
@@ -40,6 +42,8 @@ import {
   IconSliders,
   IconSubTree,
 } from "./Icons";
+
+const SESSION_HEADER_TEST_IDS = { stop_session: "session-header-stop-btn" } as const;
 
 export type EditingTitleTargetType = {
   kind: "project" | "epic" | "sub_item" | "quick";
@@ -118,12 +122,11 @@ export interface CenterHeaderProps {
   attachedContextItems: unknown[];
   chiaStatus: ChiaStatusResponse | null;
   chiaActivity: ChiaActivityState;
-  onToggleResidentPause: () => void;
+  /** Chia とセッションの操作の実行口。ボタンの一覧は WorkEntity.actions から作る。 */
+  onWorkEntityAction: WorkEntityActionHandler;
   onOpenAttentionQueue: () => void;
-  onOpenChiaWorkspace?: ((tab?: ChiaWorkspaceTab) => void) | undefined;
-  onOpenChiaSettings?: (() => void) | undefined;
-  onOpenProviderLogin?: (() => void) | undefined;
-  onRetryChiaEvaluate?: (() => void) | undefined;
+  /** 開いているセッションの共通エンティティ。ヘッダーの操作（停止など）を Chia の画面と同じ部品で出す。 */
+  activeSessionEntity?: WorkEntity | undefined;
 }
 
 function isHotReloadBridge(
@@ -248,12 +251,8 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
                 compactHeader
                 chiaStatus={props.chiaStatus}
                 chiaActivity={props.chiaActivity}
-                onToggleResidentPause={props.onToggleResidentPause}
+                onWorkEntityAction={props.onWorkEntityAction}
                 onOpenAttentionQueue={props.onOpenAttentionQueue}
-                onOpenChiaWorkspace={props.onOpenChiaWorkspace}
-                onOpenChiaSettings={props.onOpenChiaSettings}
-                onOpenProviderLogin={props.onOpenProviderLogin}
-                onRetryChiaEvaluate={props.onRetryChiaEvaluate}
               />
             </div>
           )}
@@ -457,6 +456,16 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
           </div>
 
           <div className="center-header-actions">
+            {props.activeSessionEntity && (
+              <WorkEntityActionBar
+                entity={props.activeSessionEntity}
+                ids={HEADER_ACTION_IDS}
+                mode="text"
+                onAction={props.onWorkEntityAction}
+                buttonClassName="work-entity-header-action"
+                testIds={SESSION_HEADER_TEST_IDS}
+              />
+            )}
             {hotReloadNotice && (
               <button
                 type="button"
