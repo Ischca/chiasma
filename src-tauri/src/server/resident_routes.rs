@@ -679,6 +679,11 @@ fn handle_proposals_dismiss(state: &DesktopAppState, body: &str) -> String {
 }
 
 fn compute_state_runtime_summary(state: &DesktopAppState) -> crate::chia_chat::ChiaRuntimeSummary {
+    if state.clear_stale_chia_llm_error_if_context_changed() {
+        let chiasma_home = state.chiasma_home_dir();
+        let mgr = lock_or_recover(&state.resident_agent);
+        let _ = mgr.chia.save(&chiasma_home);
+    }
     let projects = lock_or_recover(&state.project_registry).projects.clone();
     let mgr = lock_or_recover(&state.resident_agent);
     crate::chia_chat::compute_chia_runtime_summary(
@@ -807,8 +812,23 @@ fn handle_chia_chat_post(state: &DesktopAppState, body: &str) -> String {
         },
     );
 
-    let (reply_msg, messages_arr) = {
+    finalize_chia_chat_reply(state, &chiasma_home, assistant_msg, summary)
+}
+
+fn finalize_chia_chat_reply(
+    state: &DesktopAppState,
+    chiasma_home: &std::path::Path,
+    assistant_msg: crate::chia_chat::ChiaChatMessage,
+    summary: crate::chia_chat::ChiaRuntimeSummary,
+) -> String {
+    let (reply_msg, messages_arr, cleared_error) = {
         let mut mgr = lock_or_recover(&state.resident_agent);
+        let cleared = if assistant_msg.llm_error.is_none() && mgr.chia.last_llm_error.is_some() {
+            mgr.chia.last_llm_error = None;
+            true
+        } else {
+            false
+        };
         let saved_reply = mgr.chia.chat.push_message(assistant_msg);
         let arr: Vec<JsonValue> = mgr
             .chia
@@ -817,15 +837,20 @@ fn handle_chia_chat_post(state: &DesktopAppState, body: &str) -> String {
             .iter()
             .map(crate::chia_chat::ChiaChatMessage::to_json_value)
             .collect();
-        let _ = mgr.chia.save(&chiasma_home);
-        (saved_reply, arr)
+        let _ = mgr.chia.save(chiasma_home);
+        (saved_reply, arr, cleared)
+    };
+    let updated_summary = if cleared_error {
+        compute_state_runtime_summary(state)
+    } else {
+        summary
     };
     state.emit_chia_activity_update("chat_replied");
     JsonObjectBuilder::new()
         .str("status", "ok")
         .val("message", reply_msg.to_json_value())
         .val("messages", JsonValue::Array(messages_arr))
-        .val("runtimeSummary", summary.to_json_value())
+        .val("runtimeSummary", updated_summary.to_json_value())
         .build_string()
 }
 
@@ -947,5 +972,59 @@ impl LocalBridgeServer {
             ("POST", "/api/chia/chat/clear") => handle_chia_chat_clear(state),
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_chia_chat_reply_clears_last_llm_error_on_success() {
+        let tmp = std::env::temp_dir().join(format!("chia-chat-clear-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = DesktopAppState::with_workspace_override(&tmp.to_string_lossy(), true);
+        let chiasma_home = state.chiasma_home_dir();
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.last_llm_error = Some(crate::chia::ChiaLlmErrorInfo {
+                code: "timeout".to_string(),
+                kind_label: "推論タイムアウト".to_string(),
+                provider: "antigravity".to_string(),
+                provider_label: "Antigravity".to_string(),
+                account_id: String::new(),
+                model_id: "gemini-4-carbon-high".to_string(),
+                reason: "timeout".to_string(),
+                recovery_action: "retry".to_string(),
+                auth_required: false,
+                occurred_at_epoch: 100,
+                source: "evaluation".to_string(),
+                target_project_id: None,
+                target_project_name: None,
+                target_session_id: None,
+                target_title: None,
+            });
+        }
+        let prev_summary = compute_state_runtime_summary(&state);
+        let ok_msg = crate::chia_chat::ChiaChatMessage {
+            id: String::new(),
+            role: "assistant".to_string(),
+            content: "了解しました".to_string(),
+            timestamp_epoch: 110,
+            provider: Some("antigravity".to_string()),
+            model_id: Some("gemini-4-carbon-high".to_string()),
+            delegated_tasks: Vec::new(),
+            llm_error: None,
+        };
+        let resp = finalize_chia_chat_reply(&state, &chiasma_home, ok_msg, prev_summary);
+        assert!(lock_or_recover(&state.resident_agent).chia.last_llm_error.is_none());
+        let parsed = JsonValue::parse(&resp).expect("valid json");
+        let reasons = parsed
+            .get("runtimeSummary")
+            .and_then(|s| s.get("inactiveReasons"))
+            .and_then(JsonValue::as_array)
+            .unwrap_or(&[]);
+        assert!(!reasons.iter().any(|r| r.as_str() == Some("llm_error")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

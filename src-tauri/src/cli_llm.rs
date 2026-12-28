@@ -90,7 +90,13 @@ fn build_codex_args(
     args
 }
 
-fn build_agy_args(model: &str, effort: &str, system_prompt: Option<&str>, prompt: &str) -> Vec<String> {
+fn build_agy_args(
+    model: &str,
+    effort: &str,
+    system_prompt: Option<&str>,
+    prompt: &str,
+    isolated: bool,
+) -> Vec<String> {
     let spec = if effort.is_empty() {
         model.to_string()
     } else {
@@ -108,6 +114,10 @@ fn build_agy_args(model: &str, effort: &str, system_prompt: Option<&str>, prompt
     }
     args.push("--mode".to_string());
     args.push("plan".to_string());
+    if isolated {
+        args.push("--disable-slash-commands".to_string());
+        args.push("--sandbox".to_string());
+    }
     args.push(format!("-p={}", combined_prompt(system_prompt, prompt)));
     args
 }
@@ -160,7 +170,7 @@ pub fn build_cli_llm_args(
 ) -> Vec<String> {
     match toolchain_id {
         "codex" => build_codex_args(normalized_model, effort, system_prompt, prompt, isolated),
-        "antigravity" => build_agy_args(normalized_model, effort, system_prompt, prompt),
+        "antigravity" => build_agy_args(normalized_model, effort, system_prompt, prompt, isolated),
         _ => build_claude_args(normalized_model, effort, system_prompt, prompt, isolated),
     }
 }
@@ -404,8 +414,37 @@ mod tests {
 
     #[test]
     fn antigravity_prepends_system_prompt() {
-        let args = build_cli_llm_args("antigravity", "gemini-3-pro", "", Some("SP"), "hi", true);
+        let args = build_cli_llm_args("antigravity", "gemini-3-pro", "", Some("SP"), "hi", false);
         assert_eq!(args.last().map(String::as_str), Some("-p=SP\n\nhi"));
+        assert!(!args.iter().any(|a| a == "--disable-slash-commands" || a == "--sandbox"));
+    }
+
+    #[test]
+    fn isolated_antigravity_args_add_sandbox_and_disable_slash_commands() {
+        let args = build_cli_llm_args(
+            "antigravity",
+            "gemini-4-carbon-high",
+            "high",
+            Some("SP"),
+            "hi",
+            true,
+        );
+        assert_eq!(
+            args,
+            s(&[
+                "--output-format",
+                "text",
+                "--model",
+                "gemini-4-carbon-high",
+                "--effort",
+                "high",
+                "--mode",
+                "plan",
+                "--disable-slash-commands",
+                "--sandbox",
+                "-p=SP\n\nhi",
+            ])
+        );
     }
 
     #[test]

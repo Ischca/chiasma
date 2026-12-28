@@ -4637,12 +4637,44 @@ impl DesktopAppState {
         (provider, account_id, model_id, effort)
     }
 
+    pub(crate) fn chia_llm_timeout_for_effort(
+        provider: &str,
+        model_id: &str,
+        effort: &str,
+    ) -> std::time::Duration {
+        let trimmed_model = model_id.trim();
+        let trimmed_effort = effort.trim();
+        let effective_effort = if provider == "antigravity" {
+            let spec = if trimmed_effort.is_empty() {
+                trimmed_model.to_string()
+            } else {
+                format!("{trimmed_model}@{trimmed_effort}")
+            };
+            agent_kanban_core::adapters::antigravity::AntigravityAdapter::resolve_cli_model_and_effort(&spec)
+                .1
+                .unwrap_or(trimmed_effort)
+        } else if !trimmed_effort.is_empty() {
+            trimmed_effort
+        } else {
+            trimmed_model
+                .split_once('@')
+                .map(|(_, e)| e.trim())
+                .unwrap_or("")
+        };
+        match effective_effort.to_ascii_lowercase().as_str() {
+            "low" | "minimal" | "none" => std::time::Duration::from_secs(60),
+            "medium" => std::time::Duration::from_secs(90),
+            _ => std::time::Duration::from_secs(120),
+        }
+    }
+
     pub(crate) fn invoke_chia_llm_detailed(
         &self,
         prompt: &str,
         system_prompt: &str,
     ) -> Result<String, Box<crate::chia::ChiaLlmErrorInfo>> {
         let (provider, account_id, model_id, effort) = self.chia_effective_provider_context();
+        let timeout = Self::chia_llm_timeout_for_effort(&provider, &model_id, &effort);
         self.invoke_cli_llm(&crate::cli_llm::CliLlmRequest {
             model_id: &model_id,
             effort: &effort,
@@ -4653,7 +4685,7 @@ impl DesktopAppState {
                 Some(system_prompt)
             },
             cwd: None,
-            timeout: std::time::Duration::from_secs(30),
+            timeout,
             isolated: true,
         })
         .map_err(|e| {
@@ -4679,18 +4711,56 @@ impl DesktopAppState {
             .map_err(|info| info.reason)
     }
 
-    /// 現在の有効プロバイダー・アカウントに対する認証待ち／レート制限ブロックを判定し、
-    /// プロバイダー・アカウントが切り替わった場合は古いブロックを解除する。
+    fn is_stale_chia_llm_error(
+        err: &crate::chia::ChiaLlmErrorInfo,
+        effective_provider: &str,
+        effective_account: &str,
+        effective_model: &str,
+    ) -> bool {
+        err.provider != effective_provider
+            || err.account_id != effective_account
+            || (!err.auth_required && err.model_id != effective_model)
+    }
+
+    pub(crate) fn clear_stale_chia_llm_error_if_context_changed(&self) -> bool {
+        let (effective_provider, effective_account, effective_model, _) =
+            self.chia_effective_provider_context();
+        let mut mgr = lock_or_recover(&self.resident_agent);
+        let Some(ref prev_err) = mgr.chia.last_llm_error else {
+            return false;
+        };
+        if !Self::is_stale_chia_llm_error(
+            prev_err,
+            &effective_provider,
+            &effective_account,
+            &effective_model,
+        ) {
+            return false;
+        }
+        mgr.chia.last_llm_error = None;
+        mgr.chia.last_llm_fingerprint = None;
+        true
+    }
+
+    /// 現在の有効プロバイダー・アカウント・モデルに対する認証待ち／レート制限ブロックを判定し、
+    /// プロバイダー・アカウント（または非認証エラー時のモデル）が切り替わった場合は古いブロックを解除する。
     fn check_or_clear_chia_llm_block(
         &self,
         force: bool,
         now_epoch: u64,
     ) -> Option<crate::chia::ChiaLlmErrorInfo> {
-        let (effective_provider, effective_account, _, _) = self.chia_effective_provider_context();
+        let (effective_provider, effective_account, effective_model, _) =
+            self.chia_effective_provider_context();
         let mut mgr = lock_or_recover(&self.resident_agent);
         let prev_err = mgr.chia.last_llm_error.clone()?;
-        if prev_err.provider != effective_provider || prev_err.account_id != effective_account {
+        if Self::is_stale_chia_llm_error(
+            &prev_err,
+            &effective_provider,
+            &effective_account,
+            &effective_model,
+        ) {
             mgr.chia.last_llm_error = None;
+            mgr.chia.last_llm_fingerprint = None;
             return None;
         }
         if !force
@@ -4980,9 +5050,26 @@ impl DesktopAppState {
                 now_epoch,
             );
             let Some((fp, candidates)) = snap else {
+                let mut cleared = false;
+                if !paused
+                    && force
+                    && mgr
+                        .chia
+                        .last_llm_error
+                        .as_ref()
+                        .is_some_and(|err| !err.auth_required)
+                {
+                    mgr.chia.last_llm_error = None;
+                    cleared = true;
+                }
                 mgr.invalidate_chia_evaluation();
                 let _ = mgr.chia.save(&chiasma_home);
-                return mgr.chia.build_status_json(paused);
+                let json = mgr.chia.build_status_json(paused);
+                drop(mgr);
+                if cleared {
+                    self.emit_chia_activity_update("error_cleared");
+                }
+                return json;
             };
             if !force
                 && mgr.chia_evaluation_current(mgr.chia_evaluation_generation, &environment)
@@ -6314,6 +6401,18 @@ impl DesktopAppState {
         }
 
         if collected.is_empty() {
+            let should_retry_eval = {
+                let mgr = lock_or_recover(&self.resident_agent);
+                !mgr.runtime.global_paused
+                    && mgr.chia.last_llm_error.as_ref().is_some_and(|err| {
+                        err.source == "evaluation"
+                            && !err.auth_required
+                            && now_epoch.saturating_sub(err.occurred_at_epoch) >= 60
+                    })
+            };
+            if should_retry_eval {
+                let _ = self.evaluate_chia_with_llm(false);
+            }
             return;
         }
 
@@ -7530,7 +7629,7 @@ fn build_chia_llm_error_info(
         CliLlmError::Timeout => (
             "推論タイムアウト",
             format!("{provider_label} の応答がタイムアウトしたため Chia の LLM 判断を保留しました (model={model_id})"),
-            "ネットワークやプロバイダー状態を確認して「再試行」してください".to_string(),
+            "ネットワークやプロバイダー状態を確認して「再評価」するか、Chia 設定でより軽量なモデル・effort または別プロバイダーへ切り替えてください".to_string(),
         ),
         CliLlmError::SpawnFailed
         | CliLlmError::EmptyOutput
@@ -13811,6 +13910,135 @@ mod tests {
                 "chia-task-issue-72".to_string()
             ]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chia_llm_timeout_for_effort_scales_with_effective_effort() {
+        assert_eq!(
+            DesktopAppState::chia_llm_timeout_for_effort("antigravity", "gemini-4-carbon-low", ""),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            DesktopAppState::chia_llm_timeout_for_effort("antigravity", "gemini-4-carbon-medium", ""),
+            std::time::Duration::from_secs(90)
+        );
+        assert_eq!(
+            DesktopAppState::chia_llm_timeout_for_effort("antigravity", "gemini-4-carbon-high", "high"),
+            std::time::Duration::from_secs(120)
+        );
+        assert_eq!(
+            DesktopAppState::chia_llm_timeout_for_effort("claude_code", "claude-opus-5.5", "low"),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            DesktopAppState::chia_llm_timeout_for_effort("codex", "gpt-6.3-astra", "medium"),
+            std::time::Duration::from_secs(90)
+        );
+        assert_eq!(
+            DesktopAppState::chia_llm_timeout_for_effort("codex", "gpt-6.3-astra", "xhigh"),
+            std::time::Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn chia_save_global_settings_clears_non_auth_error_on_model_change_and_keeps_auth_error() {
+        let root = make_temp_dir("chia-settings-clear-err");
+        let state = DesktopAppState::with_workspace_override(&root.to_string_lossy(), true);
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"antigravity","chiaModelId":"gemini-4-carbon-high","chiaEffort":"high"}"#,
+            )
+            .expect("save initial settings");
+        let account_id = state.active_provider_account_id("antigravity");
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.last_llm_error = Some(build_chia_llm_error_info(
+                crate::cli_llm::CliLlmError::Timeout,
+                "antigravity",
+                &account_id,
+                "gemini-4-carbon-high",
+                1_000,
+            ));
+        }
+        // モデル / effort 変更で非認証エラーはクリアされる
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"antigravity","chiaModelId":"gemini-4-carbon-low","chiaEffort":"low"}"#,
+            )
+            .expect("save updated model");
+        assert!(lock_or_recover(&state.resident_agent).chia.last_llm_error.is_none());
+
+        // 同一プロバイダー・アカウント内の認証エラーはモデル変更だけでは維持される
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.last_llm_error = Some(build_chia_llm_error_info(
+                crate::cli_llm::CliLlmError::ExitFailure(crate::cli_llm::ExitFailureKind::OAuthExpired),
+                "antigravity",
+                &account_id,
+                "gemini-4-carbon-low",
+                1_010,
+            ));
+        }
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"antigravity","chiaModelId":"gemini-4-hydrogen","chiaEffort":"medium"}"#,
+            )
+            .expect("save another antigravity model");
+        assert!(lock_or_recover(&state.resident_agent).chia.last_llm_error.is_some());
+
+        // プロバイダー変更で認証エラーもクリアされる
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"codex","chiaModelId":"gpt-6.3-astra","chiaEffort":"medium"}"#,
+            )
+            .expect("switch provider");
+        assert!(lock_or_recover(&state.resident_agent).chia.last_llm_error.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chia_manual_reevaluation_clears_non_auth_error_with_zero_candidates() {
+        let root = make_temp_dir("chia-manual-reeval-zero");
+        let state = DesktopAppState::with_workspace_override(&root.to_string_lossy(), true);
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            if let Some(proj) = reg.find_by_id_mut(&pid) {
+                proj.resident_agent.enabled = true;
+            }
+        }
+        let (provider, account_id, model_id, _) = state.chia_effective_provider_context();
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            let mut info = build_chia_llm_error_info(
+                crate::cli_llm::CliLlmError::Timeout,
+                &provider,
+                &account_id,
+                &model_id,
+                1_000,
+            );
+            info.source = "delegation".to_string();
+            mgr.chia.last_llm_error = Some(info);
+        }
+        let _ = state.evaluate_chia_with_llm(true);
+        assert!(lock_or_recover(&state.resident_agent).chia.last_llm_error.is_none());
+
+        // 認証エラーは手動再評価でも候補0件時には維持される
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.chia.last_llm_error = Some(build_chia_llm_error_info(
+                crate::cli_llm::CliLlmError::ExitFailure(crate::cli_llm::ExitFailureKind::NotLoggedIn),
+                &provider,
+                &account_id,
+                &model_id,
+                1_010,
+            ));
+        }
+        let _ = state.evaluate_chia_with_llm(true);
+        assert!(lock_or_recover(&state.resident_agent).chia.last_llm_error.is_some());
 
         let _ = fs::remove_dir_all(&root);
     }

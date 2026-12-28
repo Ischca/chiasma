@@ -972,6 +972,13 @@ impl ChiaCoordinator {
                 permitted_project_count: 0,
             };
             self.last_llm_fingerprint = None;
+            if self
+                .last_llm_error
+                .as_ref()
+                .is_some_and(|err| !err.auth_required && err.source == "evaluation")
+            {
+                self.last_llm_error = None;
+            }
             return None;
         }
         let mut candidates = rank_candidates(
@@ -1000,6 +1007,13 @@ impl ChiaCoordinator {
                 permitted_project_count: permitted.len(),
             };
             self.last_llm_fingerprint = None;
+            if self
+                .last_llm_error
+                .as_ref()
+                .is_some_and(|err| !err.auth_required && err.source == "evaluation")
+            {
+                self.last_llm_error = None;
+            }
             return None;
         }
         self.apply_growth_and_boost(&mut candidates, real_harness_lesson_count, now_epoch);
