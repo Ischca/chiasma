@@ -1112,11 +1112,40 @@ impl DesktopAppState {
     pub fn save_global_settings_json(&self, raw_json: &str) -> Result<(), String> {
         let parsed = JsonValue::parse(raw_json)
             .map_err(|e| format!("invalid global config json: {}", e))?;
-        let _io_guard = lock_or_recover(&self.state_io_lock);
-        atomic_write_string(&self.global_config_file_path(), raw_json)
-            .map_err(|e| format!("failed to write global config: {}", e))?;
+        let prev_ctx = self.chia_effective_provider_context();
+        {
+            let _io_guard = lock_or_recover(&self.state_io_lock);
+            atomic_write_string(&self.global_config_file_path(), raw_json)
+                .map_err(|e| format!("failed to write global config: {}", e))?;
+        }
         let extracted = Self::extract_global_subagent(&parsed);
         *lock_or_recover(&self.global_subagent_override) = extracted;
+        let next_ctx = self.chia_effective_provider_context();
+        if prev_ctx != next_ctx {
+            let (prev_provider, prev_account, prev_model, prev_effort) = prev_ctx;
+            let (next_provider, next_account, next_model, next_effort) = next_ctx;
+            let provider_or_account_changed =
+                prev_provider != next_provider || prev_account != next_account;
+            let model_or_effort_changed = prev_model != next_model || prev_effort != next_effort;
+            let chiasma_home = self.chiasma_home_dir();
+            let cleared = {
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                let should_clear = mgr.chia.last_llm_error.as_ref().is_some_and(|err| {
+                    provider_or_account_changed || (model_or_effort_changed && !err.auth_required)
+                });
+                if should_clear {
+                    mgr.chia.last_llm_error = None;
+                    mgr.chia.last_llm_fingerprint = None;
+                    let _ = mgr.chia.save(&chiasma_home);
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                self.emit_chia_activity_update("settings_updated");
+            }
+        }
         Ok(())
     }
 
