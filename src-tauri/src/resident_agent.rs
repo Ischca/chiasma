@@ -4637,14 +4637,10 @@ impl DesktopAppState {
         (provider, account_id, model_id, effort)
     }
 
-    pub(crate) fn chia_llm_timeout_for_effort(
-        provider: &str,
-        model_id: &str,
-        effort: &str,
-    ) -> std::time::Duration {
+    fn chia_effective_effort(provider: &str, model_id: &str, effort: &str) -> String {
         let trimmed_model = model_id.trim();
         let trimmed_effort = effort.trim();
-        let effective_effort = if provider == "antigravity" {
+        if provider == "antigravity" {
             let spec = if trimmed_effort.is_empty() {
                 trimmed_model.to_string()
             } else {
@@ -4653,18 +4649,63 @@ impl DesktopAppState {
             agent_kanban_core::adapters::antigravity::AntigravityAdapter::resolve_cli_model_and_effort(&spec)
                 .1
                 .unwrap_or(trimmed_effort)
+                .to_string()
         } else if !trimmed_effort.is_empty() {
-            trimmed_effort
+            trimmed_effort.to_string()
         } else {
             trimmed_model
                 .split_once('@')
                 .map(|(_, e)| e.trim())
                 .unwrap_or("")
-        };
+                .to_string()
+        }
+    }
+
+    pub(crate) fn chia_llm_timeout_for_effort(
+        provider: &str,
+        model_id: &str,
+        effort: &str,
+    ) -> std::time::Duration {
+        let effective_effort = Self::chia_effective_effort(provider, model_id, effort);
         match effective_effort.to_ascii_lowercase().as_str() {
             "low" | "minimal" | "none" => std::time::Duration::from_secs(60),
-            "medium" => std::time::Duration::from_secs(90),
-            _ => std::time::Duration::from_secs(120),
+            "medium" => std::time::Duration::from_secs(120),
+            "high" => std::time::Duration::from_secs(180),
+            _ => std::time::Duration::from_secs(240),
+        }
+    }
+
+    pub(crate) fn chia_timeout_fallback_spec(
+        provider: &str,
+        model_id: &str,
+        effort: &str,
+    ) -> Option<(String, String)> {
+        let effective_effort = Self::chia_effective_effort(provider, model_id, effort);
+        if matches!(
+            effective_effort.to_ascii_lowercase().as_str(),
+            "low" | "minimal" | "none"
+        ) {
+            return None;
+        }
+        let raw_model = model_id
+            .trim()
+            .split('@')
+            .next()
+            .unwrap_or(model_id.trim())
+            .trim();
+        if raw_model.is_empty() {
+            return None;
+        }
+        if provider == "antigravity" {
+            let spec = format!("{raw_model}@low");
+            let (resolved_model, resolved_effort) =
+                agent_kanban_core::adapters::antigravity::AntigravityAdapter::resolve_cli_model_and_effort(&spec);
+            Some((
+                resolved_model.unwrap_or_else(|| raw_model.to_string()),
+                resolved_effort.unwrap_or("low").to_string(),
+            ))
+        } else {
+            Some((raw_model.to_string(), "low".to_string()))
         }
     }
 
@@ -4675,20 +4716,43 @@ impl DesktopAppState {
     ) -> Result<String, Box<crate::chia::ChiaLlmErrorInfo>> {
         let (provider, account_id, model_id, effort) = self.chia_effective_provider_context();
         let timeout = Self::chia_llm_timeout_for_effort(&provider, &model_id, &effort);
-        self.invoke_cli_llm(&crate::cli_llm::CliLlmRequest {
+        let sys_opt = if system_prompt.trim().is_empty() {
+            None
+        } else {
+            Some(system_prompt)
+        };
+        let first_res = self.invoke_cli_llm(&crate::cli_llm::CliLlmRequest {
             model_id: &model_id,
             effort: &effort,
             prompt,
-            system_prompt: if system_prompt.trim().is_empty() {
-                None
-            } else {
-                Some(system_prompt)
-            },
+            system_prompt: sys_opt,
             cwd: None,
             timeout,
             isolated: true,
-        })
-        .map_err(|e| {
+        });
+        let res = match first_res {
+            Err(crate::cli_llm::CliLlmError::Timeout) => {
+                if let Some((fb_model, fb_effort)) =
+                    Self::chia_timeout_fallback_spec(&provider, &model_id, &effort)
+                {
+                    let fb_timeout =
+                        Self::chia_llm_timeout_for_effort(&provider, &fb_model, &fb_effort);
+                    self.invoke_cli_llm(&crate::cli_llm::CliLlmRequest {
+                        model_id: &fb_model,
+                        effort: &fb_effort,
+                        prompt,
+                        system_prompt: sys_opt,
+                        cwd: None,
+                        timeout: fb_timeout,
+                        isolated: true,
+                    })
+                } else {
+                    Err(crate::cli_llm::CliLlmError::Timeout)
+                }
+            }
+            other => other,
+        };
+        res.map_err(|e| {
             if e.is_auth_required() {
                 self.invalidate_provider_status_cache();
             }
@@ -13922,11 +13986,15 @@ mod tests {
         );
         assert_eq!(
             DesktopAppState::chia_llm_timeout_for_effort("antigravity", "gemini-4-carbon-medium", ""),
-            std::time::Duration::from_secs(90)
+            std::time::Duration::from_secs(120)
         );
         assert_eq!(
             DesktopAppState::chia_llm_timeout_for_effort("antigravity", "gemini-4-carbon-high", "high"),
-            std::time::Duration::from_secs(120)
+            std::time::Duration::from_secs(180)
+        );
+        assert_eq!(
+            DesktopAppState::chia_llm_timeout_for_effort("antigravity", "gemini-4-carbon-xhigh", "xhigh"),
+            std::time::Duration::from_secs(240)
         );
         assert_eq!(
             DesktopAppState::chia_llm_timeout_for_effort("claude_code", "claude-opus-5.5", "low"),
@@ -13934,11 +14002,39 @@ mod tests {
         );
         assert_eq!(
             DesktopAppState::chia_llm_timeout_for_effort("codex", "gpt-6.3-astra", "medium"),
-            std::time::Duration::from_secs(90)
+            std::time::Duration::from_secs(120)
         );
         assert_eq!(
             DesktopAppState::chia_llm_timeout_for_effort("codex", "gpt-6.3-astra", "xhigh"),
-            std::time::Duration::from_secs(120)
+            std::time::Duration::from_secs(240)
+        );
+    }
+
+    #[test]
+    fn chia_timeout_fallback_spec_downgrades_heavy_effort_to_low() {
+        assert_eq!(
+            DesktopAppState::chia_timeout_fallback_spec("antigravity", "gemini-4-carbon-high", "high"),
+            Some(("gemini-4-carbon-low".to_string(), "low".to_string()))
+        );
+        assert_eq!(
+            DesktopAppState::chia_timeout_fallback_spec("antigravity", "gemini-4-carbon-medium", ""),
+            Some(("gemini-4-carbon-low".to_string(), "low".to_string()))
+        );
+        assert_eq!(
+            DesktopAppState::chia_timeout_fallback_spec("antigravity", "gemini-4-carbon-low", ""),
+            None
+        );
+        assert_eq!(
+            DesktopAppState::chia_timeout_fallback_spec("antigravity", "gemini-4-carbon-low", "low"),
+            None
+        );
+        assert_eq!(
+            DesktopAppState::chia_timeout_fallback_spec("claude_code", "claude-opus-5-5@high", "high"),
+            Some(("claude-opus-5-5".to_string(), "low".to_string()))
+        );
+        assert_eq!(
+            DesktopAppState::chia_timeout_fallback_spec("codex", "gpt-6.3-astra", "low"),
+            None
         );
     }
 
