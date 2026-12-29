@@ -6,6 +6,7 @@ export const MANAGED_ACTIVE_STATUSES: readonly string[] = [
   "planning", "planning_active", "planning_review", "ready_subtask", "executing_subtask",
   "ready_review", "reviewing", "ready_work", "working", "ready_check", "checking",
   "finishing", "retrying", "queued", "needs_input", "approval_wait", AUTH_REQUIRED_MANAGED_STATUS,
+  "failed",
 ];
 
 export const GHOST_RUNNING_SUMMARY = "前回の実行は終了しています";

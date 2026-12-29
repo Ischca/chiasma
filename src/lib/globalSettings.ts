@@ -53,8 +53,13 @@ export interface GlobalSettingsPayload {
   defaultReviewerAgent?: AgentKind | undefined;
   defaultReviewerModelId?: string | undefined;
   defaultReviewerEffort?: ReasoningEffort | undefined;
+  lightweightAgent?: AgentKind | undefined;
   lightweightModelId?: string | undefined;
   lightweightEffort?: ReasoningEffort | undefined;
+  chiaModelMode?: "follow_conductor" | "custom" | undefined;
+  chiaAgent?: AgentKind | undefined;
+  chiaModelId?: string | undefined;
+  chiaEffort?: ReasoningEffort | undefined;
   autoLightweightSummarize?: boolean | undefined;
   autoResumeEnabled?: boolean | undefined;
   autoResumePaused?: boolean | undefined;
@@ -77,6 +82,7 @@ export interface GlobalSettingsPayload {
   browserHistoryItems?: BrowserHistoryEntry[] | undefined;
   browserSitePermissions?: BrowserSitePermissionEntry[] | undefined;
   replyPolish?: ReplyPolishSettings | undefined;
+  customModelIds?: string[] | undefined;
   composerState?: ComposerGlobalState | undefined;
   layoutState?: LayoutGlobalState | undefined;
 }
@@ -93,8 +99,13 @@ const TOP_LEVEL_SCALAR_GLOBAL_KEYS = [
   "defaultReviewerAgent",
   "defaultReviewerModelId",
   "defaultReviewerEffort",
+  "lightweightAgent",
   "lightweightModelId",
   "lightweightEffort",
+  "chiaModelMode",
+  "chiaAgent",
+  "chiaModelId",
+  "chiaEffort",
   "autoLightweightSummarize",
   "autoResumeEnabled",
   "autoResumePaused",
@@ -117,6 +128,7 @@ const TOP_LEVEL_SCALAR_GLOBAL_KEYS = [
   "browserHistoryItems",
   "browserSitePermissions",
   "replyPolish",
+  "customModelIds",
 ] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -125,6 +137,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  return items;
 }
 
 function asBoolean(value: unknown): boolean | undefined {
@@ -163,6 +181,10 @@ function asApprovalMode(
     value === "plan_only"
     ? value
     : undefined;
+}
+
+function asChiaModelMode(value: unknown): "follow_conductor" | "custom" | undefined {
+  return value === "follow_conductor" || value === "custom" ? value : undefined;
 }
 
 function asDraftWorktreeMode(
@@ -279,8 +301,13 @@ function pickTopLevelGlobalSettings(source: Record<string, unknown>): GlobalSett
   assignIfDefined(out, "defaultReviewerAgent", asAgentKind(source["defaultReviewerAgent"]));
   assignIfDefined(out, "defaultReviewerModelId", asString(source["defaultReviewerModelId"]));
   assignIfDefined(out, "defaultReviewerEffort", asReasoningEffort(source["defaultReviewerEffort"]));
+  assignIfDefined(out, "lightweightAgent", asAgentKind(source["lightweightAgent"]));
   assignIfDefined(out, "lightweightModelId", asString(source["lightweightModelId"]));
   assignIfDefined(out, "lightweightEffort", asReasoningEffort(source["lightweightEffort"]));
+  assignIfDefined(out, "chiaModelMode", asChiaModelMode(source["chiaModelMode"]));
+  assignIfDefined(out, "chiaAgent", asAgentKind(source["chiaAgent"]));
+  assignIfDefined(out, "chiaModelId", asString(source["chiaModelId"]));
+  assignIfDefined(out, "chiaEffort", asReasoningEffort(source["chiaEffort"]));
   assignIfDefined(out, "autoLightweightSummarize", asBoolean(source["autoLightweightSummarize"]));
   assignIfDefined(out, "autoResumeEnabled", asBoolean(source["autoResumeEnabled"]));
   assignIfDefined(out, "autoResumePaused", asBoolean(source["autoResumePaused"]));
@@ -303,6 +330,7 @@ function pickTopLevelGlobalSettings(source: Record<string, unknown>): GlobalSett
   assignIfDefined(out, "browserHistoryItems", asBrowserHistoryItems(source["browserHistoryItems"]));
   assignIfDefined(out, "browserSitePermissions", asBrowserSitePermissions(source["browserSitePermissions"]));
   assignIfDefined(out, "replyPolish", parseReplyPolishSettings(source["replyPolish"]));
+  assignIfDefined(out, "customModelIds", asStringArray(source["customModelIds"]));
   return out;
 }
 

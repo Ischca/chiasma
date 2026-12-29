@@ -41,11 +41,37 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable;
 }
 
+interface ScrollAnchorSnapshot {
+  element: HTMLElement;
+  offsetFromViewportTop: number;
+}
+
+function captureTopVisibleAnchor(
+  contentEl: HTMLElement,
+  container: HTMLElement
+): ScrollAnchorSnapshot | null {
+  const containerTop = container.getBoundingClientRect().top;
+  const streamEl = contentEl.querySelector(".codex-chat-stream") ?? contentEl;
+  const children = Array.from(streamEl.children);
+  for (const child of children) {
+    if (!(child instanceof HTMLElement)) continue;
+    const rect = child.getBoundingClientRect();
+    if (rect.bottom > containerTop + 4) {
+      return {
+        element: child,
+        offsetFromViewportTop: rect.top - containerTop,
+      };
+    }
+  }
+  return null;
+}
+
 interface StickToBottomListenerParams {
   contentEl: HTMLElement;
   container: HTMLElement;
   autoFollowRef: RefObject<boolean>;
   programmaticScrollRef: MutableRefObject<boolean>;
+  markProgrammaticScroll: () => void;
   setAutoFollow: (next: boolean) => void;
   scheduleScrollToBottom: () => void;
 }
@@ -55,11 +81,14 @@ function attachStickToBottomListeners({
   container,
   autoFollowRef,
   programmaticScrollRef,
+  markProgrammaticScroll,
   setAutoFollow,
   scheduleScrollToBottom,
 }: StickToBottomListenerParams): () => void {
   let userInteractedAt = 0;
   let isPointerDown = false;
+  let lastClientWidth = container.clientWidth;
+  let readingAnchor: ScrollAnchorSnapshot | null = null;
 
   const markUserInteraction = () => {
     userInteractedAt = Date.now();
@@ -86,6 +115,7 @@ function attachStickToBottomListeners({
   const handleScroll = () => {
     if (programmaticScrollRef.current) return;
     if (isContainerNearBottom(container)) {
+      readingAnchor = null;
       if (!autoFollowRef.current) setAutoFollow(true);
       return;
     }
@@ -93,6 +123,9 @@ function attachStickToBottomListeners({
       isPointerDown || Date.now() - userInteractedAt < USER_INTERACTION_WINDOW_MS;
     if (hasRecentInteraction && autoFollowRef.current) {
       setAutoFollow(false);
+    }
+    if (!autoFollowRef.current || hasRecentInteraction) {
+      readingAnchor = captureTopVisibleAnchor(contentEl, container);
     }
   };
 
@@ -107,7 +140,27 @@ function attachStickToBottomListeners({
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver(() => {
-      if (autoFollowRef.current) scheduleScrollToBottom();
+      if (autoFollowRef.current) {
+        lastClientWidth = container.clientWidth;
+        scheduleScrollToBottom();
+        return;
+      }
+      const nextWidth = container.clientWidth;
+      if (nextWidth !== lastClientWidth) {
+        lastClientWidth = nextWidth;
+        if (readingAnchor && readingAnchor.element.isConnected) {
+          const containerTop = container.getBoundingClientRect().top;
+          const currentTop =
+            readingAnchor.element.getBoundingClientRect().top - containerTop;
+          const delta = currentTop - readingAnchor.offsetFromViewportTop;
+          if (Math.abs(delta) > 1) {
+            markProgrammaticScroll();
+            container.scrollTop += delta;
+          }
+        } else {
+          markProgrammaticScroll();
+        }
+      }
     });
     resizeObserver.observe(contentEl);
     resizeObserver.observe(container);
@@ -205,6 +258,7 @@ export function useStickToBottom({
       container,
       autoFollowRef,
       programmaticScrollRef,
+      markProgrammaticScroll,
       setAutoFollow,
       scheduleScrollToBottom,
     });
@@ -217,7 +271,7 @@ export function useStickToBottom({
       }
       cancelClearProgrammaticRaf();
     };
-  }, [cancelClearProgrammaticRaf, containerSelector, contentRef, programmaticScrollRef, scheduleScrollToBottom, setAutoFollow]);
+  }, [cancelClearProgrammaticRaf, containerSelector, contentRef, markProgrammaticScroll, programmaticScrollRef, scheduleScrollToBottom, setAutoFollow]);
 
   const jumpToBottom = useCallback(() => {
     setAutoFollow(true);

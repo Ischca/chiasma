@@ -439,22 +439,61 @@ export interface ProcessedStreamBatch {
   hasUpdates: boolean;
 }
 
+function sameOptionalStreamPid(a: number | undefined, b: number | undefined): boolean {
+  return a === undefined || b === undefined || a === b;
+}
+
+function sameAssistantReplyScope(a: SessionLogEntry, b: SessionLogEntry): boolean {
+  return (
+    a.turnId === b.turnId &&
+    a.managedRun === b.managedRun &&
+    a.orchestratorWorker === b.orchestratorWorker &&
+    sameOptionalStreamPid(a.streamPid, b.streamPid)
+  );
+}
+
+function isAssistantAgentMessage(entry: SessionLogEntry | undefined): entry is SessionLogEntry {
+  return Boolean(entry && entry.role === "assistant" && entry.eventKind === "agent_message");
+}
+
 function isContinuingAssistantDelta(
   last: SessionLogEntry | undefined,
   entry: SessionLogEntry
 ): last is SessionLogEntry {
-  return Boolean(
-    last &&
-      last.role === "assistant" &&
-      last.eventKind === "agent_message" &&
-      last.id.includes("-delta-") &&
-      last.turnId === entry.turnId &&
-      last.managedRun === entry.managedRun &&
-      last.orchestratorWorker === entry.orchestratorWorker &&
-      last.streamPid === entry.streamPid &&
-      entry.role === "assistant" &&
-      entry.eventKind === "agent_message"
+  return (
+    isAssistantAgentMessage(last) &&
+    last.id.includes("-delta-") &&
+    isAssistantAgentMessage(entry) &&
+    sameAssistantReplyScope(last, entry)
   );
+}
+
+function isDuplicateAssistantMessage(
+  existing: SessionLogEntry | undefined,
+  entry: SessionLogEntry
+): boolean {
+  if (!isAssistantAgentMessage(existing) || !isAssistantAgentMessage(entry)) return false;
+  if (entry.id.includes("-delta-") || !sameAssistantReplyScope(existing, entry)) return false;
+  const incomingText = entry.content.trim();
+  if (!incomingText) return false;
+  const existingText = existing.content.trim();
+  return existing.id.includes("-delta-") ? incomingText.startsWith(existingText) : existingText === incomingText;
+}
+
+function findMergeableTurnReplyIndex(
+  merged: readonly SessionLogEntry[],
+  entry: SessionLogEntry
+): number {
+  for (let i = merged.length - 1; i >= 0; i--) {
+    const cur = merged[i];
+    if (!cur) continue;
+    if (cur.role === "user" || cur.eventKind === "tool_call" || cur.eventKind === "tool_result") {
+      return -1;
+    }
+    if (isDuplicateAssistantMessage(cur, entry)) return i;
+    if (isAssistantAgentMessage(cur) && !cur.id.includes("-delta-")) return -1;
+  }
+  return -1;
 }
 
 function tryAppendSingleDelta(
@@ -462,18 +501,33 @@ function tryAppendSingleDelta(
   entry: SessionLogEntry
 ): SessionLogEntry[] | null {
   const last = existing[existing.length - 1];
-  if (!isContinuingAssistantDelta(last, entry)) return null;
-  if (entry.id.includes("-delta-")) {
+  if (isContinuingAssistantDelta(last, entry) && entry.id.includes("-delta-")) {
     const next = existing.slice();
     next[next.length - 1] = { ...last, content: last.content + entry.content };
     return next;
   }
-  if (!entry.id && entry.content.trim().startsWith(last.content.trim())) {
+  if (isDuplicateAssistantMessage(last, entry)) {
+    if (!last?.id.includes("-delta-")) return existing;
     const next = existing.slice();
     next[next.length - 1] = entry;
     return next;
   }
   return null;
+}
+
+function tryMergeFinalAgentMessage(
+  merged: SessionLogEntry[],
+  seenIds: Set<string>,
+  entry: SessionLogEntry
+): boolean {
+  if (!isAssistantAgentMessage(entry) || entry.id.includes("-delta-")) return false;
+  const matchIdx = findMergeableTurnReplyIndex(merged, entry);
+  if (matchIdx === -1) return false;
+  if (merged[matchIdx]?.id.includes("-delta-")) {
+    merged[matchIdx] = entry;
+    if (entry.id) seenIds.add(entry.id);
+  }
+  return true;
 }
 
 function pushOrMergeEntry(
@@ -485,16 +539,11 @@ function pushOrMergeEntry(
     return;
   }
   const last = merged[merged.length - 1];
-  const continuesDelta = isContinuingAssistantDelta(last, entry);
-  if (continuesDelta && entry.id.includes("-delta-")) {
+  if (isContinuingAssistantDelta(last, entry) && entry.id.includes("-delta-")) {
     merged[merged.length - 1] = { ...last, content: last.content + entry.content };
     return;
   }
-  if (continuesDelta && entry.content.trim().startsWith(last.content.trim())) {
-    merged[merged.length - 1] = entry;
-    if (entry.id) seenIds.add(entry.id);
-    return;
-  }
+  if (tryMergeFinalAgentMessage(merged, seenIds, entry)) return;
   merged.push(entry);
   if (entry.id && !entry.id.includes("-delta-")) {
     seenIds.add(entry.id);

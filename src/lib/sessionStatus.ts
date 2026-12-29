@@ -196,13 +196,22 @@ export function resolveRunStartStage(currentStage?: WorkStage): WorkStage {
   return advanceStageForward(currentStage ?? "todo", "in_progress");
 }
 
-function findLatestErrorSinceLastUser(logs?: SessionLogEntry[]): SessionLogEntry | undefined {
+function isTurnStopBoundary(entry: SessionLogEntry): boolean {
+  if (entry.role === "user" || entry.eventKind === "turn_completed") return true;
+  return isAssistantReplyEntry(entry) && !entry.isError && entry.content.trim().length > 0;
+}
+
+function isUnresolvedFailureEntry(entry: SessionLogEntry): boolean {
+  return entry.eventKind === "turn_failed" || (Boolean(entry.isError) && entry.eventKind !== "tool_result");
+}
+
+export function findLatestErrorSinceLastUser(logs?: SessionLogEntry[]): SessionLogEntry | undefined {
   if (!logs || logs.length === 0) return undefined;
   for (let i = logs.length - 1; i >= 0; i--) {
     const entry = logs[i];
     if (!entry) continue;
-    if (entry.role === "user") break;
-    if (entry.isError || entry.eventKind === "turn_failed") return entry;
+    if (isTurnStopBoundary(entry)) break;
+    if (isUnresolvedFailureEntry(entry)) return entry;
   }
   return undefined;
 }
@@ -216,6 +225,11 @@ function findLastAssistantReplySinceUser(logs?: SessionLogEntry[]): SessionLogEn
     if (isAssistantReplyEntry(entry) && entry.content.trim().length > 0) return entry;
   }
   return undefined;
+}
+
+export function hasAssistantReplySinceLastUser(logs?: SessionLogEntry[]): boolean {
+  const reply = findLastAssistantReplySinceUser(logs);
+  return Boolean(reply && !reply.isError);
 }
 
 /**
@@ -732,13 +746,17 @@ export function resolveEpicAggregateBadge(
 }
 
 export function getEpicStatusCategoryUnified(
-  ep: EpicGroup
+  ep: EpicGroup,
+  managedRunStates?: Record<string, string>
 ): "attention" | "running" | "review_or_todo" | "done" {
-  const epStage = resolveEpicStage(ep);
-  if (epStage === "done" && ep.items.length > 0) return "done";
-  const { conflictOrCiCount, decisionCount, runningCount } = countActiveItemStates(ep);
+  const { conflictOrCiCount, decisionCount, runningCount } = countActiveItemStates(
+    ep,
+    managedRunStates
+  );
   if (conflictOrCiCount > 0 || decisionCount > 0) return "attention";
   if (runningCount > 0) return "running";
+  const epStage = resolveEpicStage(ep);
+  if (epStage === "done" && ep.items.length > 0) return "done";
   return "review_or_todo";
 }
 
@@ -1018,7 +1036,7 @@ export function resolveEpicOverviewGroup(
     const placement = resolveSubItemPlacement(item, managedStatus);
     if (placement.lane === "attention" || placement.badge.isAttention) {
       hasAttention = true;
-    } else if (placement.lane === "in_progress") {
+    } else if (placement.lane === "in_progress" || placement.badge.isRunning) {
       hasInProgress = true;
     }
   }
@@ -1034,6 +1052,6 @@ export function resolveQuickOverviewGroup(
   const managedStatus = resolveManagedStatusForSession(qs.id, managedRunStates);
   const placement = resolveQuickSessionPlacement(qs, managedStatus);
   if (placement.lane === "attention" || placement.badge.isAttention) return "attention";
-  if (placement.lane === "in_progress") return "in_progress";
+  if (placement.lane === "in_progress" || placement.badge.isRunning) return "in_progress";
   return placement.stage;
 }

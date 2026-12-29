@@ -21,6 +21,8 @@ export interface ModelEffortOption {
   description: string;
 }
 
+export type ModelCatalogSource = "master" | "local" | "custom" | "remote";
+
 export interface AgentModelSpec {
   id: string;
   agent: AgentKind;
@@ -33,6 +35,10 @@ export interface AgentModelSpec {
   supportedEfforts: ReasoningEffort[];
   effortOptions: ModelEffortOption[];
   description: string;
+  /** Other CLI IDs of the same model, so selections saved under them still resolve here. */
+  aliases?: string[] | undefined;
+  source?: ModelCatalogSource | undefined;
+  requiresCliUpdate?: boolean | undefined;
 }
 
 export interface ModelEffortConfig {
@@ -231,6 +237,7 @@ export interface GitHubProjectOption {
 
 export interface GitHubMetadataPayload {
   ghAvailable: boolean;
+  metadataComplete?: boolean | undefined;
   viewerLogin: string;
   owner: string;
   labels: GitHubLabelOption[];
@@ -716,6 +723,11 @@ export interface ToolchainStatus {
   binary_path: string | null;
   version: string | null;
   available: boolean;
+  latestVersion?: string | null | undefined;
+  updateAvailable?: boolean | undefined;
+  installMethod?: "native" | "homebrew" | "npm" | "manual" | undefined;
+  updateCommand?: string | undefined;
+  requiresSudo?: boolean | undefined;
 }
 
 export type LimitPolicy = "manual" | "auto_failover" | "wait_for_reset";
@@ -1023,6 +1035,7 @@ export type SettingsTabId =
   | "general"
   | "reply_display"
   | "agents"
+  | "chia"
   | "browser"
   | "computer_use"
   | "worktree_pr"
@@ -1134,7 +1147,8 @@ export type CenterMode =
   | "new_session"
   | "project_hub"
   | "github_issues"
-  | "attention_queue";
+  | "attention_queue"
+  | "chia";
 
 export type ComposerMenuKind =
   | "worktree"

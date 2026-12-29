@@ -237,21 +237,26 @@ export const ComposerModelSelectorSlot = React.memo<ComposerModelSelectorSlotPro
   const subEff = getEffortShortLabel(props.subagent.effort, subSpec.id, subSpec.agent);
   const isOpen = props.composerMenuOpen === "model";
 
+  const triggerFullTitle = props.orchestratorMode
+    ? `計画: ${planSpec.label} (${planEff}) / 実行: ${subSpec.label} (${subEff})`
+    : `${stdSpec.label} (${stdEff})`;
+
   return (
     <div className="codex-inline-popover-anchor">
       <button
         type="button"
+        data-testid="composer-model-trigger"
         className={`codex-model-trigger${isOpen ? " open-pill" : ""}${
           props.orchestratorMode ? " is-orchestrator" : ""
         }`}
         onClick={() => props.setComposerMenuOpen((prev) => (prev === "model" ? null : "model"))}
-        title="実行モード・モデル・推論強度を切り替え"
-        aria-label="実行設定とモデルを選択"
+        title={`実行モード・モデル・推論強度を切り替え（現在: ${triggerFullTitle}）`}
+        aria-label={`実行設定とモデルを選択（現在: ${triggerFullTitle}）`}
         aria-expanded={isOpen}
         disabled={!props.stateLoaded}
       >
         {props.orchestratorMode ? (
-          <span className="codex-trigger-model-badge">
+          <span className="codex-trigger-model-badge" data-testid="composer-model-trigger-label">
             <svg
               className="codex-trigger-orch-icon"
               width="14"
@@ -269,15 +274,15 @@ export const ComposerModelSelectorSlot = React.memo<ComposerModelSelectorSlotPro
               <path d="M8.8 6.4 5.7 13.1M11.2 6.4l3.1 6.7M6.7 15h6.6" />
             </svg>
             <span className="codex-trigger-model-name">
-              {planSpec.shortLabel} {planEff}
+              計画 {planSpec.label} {planEff}
             </span>
             <span className="codex-trigger-orch-sep">/</span>
             <span className="codex-trigger-effort-name">
-              {subSpec.shortLabel} {subEff}
+              実行 {subSpec.label} {subEff}
             </span>
           </span>
         ) : (
-          <span className="codex-trigger-model-badge">
+          <span className="codex-trigger-model-badge" data-testid="composer-model-trigger-label">
             <span className="codex-trigger-model-name">{stdSpec.label}</span>
             <span className="codex-trigger-effort-name">{stdEff}</span>
           </span>

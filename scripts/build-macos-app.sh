@@ -59,6 +59,16 @@ if [[ "$SERVER_ONLY" -eq 1 ]]; then
 fi
 SIGN_IDENTITY="${CHIASMA_CODESIGN_IDENTITY:-$(plutil -extract ChiasmaCodesignIdentity raw "$APP_DIR/Contents/Info.plist" 2>/dev/null || true)}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+# Notarization requires the hardened runtime and a secure timestamp. Keep local
+# builds on --timestamp=none so they stay offline and keep their current behavior.
+CODESIGN_FLAGS=(--timestamp=none)
+if [[ "${CHIASMA_CODESIGN_HARDENED:-0}" == 1 ]]; then
+  if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    echo "CHIASMA_CODESIGN_HARDENED=1 requires CHIASMA_CODESIGN_IDENTITY (a Developer ID identity)." >&2
+    exit 2
+  fi
+  CODESIGN_FLAGS=(--timestamp --options runtime --entitlements "$ROOT_DIR/src-tauri/macos-hardened.entitlements")
+fi
 
 echo "[3/4] Compiling macOS Cocoa/WKWebView shell ($PROFILE)..."
 mkdir -p "$(dirname "$APP_DIR")"
@@ -140,12 +150,12 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
 fi
 BUNDLE_ID="$(plutil -extract CFBundleIdentifier raw "$CONTENTS_DIR/Info.plist")"
 BUILD_INPUTS=$(cd "$CONTENTS_DIR" && shasum -a 256 Info.plist MacOS/{Chiasma,agent-kanban-desktop} Resources/{AppIcon.icns,dist/index.html,dist/bundle.js,dist/bundle.css})
-codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
+codesign --force --sign "$SIGN_IDENTITY" "${CODESIGN_FLAGS[@]}" \
   --identifier "$BUNDLE_ID.bridge" "$MACOS_DIR/agent-kanban-desktop"
 BRIDGE_REQUIREMENT="$(codesign -d -r- "$MACOS_DIR/agent-kanban-desktop" 2>&1 | sed -n '/designated =>/p')"
 BUILD_ID=$(printf '%s\n' "$BUILD_INPUTS" "$BRIDGE_REQUIREMENT" | shasum -a 256 | cut -d ' ' -f 1)
 plutil -insert ChiasmaBuildID -string "$BUILD_ID" "$CONTENTS_DIR/Info.plist"
-codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$STAGED_APP"
+codesign --force --sign "$SIGN_IDENTITY" "${CODESIGN_FLAGS[@]}" "$STAGED_APP"
 codesign --verify --deep --strict "$STAGED_APP"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
   echo "Chiasma is signed ad hoc. Set CHIASMA_CODESIGN_IDENTITY to a consistent Apple code-signing identity to retain macOS privacy grants across rebuilds." >&2

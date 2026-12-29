@@ -1,3 +1,4 @@
+use chiasma_agent_core::provider::Provider;
 use crate::acp::{self, AcpIncomingMessage, AcpPendingPermission, AcpPromptConfig};
 use crate::adapters::{
     antigravity::AntigravityAdapter,
@@ -11,6 +12,9 @@ use crate::adapters::{
 use crate::json::JsonValue;
 use crate::codex_subagents::CodexSubagentRollouts;
 use crate::lock_or_recover;
+use crate::metrics::{
+    Attrs as MetricAttrs, Key as MetricKey, Label as MetricLabel, TurnTracker, UsageUpdate,
+};
 use crate::models::{AgentKind, HarnessMode, SessionStatus, StructuredSessionEvent};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -143,38 +147,33 @@ impl AgentToolchainProbe {
         let home_local_cua_driver = format!("{}/.local/bin/cua-driver", home);
         let (claude_tc, codex_tc, agy_tc) = if let Some(bin_dir) = agent_bin_dir {
             (
-                Self::probe_pinned_agent_binary(
-                    "claude_code",
-                    "Claude Code CLI",
-                    bin_dir,
-                    "claude",
-                ),
-                Self::probe_pinned_agent_binary("codex", "OpenAI Codex CLI", bin_dir, "codex"),
-                Self::probe_pinned_agent_binary("antigravity", "Antigravity IDE", bin_dir, "agy"),
+                Self::probe_pinned_agent_binary(Provider::ClaudeCode, "Claude Code CLI", bin_dir),
+                Self::probe_pinned_agent_binary(Provider::Codex, "OpenAI Codex CLI", bin_dir),
+                Self::probe_pinned_agent_binary(Provider::Antigravity, "Antigravity IDE", bin_dir),
             )
         } else {
             (
                 Self::probe_binary(
-                    "claude_code",
+                    Provider::ClaudeCode.key(),
                     "Claude Code CLI",
                     &[
                         &home_local_claude,
                         &home_claude_local,
                         "/opt/homebrew/bin/claude",
                         "/usr/local/bin/claude",
-                        "claude",
+                        Provider::ClaudeCode.executable(),
                     ],
                     "--version",
                 ),
                 Self::probe_codex(),
                 Self::probe_binary(
-                    "antigravity",
+                    Provider::Antigravity.key(),
                     "Antigravity IDE",
                     &[
                         &home_local_agy,
                         "/opt/homebrew/bin/agy",
                         "/usr/local/bin/agy",
-                        "agy",
+                        Provider::Antigravity.executable(),
                         "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide",
                     ],
                     "--version",
@@ -213,12 +212,12 @@ impl AgentToolchainProbe {
     }
 
     fn probe_pinned_agent_binary(
-        id: &str,
+        provider: Provider,
         display_name: &str,
         bin_dir: &Path,
-        bin_name: &str,
     ) -> ToolchainStatus {
-        let candidate = bin_dir.join(bin_name);
+        let id = provider.key();
+        let candidate = bin_dir.join(provider.executable());
         if candidate.is_file() {
             let resolved = candidate.to_string_lossy().into_owned();
             let mut cmd = Command::new(&resolved);
@@ -265,7 +264,7 @@ impl AgentToolchainProbe {
 
     fn probe_codex() -> ToolchainStatus {
         let candidates = [
-            "codex",
+            Provider::Codex.executable(),
             "/opt/homebrew/bin/codex",
             "/usr/local/bin/codex",
             "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
@@ -276,7 +275,7 @@ impl AgentToolchainProbe {
         for candidate in candidates {
             let Some(path) = Self::resolve_on_path(candidate) else { continue };
             if !seen.insert(path.clone()) { continue; }
-            let status = Self::probe_binary("codex", "OpenAI Codex CLI", &[&path], "--version");
+            let status = Self::probe_binary(Provider::Codex.key(), "OpenAI Codex CLI", &[&path], "--version");
             if !status.available { continue; }
             let version = Self::codex_version_key(status.version.as_deref().unwrap_or_default());
             if best.as_ref().is_none_or(|(current, _)| version > *current) {
@@ -284,7 +283,7 @@ impl AgentToolchainProbe {
             }
         }
         best.map(|(_, status)| status).unwrap_or_else(||
-            Self::probe_binary("codex", "OpenAI Codex CLI", &["codex"], "--version")
+            Self::probe_binary(Provider::Codex.key(), "OpenAI Codex CLI", &[Provider::Codex.executable()], "--version")
         )
     }
 
@@ -376,6 +375,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-6.3-astra".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-6.2-astra".to_string(),
@@ -390,6 +391,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-6.2-astra".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-6.2-sol".to_string(),
@@ -404,6 +407,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-6.2-sol".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-6.1-sol".to_string(),
@@ -418,6 +423,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-6.1-sol".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-6.1-terra".to_string(),
@@ -432,6 +439,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-6.1-terra".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-6-astra".to_string(),
@@ -446,6 +455,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-6-astra".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-6-sol".to_string(),
@@ -460,6 +471,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-6-sol".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-6-luna".to_string(),
@@ -474,6 +487,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-6-luna".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-5.6-sol".to_string(),
@@ -488,6 +503,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-5.6-sol".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-5.6-terra".to_string(),
@@ -502,6 +519,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-5.6-terra".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gpt-5.6-luna".to_string(),
@@ -516,6 +535,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gpt-5.6-luna".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "claude-opus-5-5".to_string(),
@@ -534,6 +555,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "claude-opus-5-5".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "claude-sonnet-5-5".to_string(),
@@ -552,6 +575,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "claude-sonnet-5-5".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "claude-fable-5-1".to_string(),
@@ -570,6 +595,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "claude-fable-5-1".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "claude-haiku-5-5".to_string(),
@@ -588,6 +615,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "claude-haiku-5-5".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "claude-opus-5".to_string(),
@@ -602,6 +631,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "claude-opus-5".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "claude-opus-4-8".to_string(),
@@ -616,6 +647,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "claude-opus-4-8".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "claude-opus-4-7".to_string(),
@@ -630,6 +663,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "claude-opus-4-7".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "claude-sonnet-4-6".to_string(),
@@ -644,6 +679,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "claude-sonnet-4-6".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "claude-haiku-4-5".to_string(),
@@ -661,6 +698,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "claude-haiku-4-5".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gemini-4-neon".to_string(),
@@ -686,6 +725,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gemini-4-neon-high".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gemini-4-argon".to_string(),
@@ -709,6 +750,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gemini-4-argon-medium".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gemini-4-hydrogen".to_string(),
@@ -734,6 +777,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gemini-4-hydrogen-high".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gemini-3.8-flash".to_string(),
@@ -757,6 +802,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gemini-3.8-flash-medium".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gemini-pro-orchestrator-neon".to_string(),
@@ -776,6 +823,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gemini-pro-orchestrator-neon".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
             MasterModelCatalogEntry {
                 id: "gemini-pro-orchestrator-g1-pro".to_string(),
@@ -794,6 +843,8 @@ impl AgentToolchainProbe {
                 resolved_cli_model: "gemini-pro-orchestrator-g1-pro".to_string(),
                 supported_in_env: true,
                 detected_source: "master".to_string(),
+                source: "master".to_string(),
+                requires_cli_update: false,
             },
         ]
     }
@@ -876,7 +927,6 @@ impl AgentToolchainProbe {
     pub fn resolve_environment_model_catalog(
         toolchains: &[ToolchainStatus],
     ) -> (Vec<MasterModelCatalogEntry>, Vec<String>) {
-        let mut catalog = Self::master_model_catalog();
         let home = crate::env_config::home_dir().unwrap_or_default();
 
         // 1. Probe Codex environment tokens (prefer lightweight models_cache.json before binary scan)
@@ -956,6 +1006,34 @@ impl AgentToolchainProbe {
             }
         }
 
+        let (mut catalog, ignored) = Self::resolve_catalog_with_probed_tokens(
+            &codex_tokens,
+            &codex_source_label,
+            &claude_tokens,
+            &claude_source_label,
+            &agy_tokens,
+            &agy_source_label,
+        );
+        let remote = crate::remote_models::get_cached_remote_snapshot();
+        merge_remote_models_into_catalog(&mut catalog, &remote);
+        (catalog, ignored)
+    }
+
+    /// Resolves the model catalog from already-probed provider tokens, promoting valid unknown
+    /// tokens (`claude-(opus|sonnet|haiku|fable)-\d+(-\d+)?`, `gpt-*`, `agy models`) to `local` entries.
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "レガシー関数：段階的リファクタリング対象"
+    )]
+    pub fn resolve_catalog_with_probed_tokens(
+        codex_tokens: &std::collections::HashSet<String>,
+        codex_source_label: &str,
+        claude_tokens: &std::collections::HashSet<String>,
+        claude_source_label: &str,
+        agy_tokens: &std::collections::HashSet<String>,
+        agy_source_label: &str,
+    ) -> (Vec<MasterModelCatalogEntry>, Vec<String>) {
+        let mut catalog = Self::master_model_catalog();
         let mut matched_env_tokens = std::collections::HashSet::new();
         for entry in &mut catalog {
             if entry.agent == "codex" {
@@ -982,7 +1060,7 @@ impl AgentToolchainProbe {
                     if let Some(resolved) = matched {
                         entry.supported_in_env = true;
                         entry.resolved_cli_model = resolved;
-                        entry.detected_source = codex_source_label.clone();
+                        entry.detected_source = codex_source_label.to_string();
                     } else {
                         entry.supported_in_env = false;
                         entry.detected_source = format!("unsupported in {}", codex_source_label);
@@ -1001,8 +1079,9 @@ impl AgentToolchainProbe {
                             break;
                         }
                         if alias.starts_with("claude-") {
-                            if let Some(found) =
-                                claude_tokens.iter().find(|t| t.starts_with(alias))
+                            if let Some(found) = claude_tokens
+                                .iter()
+                                .find(|t| is_claude_dated_variant_of(t, alias))
                             {
                                 matched = Some(found.clone());
                                 matched_env_tokens.insert(found.clone());
@@ -1013,7 +1092,7 @@ impl AgentToolchainProbe {
                     if let Some(resolved) = matched {
                         entry.supported_in_env = true;
                         entry.resolved_cli_model = resolved;
-                        entry.detected_source = claude_source_label.clone();
+                        entry.detected_source = claude_source_label.to_string();
                     } else {
                         entry.supported_in_env = false;
                         entry.detected_source = format!("unsupported in {}", claude_source_label);
@@ -1038,7 +1117,7 @@ impl AgentToolchainProbe {
                     if let Some(resolved) = matched {
                         entry.supported_in_env = true;
                         entry.resolved_cli_model = resolved;
-                        entry.detected_source = agy_source_label.clone();
+                        entry.detected_source = agy_source_label.to_string();
                     } else {
                         entry.supported_in_env = false;
                         entry.detected_source = format!("unsupported in {}", agy_source_label);
@@ -1047,17 +1126,386 @@ impl AgentToolchainProbe {
             }
         }
 
-        let mut ignored_unknown: Vec<String> = codex_tokens
-            .into_iter()
-            .chain(claude_tokens)
-            .chain(agy_tokens)
-            .filter(|t| !matched_env_tokens.contains(t))
-            .collect();
+        for entry in &catalog {
+            let tokens = match entry.agent.as_str() {
+                "codex" => codex_tokens,
+                "claude_code" => claude_tokens,
+                _ => agy_tokens,
+            };
+            matched_env_tokens.extend(entry.aliases.iter().filter(|a| tokens.contains(*a)).cloned());
+        }
+
+        let mut existing_ids: std::collections::HashSet<String> =
+            catalog.iter().map(|e| e.id.clone()).collect();
+        let mut ignored_unknown: Vec<String> = Vec::new();
+
+        promote_provider_tokens(
+            codex_tokens,
+            "codex",
+            codex_source_label,
+            is_valid_dynamic_codex_model,
+            &matched_env_tokens,
+            &mut existing_ids,
+            &mut catalog,
+            &mut ignored_unknown,
+        );
+        promote_provider_tokens(
+            claude_tokens,
+            "claude_code",
+            claude_source_label,
+            is_valid_dynamic_claude_model,
+            &matched_env_tokens,
+            &mut existing_ids,
+            &mut catalog,
+            &mut ignored_unknown,
+        );
+        let agy_ungrouped_tokens = promote_agy_effort_families(
+            agy_tokens,
+            agy_source_label,
+            &matched_env_tokens,
+            &mut existing_ids,
+            &mut catalog,
+        );
+        promote_provider_tokens(
+            &agy_ungrouped_tokens,
+            "antigravity",
+            agy_source_label,
+            is_valid_dynamic_agy_model,
+            &matched_env_tokens,
+            &mut existing_ids,
+            &mut catalog,
+            &mut ignored_unknown,
+        );
+
         ignored_unknown.sort();
         ignored_unknown.truncate(24);
 
         (catalog, ignored_unknown)
     }
+}
+
+/// Splits an `agy models` ID such as `gemini-helium-high` into its base model and effort.
+fn split_agy_effort_suffix(token: &str) -> Option<(&str, &str)> {
+    let (base, effort) = token.rsplit_once('-')?;
+    (!base.is_empty() && matches!(effort, "low" | "medium" | "high" | "xhigh"))
+        .then_some((base, effort))
+}
+
+/// `agy models` lists one ID per effort of the same model, so register each model once and
+/// return the tokens that carry no effort suffix.
+///
+/// The entry ID is a real variant (`claude-opus-5-5-high`) rather than the bare base name because
+/// catalog IDs are looked up without the agent, and the base name belongs to Claude Code's own entry.
+fn promote_agy_effort_families(
+    tokens: &std::collections::HashSet<String>,
+    source_label: &str,
+    matched_env_tokens: &std::collections::HashSet<String>,
+    existing_ids: &mut std::collections::HashSet<String>,
+    catalog: &mut Vec<MasterModelCatalogEntry>,
+) -> std::collections::HashSet<String> {
+    let mut families: std::collections::BTreeMap<&str, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    let mut ungrouped = std::collections::HashSet::new();
+    for token in tokens.iter().filter(|t| !matched_env_tokens.contains(*t)) {
+        match split_agy_effort_suffix(token) {
+            Some((base, effort)) if is_valid_dynamic_agy_model(token) => {
+                families.entry(base).or_default().push(effort);
+            }
+            _ => {
+                ungrouped.insert(token.clone());
+            }
+        }
+    }
+    for (base, mut efforts) in families {
+        efforts.sort_by_key(|effort| effort_rank(effort));
+        let mut entry = build_dynamic_model_entry(base, "antigravity", source_label, "local");
+        let default_effort = [entry.default_effort.as_str(), "high", "medium"]
+            .into_iter()
+            .find(|effort| efforts.contains(effort))
+            .unwrap_or(efforts[0])
+            .to_string();
+        entry.id = format!("{base}-{default_effort}");
+        entry.resolved_cli_model = entry.id.clone();
+        entry.aliases = efforts.iter().map(|effort| format!("{base}-{effort}")).collect();
+        if ungrouped.remove(base) {
+            entry.aliases.push(base.to_string());
+        }
+        entry.supported_efforts = efforts.into_iter().map(str::to_string).collect();
+        entry.default_effort = default_effort;
+        if existing_ids.insert(entry.id.clone()) {
+            catalog.push(entry);
+        }
+    }
+    ungrouped
+}
+
+fn promote_provider_tokens(
+    tokens: &std::collections::HashSet<String>,
+    agent: &str,
+    source_label: &str,
+    validator: fn(&str) -> bool,
+    matched_env_tokens: &std::collections::HashSet<String>,
+    existing_ids: &mut std::collections::HashSet<String>,
+    catalog: &mut Vec<MasterModelCatalogEntry>,
+    ignored_unknown: &mut Vec<String>,
+) {
+    let mut sorted: Vec<&String> = tokens
+        .iter()
+        .filter(|t| !matched_env_tokens.contains(*t))
+        .collect();
+    sorted.sort();
+    for token in sorted {
+        if validator(token) {
+            if existing_ids.insert(token.clone()) {
+                catalog.push(build_dynamic_model_entry(token, agent, source_label, "local"));
+            }
+        } else {
+            ignored_unknown.push(token.clone());
+        }
+    }
+}
+
+/// Matches `claude-(opus|sonnet|haiku|fable)-\d+(-\d+)?`.
+fn is_claude_dated_variant_of(token: &str, alias: &str) -> bool {
+    let Some(rest) = token.strip_prefix(alias) else {
+        return false;
+    };
+    let Some(after_dash) = rest.strip_prefix('-') else {
+        return false;
+    };
+    after_dash.len() >= 4 && after_dash.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_dynamic_claude_model(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("claude-") else {
+        return false;
+    };
+    let Some(ver) = ["opus-", "sonnet-", "haiku-", "fable-"]
+        .iter()
+        .find_map(|prefix| rest.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let mut parts = ver.split('-');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(minor) => {
+            !minor.is_empty()
+                && minor.bytes().all(|b| b.is_ascii_digit())
+                && parts.next().is_none()
+        }
+    }
+}
+
+/// Matches `gpt-*` with at least one digit and valid model identifier characters.
+fn is_valid_dynamic_codex_model(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("gpt-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.ends_with(['-', '.'])
+        && rest.bytes().any(|b| b.is_ascii_digit())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+}
+
+/// Validates tokens returned from `agy models`.
+fn is_valid_dynamic_agy_model(token: &str) -> bool {
+    !token.is_empty()
+        && token.contains('-')
+        && !token.ends_with(['-', '.'])
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+}
+
+fn title_case_segment(seg: &str) -> String {
+    let mut chars = seg.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn infer_claude_label_and_tier(id: &str) -> (String, String, &'static str) {
+    let rest = id.strip_prefix("claude-").unwrap_or(id);
+    let mut parts = rest.splitn(2, '-');
+    let family = parts.next().unwrap_or("model");
+    let version = parts.next().unwrap_or("").replace('-', ".");
+    let family_title = title_case_segment(family);
+    let label = if version.is_empty() {
+        family_title
+    } else {
+        format!("{family_title} {version}")
+    };
+    let tier = match family {
+        "opus" => "flagship",
+        "haiku" => "lightweight",
+        _ => "balanced",
+    };
+    (label.clone(), label, tier)
+}
+
+fn infer_codex_label_and_tier(id: &str) -> (String, String, &'static str) {
+    let rest = id.strip_prefix("gpt-").unwrap_or(id);
+    let mut segments = rest.split('-');
+    let version = segments.next().unwrap_or("");
+    let suffix: Vec<String> = segments.map(title_case_segment).collect();
+    let label = if suffix.is_empty() {
+        format!("GPT-{version}")
+    } else {
+        format!("GPT-{version} {}", suffix.join(" "))
+    };
+    let lower = id.to_ascii_lowercase();
+    let tier = if lower.contains("mini") || lower.contains("nano") || lower.contains("luna") {
+        "lightweight"
+    } else if lower.contains("astra") || lower.contains("pro") || lower.contains("max") {
+        "flagship"
+    } else {
+        "balanced"
+    };
+    (label.clone(), label, tier)
+}
+
+fn infer_agy_label_and_tier(id: &str) -> (String, String, &'static str) {
+    if id.starts_with("claude-") {
+        let (name, _, tier) = infer_claude_label_and_tier(id);
+        // Claude Code lists the same model, so the name alone cannot tell the two rows apart.
+        return (format!("Claude {name} (Antigravity)"), format!("{name} (Antigravity)"), tier);
+    }
+    let words: Vec<String> = id.split('-').map(title_case_segment).collect();
+    let label = words.join(" ");
+    let lower = id.to_ascii_lowercase();
+    let tier = if lower.contains("lite") || lower.contains("flash") {
+        "lightweight"
+    } else if lower.contains("pro") || lower.contains("ultra") || lower.contains("opus") {
+        "flagship"
+    } else {
+        "balanced"
+    };
+    (label.clone(), label, tier)
+}
+
+/// Builds a `MasterModelCatalogEntry` for a dynamically discovered model ID, inferring display label,
+/// family/tier, and supported reasoning efforts from the ID.
+pub fn build_dynamic_model_entry(
+    id: &str,
+    agent: &str,
+    detected_source: &str,
+    source: &str,
+) -> MasterModelCatalogEntry {
+    let (label, short_label, tier) = match agent {
+        "claude_code" => infer_claude_label_and_tier(id),
+        "codex" => infer_codex_label_and_tier(id),
+        _ => infer_agy_label_and_tier(id),
+    };
+    let supported_efforts: Vec<String> = match agent {
+        "codex" => vec!["low", "medium", "high", "xhigh", "max", "ultra"],
+        "claude_code" => vec!["low", "medium", "high", "xhigh", "max"],
+        _ if tier == "flagship" => vec!["low", "medium", "high", "xhigh"],
+        _ => vec!["low", "medium", "high"],
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let default_effort = match (agent, tier) {
+        ("codex", "flagship") => "xhigh",
+        (_, "lightweight") => "medium",
+        _ => "high",
+    }
+    .to_string();
+
+    MasterModelCatalogEntry {
+        id: id.to_string(),
+        agent: agent.to_string(),
+        label,
+        short_label,
+        tier: tier.to_string(),
+        default_effort,
+        supported_efforts,
+        description: format!("Detected dynamically from {detected_source}"),
+        aliases: vec![id.to_string()],
+        resolved_cli_model: id.to_string(),
+        supported_in_env: true,
+        detected_source: detected_source.to_string(),
+        source: source.to_string(),
+        requires_cli_update: source == "remote",
+    }
+}
+
+/// Merges remote provider models (`source = "remote"`) into the catalog.
+/// Models that are absent from the local CLI are marked with `requires_cli_update = true`.
+pub fn merge_remote_models_into_catalog(
+    catalog: &mut Vec<MasterModelCatalogEntry>,
+    remote: &crate::remote_models::RemoteModelSnapshot,
+) {
+    merge_remote_provider_set(
+        catalog,
+        &remote.anthropic_models,
+        "claude_code",
+        "anthropic /v1/models",
+        is_valid_dynamic_claude_model,
+    );
+    merge_remote_provider_set(
+        catalog,
+        &remote.openai_models,
+        "codex",
+        "openai /v1/models",
+        is_valid_dynamic_codex_model,
+    );
+}
+
+fn merge_remote_provider_set(
+    catalog: &mut Vec<MasterModelCatalogEntry>,
+    remote_ids: &std::collections::HashSet<String>,
+    agent: &str,
+    detected_source: &str,
+    validator: fn(&str) -> bool,
+) {
+    let mut sorted: Vec<&String> = remote_ids.iter().filter(|id| validator(id)).collect();
+    sorted.sort();
+    for id in sorted {
+        if let Some(existing) = catalog.iter_mut().find(|e| e.id == *id) {
+            if !existing.supported_in_env {
+                existing.supported_in_env = true;
+                existing.source = "remote".to_string();
+                existing.detected_source = detected_source.to_string();
+                existing.requires_cli_update = true;
+            }
+        } else if !catalog.iter().any(|e| e.agent == agent && e.aliases.contains(id)) {
+            catalog.push(build_dynamic_model_entry(id, agent, detected_source, "remote"));
+        }
+    }
+}
+
+/// Computes a lightweight fingerprint `(toolchain_id, version, binary_mtime_secs)` for agent CLIs
+/// so callers can detect binary upgrades or replacements without re-spawning `--version`.
+#[must_use]
+pub fn compute_cli_fingerprint(
+    toolchains: &[ToolchainStatus],
+) -> Vec<(String, Option<String>, Option<u64>)> {
+    let mut out = Vec::new();
+    for tc in toolchains {
+        if !matches!(tc.id.as_str(), "claude_code" | "codex" | "antigravity") {
+            continue;
+        }
+        let mtime_secs = tc.binary_path.as_deref().and_then(|p| {
+            std::fs::metadata(p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+        });
+        out.push((tc.id.clone(), tc.version.clone(), mtime_secs));
+    }
+    out
 }
 
 /// Entry in Chiasma's Master Model Catalog, with known CLI aliases to absorb version/naming differences
@@ -1076,6 +1524,8 @@ pub struct MasterModelCatalogEntry {
     pub resolved_cli_model: String,
     pub supported_in_env: bool,
     pub detected_source: String,
+    pub source: String,
+    pub requires_cli_update: bool,
 }
 
 const MAX_EVENTS_PER_SESSION: usize = 4000;
@@ -1167,6 +1617,16 @@ struct AcpRuntimeState {
     pending_sync_rpc: HashMap<u64, mpsc::Sender<Result<JsonValue, String>>>,
 }
 
+#[derive(Clone, Debug)]
+struct CodexResidentState {
+    thread_id: String,
+    next_rpc_id: i64,
+    cwd: String,
+    approval_mode: String,
+    chiasma_mcp_only: bool,
+    keep_alive: bool,
+}
+
 struct ManagedProcess {
     pid: u32,
     agent: AgentKind,
@@ -1186,8 +1646,52 @@ struct ManagedProcess {
     turn_seq: u64,
     acp: Option<AcpRuntimeState>,
     codex_children: Option<Arc<Mutex<CodexSubagentRollouts>>>,
+    codex_resident: Option<CodexResidentState>,
     pending_codex_rpc_ids: HashMap<String, CodexApprovalRpcInfo>,
     change_notifier: Arc<(Mutex<u64>, Condvar)>,
+    finish_wakeup: Option<Arc<(Mutex<bool>, Condvar)>>,
+    /// Timing and token usage of the current turn, recorded once as `llm.turn` when it ends.
+    turn_metrics: TurnTracker,
+    metrics_session: MetricLabel,
+}
+
+/// Stable provider id used in metrics labels (`claude_code`, `codex`, `antigravity`).
+#[must_use]
+pub fn agent_metric_name(agent: &AgentKind) -> &str {
+    match agent {
+        AgentKind::ClaudeCode => "claude_code",
+        AgentKind::Codex => "codex",
+        AgentKind::Antigravity => "antigravity",
+        AgentKind::Custom(name) => name.as_str(),
+    }
+}
+
+fn origin_metric_name(origin: SessionOrigin) -> &'static str {
+    match origin {
+        SessionOrigin::Direct => "direct",
+        SessionOrigin::Managed => "managed",
+        SessionOrigin::OrchestratorWorker => "orchestrator_worker",
+    }
+}
+
+/// Model and effort named on the CLI command line (`--model`/`-m`, `--effort`, `-c model_reasoning_effort="x"`).
+fn launch_metric_labels(args: &[String]) -> (Option<MetricLabel>, Option<MetricLabel>) {
+    let mut model = None;
+    let mut effort = None;
+    for pair in args.windows(2) {
+        let [flag, value] = pair else { continue };
+        match flag.as_str() {
+            "--model" | "-m" => model = Some(MetricLabel::new(value)),
+            "--effort" => effort = Some(MetricLabel::new(value)),
+            "-c" | "--config" => {
+                if let Some(raw) = value.strip_prefix("model_reasoning_effort=") {
+                    effort = Some(MetricLabel::new(raw.trim_matches('"')));
+                }
+            }
+            _ => {}
+        }
+    }
+    (model, effort)
 }
 
 enum CodexHandshakeStage {
@@ -1199,6 +1703,7 @@ enum CodexHandshakeStage {
 struct CodexAppServerHandshake {
     stage: CodexHandshakeStage,
     launch: CodexAppServerLaunch,
+    thread_id: Option<String>,
 }
 
 impl CodexAppServerHandshake {
@@ -1206,6 +1711,7 @@ impl CodexAppServerHandshake {
         Self {
             stage: CodexHandshakeStage::AwaitingInitialize,
             launch,
+            thread_id: None,
         }
     }
 
@@ -1241,6 +1747,7 @@ impl CodexAppServerHandshake {
                     return Vec::new();
                 };
                 self.stage = CodexHandshakeStage::ActiveTurn;
+                self.thread_id = Some(tid.to_string());
                 let turn_req = self.launch.turn_request_template.replace(
                     CODEX_THREAD_ID_PLACEHOLDER,
                     &crate::json::escape_json_str(tid),
@@ -1253,11 +1760,39 @@ impl CodexAppServerHandshake {
 }
 
 impl ManagedProcess {
-    fn notify_change(&self) {
+    fn finish_turn_metrics(&mut self) {
+        let outcome = match self.status {
+            SessionStatus::Completed => "completed",
+            SessionStatus::Failed => "failed",
+            _ => return,
+        };
+        if self.turn_metrics.finished() || !crate::metrics::enabled() {
+            return;
+        }
+        let base = MetricAttrs::new()
+            .label(MetricKey::Agent, agent_metric_name(&self.agent))
+            .label(MetricKey::Origin, origin_metric_name(self.origin))
+            .with(MetricKey::Session, self.metrics_session.clone())
+            .with(MetricKey::Pid, self.pid);
+        if let Some(record) = self.turn_metrics.finish(base, outcome, self.system_model.as_deref()) {
+            crate::metrics::emit(record);
+        }
+    }
+
+    fn notify_change(&mut self) {
+        self.finish_turn_metrics();
         let (ref lock, ref cvar) = *self.change_notifier;
         let mut gen = lock_or_recover(lock);
         *gen = gen.saturating_add(1);
         cvar.notify_all();
+        if matches!(self.status, SessionStatus::Completed | SessionStatus::Failed) {
+            if let Some(ref wakeup) = self.finish_wakeup {
+                let (ref wlock, ref wcvar) = **wakeup;
+                let mut pending = lock_or_recover(wlock);
+                *pending = true;
+                wcvar.notify_one();
+            }
+        }
     }
 
     fn push_event(&mut self, ev: StructuredSessionEvent) {
@@ -1270,6 +1805,17 @@ impl ManagedProcess {
                     self.seen_tool_call_ids.clear();
                 }
                 self.seen_tool_call_ids.insert(id.clone());
+            }
+        }
+        if let StructuredSessionEvent::AgentMessage { ref text } = ev {
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && matches!(
+                    self.events.back(),
+                    Some(StructuredSessionEvent::AgentMessage { text: prev }) if prev.trim() == trimmed
+                )
+            {
+                return;
             }
         }
         if self.events.len() >= MAX_EVENTS_PER_SESSION {
@@ -1316,6 +1862,7 @@ fn write_stdin_lines(stdin_arc: &Arc<Mutex<Option<ChildStdin>>>, lines: &[String
 pub const SESSION_BUSY: &str = "この会話の実行が完了するのを待っています";
 
 struct LiveProcessRunnerInner {
+    instance_id: String,
     launch_lock: Mutex<()>,
     processes: Mutex<HashMap<String, Arc<Mutex<ManagedProcess>>>>,
     seq_counter: Arc<std::sync::atomic::AtomicU64>,
@@ -1323,16 +1870,26 @@ struct LiveProcessRunnerInner {
     launch_accounts: Mutex<HashMap<(String, String), String>>,
     /// 別アカウントで再開 ID を付けて起動した `(session_id, agent)`。結果が出るまで残す。メモリ上のみ。
     switched_resumes: Mutex<HashSet<(String, String)>>,
+    wakeup_notifier: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
 }
 
 impl Default for LiveProcessRunnerInner {
     fn default() -> Self {
+        static RUNNER_INSTANCE_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = RUNNER_INSTANCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let instance_id = format!("r-{}-{nanos}-{seq}", std::process::id());
         Self {
+            instance_id,
             launch_lock: Mutex::new(()),
             processes: Mutex::new(HashMap::new()),
             seq_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             launch_accounts: Mutex::new(HashMap::new()),
             switched_resumes: Mutex::new(HashSet::new()),
+            wakeup_notifier: Mutex::new(None),
         }
     }
 }
@@ -1359,6 +1916,15 @@ impl LiveProcessRunner {
         Self {
             inner: Arc::new(LiveProcessRunnerInner::default()),
         }
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.inner.instance_id
+    }
+
+    pub fn set_wakeup_notifier(&self, wakeup: Arc<(Mutex<bool>, Condvar)>) {
+        let mut guard = lock_or_recover(&self.inner.wakeup_notifier);
+        *guard = Some(wakeup);
     }
 
     pub fn session_busy(&self, id: &str) -> bool {
@@ -1477,8 +2043,16 @@ impl LiveProcessRunner {
                 && !g.group_terminated
                 && g.child.is_some()
                 && lock_or_recover(&g.stdin).is_some();
+            let is_live_resident_codex = g
+                .codex_resident
+                .as_ref()
+                .is_some_and(|r| r.keep_alive && !r.thread_id.is_empty())
+                && !g.group_terminated
+                && g.child.is_some()
+                && lock_or_recover(&g.stdin).is_some();
             if matches!(g.status, SessionStatus::Completed | SessionStatus::Failed)
                 && !is_live_resident_acp
+                && !is_live_resident_codex
             {
                 finished.push((k, g.finished_seq));
             }
@@ -1667,9 +2241,177 @@ impl LiveProcessRunner {
                 true,
                 origin,
                 extra_env,
-                Some(launch.clone()),
+                Some((launch.clone(), None)),
             ),
         }
+    }
+
+    /// Returns the PID of an idle resident `codex app-server` process if it can accept another turn.
+    pub fn can_reuse_codex_resident(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        approval_mode: &str,
+        chiasma_mcp_only: bool,
+    ) -> Option<u32> {
+        let proc_arc = {
+            let map = lock_or_recover(&self.inner.processes);
+            map.get(session_id).cloned()
+        }?;
+        let mut guard = lock_or_recover(&proc_arc);
+        let stdin_open = lock_or_recover(&guard.stdin).is_some();
+        let alive = guard
+            .child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        let res_ok = guard.codex_resident.as_ref().is_some_and(|r| {
+            r.keep_alive
+                && !r.thread_id.is_empty()
+                && r.cwd == cwd
+                && r.approval_mode == approval_mode
+                && r.chiasma_mcp_only == chiasma_mcp_only
+        });
+        if !matches!(
+            guard.status,
+            SessionStatus::Running | SessionStatus::AwaitingApproval
+        ) && stdin_open
+            && alive
+            && res_ok
+        {
+            Some(guard.pid)
+        } else {
+            None
+        }
+    }
+
+    /// Runs a Codex turn on a resident `codex app-server --stdio` process, reusing an existing
+    /// idle process when `resident_prompt` matches or falling back to a fresh spawn on failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resident_prompt による既存プロセス再利用とフォールバック起動を統一するため"
+    )]
+    pub fn run_codex_resident_turn_with_prompt(
+        &self,
+        session_id: &str,
+        binary: &str,
+        cwd: &str,
+        full_prompt: &str,
+        opts: &crate::adapters::SessionLaunchOptions,
+        origin: SessionOrigin,
+        resident_prompt: Option<(u32, &str)>,
+        extra_env: &[(String, String)],
+    ) -> Result<u32, String> {
+        let approval_mode = opts
+            .approval_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ask_permission");
+
+        if let Some((expected_pid, delta_prompt)) = resident_prompt {
+            let launch_guard = lock_or_recover(&self.inner.launch_lock);
+            if self.session_busy(session_id) {
+                return Err(SESSION_BUSY.into());
+            }
+            let existing = {
+                let map = lock_or_recover(&self.inner.processes);
+                map.get(session_id).cloned()
+            };
+            if let Some(proc_arc) = existing {
+                let reuse_write = {
+                    let mut guard = lock_or_recover(&proc_arc);
+                    let stdin_open = lock_or_recover(&guard.stdin).is_some();
+                    let alive = guard
+                        .child
+                        .as_mut()
+                        .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+                    let compatible = !matches!(
+                        guard.status,
+                        SessionStatus::Running | SessionStatus::AwaitingApproval
+                    ) && guard.pid == expected_pid
+                        && guard.origin == origin
+                        && stdin_open
+                        && alive
+                        && guard.codex_resident.as_ref().is_some_and(|r| {
+                            r.keep_alive
+                                && !r.thread_id.is_empty()
+                                && r.cwd == cwd
+                                && r.approval_mode == approval_mode
+                                && r.chiasma_mcp_only == opts.chiasma_mcp_only
+                        });
+                    if compatible {
+                        let (rpc_id, tid) = {
+                            let res = guard
+                                .codex_resident
+                                .as_mut()
+                                .ok_or_else(|| "missing codex resident state".to_string())?;
+                            let id = res.next_rpc_id;
+                            res.next_rpc_id += 1;
+                            (id, res.thread_id.clone())
+                        };
+                        let req = CodexAdapter::build_app_server_turn_request_with_options(
+                            rpc_id,
+                            &tid,
+                            cwd,
+                            delta_prompt,
+                            opts,
+                        );
+                        guard.events.clear();
+                        guard.base_event_seq = 0;
+                        guard.seen_tool_call_ids.clear();
+                        guard.pending_codex_rpc_ids.clear();
+                        guard.status = SessionStatus::Running;
+                        guard.turn_seq = self
+                            .inner
+                            .seq_counter
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        guard.push_event(StructuredSessionEvent::SystemInit {
+                            session_id: tid,
+                            model: opts.model_variant.unwrap_or("codex").to_string(),
+                            cwd: cwd.to_string(),
+                        });
+                        guard.push_raw_line(format!(
+                            "-> {}",
+                            crate::truncate_utf8_bytes(&req, 400)
+                        ));
+                        Some((Arc::clone(&guard.stdin), req))
+                    } else {
+                        None
+                    }
+                };
+                drop(launch_guard);
+                if let Some((stdin_arc, req)) = reuse_write {
+                    if write_stdin_line(&stdin_arc, &req).is_ok() {
+                        return Ok(expected_pid);
+                    }
+                    Self::terminate_managed_process(&proc_arc);
+                }
+            } else {
+                drop(launch_guard);
+            }
+        }
+
+        let mut launch = CodexAdapter::build_resident_app_server_launch(cwd, full_prompt, opts);
+        launch.command.program = binary.to_string();
+        let resident_state = CodexResidentState {
+            thread_id: String::new(),
+            next_rpc_id: 4,
+            cwd: cwd.to_string(),
+            approval_mode: approval_mode.to_string(),
+            chiasma_mcp_only: opts.chiasma_mcp_only,
+            keep_alive: true,
+        };
+        let cmd = launch.command.clone();
+        let init_req = launch.initialize_request.clone();
+        self.spawn_session_process_internal(
+            session_id,
+            AgentKind::Codex,
+            &cmd,
+            std::slice::from_ref(&init_req),
+            true,
+            origin,
+            extra_env,
+            Some((launch, Some(resident_state))),
+        )
     }
 
     #[expect(
@@ -1712,7 +2454,7 @@ impl LiveProcessRunner {
         keep_stdin_open: bool,
         origin: SessionOrigin,
         extra_env: &[(String, String)],
-        codex_app_server_launch: Option<CodexAppServerLaunch>,
+        codex_app_server_launch: Option<(CodexAppServerLaunch, Option<CodexResidentState>)>,
     ) -> Result<u32, String> {
         let cwd_path = Path::new(&launch_cmd.cwd);
         if !cwd_path.exists() || !cwd_path.is_dir() {
@@ -1740,6 +2482,11 @@ impl LiveProcessRunner {
             CodexSubagentRollouts::for_launch_env(extra_env).map(|r| Arc::new(Mutex::new(r)))
         } else {
             None
+        };
+        let (launch_model, launch_effort) = launch_metric_labels(&launch_cmd.args);
+        let (codex_app_server_launch, codex_resident_state) = match codex_app_server_launch {
+            Some((launch_cfg, resident_cfg)) => (Some(launch_cfg), resident_cfg),
+            None => (None, None),
         };
         let mut child = Self::spawn_piped_child(launch_cmd, cwd_path, extra_env)?;
 
@@ -1776,8 +2523,12 @@ impl LiveProcessRunner {
             turn_seq,
             acp: None,
             codex_children,
+            codex_resident: codex_resident_state,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+            finish_wakeup: lock_or_recover(&self.inner.wakeup_notifier).clone(),
+            turn_metrics: TurnTracker::start(false, launch_model, launch_effort),
+            metrics_session: MetricLabel::hashed(session_id),
         }));
 
         {
@@ -1820,6 +2571,7 @@ impl LiveProcessRunner {
                                 continue;
                             }
                             let parsed_events = Self::parse_events_for_agent(&agent_clone, trimmed);
+                            let usage_update = Self::parse_usage_for_agent(&agent_clone, trimmed);
                             let codex_rpc_info = if agent_clone == AgentKind::Codex {
                                 CodexAdapter::extract_approval_rpc_info(trimmed)
                             } else {
@@ -1833,7 +2585,23 @@ impl LiveProcessRunner {
                             let mut close_app_server_stdin = false;
                             {
                                 let mut guard = lock_or_recover(&proc_ref);
+                                guard.turn_metrics.on_output();
+                                if let Some(update) = usage_update {
+                                    guard.turn_metrics.on_usage(update);
+                                }
                                 guard.push_raw_line(trimmed.to_string());
+                                if let Some(tid) =
+                                    codex_handshake.as_ref().and_then(|hs| hs.thread_id.as_deref())
+                                {
+                                    if let Some(ref mut res) = guard.codex_resident {
+                                        if res.thread_id.is_empty() {
+                                            res.thread_id = tid.to_string();
+                                        }
+                                    }
+                                    if guard.external_session_id.is_none() {
+                                        guard.external_session_id = Some(tid.to_string());
+                                    }
+                                }
                                 if let Some(info) = codex_rpc_info {
                                     guard.pending_codex_rpc_ids.insert(info.request_id.clone(), info);
                                 }
@@ -1876,7 +2644,12 @@ impl LiveProcessRunner {
                                                     guard.status = SessionStatus::Completed;
                                                     guard.finished_seq =
                                                         seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                    if has_codex_handshake {
+                                                    if has_codex_handshake
+                                                        && !guard
+                                                            .codex_resident
+                                                            .as_ref()
+                                                            .is_some_and(|r| r.keep_alive)
+                                                    {
                                                         close_app_server_stdin = true;
                                                     }
                                                 }
@@ -2079,6 +2852,7 @@ impl LiveProcessRunner {
                     guard.status = SessionStatus::Failed;
                     guard.finished_seq =
                         seq_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    guard.finish_turn_metrics();
                 }
             });
         }
@@ -2505,6 +3279,9 @@ impl LiveProcessRunner {
                         let mut outgoing_reply: Option<(Arc<Mutex<Option<ChildStdin>>>, String)> = None;
                         let sync_reply = {
                             let mut guard = lock_or_recover(&proc_ref);
+                            if matches!(msg, AcpIncomingMessage::SessionUpdate { .. }) {
+                                guard.turn_metrics.on_output();
+                            }
                             guard.push_raw_line(trimmed.to_string());
                             let mut pending_send = None;
                             match msg {
@@ -2798,6 +3575,11 @@ impl LiveProcessRunner {
                             acp::auto_allows_permissions(target_mode, config.unattended);
                     }
                     guard.status = SessionStatus::Running;
+                    guard.turn_metrics = TurnTracker::start(
+                        true,
+                        config.model_id.as_deref().map(MetricLabel::new),
+                        config.thought_level.as_deref().map(MetricLabel::new),
+                    );
                     guard.turn_seq = self
                         .inner
                         .seq_counter
@@ -2914,8 +3696,16 @@ impl LiveProcessRunner {
                 .seq_counter
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             codex_children: None,
+            codex_resident: None,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+            finish_wakeup: lock_or_recover(&self.inner.wakeup_notifier).clone(),
+            turn_metrics: TurnTracker::start(
+                false,
+                config.model_id.as_deref().map(MetricLabel::new),
+                config.thought_level.as_deref().map(MetricLabel::new),
+            ),
+            metrics_session: MetricLabel::hashed(session_id),
             acp: Some(AcpRuntimeState {
                 cwd: config.cwd.clone(),
                 harness_mode: config.harness_mode,
@@ -3227,6 +4017,17 @@ impl LiveProcessRunner {
         Ok(())
     }
 
+    fn parse_usage_for_agent(agent: &AgentKind, line: &str) -> Option<UsageUpdate> {
+        if !crate::metrics::enabled() {
+            return None;
+        }
+        match agent {
+            AgentKind::ClaudeCode => ClaudeCodeAdapter.parse_usage(line),
+            AgentKind::Codex => CodexAdapter.parse_usage(line),
+            AgentKind::Antigravity | AgentKind::Custom(_) => AntigravityAdapter.parse_usage(line),
+        }
+    }
+
     fn parse_events_for_agent(agent: &AgentKind, line: &str) -> Vec<StructuredSessionEvent> {
         match agent {
             AgentKind::ClaudeCode => ClaudeCodeAdapter.parse_stream_events(line),
@@ -3258,6 +4059,75 @@ pub fn bound_model_spec_for_short_turn(spec: &str, lightweight: bool) -> String 
     }
 }
 
+fn effort_rank(effort: &str) -> u8 {
+    match effort.trim() {
+        "minimal" => 0,
+        "low" | "低" => 1,
+        "medium" | "中" => 2,
+        "high" | "高" => 3,
+        "xhigh" | "極高" => 4,
+        "max" | "最大" => 5,
+        "ultra" => 6,
+        "persistent" => 7,
+        _ => u8::MAX,
+    }
+}
+
+/// Resolves an orchestrator turn's `model[@effort]` spec.
+/// Lightweight turns (light questions, normal planning/reviews) use the lightest effort
+/// supported by the model without raising an already-lighter explicit effort.
+/// Escalated turns (`lightweight = false`) keep the configured effort (with `persistent` bounded).
+pub fn resolve_orchestrator_turn_model_spec(
+    spec: &str,
+    agent: &str,
+    catalog: &[MasterModelCatalogEntry],
+    lightweight: bool,
+) -> String {
+    let bounded = bound_model_spec_for_short_turn(spec.trim(), lightweight);
+    if !lightweight || bounded.is_empty() {
+        return bounded;
+    }
+    let (raw_model, effort_opt) = match bounded.split_once('@') {
+        Some((m, e)) => (m.trim(), Some(e.trim()).filter(|s| !s.is_empty())),
+        None => (bounded.as_str(), None),
+    };
+    if raw_model.is_empty() {
+        return String::new();
+    }
+    let entry = catalog.iter().find(|e| {
+        e.agent == agent
+            && (e.id.eq_ignore_ascii_case(raw_model)
+                || e.label.eq_ignore_ascii_case(raw_model)
+                || e.short_label.eq_ignore_ascii_case(raw_model)
+                || e.aliases.iter().any(|a| a.eq_ignore_ascii_case(raw_model)))
+    });
+    let lightest_supported = match entry {
+        Some(e) => e
+            .supported_efforts
+            .iter()
+            .filter(|eff| eff.as_str() != "persistent")
+            .min_by_key(|eff| effort_rank(eff))
+            .map(String::as_str),
+        None => None,
+    };
+    let Some(target) = lightest_supported else {
+        return bounded;
+    };
+    let chosen = match effort_opt {
+        Some(explicit) if effort_rank(explicit) <= effort_rank(target) => explicit,
+        _ => target,
+    };
+    format!("{raw_model}@{chosen}")
+}
+
+/// Returns `true` when two `model[@effort]` specs refer to the same base model ID.
+/// Effort-only changes keep the same base model so resident/external sessions can be reused.
+pub fn same_base_model(lhs: &str, rhs: &str) -> bool {
+    let l = lhs.split('@').next().unwrap_or("").trim();
+    let r = rhs.split('@').next().unwrap_or("").trim();
+    l == r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3279,6 +4149,207 @@ mod tests {
         let git = toolchains.iter().find(|t| t.id == "git").unwrap();
         assert!(git.available);
         assert!(git.binary_path.is_some());
+    }
+
+    fn assert_catalog_entry(
+        catalog: &[MasterModelCatalogEntry],
+        id: &str,
+        expected_agent: &str,
+        expected_label: &str,
+        expected_tier: &str,
+        expected_source: &str,
+    ) {
+        let entry = catalog.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(entry.agent, expected_agent);
+        assert_eq!(entry.label, expected_label);
+        assert_eq!(entry.tier, expected_tier);
+        assert_eq!(entry.source, expected_source);
+        assert!(entry.supported_in_env);
+    }
+
+    #[test]
+    fn test_resolve_catalog_promotes_valid_unknown_models_and_sets_source() {
+        let codex_tokens: std::collections::HashSet<String> = [
+            "gpt-6.3-astra".to_string(),
+            "gpt-6.4-astra".to_string(),
+            "gpt-noise".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let claude_tokens: std::collections::HashSet<String> = [
+            "claude-opus-5-5".to_string(),
+            "claude-opus-5-6".to_string(),
+            "claude-sonnet-6".to_string(),
+            "claude-code-cli".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let agy_tokens: std::collections::HashSet<String> =
+            ["gemini-4-neon".to_string(), "gemini-4-pulse".to_string()]
+                .into_iter()
+                .collect();
+
+        let (catalog, ignored) = AgentToolchainProbe::resolve_catalog_with_probed_tokens(
+            &codex_tokens,
+            "codex-test",
+            &claude_tokens,
+            "claude-test",
+            &agy_tokens,
+            "agy-test",
+        );
+
+        assert_catalog_entry(&catalog, "claude-opus-5-5", "claude_code", "Claude Opus 5.5", "flagship", "master");
+        assert_catalog_entry(&catalog, "claude-opus-5-6", "claude_code", "Opus 5.6", "flagship", "local");
+        assert_catalog_entry(&catalog, "claude-sonnet-6", "claude_code", "Sonnet 6", "balanced", "local");
+        assert_catalog_entry(&catalog, "gpt-6.4-astra", "codex", "GPT-6.4 Astra", "flagship", "local");
+        assert_catalog_entry(&catalog, "gemini-4-pulse", "antigravity", "Gemini 4 Pulse", "balanced", "local");
+
+        assert!(ignored.contains(&"claude-code-cli".to_string()));
+        assert!(ignored.contains(&"gpt-noise".to_string()));
+        assert!(!ignored.contains(&"claude-opus-5-6".to_string()));
+        assert!(!ignored.contains(&"gpt-6.4-astra".to_string()));
+    }
+
+    fn token_set(tokens: &[&str]) -> std::collections::HashSet<String> {
+        tokens.iter().map(|t| (*t).to_string()).collect()
+    }
+
+    #[test]
+    fn test_resolve_catalog_lists_each_model_once() {
+        let claude_tokens = token_set(&["claude-opus-5-5", "claude-fable-5", "claude-fable-5-1"]);
+        let codex_tokens = token_set(&["gpt-5.6-terra", "gpt-5.2-codex"]);
+        let agy_tokens = token_set(&[
+            "gemini-4-neon-high",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+            "gemini-pro-orchestrator",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-high",
+        ]);
+        let (mut catalog, _) = AgentToolchainProbe::resolve_catalog_with_probed_tokens(
+            &codex_tokens,
+            "codex",
+            &claude_tokens,
+            "claude",
+            &agy_tokens,
+            "agy",
+        );
+        let remote = crate::remote_models::RemoteModelSnapshot {
+            anthropic_models: token_set(&["claude-fable-5", "claude-opus-5-5"]),
+            ..Default::default()
+        };
+        merge_remote_models_into_catalog(&mut catalog, &remote);
+
+        let dynamic: Vec<&str> = catalog
+            .iter()
+            .filter(|e| e.source != "master")
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(
+            dynamic,
+            vec![
+                "claude-opus-5-5-high",
+                "gemini-4-carbon-high",
+                "gemini-helium-high",
+                "gemini-pro-orchestrator",
+            ]
+        );
+        assert_catalog_entry(&catalog, "claude-opus-5-5", "claude_code", "Claude Opus 5.5", "flagship", "master");
+        assert_catalog_entry(
+            &catalog,
+            "claude-opus-5-5-high",
+            "antigravity",
+            "Claude Opus 5.5 (Antigravity)",
+            "flagship",
+            "local",
+        );
+        let helium = catalog.iter().find(|e| e.id == "gemini-helium-high").unwrap();
+        assert_eq!(helium.label, "Gemini Helium");
+        assert_eq!(helium.supported_efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert!(helium.aliases.contains(&"gemini-helium-low".to_string()));
+
+        let labels: std::collections::HashSet<&str> =
+            catalog.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels.len(), catalog.len());
+    }
+
+    #[test]
+    fn test_merge_remote_models_marks_missing_local_models_as_requires_cli_update() {
+        let claude_tokens: std::collections::HashSet<String> =
+            ["claude-opus-5-5".to_string()].into_iter().collect();
+        let codex_tokens: std::collections::HashSet<String> =
+            ["gpt-6.3-astra".to_string()].into_iter().collect();
+        let agy_tokens = std::collections::HashSet::new();
+
+        let (mut catalog, _) = AgentToolchainProbe::resolve_catalog_with_probed_tokens(
+            &codex_tokens,
+            "codex",
+            &claude_tokens,
+            "claude",
+            &agy_tokens,
+            "agy",
+        );
+
+        let remote = crate::remote_models::RemoteModelSnapshot {
+            anthropic_models: [
+                "claude-opus-5-5".to_string(),
+                "claude-opus-5-6".to_string(),
+                "claude-sonnet-5-5".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            openai_models: ["gpt-6.4-astra".to_string()].into_iter().collect(),
+            latest_claude_cli_version: Some("2.2.0".to_string()),
+            latest_codex_cli_version: None,
+        };
+        merge_remote_models_into_catalog(&mut catalog, &remote);
+
+        let opus55 = catalog.iter().find(|e| e.id == "claude-opus-5-5").unwrap();
+        assert_eq!(opus55.source, "master");
+        assert!(!opus55.requires_cli_update);
+
+        let opus56 = catalog.iter().find(|e| e.id == "claude-opus-5-6").unwrap();
+        assert_eq!(opus56.source, "remote");
+        assert!(opus56.requires_cli_update);
+        assert!(opus56.supported_in_env);
+
+        let sonnet55 = catalog.iter().find(|e| e.id == "claude-sonnet-5-5").unwrap();
+        assert_eq!(sonnet55.source, "remote");
+        assert!(sonnet55.requires_cli_update);
+
+        let gpt64 = catalog.iter().find(|e| e.id == "gpt-6.4-astra").unwrap();
+        assert_eq!(gpt64.source, "remote");
+        assert!(gpt64.requires_cli_update);
+    }
+
+    #[test]
+    fn test_compute_cli_fingerprint_detects_version_and_mtime_changes() {
+        let dir = std::env::temp_dir().join(format!("chiasma-fp-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bin = dir.join("claude");
+        std::fs::write(&bin, "v1").unwrap();
+        let tc1 = vec![ToolchainStatus {
+            id: "claude_code".to_string(),
+            display_name: "Claude".to_string(),
+            binary_path: Some(bin.to_string_lossy().to_string()),
+            version: Some("1.0.0".to_string()),
+            available: true,
+        }];
+        let fp1 = compute_cli_fingerprint(&tc1);
+
+        let mut tc2 = tc1.clone();
+        tc2[0].version = Some("1.0.1".to_string());
+        let fp2 = compute_cli_fingerprint(&tc2);
+        assert_ne!(fp1, fp2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A probe launches every agent CLI it finds, and a real one signs in to the user's account:
@@ -3484,6 +4555,61 @@ mod tests {
     }
 
     #[test]
+    fn finished_turn_is_recorded_once_with_usage_startup_and_launch_labels() {
+        let dir = std::env::temp_dir().join(format!("chiasma-runner-metrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(crate::metrics::init(&dir));
+        let runner = LiveProcessRunner::new();
+        let script = r#"echo '{"type":"system","subtype":"init","session_id":"ext-1","model":"claude-opus-5-5","cwd":"."}'; echo '{"type":"result","subtype":"success","result":"ok","usage":{"input_tokens":3,"cache_read_input_tokens":90,"cache_creation_input_tokens":7,"output_tokens":12}}'"#;
+        let cmd = AgentLaunchCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string(), "--effort".to_string(), "low".to_string()],
+            cwd: ".".to_string(),
+            mode: SessionMode::StructuredStream,
+        };
+        runner
+            .spawn_session_process_with_stdin_mode("sess-metrics-turn", AgentKind::ClaudeCode, &cmd, &[], false)
+            .expect("spawn");
+        wait_for_snapshot(&runner, "sess-metrics-turn", |s| s.status == SessionStatus::Completed);
+        thread::sleep(Duration::from_millis(100));
+        assert!(crate::metrics::flush(Duration::from_secs(5)));
+        let session = MetricLabel::hashed("sess-metrics-turn");
+        let turns: Vec<JsonValue> = std::fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| JsonValue::parse(l).ok())
+            .filter(|v| v.get("name").and_then(JsonValue::as_str) == Some("llm.turn"))
+            .filter(|v| v.pointer("/attrs/session").and_then(JsonValue::as_str) == Some(session.as_str()))
+            .collect();
+        assert_eq!(turns.len(), 1, "{turns:?}");
+        let turn = turns.first().unwrap();
+        let attr = |k: &str| turn.pointer(&format!("/attrs/{k}")).cloned();
+        assert_eq!(attr("agent").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("claude_code"));
+        assert_eq!(attr("origin").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("direct"));
+        assert_eq!(attr("outcome").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("completed"));
+        assert_eq!(attr("model").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(attr("effort").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("low"));
+        assert_eq!(attr("input_tokens").and_then(|v| v.as_u64()), Some(100));
+        assert_eq!(attr("cached_input_tokens").and_then(|v| v.as_u64()), Some(90));
+        assert!(attr("startup_ms").and_then(|v| v.as_u64()).is_some());
+        let raw = std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(!raw.contains("result\":\"ok") && !raw.contains("/bin/sh"), "no stream text or paths");
+    }
+
+    #[test]
+    fn launch_metric_labels_read_model_and_effort_flags_for_each_cli() {
+        let to_args = |xs: &[&str]| xs.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let label = |l: Option<MetricLabel>| l.map(|l| l.as_str().to_string());
+        let (m, e) = launch_metric_labels(&to_args(&["-p", "--model", "claude-opus-5-5", "--effort", "low"]));
+        assert_eq!((label(m).as_deref(), label(e).as_deref()), (Some("claude-opus-5-5"), Some("low")));
+        let (m, e) = launch_metric_labels(&to_args(&[
+            "exec", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"xhigh\"", "--json",
+        ]));
+        assert_eq!((label(m).as_deref(), label(e).as_deref()), (Some("gpt-6.3-astra"), Some("xhigh")));
+        assert_eq!(launch_metric_labels(&to_args(&["-c", "sandbox=\"x\""])), (None, None));
+    }
+
+    #[test]
     fn short_turn_roles_round_persistent_down() {
         assert_eq!(bound_effort_for_short_turn("persistent", false), "xhigh");
         assert_eq!(bound_effort_for_short_turn("persistent", true), "low");
@@ -3499,6 +4625,42 @@ mod tests {
         );
         assert_eq!(bound_model_spec_for_short_turn("gpt-6.3-astra@high", false), "gpt-6.3-astra@high");
         assert_eq!(bound_model_spec_for_short_turn("gpt-6.3-astra", false), "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn orchestrator_turn_model_spec_lowers_lightweight_and_preserves_base_model() {
+        let catalog = AgentToolchainProbe::master_model_catalog();
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("gpt-6-astra@xhigh", "codex", &catalog, true),
+            "gpt-6-astra@low"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("gpt-6-astra@xhigh", "codex", &catalog, false),
+            "gpt-6-astra@xhigh"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("gpt-6-astra@minimal", "codex", &catalog, true),
+            "gpt-6-astra@minimal"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("claude-opus-5-5@high", "claude_code", &catalog, true),
+            "claude-opus-5-5@low"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("gemini-4-neon@high", "antigravity", &catalog, true),
+            "gemini-4-neon@low"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("custom-unlisted", "codex", &catalog, true),
+            "custom-unlisted"
+        );
+        assert_eq!(
+            resolve_orchestrator_turn_model_spec("custom-unlisted@high", "codex", &catalog, true),
+            "custom-unlisted@high"
+        );
+        assert_eq!(resolve_orchestrator_turn_model_spec("", "codex", &catalog, true), "");
+        assert!(same_base_model("claude-opus-5-5@low", "claude-opus-5-5@high"));
+        assert!(!same_base_model("claude-opus-5-5@low", "claude-sonnet-5-5@medium"));
     }
 
     #[test]
@@ -3528,7 +4690,11 @@ mod tests {
             .map(|e| e.id)
             .collect();
         for entry in &catalog {
-            assert!(master_ids.contains(&entry.id));
+            if entry.source == "master" {
+                assert!(master_ids.contains(&entry.id));
+            } else {
+                assert_eq!(entry.source, "local");
+            }
             assert!(!entry.resolved_cli_model.is_empty());
         }
     }
@@ -4197,8 +5363,12 @@ while True:
                 pending_sync_rpc: HashMap::new(),
             }),
             codex_children: None,
+            codex_resident: None,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+            finish_wakeup: None,
+            turn_metrics: TurnTracker::start(false, None, None),
+            metrics_session: MetricLabel::hashed("test"),
         }));
         {
             let mut g = lock_or_recover(&proc_arc);
@@ -4253,8 +5423,12 @@ while True:
                     turn_seq: 1,
                     acp: None,
                     codex_children: None,
+                    codex_resident: None,
                     pending_codex_rpc_ids: HashMap::new(),
                     change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+                    finish_wakeup: None,
+                    turn_metrics: TurnTracker::start(false, None, None),
+                    metrics_session: MetricLabel::hashed("test"),
                 }));
                 map.insert(format!("done-{}", i), p);
             }
@@ -4290,8 +5464,12 @@ while True:
             turn_seq: 1,
             acp: None,
             codex_children: None,
+            codex_resident: None,
             pending_codex_rpc_ids: HashMap::new(),
             change_notifier: Arc::new((Mutex::new(1), Condvar::new())),
+            finish_wakeup: None,
+            turn_metrics: TurnTracker::start(false, None, None),
+            metrics_session: MetricLabel::hashed("test"),
         }));
         {
             let mut map = lock_or_recover(&runner.inner.processes);
@@ -4334,6 +5512,54 @@ while True:
         );
         handle.join().unwrap();
         assert!(gen_after > gen_before);
+    }
+
+    #[test]
+    fn test_push_event_skips_consecutive_duplicate_agent_message() {
+        let mut proc_state = ManagedProcess {
+            pid: 1,
+            agent: AgentKind::ClaudeCode,
+            origin: SessionOrigin::Direct,
+            external_session_id: None,
+            system_model: None,
+            status: SessionStatus::Running,
+            events: VecDeque::new(),
+            raw_lines: VecDeque::new(),
+            base_event_seq: 0,
+            base_raw_line_seq: 0,
+            seen_tool_call_ids: std::collections::HashSet::new(),
+            stdin: Arc::new(Mutex::new(None)),
+            child: None,
+            group_terminated: true,
+            finished_seq: 0,
+            turn_seq: 1,
+            acp: None,
+            codex_children: None,
+            codex_resident: None,
+            pending_codex_rpc_ids: HashMap::new(),
+            change_notifier: Arc::new((Mutex::new(0), Condvar::new())),
+            finish_wakeup: None,
+            turn_metrics: TurnTracker::start(false, None, None),
+            metrics_session: MetricLabel::hashed("test"),
+        };
+        proc_state.push_event(StructuredSessionEvent::AgentMessage { text: "Hello".into() });
+        proc_state.push_event(StructuredSessionEvent::AgentMessage { text: "Hello ".into() });
+        proc_state.push_event(StructuredSessionEvent::ToolCall {
+            id: "t1".into(),
+            tool_name: "bash".into(),
+            input_summary: "ls".into(),
+        });
+        proc_state.push_event(StructuredSessionEvent::AgentMessage { text: "Hello".into() });
+
+        let msgs: Vec<&str> = proc_state
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                StructuredSessionEvent::AgentMessage { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs, vec!["Hello", "Hello"]);
     }
 
     #[test]

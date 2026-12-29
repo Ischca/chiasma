@@ -233,6 +233,7 @@ export const RightFilesPane = React.memo<RightFilesPaneProps>(({
   const [newFilePopoverOpen, setNewFilePopoverOpen] = useState(false);
   const [newFileNameInput, setNewFileNameInput] = useState("");
   const [filesOpenMenuOpen, setFilesOpenMenuOpen] = useState(false);
+  const [showModifiedOnly, setShowModifiedOnly] = useState(false);
   const [collapsedFolders, setCollapsedFolders] = useState<
     Record<string, boolean>
   >({});
@@ -408,6 +409,24 @@ export const RightFilesPane = React.memo<RightFilesPaneProps>(({
 
   const mainPanel = showMain ? (
     <div className="codex-split-main">
+      {selectedFile && (
+        <div className="codex-files-active-path-bar" data-testid="files-active-path-bar">
+          <span className="codex-files-active-path-text" title={selectedFile}>
+            {selectedFile}
+          </span>
+          <button
+            type="button"
+            className="codex-subtoolbar-icon-btn"
+            data-testid="files-copy-path-bar-btn"
+            style={{ outline: "none", flexShrink: 0, width: 22, height: 22 }}
+            title="相対パスをコピー"
+            aria-label="相対パスをコピー"
+            onClick={() => copyTextToClipboard(selectedFile, "相対パスをコピー")}
+          >
+            <IconCopy />
+          </button>
+        </div>
+      )}
       {!selectedFile ? (
         <div className="codex-empty-center">
           <div className="codex-empty-large-icon">
@@ -503,21 +522,43 @@ export const RightFilesPane = React.memo<RightFilesPaneProps>(({
       <div className="codex-grep-mode-bar">
         <button
           type="button"
+          data-testid="files-mode-tree"
           className={`codex-grep-mode-pill ${
-            fileSearchMode === "files" ? "active" : ""
+            fileSearchMode === "files" && !showModifiedOnly ? "active" : ""
           }`}
           style={{ outline: "none" }}
-          onClick={() => setFileSearchMode("files")}
+          onClick={() => {
+            setFileSearchMode("files");
+            setShowModifiedOnly(false);
+          }}
         >
           ファイル
         </button>
         <button
           type="button"
+          data-testid="files-mode-modified"
+          className={`codex-grep-mode-pill ${
+            fileSearchMode === "files" && showModifiedOnly ? "active" : ""
+          }`}
+          style={{ outline: "none" }}
+          onClick={() => {
+            setFileSearchMode("files");
+            setShowModifiedOnly(true);
+          }}
+        >
+          変更 ({modifiedList.length})
+        </button>
+        <button
+          type="button"
+          data-testid="files-mode-grep"
           className={`codex-grep-mode-pill ${
             fileSearchMode === "grep" ? "active" : ""
           }`}
           style={{ outline: "none" }}
-          onClick={() => setFileSearchMode("grep")}
+          onClick={() => {
+            setFileSearchMode("grep");
+            setShowModifiedOnly(false);
+          }}
         >
           全文検索
         </button>
@@ -565,39 +606,39 @@ export const RightFilesPane = React.memo<RightFilesPaneProps>(({
             ))
           )}
         </div>
+      ) : showModifiedOnly ? (
+        <div className="codex-tree-scroll" data-testid="files-modified-list">
+          {modifiedList.length === 0 ? (
+            <div className="codex-grep-empty">変更されたファイルはありません</div>
+          ) : (
+            modifiedList.map((fp) => {
+              const base = fp.split("/").pop() || fp;
+              const isSel = selectedFile === fp;
+              return (
+                <button
+                  key={`mod-${fp}`}
+                  type="button"
+                  className={`codex-tree-row ${isSel ? "selected" : ""}`}
+                  onClick={() => handlePickFile(fp)}
+                  title={fp}
+                >
+                  <span className="codex-tree-row-left">
+                    <IconFile />
+                    <span className="codex-tree-row-name">{base}</span>
+                  </span>
+                  <span className="codex-tree-row-right">
+                    <span
+                      className="codex-tree-mod-dot ui-status-dot"
+                      aria-hidden="true"
+                    />
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
       ) : (
-        <div className="codex-tree-scroll">
-          <div className="codex-tree-section-hdr">
-            <IconChevronDown />
-            <span>変更されたファイル ({modifiedList.length})</span>
-          </div>
-          {modifiedList.map((fp) => {
-            const base = fp.split("/").pop() || fp;
-            const isSel = selectedFile === fp;
-            return (
-              <button
-                key={`mod-${fp}`}
-                type="button"
-                className={`codex-tree-row ${isSel ? "selected" : ""}`}
-                onClick={() => handlePickFile(fp)}
-                title={fp}
-              >
-                <span className="codex-tree-row-left">
-                  <IconFile />
-                  <span className="codex-tree-row-name">{base}</span>
-                </span>
-                <span className="codex-tree-row-right">
-                  <span
-                    className="codex-tree-mod-dot ui-status-dot"
-                    aria-hidden="true"
-                  />
-                </span>
-              </button>
-            );
-          })}
-
-          <div className="codex-tree-divider" />
-
+        <div className="codex-tree-scroll" data-testid="files-tree-list">
           {renderTreeNodes(treeNodes, 0)}
         </div>
       )}

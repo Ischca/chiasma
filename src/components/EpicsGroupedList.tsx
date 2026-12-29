@@ -4,12 +4,24 @@ import {
   countEpicPlacements,
   resolveEpicAggregateBadge,
   resolveEpicOverviewGroup,
+  resolveManagedStatusForSession,
   resolvePlacementDotClass,
   resolveQuickOverviewGroup,
   resolveQuickSessionPlacement,
   resolveSubItemPlacement,
 } from "../lib/sessionStatus";
-import type { CenterMode, EpicGroup, QuickStandaloneSession } from "../types/kanban";
+import {
+  doesSubItemMatchOverviewFilter,
+  filterVisibleSubItems,
+  type OverviewStatusFilter,
+} from "../lib/overviewFilter";
+import type {
+  AgentKind,
+  CenterMode,
+  EpicGroup,
+  EpicSubItem,
+  QuickStandaloneSession,
+} from "../types/kanban";
 import { IconChevronDown, IconChevronRight, IconEpic, IconGripVertical } from "./Icons";
 
 export type DraggedOverviewPayload =
@@ -22,6 +34,12 @@ export interface EpicsGroupedListProps {
   quickSessions: QuickStandaloneSession[];
   overviewFilteredEpics: EpicGroup[];
   overviewFilteredQuicks: QuickStandaloneSession[];
+  overviewSearchQuery?: string | undefined;
+  overviewAgentFilter?: "all" | AgentKind | undefined;
+  overviewStatusFilter?: OverviewStatusFilter | undefined;
+  overviewFilterSubOnly?: boolean | undefined;
+  managedRunStates?: Record<string, string> | undefined;
+  getEffectiveAgentForItem?: ((item: EpicSubItem) => AgentKind) | undefined;
   epicSubCollapsedMap: Record<string, boolean>;
   setEpicSubCollapsedMap: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   draggedPayload: DraggedOverviewPayload;
@@ -45,6 +63,12 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
     quickSessions,
     overviewFilteredEpics,
     overviewFilteredQuicks,
+    overviewSearchQuery = "",
+    overviewAgentFilter = "all",
+    overviewStatusFilter = "all",
+    overviewFilterSubOnly = false,
+    managedRunStates,
+    getEffectiveAgentForItem,
     epicSubCollapsedMap,
     setEpicSubCollapsedMap,
     draggedPayload,
@@ -91,12 +115,30 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                     ] as const
                   ).map((group) => {
                     const laneEpics = overviewFilteredEpics.filter(
-                      (ep) => resolveEpicOverviewGroup(ep) === group.id
+                      (ep) => resolveEpicOverviewGroup(ep, managedRunStates) === group.id
                     );
                     const laneQuicks = overviewFilteredQuicks.filter(
-                      (qs) => resolveQuickOverviewGroup(qs) === group.id
+                      (qs) => resolveQuickOverviewGroup(qs, managedRunStates) === group.id
                     );
                     const totalLaneCount = laneEpics.length + laneQuicks.length;
+
+                    if (totalLaneCount === 0) {
+                      return (
+                        <section
+                          key={group.id}
+                          className={`phase-group-section group-${group.id} is-empty-compact`}
+                        >
+                          <header className="phase-group-header is-empty-compact">
+                            <div className="phase-group-title-left">
+                              <span className={`lane-stage-dot dot-${group.id}`} />
+                              <h4>{group.title}</h4>
+                              <span className="phase-group-count">0件</span>
+                            </div>
+                            <span className="phase-group-empty-inline">該当なし</span>
+                          </header>
+                        </section>
+                      );
+                    }
 
                     return (
                       <section
@@ -116,12 +158,7 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                           </div>
                         </header>
 
-                        {totalLaneCount === 0 ? (
-                          <div className="phase-group-empty">
-                            該当するEpic・単発セッションはありません
-                          </div>
-                        ) : (
-                          <div className="phase-group-rows">
+                        <div className="phase-group-rows">
                             {/* eslint-disable-next-line complexity -- グループ行内の状態集計とドロップターゲット判定のため許容 */}
                             {laneEpics.map((ep) => {
                               const {
@@ -131,8 +168,20 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                 attention: attentionCount,
                                 inReview: inReviewCount,
                                 done: doneCount,
-                              } = countEpicPlacements(ep);
-                              const { badgeClass, badgeText } = resolveEpicAggregateBadge(ep);
+                              } = countEpicPlacements(ep, managedRunStates);
+                              const { badgeClass, badgeText } = resolveEpicAggregateBadge(
+                                ep,
+                                managedRunStates
+                              );
+                              const visibleSubItems = filterVisibleSubItems({
+                                epic: ep,
+                                searchQuery: overviewSearchQuery,
+                                agentFilter: overviewAgentFilter,
+                                statusFilter: overviewStatusFilter,
+                                filterSubOnly: overviewFilterSubOnly,
+                                getEffectiveAgent: getEffectiveAgentForItem,
+                                managedRunStates,
+                              });
 
                               const isSubCollapsed = !!epicSubCollapsedMap[ep.id];
                               const isRowDropTarget =
@@ -290,7 +339,13 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                         ) : (
                                           <>
                                             <IconChevronDown />
-                                            <span>内訳 ({ep.items.length})</span>
+                                            <span>
+                                              内訳 ({visibleSubItems.length}
+                                              {visibleSubItems.length !== ep.items.length
+                                                ? `/${ep.items.length}`
+                                                : ""}
+                                              )
+                                            </span>
                                           </>
                                         )}
                                       </button>
@@ -299,7 +354,27 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
 
                                   {!isSubCollapsed && (
                                     <ul className="grouped-sub-bullet-grid">
-                                      {ep.items.map((sub) => (
+                                      {visibleSubItems.map((sub) => {
+                                        const isFilterActive =
+                                          overviewSearchQuery.trim() !== "" ||
+                                          overviewAgentFilter !== "all" ||
+                                          overviewStatusFilter !== "all";
+                                        const subPlacement = resolveSubItemPlacement(
+                                          sub,
+                                          resolveManagedStatusForSession(sub.id, managedRunStates)
+                                        );
+                                        const subBadge = subPlacement.badge;
+                                        const subMatched =
+                                          isFilterActive &&
+                                          doesSubItemMatchOverviewFilter({
+                                            sub,
+                                            searchQuery: overviewSearchQuery,
+                                            agentFilter: overviewAgentFilter,
+                                            statusFilter: overviewStatusFilter,
+                                            getEffectiveAgent: getEffectiveAgentForItem,
+                                            managedRunStates,
+                                          });
+                                        return (
                                         <li
                                           key={sub.id}
                                           draggable
@@ -316,9 +391,16 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                             setDraggedPayload(null);
                                             setDragOverTarget(null);
                                           }}
-                                          className="epic-sub-bullet-item"
+                                          className={`epic-sub-bullet-item${
+                                            isFilterActive
+                                              ? subMatched
+                                                ? " is-filter-matched"
+                                                : " is-filter-dimmed"
+                                              : ""
+                                          }`}
                                           role="button"
                                           tabIndex={0}
+                                          aria-label={`${sub.title}（${subBadge.badgeText}）`}
                                           onClick={(e) => {
                                             e.stopPropagation();
                                             setSelectedQuickId(null);
@@ -340,14 +422,19 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                         >
                                           <span
                                             className={`mini-health-dot ${resolvePlacementDotClass(
-                                              resolveSubItemPlacement(sub)
+                                              subPlacement
                                             )}`}
+                                            aria-hidden="true"
                                           />
                                           <span className="sub-bullet-title">
                                             {sub.title}
                                           </span>
+                                          <span className="sub-bullet-state-label">
+                                            {subBadge.badgeText}
+                                          </span>
                                         </li>
-                                      ))}
+                                        );
+                                      })}
                                     </ul>
                                   )}
                                 </div>
@@ -395,7 +482,10 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                 </span>
                                 <span
                                   className={`mini-health-dot ${resolvePlacementDotClass(
-                                    resolveQuickSessionPlacement(qs)
+                                    resolveQuickSessionPlacement(
+                                      qs,
+                                      resolveManagedStatusForSession(qs.id, managedRunStates)
+                                    )
                                   )}`}
                                 />
                                 <span className="grouped-quick-tag">
@@ -408,7 +498,10 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                                   {qs.worktreeBranch}
                                 </span>
                                 {(() => {
-                                  const qBadge = resolveQuickSessionPlacement(qs).badge;
+                                  const qBadge = resolveQuickSessionPlacement(
+                                    qs,
+                                    resolveManagedStatusForSession(qs.id, managedRunStates)
+                                  ).badge;
                                   if (!qBadge.isAttention && !qBadge.isRunning) return null;
                                   return (
                                     <span className={`mc-status-badge ${qBadge.badgeClass}`}>
@@ -420,7 +513,6 @@ export const EpicsGroupedList = React.memo<EpicsGroupedListProps>((props) => {
                               </div>
                             ))}
                           </div>
-                        )}
                       </section>
                     );
                   })}

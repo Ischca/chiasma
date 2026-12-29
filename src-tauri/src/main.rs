@@ -215,6 +215,18 @@ fn main() {
         .unwrap_or_else(|_| ".".to_string());
     let repo_dir = agent_kanban_desktop_lib::projects::resolve_project_repo_root(&raw_dir);
 
+    if let Some(idx) = args.iter().position(|a| a == "--metrics") {
+        let dir = agent_kanban_desktop_lib::projects::resolve_chiasma_home_dir(&repo_dir, &repo_dir).join("metrics");
+        match agent_kanban_desktop_lib::metrics_cli::run(args.get(idx + 1..).unwrap_or(&[]), &dir) {
+            Ok(text) => print!("{text}"),
+            Err(text) => {
+                eprintln!("{text}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--mcp-stdio") {
         mcp_stdio::run_mcp_stdio_loop(&repo_dir);
         return;
@@ -228,6 +240,8 @@ fn main() {
     if args.iter().any(|a| a == "--probe") {
         return;
     }
+    // Local-only timing data; never sent anywhere. `CHIASMA_METRICS=0` turns it off.
+    agent_kanban_core::metrics::init(&state.chiasma_home_dir().join("metrics"));
     let server_only = args.iter().any(|a| a == "--server-only" || a == "--headless");
     if !server_only && try_launch_native_desktop(&repo_dir) {
         return;

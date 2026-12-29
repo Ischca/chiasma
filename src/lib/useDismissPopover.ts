@@ -2,6 +2,11 @@ import { useEffect, useRef } from "react";
 import type React from "react";
 import { isImeComposingEvent } from "./ime";
 
+export interface UseDismissPopoverOptions {
+  ignoreSelector?: string | undefined;
+  preserveNonEmptyInputOnEscape?: boolean | undefined;
+}
+
 /**
  * Dismisses a floating popover when the user presses Escape or clicks/taps
  * outside all registered container refs (unless the target matches `ignoreSelector`).
@@ -10,7 +15,7 @@ export function useDismissPopover(
   isOpen: boolean,
   refs: Array<React.RefObject<HTMLElement | null>>,
   onDismiss: () => void,
-  ignoreSelector?: string
+  ignoreSelectorOrOptions?: string | UseDismissPopoverOptions
 ): void {
   const refsRef = useRef(refs);
   refsRef.current = refs;
@@ -18,8 +23,16 @@ export function useDismissPopover(
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
 
-  const ignoreSelectorRef = useRef(ignoreSelector);
-  ignoreSelectorRef.current = ignoreSelector;
+  const resolvedOptions: UseDismissPopoverOptions =
+    typeof ignoreSelectorOrOptions === "string"
+      ? { ignoreSelector: ignoreSelectorOrOptions }
+      : (ignoreSelectorOrOptions ?? {});
+
+  const ignoreSelectorRef = useRef(resolvedOptions.ignoreSelector);
+  ignoreSelectorRef.current = resolvedOptions.ignoreSelector;
+
+  const preserveNonEmptyInputRef = useRef(Boolean(resolvedOptions.preserveNonEmptyInputOnEscape));
+  preserveNonEmptyInputRef.current = Boolean(resolvedOptions.preserveNonEmptyInputOnEscape);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -43,6 +56,15 @@ export function useDismissPopover(
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || isImeComposingEvent(event)) return;
+      const target = event.target;
+      if (
+        preserveNonEmptyInputRef.current &&
+        target instanceof HTMLInputElement &&
+        target.value.length > 0 &&
+        refsRef.current.some((ref) => Boolean(ref.current?.contains(target)))
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();

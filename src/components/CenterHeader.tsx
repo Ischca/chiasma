@@ -1,5 +1,10 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import type { ChiaActivityState, ChiaStatusResponse } from "../lib/chia";
+import { ChiaResidentPresence } from "./ChiaResidentPresence";
+import type { WorkEntity } from "../lib/workEntity";
+import { HEADER_ACTION_IDS } from "../lib/workEntityActions";
+import { WorkEntityActionBar, type WorkEntityActionHandler } from "./WorkEntityActionBar";
 import type {
   CenterMode,
   EpicGroup,
@@ -38,6 +43,8 @@ import {
   IconSubTree,
 } from "./Icons";
 
+const SESSION_HEADER_TEST_IDS = { stop_session: "session-header-stop-btn" } as const;
+
 export type EditingTitleTargetType = {
   kind: "project" | "epic" | "sub_item" | "quick";
   id: string;
@@ -66,6 +73,9 @@ export interface CenterHeaderProps {
   currentWorktreeBranch: string;
   currentWorktreePath: string;
   totalSessionsCount: number;
+  filteredEpicsCount?: number | undefined;
+  filteredSessionsCount?: number | undefined;
+  isOverviewFiltered?: boolean | undefined;
   overviewLayout: "tiles" | "grouped_list";
   setOverviewLayout: React.Dispatch<React.SetStateAction<"tiles" | "grouped_list">>;
   editingTitleTarget: EditingTitleTargetType;
@@ -110,6 +120,13 @@ export interface CenterHeaderProps {
   promptInput: string;
   pastedImages: PastedImageAttachment[];
   attachedContextItems: unknown[];
+  chiaStatus: ChiaStatusResponse | null;
+  chiaActivity: ChiaActivityState;
+  /** Chia とセッションの操作の実行口。ボタンの一覧は WorkEntity.actions から作る。 */
+  onWorkEntityAction: WorkEntityActionHandler;
+  onOpenAttentionQueue: () => void;
+  /** 開いているセッションの共通エンティティ。ヘッダーの操作（停止など）を Chia の画面と同じ部品で出す。 */
+  activeSessionEntity?: WorkEntity | undefined;
 }
 
 function isHotReloadBridge(
@@ -158,6 +175,9 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
     currentWorktreeBranch,
     currentWorktreePath,
     totalSessionsCount,
+    filteredEpicsCount,
+    filteredSessionsCount,
+    isOverviewFiltered,
     overviewLayout,
     setOverviewLayout,
     editingTitleTarget,
@@ -200,36 +220,43 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
               : undefined
           }
         >
+          {isLeftSidebarCollapsed && (
+            <div className="center-header-collapsed-controls" data-chiasma-drag-region="true">
+              <span
+                className="chiasma-brand-badge"
+                data-chiasma-drag-region="true"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  fontWeight: 700,
+                  fontSize: 12.5,
+                  color: "#f8fafc",
+                  marginRight: 4,
+                  userSelect: "none",
+                }}
+              >
+                <IconChiasma />
+                <span>Chiasma</span>
+              </span>
+              <button
+                type="button"
+                className="header-ghost-icon-btn"
+                title="左サイドバーを展開 (⌘B)"
+                onClick={() => setIsLeftSidebarCollapsed(false)}
+              >
+                <IconSidebarLeft />
+              </button>
+              <ChiaResidentPresence
+                compactHeader
+                chiaStatus={props.chiaStatus}
+                chiaActivity={props.chiaActivity}
+                onWorkEntityAction={props.onWorkEntityAction}
+                onOpenAttentionQueue={props.onOpenAttentionQueue}
+              />
+            </div>
+          )}
           <div className="center-title-dropdown" data-chiasma-drag-region="true">
-            {isLeftSidebarCollapsed && (
-              <>
-                <span
-                  className="chiasma-brand-badge"
-                  data-chiasma-drag-region="true"
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 5,
-                    fontWeight: 700,
-                    fontSize: 12.5,
-                    color: "#f8fafc",
-                    marginRight: 4,
-                    userSelect: "none",
-                  }}
-                >
-                  <IconChiasma />
-                  <span>Chiasma</span>
-                </span>
-                <button
-                  type="button"
-                  className="header-ghost-icon-btn"
-                  title="左サイドバーを展開 (⌘B)"
-                  onClick={() => setIsLeftSidebarCollapsed(false)}
-                >
-                  <IconSidebarLeft />
-                </button>
-              </>
-            )}
             {stateLoaded && !activeQuickSession &&
             centerMode === "new_session" &&
             draftSessionConfig.targetEpicId ? (
@@ -429,6 +456,16 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
           </div>
 
           <div className="center-header-actions">
+            {props.activeSessionEntity && (
+              <WorkEntityActionBar
+                entity={props.activeSessionEntity}
+                ids={HEADER_ACTION_IDS}
+                mode="text"
+                onAction={props.onWorkEntityAction}
+                buttonClassName="work-entity-header-action"
+                testIds={SESSION_HEADER_TEST_IDS}
+              />
+            )}
             {hotReloadNotice && (
               <button
                 type="button"
@@ -499,8 +536,10 @@ export const CenterHeader = React.memo<CenterHeaderProps>((props) => {
               </div>
             )}
             {stateLoaded && !activeQuickSession && centerMode === "all_epics" && (
-              <span className="codex-meta-tag">
-                全 {epics.length} Epics · {totalSessionsCount} セッション
+              <span className="codex-meta-tag" data-testid="overview-header-counts">
+                {isOverviewFiltered && filteredEpicsCount !== undefined
+                  ? `表示 ${filteredEpicsCount}/${epics.length} Epics · ${filteredSessionsCount ?? totalSessionsCount}/${totalSessionsCount} セッション`
+                  : `全 ${epics.length} Epics · ${totalSessionsCount} セッション`}
               </span>
             )}
             {activeQuickSession && (

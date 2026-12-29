@@ -1,19 +1,3 @@
-:root {
-  --bg-root: #16161a;
-  --bg-sidebar: #121215;
-  --bg-card: #1e1e24;
-  --bg-card-hover: #27272e;
-  --bg-prompt: #212128;
-  --border-color: rgba(255, 255, 255, 0.08);
-  --text-main: #ececef;
-  --text-muted: #9b9ba6;
-  --text-dim: #858590;
-  --accent-amber: #d49448;
-  --accent-green: #4ade80;
-  --accent-red: #f87171;
-  --accent-blue: #38bdf8;
-}
-
 * {
   box-sizing: border-box;
   margin: 0;
@@ -21,9 +5,10 @@
 }
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans",
-    "Noto Sans JP", "Segoe UI", sans-serif;
-  background: var(--bg-root);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+  background: var(--surface-bg);
   color: var(--text-main);
   height: 100vh;
   overflow: hidden;
@@ -51,7 +36,8 @@ body {
   container-type: inline-size;
 }
 
-.left-sidebar:has(.codex-filter-popover) {
+.left-sidebar:has(.codex-filter-popover),
+.left-sidebar:has(.chia-resident-popover) {
   position: relative;
   z-index: 35;
 }
@@ -334,6 +320,25 @@ body {
   background: #666;
 }
 
+/* 一時停止: 中が空の輪に2本線。未接続: 破線の輪。どちらも色ではなく形で区別する */
+.status-mark-paused {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+  color: #a1a1aa;
+}
+
+.mini-health-dot.offline {
+  width: 8px;
+  height: 8px;
+  min-width: 8px;
+  background: transparent;
+  border: 1.4px dashed #a1a1aa;
+}
+
 .left-sidebar-footer {
   border-top: 1px solid var(--border-color);
   padding-top: 10px;
@@ -416,6 +421,13 @@ body {
   padding: 12px 24px;
   border-bottom: 1px solid var(--border-color);
   min-width: 0;
+}
+
+.center-header-collapsed-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .center-title-dropdown {
@@ -1189,5 +1201,607 @@ body {
   color: var(--text-main);
   line-height: 1.4;
   word-break: break-word;
+}
+
+.chia-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.chia-summary-card.is-failure {
+  border-color: rgba(248, 113, 113, 0.42);
+  background: rgba(248, 113, 113, 0.06);
+}
+
+.chia-failure-headline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid rgba(248, 113, 113, 0.25);
+}
+
+.chia-failure-next-step {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #fecaca;
+}
+
+.chia-recovery-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chia-tech-details {
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+.chia-tech-details summary {
+  cursor: pointer;
+  color: #a1a1aa;
+  font-size: 11.5px;
+  user-select: none;
+}
+
+.chia-tech-details[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chia-free-input-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.chia-free-input-label {
+  font-size: 11px;
+  color: #8e8e98;
+}
+
+.attention-sort-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.session-failure-banner {
+  position: sticky;
+  top: 8px;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(34, 18, 22, 0.94);
+  backdrop-filter: blur(10px);
+}
+
+.session-failure-banner.is-auth {
+  border-color: rgba(251, 191, 36, 0.48);
+  background: rgba(36, 28, 14, 0.94);
+}
+
+.session-failure-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.session-failure-banner-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #fecaca;
+}
+
+.session-failure-banner.is-auth .session-failure-banner-title {
+  color: #fde68a;
+}
+
+.session-failure-banner-time {
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.session-failure-banner-reason,
+.session-failure-banner-impact {
+  margin: 0;
+  font-size: 12px;
+  color: #e4e4e7;
+  line-height: 1.45;
+}
+
+.session-failure-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.chia-summary-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chia-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f4f4f6;
+}
+
+.chia-summary-text {
+  font-size: 13px;
+  color: #e4e4e7;
+}
+
+.chia-rationale-text {
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+.chia-growth-text {
+  font-size: 12px;
+  color: #a5b4fc;
+}
+
+.chia-bots-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+.chia-bots-strip-label {
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.chia-bot-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chia-bot-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #d4d4d8;
+}
+
+.chia-bot-pill--running {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.chia-bot-pill--completed {
+  border-color: rgba(74, 222, 128, 0.4);
+}
+
+.chia-bot-pill--failed {
+  border-color: rgba(248, 113, 113, 0.5);
+}
+
+.chia-bot-pill--awaiting_approval {
+  border-color: rgba(251, 191, 36, 0.5);
+}
+
+.chia-bot-role {
+  font-weight: 600;
+  color: #f4f4f6;
+}
+
+.chia-bot-status {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.chia-bot-session {
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.chia-bot-detail {
+  font-size: 11px;
+  color: #d4d4d8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.chia-request-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chia-request-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.25);
+  color: #f4f4f6;
+  font-size: 13px;
+}
+
+.chia-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 999px;
+  transition: transform 0.2s ease, opacity 0.2s ease;
+}
+
+.chia-avatar--idle {
+  animation: chia-float 3.6s ease-in-out infinite;
+}
+
+.chia-avatar--thinking {
+  animation: chia-tilt 2.2s ease-in-out infinite;
+}
+
+.chia-avatar--working {
+  animation: chia-bounce 1.2s ease-in-out infinite;
+}
+
+.chia-avatar--success {
+  animation: chia-pop 0.8s ease-out 1;
+}
+
+.chia-avatar--waiting_human {
+  animation: chia-sway 1.8s ease-in-out infinite;
+}
+
+.chia-avatar--paused {
+  opacity: 0.72;
+}
+
+.chia-avatar--disconnected {
+  opacity: 0.56;
+  filter: grayscale(0.75);
+}
+
+.chia-avatar-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chia-blink 4.8s ease-in-out infinite;
+}
+
+@keyframes chia-blink {
+  0%, 92%, 100% { transform: scaleY(1); }
+  95% { transform: scaleY(0.12); }
+}
+
+@keyframes chia-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2px); }
+}
+
+@keyframes chia-tilt {
+  0%, 100% { transform: rotate(0deg); }
+  50% { transform: rotate(-4deg); }
+}
+
+@keyframes chia-bounce {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-3px) scale(1.03); }
+}
+
+@keyframes chia-pop {
+  0% { transform: scale(0.92); }
+  60% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+
+@keyframes chia-sway {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-2px); }
+  75% { transform: translateX(2px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chia-avatar,
+  .chia-avatar--idle,
+  .chia-avatar--thinking,
+  .chia-avatar--working,
+  .chia-avatar--success,
+  .chia-avatar--waiting_human,
+  .chia-avatar-eyes {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* 横の余白は付けない。セッションの行と行末の状態表示の位置を揃えるため */
+.chia-resident-dock-wrap {
+  position: relative;
+  flex-shrink: 0;
+  padding: 6px 0 4px;
+}
+
+.codex-inline-popover.chia-resident-popover {
+  position: absolute;
+  bottom: auto;
+  top: calc(100% + 6px);
+  left: 8px;
+  width: 288px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
+  z-index: 220;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.chia-header-wrap .codex-inline-popover.chia-resident-popover {
+  left: 0;
+  max-width: calc(100vw - 32px);
+}
+
+.chia-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chia-popover-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chia-popover-title {
+  font-weight: 700;
+}
+
+.chia-popover-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chia-popover-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: #a1a1aa;
+  cursor: pointer;
+  flex-shrink: 0;
+  outline: none;
+}
+
+.chia-popover-close-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f4f4f6;
+}
+
+.chia-popover-project {
+  font-size: 11px;
+  color: #93c5fd;
+  min-width: 0;
+  max-width: 170px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chia-popover-rationale {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #e4e4e7;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.chia-popover-bots {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chia-popover-bot-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.chia-popover-bot-role {
+  font-weight: 600;
+  color: #f8fafc;
+  flex-shrink: 0;
+}
+
+.chia-popover-bot-obj {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chia-popover-outcome {
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.chia-llm-error-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.08);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #f4f4f6;
+}
+
+.chia-llm-error-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.chia-llm-error-kind {
+  font-weight: 600;
+  color: #fcd34d;
+}
+
+.chia-llm-error-provider {
+  font-size: 11px;
+  color: #d4d4d8;
+}
+
+.chia-llm-error-target {
+  font-size: 11px;
+  color: #93c5fd;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.chia-llm-error-reason {
+  color: #e4e4e7;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.chia-llm-error-recovery {
+  font-size: 11px;
+  color: #fde68a;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.chia-llm-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.chia-popover-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chia-popover-inactive {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.08);
+  font-size: 11.5px;
+  color: var(--text-main);
+}
+
+.chia-popover-action-btn {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-main);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+
+.chia-popover-action-btn.is-primary {
+  border-color: rgba(96, 165, 250, 0.5);
+  background: rgba(96, 165, 250, 0.16);
+  color: var(--text-main);
+}
+
+.chia-popover-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.chia-header-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.chia-header-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 4px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f4f6;
+  font-size: 11.5px;
+  cursor: pointer;
+  outline: none;
+}
+
+.chia-header-pill-name {
+  font-weight: 600;
+}
+
+.chia-header-bot-count {
+  font-size: 10.5px;
+  color: #93c5fd;
+  font-weight: 600;
 }
 

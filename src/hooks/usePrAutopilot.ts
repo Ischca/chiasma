@@ -11,6 +11,7 @@ import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import { postGitHubAction } from "../lib/githubActions";
 import { createCoalescedAsyncRunner } from "../lib/githubPullRequests";
+import { fetchBaseForConflictFix } from "../lib/prConflictFix";
 import {
   applyPrAutopilotPushResult,
   buildPrAutopilotQueuedEntry,
@@ -233,17 +234,18 @@ export function usePrAutopilot(params: UsePrAutopilotParams): void {
       target: PrWatchTarget,
       plan: Extract<PrAutopilotPlan, { action: "fetch_base_then_enqueue_fix" }>,
     ) => {
-      const data = await postBridge("/api/session/pr-watch/fetch-base", {
-        repo_path: target.repoPath,
-        worktree_path: target.worktreePath,
-        base_branch: plan.baseRef,
+      const fetched = await fetchBaseForConflictFix({
+        repoPath: target.repoPath,
+        worktreePath: target.worktreePath,
+        baseBranch: plan.baseRef,
+        postBridge,
       });
-      if (data?.["status"] !== "ok") {
+      if (!fetched.ok) {
         // 試行は数えたまま、修正ターンは積まない。lastAction を残すと次回「修正済み」と誤判定する。
         commitState(target.sessionId, {
           ...plan.nextState,
           lastAction: undefined,
-          status: `ベースの取得に失敗しました: ${bridgeError(data)}`,
+          status: `ベースの取得に失敗しました: ${fetched.error ?? "原因不明"}`,
         });
         return;
       }

@@ -3,12 +3,13 @@ use crate::{orchestrator::Activity, DesktopAppState};
 use agent_kanban_core::{
     acp::{self, AcpPromptConfig},
     adapters::{
-        antigravity::AntigravityAdapter, claude::ClaudeCodeAdapter, codex::CodexAdapter,
-        SessionLaunchOptions,
+        antigravity::AntigravityAdapter, attachments, claude::ClaudeCodeAdapter,
+        codex::CodexAdapter, SessionLaunchOptions,
     },
     atomic_write_string,
     json::JsonValue as J,
     lock_or_recover,
+    metrics::{self, Key as MetricKey},
     models::{AgentKind, HarnessMode, SessionMode, SessionStatus, StructuredSessionEvent},
     runner::{SessionOrigin, SessionStreamSnapshot},
     truncate_utf8_bytes,
@@ -544,6 +545,8 @@ pub struct GoalStore {
     inner: Mutex<GoalStoreInner>,
     tick_lock: Mutex<()>,
     save_lock: Mutex<()>,
+    /// Time spent in each goal status, the Goal counterpart of `orchestrator.status`.
+    status_clock: Mutex<metrics::StatusClock>,
 }
 
 enum GoalLaunchKind {
@@ -591,6 +594,7 @@ impl GoalStore {
             }),
             tick_lock: Mutex::new(()),
             save_lock: Mutex::new(()),
+            status_clock: Mutex::new(metrics::StatusClock::new("goal.status")),
         }
     }
 
@@ -629,7 +633,13 @@ impl GoalStore {
         atomic_write_string(&path, payload).map_err(|e| e.to_string())
     }
 
+    fn observe_status_metrics(&self, inner: &GoalStoreInner) {
+        lock_or_recover(&self.status_clock)
+            .observe_and_emit(inner.records.iter().map(|goal| (goal.id.as_str(), goal.status.as_str())));
+    }
+
     fn save_inner(&self, inner: &GoalStoreInner) -> Result<(), String> {
+        self.observe_status_metrics(inner);
         let (repo, payload) = Self::save_payload(inner)?;
         self.write_payload(&repo, &payload)
     }
@@ -1167,8 +1177,15 @@ impl GoalStore {
                 break;
             }
             let check_failures = if matches!(plan.kind, GoalLaunchKind::Review { planning: false, .. }) {
+                let mut check_span = metrics::span("goal.check_commands");
                 let (check_log, failures) =
                     run_criterion_check_commands(&plan.goal_snapshot.cwd, &plan.goal_snapshot.criteria);
+                check_span.set(MetricKey::Passed, failures.is_empty());
+                check_span.set(
+                    MetricKey::Count,
+                    plan.goal_snapshot.criteria.iter().filter(|c| !c.check_command.trim().is_empty()).count() as u64,
+                );
+                drop(check_span);
                 if !check_log.is_empty() {
                     plan.prompt = format!("{}\n\n{}", plan.prompt, check_log);
                 }
@@ -1332,6 +1349,7 @@ impl GoalStore {
                 }
             }
             let save_payload = if changed {
+                self.observe_status_metrics(&inner);
                 Self::save_payload(&inner).ok()
             } else {
                 None
@@ -1401,7 +1419,40 @@ pub(crate) fn launch_agent_turn(
         resident_prompt,
         HarnessMode::NativeFirst,
         false,
+        false,
     )
+}
+
+/// Managed turns hand images over exactly like Direct turns: the sanitized paths go to the
+/// provider's native image input and are also listed in the prompt, so providers without image
+/// input (Claude Code `-p`, the non-ACP Antigravity CLI) can still open the saved files.
+struct TurnImageInputs {
+    paths: Vec<String>,
+    prompt: String,
+    resident_prompt: Option<(u32, String)>,
+}
+
+impl TurnImageInputs {
+    fn new(
+        state: &DesktopAppState,
+        cwd: &str,
+        image_paths: &[String],
+        prompt: &str,
+        resident_prompt: Option<(u32, &str)>,
+    ) -> Self {
+        let repo_path = state.current_repo_path();
+        let paths = attachments::sanitize_turn_image_paths(image_paths, &[cwd, repo_path.as_str()]);
+        let section = attachments::image_prompt_section(&paths);
+        Self {
+            prompt: format!("{prompt}{section}"),
+            resident_prompt: resident_prompt.map(|(pid, text)| (pid, format!("{text}{section}"))),
+            paths,
+        }
+    }
+
+    fn resident(&self) -> Option<(u32, &str)> {
+        self.resident_prompt.as_ref().map(|(pid, text)| (*pid, text.as_str()))
+    }
 }
 
 /// Approval for one agent turn. `mode` may be narrowed for the phase (`plan_only` for planners,
@@ -1429,8 +1480,12 @@ pub(crate) fn launch_agent_turn_with_harness(
     resident_prompt: Option<(u32, &str)>,
     harness_mode: HarnessMode,
     chiasma_mcp_only: bool,
+    resident_codex: bool,
 ) -> Result<u32, String> {
     let LaunchApproval { mode: approval, unattended } = approval;
+    let images = TurnImageInputs::new(state, cwd, image_paths, prompt, resident_prompt);
+    let (image_paths, prompt, resident_prompt) =
+        (images.paths.as_slice(), images.prompt.as_str(), images.resident());
     let kind = agent(agent_id);
     let binary = lock_or_recover(&state.toolchains)
         .iter()
@@ -1516,11 +1571,24 @@ pub(crate) fn launch_agent_turn_with_harness(
 
     let spawn_res = match kind {
         AgentKind::Codex => {
-            let mut plan = CodexAdapter::build_launch_plan_with_options(cwd, prompt, &opts);
-            plan.set_program(binary);
-            state
-                .runner
-                .spawn_codex_launch_plan(sid, &plan, origin, &extra_env)
+            if resident_codex && origin == SessionOrigin::Managed && approval == "plan_only" && chiasma_mcp_only {
+                state.runner.run_codex_resident_turn_with_prompt(
+                    sid,
+                    &binary,
+                    cwd,
+                    prompt,
+                    &opts,
+                    origin,
+                    resident_prompt,
+                    &extra_env,
+                )
+            } else {
+                let mut plan = CodexAdapter::build_launch_plan_with_options(cwd, prompt, &opts);
+                plan.set_program(binary);
+                state
+                    .runner
+                    .spawn_codex_launch_plan(sid, &plan, origin, &extra_env)
+            }
         }
         AgentKind::ClaudeCode => {
             let mut command = ClaudeCodeAdapter.build_launch_command_with_launch_options(
@@ -1656,6 +1724,7 @@ fn launch(
         None,
         goal.harness_mode,
         review,
+        false,
     )
 }
 
@@ -2502,19 +2571,21 @@ emit({"type": "item.completed", "item": {"id": "answer", "type": "agent_message"
     }
 
     fn pump(state: &DesktopAppState, predicate: impl Fn(&Goal) -> bool) -> Goal {
-        for _ in 0..300 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
             state.goals.tick(state);
             let goal = lock_or_recover(&state.goals.inner).records[0].clone();
             if predicate(&goal) {
                 return goal;
             }
             assert_ne!(goal.status, "needs_input", "{}", goal.question);
-            thread::sleep(Duration::from_millis(10));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "goal did not reach expected state within 10s: {:?}",
+                goal
+            );
+            thread::sleep(Duration::from_millis(15));
         }
-        panic!(
-            "goal did not reach expected state: {:?}",
-            lock_or_recover(&state.goals.inner).records[0]
-        );
     }
 
     fn recorded_calls(goal: &Goal) -> Vec<J> {
@@ -3260,17 +3331,15 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"s
             None,
             HarnessMode::NativeFirst,
             false,
+            false,
         )
         .unwrap();
         assert!(pid > 0);
 
-        for _ in 0..50 {
-            if captured.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        let prompt_sent = fs::read_to_string(&captured).unwrap();
+        let prompt_sent = crate::tests::wait_for_non_empty_file(
+            &captured,
+            std::time::Duration::from_secs(10),
+        );
         assert!(prompt_sent.contains("[Chiasma Response Format]"), "{prompt_sent}");
         assert!(prompt_sent.contains("[Chiasma A2UI Protocol]"), "{prompt_sent}");
         assert!(!prompt_sent.contains("Instruction bridge:"), "{prompt_sent}");

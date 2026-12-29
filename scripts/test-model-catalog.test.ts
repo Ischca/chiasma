@@ -1,9 +1,13 @@
 import { expect, test } from "bun:test";
 import {
   getModelSpecById,
+  inferModelSpecFromId,
   MASTER_MODEL_CATALOG,
   normalizeEffortForSpec,
+  registerCustomModelId,
+  setCustomModelIdsForCatalog,
   syncEnvironmentModelCatalog,
+  toDynamicModelSpec,
   UNIFIED_MODEL_CATALOG,
 } from "../src/lib/modelCatalog";
 
@@ -182,4 +186,112 @@ test("environment-reported persistent effort is kept as a selectable option", ()
   ]);
   const spec = getModelSpecById("gpt-6.3-astra");
   expect(spec.effortOptions.some((o) => o.id === "persistent")).toBe(true);
+});
+
+test("inferModelSpecFromId and toDynamicModelSpec infer metadata and preserve source", () => {
+  const opus56 = inferModelSpecFromId("claude-opus-5-6");
+  expect(opus56.agent).toBe("claude_code");
+  expect(opus56.label).toBe("Opus 5.6");
+  expect(opus56.tier).toBe("flagship");
+  expect(opus56.defaultEffort).toBe("high");
+
+  const gpt64 = inferModelSpecFromId("gpt-6.4-astra");
+  expect(gpt64.agent).toBe("codex");
+  expect(gpt64.label).toBe("GPT-6.4 Astra");
+  expect(gpt64.tier).toBe("flagship");
+  expect(gpt64.defaultEffort).toBe("xhigh");
+
+  const dynamicSpec = toDynamicModelSpec(
+    { id: "claude-opus-5-6", source: "remote", supportedInEnv: true },
+    "claude-opus-5-6"
+  );
+  expect(dynamicSpec?.source).toBe("remote");
+  expect(dynamicSpec?.label).toBe("Opus 5.6");
+  expect(dynamicSpec?.agent).toBe("claude_code");
+});
+
+test("syncEnvironmentModelCatalog keeps local and custom models across syncs", () => {
+  setCustomModelIdsForCatalog(["claude-opus-5-7"]);
+  syncEnvironmentModelCatalog([
+    {
+      id: "claude-opus-5-5",
+      label: "Opus 5.5",
+      agent: "claude_code",
+      supportedInEnv: true,
+      source: "master",
+    },
+    {
+      id: "claude-opus-5-6",
+      label: "Opus 5.6",
+      agent: "claude_code",
+      supportedInEnv: true,
+      source: "local",
+    },
+  ]);
+  expect(UNIFIED_MODEL_CATALOG.find((m) => m.id === "claude-opus-5-5")?.source).toBe("master");
+  expect(UNIFIED_MODEL_CATALOG.find((m) => m.id === "claude-opus-5-6")?.source).toBe("local");
+  expect(UNIFIED_MODEL_CATALOG.find((m) => m.id === "claude-opus-5-7")?.source).toBe("custom");
+
+  const registered = registerCustomModelId("gpt-6.5-astra", "codex");
+  expect(registered?.source).toBe("custom");
+  expect(registered?.label).toBe("GPT-6.5 Astra");
+  expect(UNIFIED_MODEL_CATALOG.some((m) => m.id === "gpt-6.5-astra")).toBe(true);
+});
+
+test("syncEnvironmentModelCatalog preserves requiresCliUpdate for remote-only models", () => {
+  syncEnvironmentModelCatalog([
+    {
+      id: "claude-opus-5-5",
+      label: "Opus 5.5",
+      agent: "claude_code",
+      supportedInEnv: true,
+      source: "master",
+      requiresCliUpdate: false,
+    },
+    {
+      id: "claude-opus-5-6",
+      label: "Opus 5.6",
+      agent: "claude_code",
+      supportedInEnv: true,
+      source: "remote",
+      requiresCliUpdate: true,
+    },
+  ]);
+  const opus55 = UNIFIED_MODEL_CATALOG.find((m) => m.id === "claude-opus-5-5");
+  const opus56 = UNIFIED_MODEL_CATALOG.find((m) => m.id === "claude-opus-5-6");
+  expect(opus55?.requiresCliUpdate).toBeUndefined();
+  expect(opus56?.source).toBe("remote");
+  expect(opus56?.requiresCliUpdate).toBe(true);
+});
+
+test("IDs merged into one row still resolve to that row", () => {
+  setCustomModelIdsForCatalog([]);
+  syncEnvironmentModelCatalog([
+    { id: "claude-opus-5-5", agent: "claude_code", aliases: ["claude-opus-5-5", "opus"] },
+    {
+      id: "claude-fable-5-1",
+      agent: "claude_code",
+      aliases: ["claude-fable-5-1", "claude-fable-5", "fable"],
+    },
+    {
+      id: "claude-opus-5-5-high",
+      label: "Claude Opus 5.5 (Antigravity)",
+      agent: "antigravity",
+      efforts: ["low", "medium", "high"],
+      defaultEffort: "high",
+      aliases: ["claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high"],
+      source: "local",
+    },
+  ]);
+
+  expect(getModelSpecById("claude-fable-5").id).toBe("claude-fable-5-1");
+  expect(getModelSpecById("claude-opus-5-5").agent).toBe("claude_code");
+  const viaAgy = getModelSpecById("claude-opus-5-5-low");
+  expect(viaAgy.id).toBe("claude-opus-5-5-high");
+  expect(viaAgy.agent).toBe("antigravity");
+  expect(viaAgy.effortOptions.map((o) => o.cliFlagPreview)).toContain(
+    "--model claude-opus-5-5-low --effort low"
+  );
+  const labels = UNIFIED_MODEL_CATALOG.filter((m) => m.source !== "custom").map((m) => m.label);
+  expect(new Set(labels).size).toBe(labels.length);
 });

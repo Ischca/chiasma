@@ -610,14 +610,14 @@
 /* Codex / Linear dark floating popover menu (matches user screenshots 2 & 3) */
 .codex-filter-popover {
   position: absolute;
-  top: calc(100% + 4px);
+  top: calc(100% + var(--space-1));
   left: -10px;
   width: 230px;
-  background: #1f1f23;
-  border: 1px solid #35353d;
-  border-radius: 12px;
-  padding: 6px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  background: var(--surface-float);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: var(--space-2);
+  box-shadow: var(--shadow-float);
   z-index: 160;
   display: flex;
   flex-direction: column;
@@ -1259,6 +1259,8 @@
     top: 0;
     right: 0;
     bottom: 0;
+    width: min(300px, calc(100% - 16px));
+    max-width: 100%;
     z-index: 30;
     box-shadow: -8px 0 24px rgba(0, 0, 0, 0.45);
   }
@@ -2257,16 +2259,16 @@ textarea:focus {
 
 .codex-inline-popover {
   position: absolute;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + var(--space-2));
   left: 0;
   min-width: 220px;
   max-height: min(360px, 60vh);
   overflow-y: auto;
-  background: #1f2027;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 10px;
-  padding: 6px;
-  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.6);
+  background: var(--surface-float);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: var(--space-2);
+  box-shadow: var(--shadow-float);
   z-index: 200;
   display: flex;
   flex-direction: column;
@@ -2767,6 +2769,34 @@ textarea:focus {
   color: #fecaca;
   font-size: 12px;
   line-height: 1.4;
+}
+
+.gh-action-message-text {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.gh-action-raw-detail {
+  margin-top: var(--space-1);
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+}
+
+.gh-action-raw-detail summary {
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.gh-action-raw-detail pre {
+  max-height: 180px;
+  overflow: auto;
+  margin: var(--space-1) 0 0;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  background: rgba(0, 0, 0, 0.25);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .gh-inline-confirm-bar {

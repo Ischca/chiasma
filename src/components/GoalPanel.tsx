@@ -6,6 +6,7 @@ import type {
   ProviderAuthQuotaStatus,
 } from "../types/kanban";
 import { goalRequest, GOAL_UPDATE_REQUIRED } from "../lib/goalClient";
+import { resolveManagedPanelStatusLabel } from "../lib/providerAuth";
 import { UNIFIED_MODEL_CATALOG } from "../lib/modelCatalog";
 import { ExecutionError } from "./ExecutionError";
 import type { OrchestratorActivity } from "./OrchestratorPanel";
@@ -290,7 +291,7 @@ export function GoalPanel({
               : "チェックリストを作成しています"}
           </span>
           <span className="goal-state" role="status">
-            {LABELS[goal.status] || goal.status}
+            {resolveManagedPanelStatusLabel(goal, LABELS)}
           </span>
           {goal.status !== "needs_input" && <button
             type="button"

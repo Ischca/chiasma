@@ -1808,6 +1808,15 @@ details[open] > summary > .chat-subagent-marker {
   margin-top: 6px;
   color: var(--text-main);
 }
+.goal-question-text {
+  margin: 0 0 10px;
+}
+.goal-question-text .md-message {
+  color: var(--text-main);
+}
+.orchestrator-question-panel {
+  margin-top: 0;
+}
 .goal-question-actions {
   display: flex;
   align-items: center;

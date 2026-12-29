@@ -1,8 +1,8 @@
 /* ================= CODEX DESKTOP MULTI-TAB RIGHT PANEL WORKSPACE ================= */
 .right-collapsible-sidebar.codex-right-dock {
-  width: 480px;
-  min-width: 480px;
-  max-width: 480px;
+  width: min(480px, 40vw);
+  min-width: min(280px, 38vw);
+  max-width: calc(100vw - 320px);
   padding: 0;
   gap: 0;
   background: #0f0f13;
@@ -15,9 +15,36 @@
 
 .right-collapsible-sidebar.codex-right-dock.expanded-dock,
 .right-collapsible-sidebar.codex-right-dock.expanded {
-  width: 680px;
-  min-width: 680px;
-  max-width: 680px;
+  width: min(680px, calc(100vw - 340px));
+  min-width: min(420px, calc(100vw - 340px));
+  max-width: calc(100vw - 320px);
+}
+
+@media (max-width: 1200px) {
+  .right-collapsible-sidebar.codex-right-dock.expanded-dock,
+  .right-collapsible-sidebar.codex-right-dock.expanded {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    width: min(680px, 72vw);
+    min-width: min(420px, 72vw);
+    max-width: 90vw;
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.55);
+  }
+}
+
+.right-dock-size-pill {
+  font-size: 10px;
+  font-weight: 500;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  border-radius: 999px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Row 1: Persistent Segmented Mode Bar */
@@ -1835,5 +1862,131 @@
   padding-left: 8px;
   padding-right: 12px;
   white-space: pre;
+}
+
+/* Narrow-width active file path bar */
+.codex-files-active-path-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  background: #14141a;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.codex-files-active-path-text {
+  font-family: "SFMono-Regular", "JetBrains Mono", Menlo, monospace;
+  font-size: 11px;
+  color: #a1a1aa;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+/* Git target summary, action weight separation, and confirmation bar */
+.changes-git-summary-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.changes-git-summary-branch {
+  color: #e4e4e7;
+  font-family: "SFMono-Regular", "JetBrains Mono", Menlo, monospace;
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.changes-git-summary-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.changes-action-groups {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.changes-action-group-publish {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.changes-action-group-inspect {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 8px;
+  border-left: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.codex-changes-notice-btn.is-impactful {
+  border-color: rgba(245, 158, 11, 0.38);
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.codex-changes-notice-btn.is-impactful:hover:not(:disabled) {
+  border-color: rgba(245, 158, 11, 0.6);
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.changes-confirm-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 7px;
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.changes-confirm-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #fde68a;
+}
+
+.changes-confirm-detail {
+  font-size: 11px;
+  color: #d4d4d8;
+  line-height: 1.4;
+}
+
+.changes-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.codex-diff-auto-unified-hint {
+  font-size: 10px;
+  color: #93c5fd;
+  padding: 0 4px;
+  white-space: nowrap;
 }
 

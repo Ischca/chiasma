@@ -6,6 +6,8 @@ use agent_kanban_core::{
     lock_or_recover,
     worktree::WorktreeManager,
 };
+use chiasma_agent_core::failure::MAX_FAILURE_CAPTURE_BYTES;
+pub use chiasma_agent_core::failure::{classify_cli_failure, ExitFailureKind};
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -21,12 +23,14 @@ pub struct CliLlmRequest<'a> {
     pub isolated: bool,
 }
 
+const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliLlmError {
     UnavailableToolchain,
     SpawnFailed,
     Timeout,
-    ExitFailure,
+    ExitFailure(ExitFailureKind),
     EmptyOutput,
     MissingCwd,
 }
@@ -37,10 +41,21 @@ impl CliLlmError {
             Self::UnavailableToolchain => "unavailable_toolchain",
             Self::SpawnFailed => "spawn_failed",
             Self::Timeout => "timeout",
-            Self::ExitFailure => "exit_failure",
+            Self::ExitFailure(ExitFailureKind::OAuthExpired) => "oauth_expired",
+            Self::ExitFailure(ExitFailureKind::NotLoggedIn) => "not_logged_in",
+            Self::ExitFailure(ExitFailureKind::RateLimited) => "rate_limited",
+            Self::ExitFailure(ExitFailureKind::InvalidModel) => "invalid_model",
+            Self::ExitFailure(ExitFailureKind::Other) => "exit_failure",
             Self::EmptyOutput => "empty_output",
             Self::MissingCwd => "missing_cwd",
         }
+    }
+
+    pub fn is_auth_required(self) -> bool {
+        matches!(
+            self,
+            Self::ExitFailure(ExitFailureKind::OAuthExpired | ExitFailureKind::NotLoggedIn)
+        )
     }
 }
 
@@ -77,7 +92,13 @@ fn build_codex_args(
     args
 }
 
-fn build_agy_args(model: &str, effort: &str, system_prompt: Option<&str>, prompt: &str) -> Vec<String> {
+fn build_agy_args(
+    model: &str,
+    effort: &str,
+    system_prompt: Option<&str>,
+    prompt: &str,
+    isolated: bool,
+) -> Vec<String> {
     let spec = if effort.is_empty() {
         model.to_string()
     } else {
@@ -95,6 +116,10 @@ fn build_agy_args(model: &str, effort: &str, system_prompt: Option<&str>, prompt
     }
     args.push("--mode".to_string());
     args.push("plan".to_string());
+    if isolated {
+        args.push("--disable-slash-commands".to_string());
+        args.push("--sandbox".to_string());
+    }
     args.push(format!("-p={}", combined_prompt(system_prompt, prompt)));
     args
 }
@@ -147,7 +172,7 @@ pub fn build_cli_llm_args(
 ) -> Vec<String> {
     match toolchain_id {
         "codex" => build_codex_args(normalized_model, effort, system_prompt, prompt, isolated),
-        "antigravity" => build_agy_args(normalized_model, effort, system_prompt, prompt),
+        "antigravity" => build_agy_args(normalized_model, effort, system_prompt, prompt, isolated),
         _ => build_claude_args(normalized_model, effort, system_prompt, prompt, isolated),
     }
 }
@@ -171,6 +196,28 @@ fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Resu
     }
 }
 
+fn read_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut truncated = false;
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        if buf.len() < max_bytes {
+            let remaining = max_bytes - buf.len();
+            let take = n.min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    (buf, truncated)
+}
+
 fn run_child(mut cmd: std::process::Command, timeout: Duration) -> Result<String, CliLlmError> {
     #[cfg(unix)]
     {
@@ -178,38 +225,39 @@ fn run_child(mut cmd: std::process::Command, timeout: Duration) -> Result<String
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|_| CliLlmError::SpawnFailed)?;
-    let stdout_handle = child.stdout.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut sink = [0u8; 4096];
-            while let Ok(n) = s.read(&mut sink) {
-                if n == 0 {
-                    break;
-                }
-            }
-        })
-    });
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| std::thread::spawn(move || read_bounded_and_drain(s, MAX_STDOUT_BYTES)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || read_bounded_and_drain(s, MAX_FAILURE_CAPTURE_BYTES).0));
     let success = wait_with_timeout(&mut child, timeout)?;
-    let stdout_bytes = stdout_handle
+    let (stdout_bytes, stdout_truncated) = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or((Vec::new(), false));
+    let stderr_bytes = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    if let Some(h) = stderr_handle {
-        let _ = h.join();
-    }
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
     if !success {
-        return Err(CliLlmError::ExitFailure);
+        let kind = classify_cli_failure(&stdout_text, &stderr_text);
+        return Err(CliLlmError::ExitFailure(kind));
     }
-    let text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
-    if text.is_empty() {
-        Err(CliLlmError::EmptyOutput)
+    if stdout_truncated {
+        return Err(CliLlmError::ExitFailure(ExitFailureKind::Other));
+    }
+    if stdout_text.is_empty() {
+        let kind = classify_cli_failure("", &stderr_text);
+        if kind != ExitFailureKind::Other {
+            Err(CliLlmError::ExitFailure(kind))
+        } else {
+            Err(CliLlmError::EmptyOutput)
+        }
     } else {
-        Ok(text)
+        Ok(stdout_text)
     }
 }
 
@@ -376,7 +424,139 @@ mod tests {
 
     #[test]
     fn antigravity_prepends_system_prompt() {
-        let args = build_cli_llm_args("antigravity", "gemini-3-pro", "", Some("SP"), "hi", true);
+        let args = build_cli_llm_args("antigravity", "gemini-3-pro", "", Some("SP"), "hi", false);
         assert_eq!(args.last().map(String::as_str), Some("-p=SP\n\nhi"));
+        assert!(!args.iter().any(|a| a == "--disable-slash-commands" || a == "--sandbox"));
+    }
+
+    #[test]
+    fn isolated_antigravity_args_add_sandbox_and_disable_slash_commands() {
+        let args = build_cli_llm_args(
+            "antigravity",
+            "gemini-4-carbon-high",
+            "high",
+            Some("SP"),
+            "hi",
+            true,
+        );
+        assert_eq!(
+            args,
+            s(&[
+                "--output-format",
+                "text",
+                "--model",
+                "gemini-4-carbon-high",
+                "--effort",
+                "high",
+                "--mode",
+                "plan",
+                "--disable-slash-commands",
+                "--sandbox",
+                "-p=SP\n\nhi",
+            ])
+        );
+    }
+
+    #[test]
+    fn classify_cli_failure_distinguishes_all_categories() {
+        assert_eq!(
+            classify_cli_failure("", "Error: OAuth token has expired. Please run claude auth login"),
+            ExitFailureKind::OAuthExpired
+        );
+        assert_eq!(
+            classify_cli_failure(r#"{"error":"invalid_grant"}"#, ""),
+            ExitFailureKind::OAuthExpired
+        );
+        assert_eq!(
+            classify_cli_failure("", "Not logged in · Please run /login"),
+            ExitFailureKind::NotLoggedIn
+        );
+        assert_eq!(
+            classify_cli_failure("HTTP 401 Unauthorized: missing API key", ""),
+            ExitFailureKind::NotLoggedIn
+        );
+        assert_eq!(
+            classify_cli_failure("", "API error 429: rate limit exceeded"),
+            ExitFailureKind::RateLimited
+        );
+        assert_eq!(
+            classify_cli_failure("", "Error: model_not_found: claude-opus-5-5"),
+            ExitFailureKind::InvalidModel
+        );
+        assert_eq!(
+            classify_cli_failure("unexpected crash", "segfault"),
+            ExitFailureKind::Other
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_child_classifies_stderr_and_drops_raw_secrets() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo 'sk-secret-token-12345 OAuth token has expired' >&2; exit 1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let err = run_child(cmd, Duration::from_secs(5)).expect_err("must fail");
+        assert_eq!(err, CliLlmError::ExitFailure(ExitFailureKind::OAuthExpired));
+        assert_eq!(err.code(), "oauth_expired");
+        assert!(err.is_auth_required());
+        assert!(!format!("{err:?}").contains("sk-secret-token-12345"));
+    }
+
+    #[test]
+    fn classify_cli_failure_ignores_numeric_ids_and_model_names() {
+        assert_eq!(
+            classify_cli_failure("", "Error: request_id=req_40123 failed while calling gpt-429-preview"),
+            ExitFailureKind::Other
+        );
+        assert_eq!(
+            classify_cli_failure("", "trace-529-1 expired session metadata"),
+            ExitFailureKind::Other
+        );
+        assert_eq!(
+            classify_cli_failure("", "error: request_id=401"),
+            ExitFailureKind::Other
+        );
+        assert_eq!(
+            classify_cli_failure(r#"{"error":{"id":401,"request_id":429,"trace":529},"status":200}"#, ""),
+            ExitFailureKind::Other
+        );
+        assert_eq!(
+            classify_cli_failure("", "HTTP 429 request_id=401"),
+            ExitFailureKind::RateLimited
+        );
+        assert_eq!(
+            classify_cli_failure("", "HTTP/1.1 401 Unauthorized"),
+            ExitFailureKind::NotLoggedIn
+        );
+        assert_eq!(
+            classify_cli_failure("", "HTTP/1.1 401 token expired"),
+            ExitFailureKind::OAuthExpired
+        );
+        assert_eq!(
+            classify_cli_failure("", "API status: 429 too many requests"),
+            ExitFailureKind::RateLimited
+        );
+        assert_eq!(
+            classify_cli_failure("", "HTTP/2 529 overloaded"),
+            ExitFailureKind::RateLimited
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_child_preserves_valid_stdout_larger_than_64kib() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "python3 -c 'print(\"a\" * 98304)'",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let out = run_child(cmd, Duration::from_secs(5)).expect("must return full >64KiB stdout");
+        assert_eq!(out.len(), 98304);
     }
 }

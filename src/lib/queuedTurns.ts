@@ -1,4 +1,5 @@
 import type { AgentKind, SessionLogEntry } from "../types/kanban";
+import type { SessionStopReason } from "./sessionStatus";
 import { AUTH_REQUIRED_MANAGED_STATUS } from "./providerAuth";
 import { MANAGED_ACTIVE_STATUSES } from "./workspaceSessionReconcile";
 
@@ -13,6 +14,7 @@ const MANAGED_WAITING_STATUSES: readonly string[] = [
   "needs_input",
   "approval_wait",
   AUTH_REQUIRED_MANAGED_STATUS,
+  "failed",
   "queued",
 ];
 
@@ -266,10 +268,32 @@ export interface ComposerActivityInput {
   needsDecision: boolean;
   /** 認証切れで止まっている。人間の判断待ち（確認待ち）と区別して表示する。 */
   authRequired?: boolean | undefined;
+  /** 共通判定 (`resolveSessionStopReasonFor`) による停止理由。 */
+  stopReason?: SessionStopReason | undefined;
+  /** 直近のユーザー入力以降に未解消の失敗ログがあるか。 */
+  hasLatestFailure?: boolean | undefined;
+  /** アシスタントの正常な応答が存在するか（ユーザー入力のみのセッションを「完了」扱いしない）。 */
+  hasAssistantReply?: boolean | undefined;
+  /** ボード・リンク作業ベースで完了済みか。 */
+  isCompleted?: boolean | undefined;
   managedPlanQueued: boolean;
   pendingTurnCount: number;
   hasLogs: boolean;
 }
+
+const STOP_REASON_COMPOSER_LABELS: Partial<Record<SessionStopReason, string>> = {
+  auth_required: "認証待ち",
+  approval_wait: "承認待ち",
+  needs_input: "返答待ち",
+  error: "エラー停止",
+  disconnected: "接続確認中",
+  conflict: "コンフリクト",
+  ci_failed: "CI失敗",
+  rate_limit: "制限待ち",
+  quota: "制限待ち",
+  overloaded: "制限待ち",
+  no_diff: "確認待ち",
+};
 
 /** 入力欄の状態表示の優先順位。末尾の「送信待ち N件」は含まない。 */
 export function resolveComposerActivityLabel(input: ComposerActivityInput): string {
@@ -281,13 +305,25 @@ export function resolveComposerActivityLabel(input: ComposerActivityInput): stri
   return resolveIdleActivityLabel(input);
 }
 
-function resolveIdleActivityLabel(input: ComposerActivityInput): string {
+function resolveIdleBlockerLabel(input: ComposerActivityInput): string | undefined {
   if (input.authRequired) return "認証待ち";
+  const stopLabel = input.stopReason ? STOP_REASON_COMPOSER_LABELS[input.stopReason] : undefined;
+  if (stopLabel) return stopLabel;
+  if (input.hasLatestFailure) return "エラー停止";
   if (input.needsDecision) return "確認待ち";
   if (input.managedPlanQueued) return "計画の順番待ち";
+  return undefined;
+}
+
+function resolveIdleActivityLabel(input: ComposerActivityInput): string {
+  const blocker = resolveIdleBlockerLabel(input);
+  if (blocker) return blocker;
   if (input.summary?.startsWith("実行停止")) return "停止済み";
   if (input.pendingTurnCount > 0) return "";
-  return input.hasLogs ? "完了" : "待機中";
+  if (input.isCompleted || (input.hasAssistantReply !== false && input.hasLogs)) {
+    return "完了";
+  }
+  return "待機中";
 }
 
 /** 活動ラベルと「送信待ち N件」を連結した入力欄の状態表示。 */

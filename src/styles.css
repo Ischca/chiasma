@@ -1,3 +1,4 @@
+@import "./styles/00-tokens.css";
 @import "./styles/01-base-sidebar-center.css";
 @import "./styles/02-chat-and-composer.css";
 @import "./styles/03-boards-and-navigation.css";
@@ -10,3 +11,5 @@
 @import "./styles/10-a2ui.css";
 @import "./styles/11-reply-polish.css";
 @import "./styles/12-session-proposals.css";
+@import "./styles/13-chia-workspace.css";
+@import "./styles/14-work-entity.css";

@@ -985,6 +985,9 @@ impl LocalBridgeServer {
                     raw_prompt.to_string()
                 };
 
+                // The parent sees attached images as saved paths; it hands them down here so the
+                // child receives them through the same sanitized native + prompt-path route as Direct.
+                let image_paths = crate::goals::parse_image_paths(&parsed);
                 let agent = agent(&child.agent);
                 match state.spawn_direct_worktree_session_with_options(
                     session_id,
@@ -994,6 +997,7 @@ impl LocalBridgeServer {
                     &effective_prompt,
                     (!child.model.is_empty()).then_some(child.model.as_str()),
                     approval_mode,
+                    &image_paths,
                 ) {
                     Ok((sid, pid, wt, cmd_preview, harness_gen)) => {
                         let execution_id = state

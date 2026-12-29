@@ -164,15 +164,16 @@ const ArchiveProjectItem: React.FC<{
         {relTime && <span className="archive-drawer-item-time">{relTime}</span>}
       </div>
       <div className="archive-drawer-item-meta">
+        <span className="archive-drawer-item-kind-label">種類: プロジェクト</span>
         <span className="archive-drawer-item-summary">
           {proj.primaryRepoPath ?? "フォルダ未指定"}
         </span>
       </div>
-      <div className="archive-drawer-item-actions">
+      <div className="archive-drawer-item-actions is-separated">
         {onRestoreProject && (
           <button
             type="button"
-            className="archive-drawer-restore-btn"
+            className="btn-secondary-sm"
             style={{ outline: "none" }}
             onClick={() => onRestoreProject(proj)}
           >
@@ -182,12 +183,13 @@ const ArchiveProjectItem: React.FC<{
         {onPermanentDeleteProject && (
           <button
             type="button"
-            className="archive-drawer-delete-btn"
+            className="btn-danger-sm"
             style={{ outline: "none" }}
             aria-label={`${proj.name}を完全に削除`}
             onClick={() => onPermanentDeleteProject(proj)}
           >
             <IconTrash />
+            <span>完全削除</span>
           </button>
         )}
       </div>
@@ -232,6 +234,9 @@ const ArchiveCapsuleItem: React.FC<{
         {relTime && <span className="archive-drawer-item-time">{relTime}</span>}
       </div>
       <div className="archive-drawer-item-meta">
+        <span className="archive-drawer-item-kind-label">
+          種類: {isEpic ? "Epic" : "単発セッション"}
+        </span>
         {cap.worktreeBranch && (
           <code className="archive-drawer-item-branch">{cap.worktreeBranch}</code>
         )}
@@ -241,10 +246,10 @@ const ArchiveCapsuleItem: React.FC<{
           </span>
         )}
       </div>
-      <div className="archive-drawer-item-actions">
+      <div className="archive-drawer-item-actions is-separated">
         <button
           type="button"
-          className="archive-drawer-restore-btn"
+          className="btn-secondary-sm"
           style={{ outline: "none" }}
           onClick={() => onRestore(cap, effectiveProjectId || undefined)}
         >
@@ -252,12 +257,13 @@ const ArchiveCapsuleItem: React.FC<{
         </button>
         <button
           type="button"
-          className="archive-drawer-delete-btn"
+          className="btn-danger-sm"
           style={{ outline: "none" }}
           aria-label={`${cap.title}を完全に削除`}
           onClick={() => onPermanentDelete(cap, effectiveProjectId || undefined)}
         >
           <IconTrash />
+          <span>完全削除</span>
         </button>
       </div>
     </div>

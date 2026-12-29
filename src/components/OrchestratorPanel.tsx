@@ -6,11 +6,15 @@ import type {
   ReasoningEffort,
 } from "../types/kanban";
 import { goalRequest, GOAL_UPDATE_REQUIRED } from "../lib/goalClient";
+import { resolveManagedPanelStatusLabel } from "../lib/providerAuth";
 import type { StreamRawEvent } from "../lib/sessionStream";
-import { isGenericExitError } from "../lib/executionError";
+import { describeExecutionError, isGenericExitError } from "../lib/executionError";
+import { formatHierarchicalStatus } from "../lib/statusHierarchy";
 import { shouldPollOrchestratorRun } from "../lib/orchestratorPolling";
+import { runAwaitsAnswer } from "../lib/orchestratorTimeline";
 import { MASTER_MODEL_CATALOG, UNIFIED_MODEL_CATALOG, getEffortShortLabel, isReasoningEffort } from "../lib/modelCatalog";
 import { ExecutionError } from "./ExecutionError";
+import { MarkdownMessage } from "./MarkdownMessage";
 
 export interface OrchestratorSubtask {
   id: string;
@@ -77,7 +81,9 @@ const ORCH_STATUS_LABELS: Record<string, string> = {
 };
 
 function runStatusLabel(run: OrchestratorRun) {
-  return run.waiting_on_direct_turn ? "通常会話の終了待ち" : ORCH_STATUS_LABELS[run.status] || run.status;
+  return run.waiting_on_direct_turn
+    ? "通常会話の終了待ち"
+    : resolveManagedPanelStatusLabel(run, ORCH_STATUS_LABELS);
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -270,8 +276,7 @@ export function OrchestratorRunControls({
     }
   }, [run.limit_policy]);
   const questionId = useId();
-  const waiting = run.status === "needs_input" || (run.status === "paused" && run.paused_status === "needs_input");
-  const needsAnswer = run.resume_requires_answer ?? waiting;
+  const needsAnswer = runAwaitsAnswer(run);
   const canResume = run.status === "paused" || run.status === "needs_input";
   const canHandoffToOrchestrator =
     run.managed_by === "direct" &&
@@ -348,6 +353,32 @@ export function OrchestratorRunControls({
   if (inPane && !canResume) return null;
   return (
     <>
+      {needsAnswer && (
+        <form className="goal-question" onSubmit={(event) => {
+          event.preventDefault();
+          if (answer.trim()) void act("resume");
+          else setError("判断や補足を入力してください");
+        }}>
+          <div id={questionId} role="status" className="goal-question-text">
+            <MarkdownMessage text={questionText || "続行に必要な判断を入力してください。"} />
+          </div>
+          <textarea
+            aria-label="オーケストレーターへの回答"
+            aria-describedby={questionId}
+            placeholder="判断や補足を入力"
+            value={answer}
+            onChange={(event) => {
+              setAnswer(event.target.value);
+              if (error) setError("");
+            }}
+            disabled={busy}
+          />
+          <div className="goal-question-actions">
+            <button type="submit" disabled={busy}>回答して再開</button>
+            <button type="button" disabled={busy} onClick={() => void act("pause")}>停止</button>
+          </div>
+        </form>
+      )}
       {failureReason && !questionIncludesError && (
         <ExecutionError
           error={failureReason}
@@ -392,30 +423,7 @@ export function OrchestratorRunControls({
           ))}
         </div>
       )}
-      {needsAnswer ? (
-        <form className="goal-question" onSubmit={(event) => {
-          event.preventDefault();
-          if (answer.trim()) void act("resume");
-          else setError("判断や補足を入力してください");
-        }}>
-          <p id={questionId} role="status">{questionText || "続行に必要な判断を入力してください。"}</p>
-          <textarea
-            aria-label="オーケストレーターへの回答"
-            aria-describedby={questionId}
-            placeholder="判断や補足を入力"
-            value={answer}
-            onChange={(event) => {
-              setAnswer(event.target.value);
-              if (error) setError("");
-            }}
-            disabled={busy}
-          />
-          <div className="goal-question-actions">
-            <button type="submit" disabled={busy}>回答して再開</button>
-            <button type="button" disabled={busy} onClick={() => void act("pause")}>停止</button>
-          </div>
-        </form>
-      ) : run.status !== "complete" && (
+      {!needsAnswer && run.status !== "complete" && (
         <footer>
           {canHandoffToOrchestrator ? (
             <button type="button" disabled={busy} onClick={() => void act("handoff")}>
@@ -453,14 +461,51 @@ function formatRunModelLabel(rawModel: string, agent: AgentKind): string {
   return `${base}${eff}`.trim();
 }
 
+function resolveRunHierarchyReason(run: OrchestratorRun): string | undefined {
+  if (run.last_error) return describeExecutionError(run.last_error).message;
+  if (run.status === "paused") return "一時停止中です";
+  if (run.status === "needs_input") return run.question || "確認・回答待ちです";
+  return undefined;
+}
+
+function resolveRunHierarchyNextAction(
+  run: OrchestratorRun,
+  activeStep: OrchestratorSubtask | undefined
+): string | undefined {
+  if (run.status === "paused") return "「計画を再開」で次の工程へ進みます";
+  if (run.status === "needs_input") return "質問に回答すると実行を再開します";
+  if (activeStep?.status === "running") return `「${activeStep.title}」の完了を待っています`;
+  return undefined;
+}
+
+function buildRunStatusHierarchy(run: OrchestratorRun) {
+  const activeStep =
+    run.subtasks.find((s) => s.status === "running") ??
+    run.subtasks.find((s) => s.status === "failed") ??
+    run.subtasks.find((s) => s.status === "pending");
+  return formatHierarchicalStatus({
+    sessionName: run.objective || "現在のセッション",
+    sessionStatusLabel: runStatusLabel(run),
+    stepName: activeStep?.title,
+    stepStatusLabel: activeStep ? (ACTIVITY_STATUS_LABELS[activeStep.status] ?? activeStep.status) : undefined,
+    reason: resolveRunHierarchyReason(run),
+    nextAction: resolveRunHierarchyNextAction(run, activeStep),
+  });
+}
+
 // eslint-disable-next-line complexity -- オーケストレータカードの状態表示分岐のため許容
 export function OrchestratorRunCard({
   run,
   onRunUpdated,
   providerStatuses,
   onSwitchModelAndRetry,
-}: RunControlProps) {
+  answerRenderedElsewhere = false,
+}: RunControlProps & {
+  /** The timeline shows the pending question after the latest summary (see OrchestratorQuestionPanel). */
+  answerRenderedElsewhere?: boolean | undefined;
+}) {
   const isDirectPlan = run.managed_by === "direct";
+  const controlsHere = !(answerRenderedElsewhere && runAwaitsAnswer(run));
   const showControlsOutside =
     (run.status !== "complete" && !isDirectPlan) ||
     run.status === "needs_input" ||
@@ -472,6 +517,7 @@ export function OrchestratorRunCard({
   const workerLabel = formatRunModelLabel(run.worker_model, run.worker_agent);
   const isDirectAnswer = !isDirectPlan && run.status === "complete" && run.subtasks.length === 0;
   const activity = (run.activity ?? []).map((item, index) => ({ item, index }));
+  const statusHierarchy = buildRunStatusHierarchy(run);
   if (isDirectAnswer) {
     return (
       <section
@@ -518,6 +564,20 @@ export function OrchestratorRunCard({
             {runStatusLabel(run)}
           </span>
         </summary>
+        {run.status !== "complete" && (
+          <div className="status-hierarchy-block" data-testid="orch-status-hierarchy">
+            <div className="status-hierarchy-session">{statusHierarchy.sessionLine}</div>
+            {statusHierarchy.stepLine && (
+              <div className="status-hierarchy-step">{statusHierarchy.stepLine}</div>
+            )}
+            {statusHierarchy.reasonLine && (
+              <div className="status-hierarchy-reason">{statusHierarchy.reasonLine}</div>
+            )}
+            {statusHierarchy.nextActionLine && (
+              <div className="status-hierarchy-next">{statusHierarchy.nextActionLine}</div>
+            )}
+          </div>
+        )}
         <p className="goal-next-action">
           計画・レビュー {orchLabel} · 作業 {workerLabel}
         </p>
@@ -570,7 +630,7 @@ export function OrchestratorRunCard({
             );
           })}
         </ol>
-        {!showControlsOutside && (
+        {controlsHere && !showControlsOutside && (
           <OrchestratorRunControls
             run={run}
             onRunUpdated={onRunUpdated}
@@ -579,7 +639,7 @@ export function OrchestratorRunCard({
           />
         )}
       </details>
-      {showControlsOutside && (
+      {controlsHere && showControlsOutside && (
         <OrchestratorRunControls
           run={run}
           onRunUpdated={onRunUpdated}
@@ -587,6 +647,22 @@ export function OrchestratorRunCard({
           onSwitchModelAndRetry={onSwitchModelAndRetry}
         />
       )}
+    </section>
+  );
+}
+
+/**
+ * The answer form for a run waiting on the user's decision, placed by the timeline right after the
+ * summary that asks for it. The run card keeps the status; this keeps the question in view.
+ */
+export function OrchestratorQuestionPanel(props: RunControlProps) {
+  return (
+    <section
+      className="goal-panel orchestrator-panel orchestrator-question-panel"
+      aria-label="オーケストレーターからの確認"
+      data-orch-run-id={props.run.id}
+    >
+      <OrchestratorRunControls {...props} />
     </section>
   );
 }

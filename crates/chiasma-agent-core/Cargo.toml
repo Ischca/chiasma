@@ -1,0 +1,12 @@
+[package]
+name = "chiasma-agent-core"
+description = "自律エージェントの優先順位、計画、委任実行、停止と結果の共通判断"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true

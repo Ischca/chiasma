@@ -26,6 +26,7 @@ import {
   type FlyoutPlacement,
 } from "../lib/flyoutPosition";
 import { useDismissPopover } from "../lib/useDismissPopover";
+import { isImeComposingEvent } from "../lib/ime";
 import { IconCheck } from "./Icons";
 
 export type ExecutionRoleTarget = "planner" | "subagent";
@@ -64,6 +65,8 @@ export interface ModelEffortPopoverProps {
   fallbackAgent?: AgentKind | undefined;
   providerStatuses?: ProviderAuthQuotaStatus[] | undefined;
   onSelectModel: (modelId: string, effort?: ReasoningEffort) => void;
+  onSelectCustomModelId?: ((modelId: string, agentHint?: AgentKind) => void) | undefined;
+  onRequestCliUpdate?: ((agent: AgentKind) => void) | undefined;
   onSelectEffort?: ((effort: ReasoningEffort) => void) | undefined;
   onClose: () => void;
   onOpenUsageSettings?: (() => void) | undefined;
@@ -258,6 +261,8 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
   fallbackAgent,
   providerStatuses,
   onSelectModel,
+  onSelectCustomModelId,
+  onRequestCliUpdate,
   onClose,
   onOpenUsageSettings,
   onRefreshProviders,
@@ -271,6 +276,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
 }) => {
   const [view, setView] = useState<PopoverView>({ kind: "root" });
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>("all");
+  const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [flyout, setFlyout] = useState<FlyoutTarget | null>(null);
   const [clearingAgent, setClearingAgent] = useState<AgentKind | null>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -278,7 +284,9 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
-  useDismissPopover(true, [popoverRef, flyoutRef], onClose);
+  useDismissPopover(true, [popoverRef, flyoutRef], onClose, {
+    preserveNonEmptyInputOnEscape: true,
+  });
 
   const hasExecutionIntegration = Boolean(
     executionConfig && onChangeExecutionMode
@@ -475,7 +483,15 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
       providerFilter === "all"
         ? sortFlatModels(UNIFIED_MODEL_CATALOG)
         : UNIFIED_MODEL_CATALOG.filter((m) => m.agent === providerFilter);
-    return base;
+    const q = modelSearchQuery.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (m) =>
+        m.label.toLowerCase().includes(q) ||
+        m.shortLabel.toLowerCase().includes(q) ||
+        m.id.toLowerCase().includes(q) ||
+        m.agent.toLowerCase().includes(q)
+    );
   })();
 
   const getRovingItems = (container: HTMLElement | null): HTMLButtonElement[] => {
@@ -572,6 +588,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
 
   // eslint-disable-next-line complexity -- 上下左右キーのディスパッチ処理のため許容
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposingEvent(event)) return;
     const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const inFlyout = Boolean(activeEl && flyoutRef.current?.contains(activeEl));
 
@@ -826,7 +843,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
         >
           <div className="codex-model-flyout-header">
             <span className="codex-model-flyout-title">{spec.label}</span>
-            <span className="codex-model-flyout-subtitle">推論強度</span>
+            <span className="codex-model-flyout-subtitle">推論強度（強: 高精度・低速・高費用 / 弱: 高速・低費用）</span>
           </div>
           <div className="codex-model-flyout-list">
             {spec.effortOptions.map((opt) => {
@@ -934,6 +951,27 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
     );
   };
 
+  const currentSummaryText =
+    executionMode === "orchestrator"
+      ? `現在（オーケストレーター）: 計画 ${plannerSpec.label} (${plannerEffShort}) / 実行 ${subagentSpec.label} (${subagentEffShort})`
+      : `現在（標準）: ${standardSpec.label} · 推論 ${getEffortShortLabel(standardEffort, standardSpec.id, standardSpec.agent)}`;
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposingEvent(e)) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      getRovingItems(popoverRef.current)[0]?.focus();
+    } else if (e.key === "Escape" && modelSearchQuery) {
+      e.preventDefault();
+      e.stopPropagation();
+      setModelSearchQuery("");
+    }
+  };
+
+  const showOrchestratorRow = hasExecutionIntegration && providerFilter === "all";
+  const isOrchFlyoutOpen = flyout?.kind === "orchestrator";
+
   const renderRootView = () => (
     <>
       <div className="codex-model-menu-header">
@@ -941,12 +979,31 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
         {renderProviderFilterStrip()}
       </div>
 
+      <div
+        className="codex-model-current-summary"
+        data-testid="model-popover-current-summary"
+      >
+        {currentSummaryText}
+      </div>
+
+      <div className="codex-model-search-row">
+        <input
+          type="text"
+          data-testid="model-popover-search"
+          className="codex-model-search-input"
+          placeholder="モデル名で絞り込み"
+          value={modelSearchQuery}
+          onChange={(e) => setModelSearchQuery(e.target.value)}
+          onKeyDown={handleSearchKeyDown}
+        />
+      </div>
+
       <div className="codex-model-menu-list">
-        {hasExecutionIntegration && providerFilter === "all" && (
+        {showOrchestratorRow && (
           <div
             className={`codex-model-row${
               executionMode === "orchestrator" ? " active" : ""
-            }${flyout?.kind === "orchestrator" ? " is-flyout-open" : ""}`}
+            }${isOrchFlyoutOpen ? " is-flyout-open" : ""}`}
             onMouseEnter={(e) =>
               scheduleFlyoutOpen({ kind: "orchestrator" }, e.currentTarget)
             }
@@ -956,6 +1013,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
               type="button"
               data-flyout-kind="orchestrator"
               aria-pressed={executionMode === "orchestrator"}
+              aria-expanded={isOrchFlyoutOpen}
               className="codex-model-row-main codex-orch-row-main"
               onClick={() => {
                 if (executionMode === "orchestrator") {
@@ -974,7 +1032,7 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
                   setView({ kind: "orchestrator" });
                 }}
               >
-                {plannerSpec.shortLabel} {plannerEffShort} / {subagentSpec.shortLabel}{" "}
+                計画: {plannerSpec.label} {plannerEffShort} / 実行: {subagentSpec.label}{" "}
                 {subagentEffShort}
               </span>
             </button>
@@ -1001,7 +1059,30 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
         )}
 
         {visibleModels.length === 0 ? (
-          <div className="codex-model-list-empty">一致するモデルなし</div>
+          modelSearchQuery.trim() ? (
+            <div className="codex-model-row">
+              <button
+                type="button"
+                data-testid="model-popover-use-custom-id"
+                className="codex-model-row-main"
+                onClick={() => {
+                  const customId = modelSearchQuery.trim();
+                  const hint = providerFilter !== "all" ? providerFilter : undefined;
+                  if (onSelectCustomModelId) {
+                    onSelectCustomModelId(customId, hint);
+                  } else {
+                    onSelectModel(customId);
+                  }
+                  onClose();
+                }}
+              >
+                <span className="codex-model-row-name">この ID を使う</span>
+                <span className="codex-model-row-meta">{modelSearchQuery.trim()}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="codex-model-list-empty">一致するモデルなし</div>
+          )
         ) : (
           (() => {
             const nowSec = Math.floor(Date.now() / 1000);
@@ -1020,15 +1101,16 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
             const providerStatus = providerStatuses?.find((p) => p.id === m.agent);
             const health = getProviderHealth(providerStatus, m.id, nowSec);
             const showInlineStatus = health.state === "cooldown" || health.state === "low";
+            const requiresCliUpdate = m.requiresCliUpdate === true;
 
             return (
               <div
                 key={m.id}
                 className={`codex-model-row${isSelected ? " active" : ""}${
                   isFlyoutOpen ? " is-flyout-open" : ""
-                }`}
+                }${requiresCliUpdate ? " is-disabled" : ""}`}
                 onMouseEnter={
-                  hasMultipleEfforts
+                  hasMultipleEfforts && !requiresCliUpdate
                     ? (e) =>
                         scheduleFlyoutOpen(
                           { kind: "model_effort", modelId: m.id },
@@ -1037,18 +1119,24 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
                     : undefined
                 }
                 onMouseLeave={
-                  hasMultipleEfforts ? scheduleFlyoutClose : undefined
+                  hasMultipleEfforts && !requiresCliUpdate ? scheduleFlyoutClose : undefined
                 }
               >
                 <button
                   type="button"
+                  disabled={requiresCliUpdate}
+                  aria-disabled={requiresCliUpdate}
                   data-flyout-kind={
-                    hasMultipleEfforts ? "model_effort" : undefined
+                    hasMultipleEfforts && !requiresCliUpdate ? "model_effort" : undefined
                   }
-                  data-flyout-model={hasMultipleEfforts ? m.id : undefined}
+                  data-flyout-model={
+                    hasMultipleEfforts && !requiresCliUpdate ? m.id : undefined
+                  }
                   aria-pressed={isSelected}
+                  aria-expanded={hasMultipleEfforts && !requiresCliUpdate ? isFlyoutOpen : undefined}
                   className="codex-model-row-main"
                   onClick={() => {
+                    if (requiresCliUpdate) return;
                     if (isSelected && hasMultipleEfforts) {
                       setView({ kind: "model_effort", modelId: m.id });
                       return;
@@ -1060,10 +1148,10 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
                   <span className="codex-model-row-name">{m.label}</span>
                   <span
                     className={`codex-model-row-meta${
-                      hasMultipleEfforts ? " is-interactive" : ""
+                      hasMultipleEfforts && !requiresCliUpdate ? " is-interactive" : ""
                     }`}
                     onClick={
-                      hasMultipleEfforts
+                      hasMultipleEfforts && !requiresCliUpdate
                         ? (e) => {
                             e.stopPropagation();
                             setView({ kind: "model_effort", modelId: m.id });
@@ -1083,12 +1171,29 @@ export const ModelEffortPopover: React.FC<ModelEffortPopoverProps> = ({
                   )}
                 </button>
                 <div className="codex-model-row-actions">
+                  {requiresCliUpdate && (
+                    <button
+                      type="button"
+                      className="codex-model-row-pill is-warn"
+                      data-testid="model-requires-cli-update-badge"
+                      style={onRequestCliUpdate ? { cursor: "pointer" } : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (onRequestCliUpdate) {
+                          onRequestCliUpdate(m.agent);
+                          onClose();
+                        }
+                      }}
+                    >
+                      CLI の更新が必要
+                    </button>
+                  )}
                   {isSelected && (
                     <span className="codex-model-row-check">
                       <IconCheck />
                     </span>
                   )}
-                  {hasMultipleEfforts && (
+                  {hasMultipleEfforts && !requiresCliUpdate && (
                     <button
                       type="button"
                       className="codex-model-row-chevron"

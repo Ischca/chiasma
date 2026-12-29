@@ -11,6 +11,7 @@ import {
   IconRefresh,
   IconXCircle,
 } from "./Icons";
+import { SettingsRemoteAccessSection } from "./SettingsRemoteAccessSection";
 import type {
   AgentCapabilityItem,
   AutoArchiveIdleHours,
@@ -91,37 +92,8 @@ export interface SettingsSystemTabsProps {
   onJumpToFixTarget?: ((fixTarget: string) => void) | undefined;
 }
 
-interface RemoteStatusState {
-  mode?: string | undefined;
-  webUiRemoteBlocked?: boolean | undefined;
-  activeNow: boolean;
-  configuredForNextLaunch: boolean;
-  bindHost: string;
-  port: number;
-  tailscaleIp: string | null;
-  lanIps: string[];
-  endpoints?: string[] | undefined;
-  pairingUris: string[];
-}
-
 function isSystemRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-function parseRemoteStatus(raw: unknown): RemoteStatusState | null {
-  if (!isSystemRecord(raw) || raw["status"] !== "ok") return null;
-  return {
-    mode: typeof raw["mode"] === "string" ? raw["mode"] : undefined,
-    webUiRemoteBlocked: typeof raw["webUiRemoteBlocked"] === "boolean" ? raw["webUiRemoteBlocked"] : undefined,
-    activeNow: Boolean(raw["activeNow"]),
-    configuredForNextLaunch: Boolean(raw["configuredForNextLaunch"]),
-    bindHost: typeof raw["bindHost"] === "string" ? raw["bindHost"] : "",
-    port: typeof raw["port"] === "number" ? raw["port"] : 0,
-    tailscaleIp: typeof raw["tailscaleIp"] === "string" ? raw["tailscaleIp"] : null,
-    lanIps: Array.isArray(raw["lanIps"]) ? raw["lanIps"].filter((v): v is string => typeof v === "string") : [],
-    endpoints: Array.isArray(raw["endpoints"]) ? raw["endpoints"].filter((v): v is string => typeof v === "string") : undefined,
-    pairingUris: Array.isArray(raw["pairingUris"]) ? raw["pairingUris"].filter((v): v is string => typeof v === "string") : [],
-  };
 }
 
 function isConnectivityReport(value: unknown): value is ConnectivityReport {
@@ -208,64 +180,6 @@ export const SettingsSystemTabs: React.FC<SettingsSystemTabsProps> = ({
   const [localConnectivity, setLocalConnectivity] =
     useState<ConnectivityReport | null>(null);
   const [connectivityLoading, setConnectivityLoading] = useState(false);
-  const [remoteStatus, setRemoteStatus] = useState<{
-    mode?: string | undefined;
-    webUiRemoteBlocked?: boolean | undefined;
-    activeNow: boolean;
-    configuredForNextLaunch: boolean;
-    bindHost: string;
-    port: number;
-    tailscaleIp: string | null;
-    lanIps: string[];
-    endpoints?: string[] | undefined;
-    pairingUris: string[];
-  } | null>(null);
-  const [remoteBusy, setRemoteBusy] = useState(false);
-
-  const fetchRemoteStatus = useCallback(async () => {
-    try {
-      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/remote/status`);
-      if (!res.ok) return;
-      const raw: unknown = await res.json();
-      const parsed = parseRemoteStatus(raw);
-      if (parsed) setRemoteStatus(parsed);
-    } catch {
-      // ignore transient status failure
-    }
-  }, []);
-
-  useEffect(() => {
-    if (settingsTab === "general") {
-      void fetchRemoteStatus();
-    }
-  }, [settingsTab, fetchRemoteStatus]);
-
-  const handleToggleRemoteAccess = async () => {
-    if (remoteBusy || !remoteStatus) return;
-    setRemoteBusy(true);
-    try {
-      const next = !remoteStatus.configuredForNextLaunch;
-      const res = await apiFetch(`${BRIDGE_BASE_URL}/api/remote/config`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ remoteAccessEnabled: next }),
-      });
-      const raw: unknown = await res.json();
-      const parsed = parseRemoteStatus(raw);
-      if (parsed) {
-        setRemoteStatus(parsed);
-        setToastMessage(
-          next
-            ? "専用アプリ向けリモート API を有効化しました（次回起動時から 0.0.0.0 で待受）"
-            : "専用アプリ向けリモート API を無効化しました（次回起動時からローカル限定）"
-        );
-      }
-    } catch {
-      setToastMessage("リモート設定の更新に失敗しました");
-    } finally {
-      setRemoteBusy(false);
-    }
-  };
 
   const fetchLocalConnectivity = useCallback(async () => {
     setConnectivityLoading(true);
@@ -414,71 +328,10 @@ export const SettingsSystemTabs: React.FC<SettingsSystemTabsProps> = ({
                       </div>
                     </div>
 
-                    <div className="settings-section-card">
-                      <div className="settings-section-heading">
-                        <span>専用モバイルアプリ連携 (Tailscale / LAN API)</span>
-                        <span className="settings-scope-tag">
-                          {remoteStatus?.activeNow ? "API 専用待受中 (0.0.0.0)" : "ローカル限定 (127.0.0.1)"}
-                        </span>
-                      </div>
-                      <div className="settings-row">
-                        <div style={{ flex: 1, minWidth: 0, paddingRight: 16 }}>
-                          <div className="settings-row-label">
-                            専用アプリからのリモート API 接続を許可
-                          </div>
-                          <div className="settings-row-desc">
-                            有効にすると次回起動時から専用モバイルアプリ向けの API のみ待受します（Web ブラウザでのリモート閲覧・Cookie 認証は遮断されます）。
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-label="専用アプリからのリモート API 接続を許可"
-                          aria-checked={Boolean(remoteStatus?.configuredForNextLaunch)}
-                          disabled={remoteBusy || !remoteStatus}
-                          className={`settings-toggle-switch ${
-                            remoteStatus?.configuredForNextLaunch ? "on" : ""
-                          }`}
-                          onClick={() => void handleToggleRemoteAccess()}
-                        >
-                          <span className="settings-toggle-knob" />
-                        </button>
-                      </div>
-                      {remoteStatus && remoteStatus.pairingUris.length > 0 && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
-                          {remoteStatus.pairingUris.map((uri) => (
-                            <div
-                              key={uri}
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                padding: "6px 10px",
-                                borderRadius: 6,
-                                background: "rgba(255,255,255,0.03)",
-                                border: "1px solid rgba(255,255,255,0.08)",
-                              }}
-                            >
-                              <code style={{ fontSize: 11, color: "#d4d4d8", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                {uri}
-                              </code>
-                              <button
-                                type="button"
-                                className="btn-secondary-sm"
-                                style={{ flexShrink: 0, fontSize: 11, padding: "2px 8px" }}
-                                onClick={() => {
-                                  navigator.clipboard.writeText(uri).catch(() => {});
-                                  setToastMessage("専用アプリ用ペアリング URI をコピーしました");
-                                }}
-                              >
-                                コピー
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                    <SettingsRemoteAccessSection
+                      settingsTab={settingsTab}
+                      setToastMessage={setToastMessage}
+                    />
 
                     <div className="settings-section-card">
                       <div className="settings-section-heading">

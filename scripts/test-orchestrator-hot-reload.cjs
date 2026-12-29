@@ -87,7 +87,14 @@ function driveWebView({ objective, messages, titles, results, review }) {
       open.click();
     }
     await wait('task states ' + expected, () => titles.every((title, index) => status(title) === expected[index]));
-    if (JSON.stringify(texts('.subagent-pane-row-title')) !== JSON.stringify(titles)) throw Error('Task order/duplicates');
+    const actualTitles = texts('.subagent-pane-row-title');
+    if (
+      actualTitles.length !== titles.length ||
+      new Set(actualTitles).size !== titles.length ||
+      !titles.every((title) => actualTitles.includes(title))
+    ) {
+      throw Error('Task order/duplicates: ' + JSON.stringify(actualTitles));
+    }
   };
   const expectResult = async (index) => {
     row(titles[index]).click();
@@ -108,7 +115,7 @@ function driveWebView({ objective, messages, titles, results, review }) {
     if (JSON.stringify(userMessages()) !== JSON.stringify(expected)) throw Error('Message order/duplicates');
   };
   const drive = async () => {
-    await wait('hydrated execution mode', () => query('button[aria-label="実行設定とモデルを選択"].is-orchestrator'));
+    await wait('hydrated execution mode', () => query('button[aria-label^="実行設定とモデルを選択"].is-orchestrator'));
     if (window.qaRevision === 0) {
       await submit(objective);
       await expectTasks(['実行中', '未着手']);

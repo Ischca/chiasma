@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test";
 import type { OrchestratorRun } from "../src/components/OrchestratorPanel";
 import { describeExecutionError } from "../src/lib/executionError";
 import {
+  latestRunTurnId,
   orchestratorReplyLogId,
+  runAwaitsAnswer,
   shouldRenderSubmissionReply,
   stopReasonTurnId,
 } from "../src/lib/orchestratorTimeline";
@@ -96,5 +98,44 @@ describe("auth error guidance", () => {
     expect(description.kind).toBe("auth");
     expect(description.message).toContain("再ログイン");
     expect(description.message).toContain("別のエージェントに切り替え");
+  });
+});
+
+describe("runAwaitsAnswer", () => {
+  it("waits for an answer when a needs_input verdict asked a question", () => {
+    expect(runAwaitsAnswer({ status: "needs_input", paused_status: "", resume_requires_answer: true })).toBe(true);
+  });
+
+  it("keeps waiting after the user paused the question", () => {
+    expect(runAwaitsAnswer({ status: "paused", paused_status: "needs_input", resume_requires_answer: true })).toBe(true);
+  });
+
+  it("does not ask for an answer when a stop only needs a retry", () => {
+    expect(runAwaitsAnswer({ status: "needs_input", paused_status: "", resume_requires_answer: false })).toBe(false);
+  });
+
+  it("falls back to the status for runs saved before the flag existed", () => {
+    expect(runAwaitsAnswer({ status: "needs_input", paused_status: "" })).toBe(true);
+    expect(runAwaitsAnswer({ status: "running", paused_status: "" })).toBe(false);
+  });
+});
+
+describe("latestRunTurnId", () => {
+  const order = ["start", "follow-up", "later"];
+
+  it("puts the question in the latest turn holding the run's rows, below the summary", () => {
+    expect(latestRunTurnId(["start", "follow-up"], order, "start")).toBe("follow-up");
+  });
+
+  it("ignores the order the rows were created in", () => {
+    expect(latestRunTurnId(["follow-up", "start"], order, "start")).toBe("follow-up");
+  });
+
+  it("stays at the anchor when only the anchor turn has rows", () => {
+    expect(latestRunTurnId(["start"], order, "start")).toBe("start");
+  });
+
+  it("falls back to the anchor for a run without a visible turn", () => {
+    expect(latestRunTurnId(["orch-1"], order, "orch-1")).toBe("orch-1");
   });
 });

@@ -406,43 +406,6 @@ export const DiffViewerModal: React.FC<DiffViewerModalProps> = ({
             <button
               type="button"
               className="header-ghost-icon-btn"
-              disabled={actionsDisabled}
-              onClick={() => void handleVerify()}
-              title="Harness² Scripts & Guardrails + git diff --check による自動検証"
-            >
-              <IconBolt />
-              <span>{busyAction === "verify" ? "検証中..." : "Harness² 検証"}</span>
-            </button>
-            <button
-              type="button"
-              className="header-ghost-icon-btn"
-              disabled={actionsDisabled}
-              onClick={() => void handleCommit()}
-            >
-              <IconCommit />
-              <span>{busyAction === "commit" ? "コミット中..." : "コミット"}</span>
-            </button>
-            <button
-              type="button"
-              className="header-ghost-icon-btn"
-              disabled={actionsDisabled}
-              onClick={() => void handleCreatePr()}
-            >
-              <IconBranch />
-              <span>{busyAction === "pr" ? "作成中..." : "PR作成"}</span>
-            </button>
-            <button
-              type="button"
-              className="header-ghost-icon-btn"
-              disabled={actionsDisabled}
-              onClick={() => void handleMerge()}
-            >
-              <IconMerge />
-              <span>{busyAction === "merge" ? "マージ中..." : "Baseへマージ"}</span>
-            </button>
-            <button
-              type="button"
-              className="header-ghost-icon-btn"
               onClick={() =>
                 onOpenInExternalApp(
                   "antigravity",
@@ -464,6 +427,53 @@ export const DiffViewerModal: React.FC<DiffViewerModalProps> = ({
               <IconClose />
             </button>
           </div>
+        </div>
+
+        <div className="diff-modal-change-actions" data-testid="diff-modal-change-actions">
+          <div className="diff-modal-change-buttons">
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              disabled={actionsDisabled}
+              onClick={() => void handleVerify()}
+              title="Harness² Scripts & Guardrails + git diff --check による自動検証"
+            >
+              <IconBolt />
+              <span>{busyAction === "verify" ? "検証中..." : "Harness² 検証"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              disabled={actionsDisabled}
+              onClick={() => void handleCommit()}
+            >
+              <IconCommit />
+              <span>{busyAction === "commit" ? "コミット中..." : "コミット"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-primary-sm"
+              disabled={actionsDisabled}
+              onClick={() => void handleCreatePr()}
+            >
+              <IconBranch />
+              <span>{busyAction === "pr" ? "作成中..." : "PR作成"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              disabled={actionsDisabled}
+              onClick={() => void handleMerge()}
+            >
+              <IconMerge />
+              <span>{busyAction === "merge" ? "マージ中..." : "Baseへマージ"}</span>
+            </button>
+          </div>
+          {actionsDisabled && (
+            <span className="diff-modal-disabled-reason">
+              {activeDiff.loading ? "差分読み込み中は変更操作できません" : "操作を実行中です"}
+            </span>
+          )}
         </div>
 
         <div className="diff-modal-body">
@@ -597,21 +607,61 @@ export const DiffViewerModal: React.FC<DiffViewerModalProps> = ({
           )}
 
           {activeDiff.modifiedFiles.length > 0 && (
-            <div className="diff-file-pills">
-              {activeDiff.modifiedFiles.map((f) => (
-                <button
-                  key={f}
-                  type="button"
-                  className={`diff-file-pill ${selectedFile === f ? "active" : ""}`}
-                  onClick={() => {
-                    setSelectedFile(f);
-                    const target = fileBlockRefs.current[f];
-                    target?.scrollIntoView({ behavior: "smooth", block: "start" });
-                  }}
-                >
-                  {f}
-                </button>
-              ))}
+            <div className="diff-file-index-sticky" data-testid="diff-file-index-sticky">
+              <div className="diff-file-nav-bar">
+                <span className="diff-file-nav-current">
+                  ファイル目次 ({activeDiff.modifiedFiles.length}件)
+                  {selectedFile ? `: ${selectedFile}` : ""}
+                </span>
+                <div className="diff-file-nav-buttons">
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={activeDiff.modifiedFiles.length <= 1}
+                    onClick={() => {
+                      const idx = selectedFile ? activeDiff.modifiedFiles.indexOf(selectedFile) : 0;
+                      const prevIdx = idx > 0 ? idx - 1 : activeDiff.modifiedFiles.length - 1;
+                      const targetFile = activeDiff.modifiedFiles[prevIdx];
+                      if (!targetFile) return;
+                      setSelectedFile(targetFile);
+                      fileBlockRefs.current[targetFile]?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }}
+                  >
+                    前へ
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={activeDiff.modifiedFiles.length <= 1}
+                    onClick={() => {
+                      const idx = selectedFile ? activeDiff.modifiedFiles.indexOf(selectedFile) : -1;
+                      const nextIdx = (idx + 1) % activeDiff.modifiedFiles.length;
+                      const targetFile = activeDiff.modifiedFiles[nextIdx];
+                      if (!targetFile) return;
+                      setSelectedFile(targetFile);
+                      fileBlockRefs.current[targetFile]?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }}
+                  >
+                    次へ
+                  </button>
+                </div>
+              </div>
+              <div className="diff-file-pills">
+                {activeDiff.modifiedFiles.map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    className={`diff-file-pill ${selectedFile === f ? "active" : ""}`}
+                    onClick={() => {
+                      setSelectedFile(f);
+                      const target = fileBlockRefs.current[f];
+                      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 

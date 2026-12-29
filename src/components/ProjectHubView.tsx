@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { isImeComposingEvent } from "../lib/ime";
-import type { ResidentPermission, ResidentProjectStatus } from "../lib/residentAgent";
+import { MarkdownMessage } from "./MarkdownMessage";
 import type {
   ProjectKnowledgeKind,
   ProjectRecord,
@@ -34,15 +34,7 @@ export interface ProjectHubViewProps {
     linkedRepoPaths?: string[] | undefined;
     defaultAgent?: string | undefined;
     defaultApprovalMode?: string | undefined;
-    residentAgent?: {
-      enabled?: boolean | undefined;
-      permission?: ResidentPermission | undefined;
-      autoWorktreeReclaim?: boolean | undefined;
-    } | undefined;
-  }) => Promise<void>;
-  residentStatus?: ResidentProjectStatus | undefined;
-  residentPaused?: boolean | undefined;
-  onToggleResidentPause?: (() => void) | undefined;
+  }) => Promise<boolean>;
   onUpsertKnowledge: (payload: {
     projectId: string;
     key: string;
@@ -77,9 +69,6 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
   onOpenAllEpicsBoard,
   onOpenProjectArchives,
   onPickFolderForProject,
-  residentStatus,
-  residentPaused,
-  onToggleResidentPause,
 // eslint-disable-next-line complexity -- プロジェクトハブ設定・ナレッジ管理の統合ビューのため許容
 }) => {
   const [editingName, setEditingName] = useState(false);
@@ -91,19 +80,6 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
   const [repoInputDraft, setRepoInputDraft] = useState("");
   const [agentPopoverOpen, setAgentPopoverOpen] = useState(false);
   const [approvalPopoverOpen, setApprovalPopoverOpen] = useState(false);
-  const [residentPermPopoverOpen, setResidentPermPopoverOpen] = useState(false);
-
-  const residentCfg = project.residentAgent ?? {
-    enabled: false,
-    permission: "observe" as const,
-    autoWorktreeReclaim: false,
-  };
-  const residentPermLabel =
-    residentCfg.permission === "auto_fix"
-      ? "CI・レビュー自動修正"
-      : residentCfg.permission === "auto_resume"
-      ? "中断の自動再開"
-      : "監視・提案のみ";
 
   const [kKind, setKKind] = useState<ProjectKnowledgeKind>("note");
   const [kKey, setKKey] = useState("");
@@ -376,13 +352,17 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                         <IconClose />
                       </button>
                     </div>
-                    <div className="project-hub-k-content">{item.content}</div>
+                    <div className="project-hub-k-content">
+                      <MarkdownMessage text={item.content} />
+                    </div>
                   </div>
                 ))}
               </div>
             )}
 
-            <div className="project-hub-k-form">
+            <details className="project-hub-k-add-details">
+              <summary className="project-hub-k-add-summary">＋ ナレッジを追加・編集</summary>
+              <div className="project-hub-k-form">
               <div className="filter-pill-group">
                 {(["decision", "note", "doc_path", "url"] as const).map((kind) => (
                   <button
@@ -441,6 +421,7 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                 </button>
               </div>
             </div>
+            </details>
           </section>
         </div>
 
@@ -568,7 +549,11 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                   style={{ outline: "none" }}
                   onClick={() => setAgentPopoverOpen((v) => !v)}
                 >
-                  <span>{project.defaultAgent || "グローバル設定"}</span>
+                  <span>
+                    {project.defaultAgent
+                      ? `個別: ${project.defaultAgent}`
+                      : "グローバル設定を継承（有効）"}
+                  </span>
                 </button>
                 {agentPopoverOpen && (
                   <>
@@ -626,10 +611,10 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                 >
                   <span>
                     {project.defaultApprovalMode === "auto_approve"
-                      ? "自動承認"
+                      ? "個別: 自動承認"
                       : project.defaultApprovalMode === "ask_permission"
-                      ? "毎回確認"
-                      : "グローバル設定"}
+                      ? "個別: 毎回確認"
+                      : "グローバル設定を継承（有効）"}
                   </span>
                 </button>
                 {approvalPopoverOpen && (
@@ -675,113 +660,6 @@ export const ProjectHubView: React.FC<ProjectHubViewProps> = ({
                 )}
               </div>
             </div>
-
-            <div className="project-hub-setting-row">
-              <span>常駐監視</span>
-              <button
-                type="button"
-                data-testid="resident-enabled-toggle"
-                className={`project-hub-ghost-btn ${residentCfg.enabled ? "active" : ""}`}
-                style={{ outline: "none" }}
-                onClick={() =>
-                  void onUpdateProject({
-                    id: project.id,
-                    residentAgent: {
-                      enabled: !residentCfg.enabled,
-                      permission: residentCfg.permission,
-                    },
-                  })
-                }
-              >
-                <span>{residentCfg.enabled ? "有効" : "無効"}</span>
-              </button>
-            </div>
-
-            {residentCfg.enabled && (
-              <>
-                <div className="project-hub-setting-row">
-                  <span>常駐の権限範囲</span>
-                  <div className="project-hub-popover-anchor">
-                    <button
-                      type="button"
-                      data-testid="resident-permission-btn"
-                      className="project-hub-ghost-btn"
-                      style={{ outline: "none" }}
-                      onClick={() => setResidentPermPopoverOpen((v) => !v)}
-                    >
-                      <span>{residentPermLabel}</span>
-                    </button>
-                    {residentPermPopoverOpen && (
-                      <>
-                        <div
-                          className="popover-click-backdrop"
-                          onClick={() => setResidentPermPopoverOpen(false)}
-                        />
-                        <div
-                          className="codex-inline-popover project-hub-dropdown"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {(
-                            [
-                              { id: "observe", label: "監視・提案のみ" },
-                              { id: "auto_resume", label: "中断の自動再開" },
-                              { id: "auto_fix", label: "CI・レビュー自動修正" },
-                            ] as const
-                          ).map((opt) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              data-testid={`resident-perm-${opt.id}`}
-                              className="codex-submenu-item"
-                              style={{ outline: "none" }}
-                              onClick={() => {
-                                setResidentPermPopoverOpen(false);
-                                void onUpdateProject({
-                                  id: project.id,
-                                  residentAgent: {
-                                    enabled: true,
-                                    permission: opt.id,
-                                  },
-                                });
-                              }}
-                            >
-                              <span>{opt.label}</span>
-                              {residentCfg.permission === opt.id && (
-                                <span className="codex-check">
-                                  <IconCheck />
-                                </span>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div className="project-hub-setting-row">
-                  <span>
-                    {residentPaused
-                      ? "一時停止中"
-                      : residentStatus?.lastActionSummary ||
-                        (residentStatus?.watchedPrCount
-                          ? `PR ${residentStatus.watchedPrCount}件監視中`
-                          : "待機中")}
-                  </span>
-                  {onToggleResidentPause && (
-                    <button
-                      type="button"
-                      data-testid="resident-pause-toggle"
-                      className={`project-hub-ghost-btn ${residentPaused ? "active" : ""}`}
-                      style={{ outline: "none" }}
-                      onClick={onToggleResidentPause}
-                    >
-                      <span>{residentPaused ? "再開" : "停止"}</span>
-                    </button>
-                  )}
-                </div>
-              </>
-            )}
 
             <div className="project-hub-manage-actions">
               <button

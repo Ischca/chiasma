@@ -439,12 +439,17 @@ export const RightWorkspaceDock = React.memo<RightWorkspaceDockProps>((props) =>
             className={`right-collapsible-sidebar codex-right-dock ${
               resizingPane === "right" ? "resizing-now" : ""
             } ${rightPanelExpanded ? "expanded-dock" : ""}`}
+            data-testid="right-workspace-dock"
+            data-dock-expanded={rightPanelExpanded ? "true" : "false"}
+            data-dock-width-mode={
+              rightPanelExpanded ? "expanded" : rightPanelWidth ? "custom" : "default"
+            }
             style={
-              rightPanelWidth
+              rightPanelWidth && !rightPanelExpanded
                 ? {
-                    width: rightPanelWidth,
-                    minWidth: rightPanelWidth,
-                    maxWidth: rightPanelWidth,
+                    width: `min(${rightPanelWidth}px, max(260px, calc(100vw - var(--left-sidebar-width, 0px) - 320px)))`,
+                    minWidth: "260px",
+                    maxWidth: "max(260px, calc(100vw - var(--left-sidebar-width, 0px) - 320px))",
                   }
                 : undefined
             }
@@ -695,8 +700,23 @@ export const RightWorkspaceDock = React.memo<RightWorkspaceDockProps>((props) =>
                     </>
                   )}
                 </div>
+                {(rightPanelExpanded || rightPanelWidth !== null) && (
+                  <span
+                    className="right-dock-size-pill"
+                    data-testid="right-dock-size-state"
+                    title={
+                      rightPanelExpanded
+                        ? "右パネルを拡大表示中"
+                        : `右パネル幅を手動調整中 (${rightPanelWidth}px)`
+                    }
+                  >
+                    {rightPanelExpanded ? "拡大中" : "幅調整"}
+                  </span>
+                )}
                 <button
                   type="button"
+                  data-testid="right-dock-expand-btn"
+                  aria-pressed={rightPanelExpanded}
                   className={`codex-right-tabbar-icon-btn ${
                     rightPanelExpanded ? "active" : ""
                   }`}

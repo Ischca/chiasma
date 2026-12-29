@@ -1,5 +1,8 @@
 import React from "react";
 import { isImeComposingEvent } from "../lib/ime";
+import type { ChiaActivityState, ChiaStatusResponse } from "../lib/chia";
+import { ChiaResidentPresence } from "./ChiaResidentPresence";
+import type { WorkEntityActionHandler } from "./WorkEntityActionBar";
 import type {
   CenterMode,
   CompressedSessionCapsuleItem,
@@ -129,6 +132,8 @@ export interface LeftSidebarProps {
   isLeftFilterNonDefault: boolean;
   sidebarFilteredEpics: EpicGroup[];
   sidebarFilteredQuicks: QuickStandaloneSession[];
+  totalEpicsCount?: number | undefined;
+  totalQuicksCount?: number | undefined;
   getEpicStatusCategory: (ep: EpicGroup) => string;
   getQuickStatusCategory: (qs: QuickStandaloneSession) => string;
   renderSidebarEpicRow: (ep: EpicGroup, nested?: boolean) => React.ReactNode;
@@ -144,6 +149,11 @@ export interface LeftSidebarProps {
   providerStatuses: ProviderAuthQuotaStatus[];
   setIsSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setSettingsTab: React.Dispatch<React.SetStateAction<SettingsTabId>>;
+  chiaStatus: ChiaStatusResponse | null;
+  chiaActivity: ChiaActivityState;
+  /** Chia とセッションの操作の実行口。ボタンの一覧は WorkEntity.actions から作る。 */
+  onWorkEntityAction: WorkEntityActionHandler;
+  onOpenAttentionQueue: () => void;
 }
 
 // eslint-disable-next-line complexity -- 大規模既存左サイドバーコンポーネントのため段階的に分割予定
@@ -221,6 +231,8 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
     isLeftFilterNonDefault,
     sidebarFilteredEpics,
     sidebarFilteredQuicks,
+    totalEpicsCount,
+    totalQuicksCount,
     getEpicStatusCategory,
     getQuickStatusCategory,
     renderSidebarEpicRow,
@@ -329,6 +341,14 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
           </div>
         </div>
 
+        <ChiaResidentPresence
+          chiaStatus={props.chiaStatus}
+          chiaActivity={props.chiaActivity}
+          selected={centerMode === "chia"}
+          onWorkEntityAction={props.onWorkEntityAction}
+          onOpenAttentionQueue={props.onOpenAttentionQueue}
+        />
+
         <div className="sidebar-space-header">
           <div className="sidebar-space-title-group">
             <span
@@ -380,26 +400,45 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
 
         {/* Optional Quick Search Box in Left Sidebar */}
         {(leftSearchOpen || leftSearchQuery.trim() !== "") && (
-          <div className="sidebar-search-box">
-            <span className="sidebar-search-icon">
-              <IconSearch />
-            </span>
-            <input
-              type="text"
-              className="sidebar-search-input"
-              placeholder="プロジェクト・セッションを検索"
-              value={leftSearchQuery}
-              onChange={(e) => setLeftSearchQuery(e.target.value)}
-            />
-            {leftSearchQuery && (
-              <button
-                type="button"
-                className="sidebar-search-clear"
-                onClick={() => setLeftSearchQuery("")}
-              >
-                <IconClose />
-              </button>
-            )}
+          <div className="sidebar-search-wrap">
+            <div className="sidebar-search-box">
+              <span className="sidebar-search-icon">
+                <IconSearch />
+              </span>
+              <input
+                type="text"
+                data-testid="sidebar-search-input"
+                className="sidebar-search-input"
+                placeholder="プロジェクト・セッションを検索"
+                value={leftSearchQuery}
+                onChange={(e) => setLeftSearchQuery(e.target.value)}
+              />
+              {leftSearchQuery && (
+                <button
+                  type="button"
+                  data-testid="sidebar-search-clear"
+                  className="sidebar-search-clear"
+                  aria-label="検索語をクリア"
+                  onClick={() => setLeftSearchQuery("")}
+                >
+                  <IconClose />
+                </button>
+              )}
+            </div>
+            <div className="sidebar-search-meta" data-testid="sidebar-search-meta">
+              {leftSearchQuery.trim()
+                ? `一致: プロジェクト ${
+                    spaceProjects.filter((proj) => {
+                      const q = leftSearchQuery.trim().toLowerCase();
+                      if (proj.name.toLowerCase().includes(q)) return true;
+                      if (proj.id === projectsPayload.activeProjectId) {
+                        return sidebarFilteredEpics.length > 0 || sidebarFilteredQuicks.length > 0;
+                      }
+                      return false;
+                    }).length
+                  }/${spaceProjects.length} · Epic ${sidebarFilteredEpics.length}/${totalEpicsCount ?? sidebarFilteredEpics.length} · 単発 ${sidebarFilteredQuicks.length}/${totalQuicksCount ?? sidebarFilteredQuicks.length}`
+                : "対象: プロジェクト・Epic・単発セッション"}
+            </div>
           </div>
         )}
 
@@ -688,20 +727,46 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                 <span>新規プロジェクト作成</span>
               </button>
             </div>
-          ) : (
-            spaceProjects
-              .filter((proj) => {
-                const q = leftSearchQuery.trim().toLowerCase();
-                if (!q) return true;
-                if (proj.name.toLowerCase().includes(q)) return true;
-                if (proj.id === projectsPayload.activeProjectId) {
-                  return (
-                    sidebarFilteredEpics.length > 0 ||
-                    sidebarFilteredQuicks.length > 0
-                  );
-                }
-                return false;
-              })
+          ) : (() => {
+            const visibleSpaceProjects = spaceProjects.filter((proj) => {
+              const q = leftSearchQuery.trim().toLowerCase();
+              if (!q) return true;
+              if (proj.name.toLowerCase().includes(q)) return true;
+              if (proj.id === projectsPayload.activeProjectId) {
+                return sidebarFilteredEpics.length > 0 || sidebarFilteredQuicks.length > 0;
+              }
+              return false;
+            });
+            if (visibleSpaceProjects.length === 0) {
+              return (
+                <div
+                  className="sidebar-search-empty"
+                  data-testid="sidebar-search-empty"
+                  role="status"
+                >
+                  <div className="sidebar-search-empty-title">
+                    一致するプロジェクト・セッションはありません（0件）
+                  </div>
+                  <div className="sidebar-search-empty-desc">
+                    検索対象: プロジェクト・Epic・単発セッション
+                    {leftSearchQuery.trim() ? `（「${leftSearchQuery.trim()}」）` : ""}
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="sidebar-search-empty-clear"
+                    className="sidebar-project-create-inline-btn"
+                    style={{ outline: "none", marginTop: 8 }}
+                    onClick={() => {
+                      setLeftSearchQuery("");
+                      setLeftShowFilter("all");
+                    }}
+                  >
+                    <span>条件をクリア</span>
+                  </button>
+                </div>
+              );
+            }
+            return visibleSpaceProjects
               // eslint-disable-next-line complexity -- プロジェクト行の展開・メニュー・ステータスバッジ描画のため許容
               .map((proj) => {
                 const isActiveProj = proj.id === projectsPayload.activeProjectId;
@@ -1145,11 +1210,7 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                                     : ""
                                 }`}
                                 style={{ outline: "none" }}
-                                onClick={() => {
-                                  setSelectedQuickId(null);
-                                  setSelectedSubItemId(null);
-                                  setCenterMode("attention_queue");
-                                }}
+                                onClick={props.onOpenAttentionQueue}
                               >
                                 <IconLayers />
                                 <span>要対応</span>
@@ -1341,8 +1402,8 @@ export const LeftSidebar = React.memo<LeftSidebarProps>((props) => {
                     )}
                   </div>
                 );
-              })
-          )}
+              });
+          })()}
 
           {otherRunningProjects.length > 0 && (
             <div className="sidebar-bg-projects-section">

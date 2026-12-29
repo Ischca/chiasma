@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, BRIDGE_BASE_URL } from "../lib/api";
+import {
+  findMatchingDraftPr,
+  type MarkPrReadyTarget,
+  parseMergeCheckResult,
+  resolveGitActionTarget,
+  resolveSessionDraftPrNumber,
+  verifyConfirmedMarkPrReady,
+} from "../lib/worktreeGitTarget";
 import type {
   EpicGroup,
   EpicSubItem,
@@ -129,7 +137,7 @@ export interface RightChangesPaneProps {
     branch: string,
     worktreePath?: string
   ) => void;
-  handleMarkPrReady: (changeId: string) => void;
+  handleMarkPrReady: (target: string | MarkPrReadyTarget) => void;
   onQuoteDiffLine?: ((filePath: string, lineNum: number, lineContent: string) => void) | undefined;
   isWideDock?: boolean | undefined;
 }
@@ -288,30 +296,16 @@ function buildSplitDiffRows(rows: ParsedDiffRow[]): SplitDiffRow[] {
   return out;
 }
 
-function parseMergeCheckResponse(raw: unknown): {
+function parseMergeCheckResponse(
+  raw: unknown,
+  resOk = true,
+  httpStatus?: number
+): {
   conflicts: string[];
   errorMessage: string | null;
 } {
-  if (!isChangesRecord(raw)) {
-    return { conflicts: [], errorMessage: null };
-  }
-  const conflictsRaw = raw["conflicts"];
-  const conflicts = Array.isArray(conflictsRaw)
-    ? conflictsRaw.filter((c): c is string => typeof c === "string")
-    : [];
-  if (Boolean(raw["has_conflicts"]) && conflicts.length > 0) {
-    return { conflicts, errorMessage: null };
-  }
-  if (raw["status"] === "error") {
-    return {
-      conflicts: [],
-      errorMessage:
-        typeof raw["error"] === "string" && raw["error"]
-          ? raw["error"]
-          : "マージコンフリクトの確認に失敗しました",
-    };
-  }
-  return { conflicts: [], errorMessage: null };
+  const parsed = parseMergeCheckResult(raw, resOk, httpStatus);
+  return { conflicts: parsed.conflicts, errorMessage: parsed.errorMessage };
 }
 
 const SplitDiffCell: React.FC<{
@@ -437,7 +431,9 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
 // eslint-disable-next-line complexity -- 大規模既存変更ペインコンポーネントのため段階的に分割予定
 }) => {
   const treeSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const diffMainRef = useRef<HTMLDivElement | null>(null);
   const [diffViewMode, setDiffViewMode] = useState<"unified" | "split">("unified");
+  const [diffContainerWidth, setDiffContainerWidth] = useState<number>(0);
   const [perFileDiffs, setPerFileDiffs] = useState<Record<string, string>>({});
   const [perFileLoading, setPerFileLoading] = useState<boolean>(false);
   const [stagingFile, setStagingFile] = useState<string | null>(null);
@@ -445,14 +441,54 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
   const [mergeChecking, setMergeChecking] = useState<boolean>(false);
   const [mergeConflictFiles, setMergeConflictFiles] = useState<string[]>([]);
   const [mergeCheckError, setMergeCheckError] = useState<string | null>(null);
+  const [pendingGitAction, setPendingGitAction] = useState<
+    | "create_pr"
+    | "merge_base"
+    | (MarkPrReadyTarget & { kind: "mark_pr_ready"; targetLabel: string })
+    | null
+  >(null);
 
   useEffect(() => {
+    const el = diffMainRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const updateWidth = () => {
+      const next = Math.round(el.getBoundingClientRect().width);
+      setDiffContainerWidth(next);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [rightChangesDiff, activeTab.kind]);
+
+  const gitTarget = resolveGitActionTarget({
+    activeQuickSession,
+    focusedSubItem,
+    activeEpic,
+    epics: activeEpic ? [activeEpic] : [],
+    workspaceInfo,
+    currentWorktreeBranch,
+    currentWorktreePath,
+  });
+  const resolvedBaseBranch = gitTarget.baseBranch;
+  const matchingDraftPr = findMatchingDraftPr({
+    activeEpic,
+    activeQuickSession,
+    focusedSubItem,
+    branch: gitTarget.branch,
+  });
+  const mergeTargetKey = `${gitTarget.sessionId || ""}::${gitTarget.epicId || ""}::${gitTarget.worktreePath}::${gitTarget.branch}::${resolvedBaseBranch}`;
+  const mergeCheckTargetRef = useRef<string>(mergeTargetKey);
+  mergeCheckTargetRef.current = mergeTargetKey;
+  const mergeCheckSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    mergeCheckSeqRef.current += 1;
+    setMergeChecking(false);
     setMergeConflictFiles([]);
     setMergeCheckError(null);
-  }, [currentWorktreeBranch, currentWorktreePath]);
-
-  const resolvedBaseBranch =
-    workspaceInfo.baseBranch || workspaceInfo.currentBranch || "main";
+    setPendingGitAction(null);
+  }, [mergeTargetKey]);
 
   const handleGenerateCommitMessage = async () => {
     if (generatingCommitMsg || !currentWorktreePath) return;
@@ -484,8 +520,27 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
     }
   };
 
+  const extractPrBranchContext = (
+    details: PrDetailsState | null | undefined,
+    branch: string
+  ) => {
+    if (!details || details.branch !== branch) {
+      return { prHeadBranches: undefined, latestBranchPrNumber: undefined, prFetchError: undefined };
+    }
+    const num = details.data?.number;
+    return {
+      prHeadBranches: num ? { [num]: details.branch } : undefined,
+      latestBranchPrNumber: num,
+      prFetchError: details.error || undefined,
+    };
+  };
+
   const handleMergeWithConflictCheck = async () => {
     if (mergeChecking || !currentWorktreeBranch) return;
+    const requestTargetKey = mergeTargetKey;
+    const requestSeq = ++mergeCheckSeqRef.current;
+    const isStale = () =>
+      mergeCheckSeqRef.current !== requestSeq || mergeCheckTargetRef.current !== requestTargetKey;
     setMergeChecking(true);
     setMergeConflictFiles([]);
     setMergeCheckError(null);
@@ -498,8 +553,9 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
           base_branch: resolvedBaseBranch,
         }),
       });
-      const raw: unknown = await res.json();
-      const parsed = parseMergeCheckResponse(raw);
+      const raw: unknown = await res.json().catch(() => null);
+      if (isStale()) return;
+      const parsed = parseMergeCheckResponse(raw, res.ok, res.status);
       if (parsed.conflicts.length > 0) {
         setMergeConflictFiles(parsed.conflicts);
         return;
@@ -508,15 +564,14 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
         setMergeCheckError(parsed.errorMessage);
         return;
       }
-      handleMergeWorktreeToBase(
-        currentWorktreeBranch,
-        activeQuickSession?.id || focusedSubItem?.id,
-        activeEpic?.id
-      );
+      setPendingGitAction("merge_base");
     } catch {
+      if (isStale()) return;
       setMergeCheckError("マージコンフリクトの確認に失敗しました");
     } finally {
-      setMergeChecking(false);
+      if (!isStale()) {
+        setMergeChecking(false);
+      }
     }
   };
 
@@ -651,6 +706,11 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
     promptTextareaRef.current?.focus();
   };
 
+  const isNarrowDiffWidth = diffContainerWidth > 0 && diffContainerWidth < 520;
+  const effectiveDiffViewMode: "unified" | "split" = isNarrowDiffWidth
+    ? "unified"
+    : diffViewMode;
+
   const resolvedFileBlock =
     matchedAggregateBlock || perFileDiffs[perFileCacheKey] || "";
   const parsedDiffRows = useMemo(
@@ -658,8 +718,17 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
     [resolvedFileBlock]
   );
   const splitDiffRows = useMemo(
-    () => (diffViewMode === "split" ? buildSplitDiffRows(parsedDiffRows) : []),
-    [diffViewMode, parsedDiffRows]
+    () =>
+      effectiveDiffViewMode === "split" ? buildSplitDiffRows(parsedDiffRows) : [],
+    [effectiveDiffViewMode, parsedDiffRows]
+  );
+  const totalAdditions = useMemo(
+    () => (rightChangesDiff?.fileStats ?? []).reduce((acc, s) => acc + s.additions, 0),
+    [rightChangesDiff?.fileStats]
+  );
+  const totalDeletions = useMemo(
+    () => (rightChangesDiff?.fileStats ?? []).reduce((acc, s) => acc + s.deletions, 0),
+    [rightChangesDiff?.fileStats]
   );
   const statByPath = useMemo(() => {
     const map = new Map<string, ExtendedFileStat>();
@@ -863,101 +932,219 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
                             <span>{generatingCommitMsg ? "生成中..." : "AI生成"}</span>
                           </button>
                         </div>
-                        <div className="codex-changes-notice-actions">
-                          <button
-                            type="button"
-                            className="codex-changes-notice-btn"
-                            disabled={!hasUncommittedChanges}
-                            title={
-                              hasUncommittedChanges
-                                ? "未コミットの変更をコミット"
-                                : "未コミットの変更はありません"
-                            }
-                            onClick={() =>
-                              handleCommitWorktree({
-                                worktreePath: currentWorktreePath,
-                                branch: currentWorktreeBranch,
-                                title:
-                                  activeQuickSession?.title ||
-                                  focusedSubItem?.title ||
-                                  workspaceInfo.repoName,
-                                sessionId:
-                                  activeQuickSession?.id || focusedSubItem?.id,
-                                epicId: activeEpic?.id,
-                                message: rightCommitMessage,
-                              })
-                            }
+                        <div
+                          className="changes-git-summary-strip"
+                          data-testid="changes-git-target-summary"
+                        >
+                          <span
+                            className="changes-git-summary-branch"
+                            title={`${currentWorktreeBranch} → ${resolvedBaseBranch}`}
                           >
-                            コミット ({uncommittedModFiles.length})
-                          </button>
-                          <button
-                            type="button"
-                            className="codex-changes-notice-btn"
-                            onClick={() =>
-                              handleCreatePrFromWorktree(
-                                currentWorktreePath,
-                                currentWorktreeBranch,
-                                activeQuickSession?.title ||
-                                  focusedSubItem?.title ||
-                                  workspaceInfo.repoName,
-                                activeQuickSession?.id || focusedSubItem?.id,
-                                activeEpic?.id
-                              )
-                            }
-                          >
-                            PR作成
-                          </button>
-                          <button
-                            type="button"
-                            className="codex-changes-notice-btn"
-                            disabled={mergeChecking}
-                            onClick={() => void handleMergeWithConflictCheck()}
-                          >
-                            {mergeChecking ? "確認中..." : "baseへマージ"}
-                          </button>
-                          <button
-                            type="button"
-                            className="codex-changes-notice-btn"
-                            aria-expanded={prDetailsOpen}
-                            onClick={() => {
-                              if (!prDetailsOpen) {
-                                setPrDetailsOpen(true);
-                                if (
-                                  !prDetailsState ||
-                                  prDetailsState.branch !== currentWorktreeBranch
-                                ) {
-                                  handleLoadPrDetails(
-                                    currentWorktreeBranch,
-                                    currentWorktreePath
-                                  );
-                                }
-                              } else {
-                                setPrDetailsOpen(false);
+                            対象: {currentWorktreeBranch} → {resolvedBaseBranch}
+                          </span>
+                          <span className="changes-git-summary-stats">
+                            <span>{modFiles.length}ファイル</span>
+                            <span className="diff-plus">+{totalAdditions}</span>
+                            <span className="diff-minus">-{totalDeletions}</span>
+                          </span>
+                        </div>
+                        <div className="changes-action-groups">
+                          <div className="changes-action-group-publish">
+                            <button
+                              type="button"
+                              className="codex-changes-notice-btn"
+                              disabled={!hasUncommittedChanges}
+                              title={
+                                hasUncommittedChanges
+                                  ? "未コミットの変更をコミット"
+                                  : "未コミットの変更はありません"
                               }
-                            }}
-                          >
-                            PR確認
-                          </button>
-                          {(() => {
-                            const draftPr = activeEpic?.changes.find(
-                              (c) =>
-                                !c.readyMarked &&
-                                (c.id === `chg-${focusedSubItem?.id}` ||
-                                  c.repoAndPr.includes(currentWorktreeBranch) ||
-                                  c.ciStatus === "draft")
-                            );
-                            if (!draftPr) return null;
-                            return (
+                              onClick={() =>
+                                handleCommitWorktree({
+                                  worktreePath: currentWorktreePath,
+                                  branch: currentWorktreeBranch,
+                                  title:
+                                    activeQuickSession?.title ||
+                                    focusedSubItem?.title ||
+                                    workspaceInfo.repoName,
+                                  sessionId:
+                                    activeQuickSession?.id || focusedSubItem?.id,
+                                  epicId: activeEpic?.id,
+                                  message: rightCommitMessage,
+                                })
+                              }
+                            >
+                              コミット ({uncommittedModFiles.length})
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="changes-create-pr-btn"
+                              className="codex-changes-notice-btn is-impactful"
+                              onClick={() => setPendingGitAction("create_pr")}
+                            >
+                              PR作成
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="changes-merge-base-btn"
+                              className="codex-changes-notice-btn is-impactful"
+                              disabled={mergeChecking}
+                              onClick={() => void handleMergeWithConflictCheck()}
+                            >
+                              {mergeChecking ? "確認中..." : "baseへマージ"}
+                            </button>
+                            {matchingDraftPr && (
                               <button
                                 type="button"
+                                data-testid="changes-mark-ready-btn"
                                 className="codex-changes-notice-btn"
-                                onClick={() => handleMarkPrReady(draftPr.id)}
+                                onClick={() => {
+                                  const { prHeadBranches, latestBranchPrNumber, prFetchError } =
+                                    extractPrBranchContext(prDetailsState, gitTarget.branch);
+                                  if (prFetchError) {
+                                    setPendingGitAction(null);
+                                    setMergeCheckError(
+                                      "PR の最新状態の取得に失敗したため Ready 操作を中止しました"
+                                    );
+                                    return;
+                                  }
+                                  const resolvedPrNumber = resolveSessionDraftPrNumber(
+                                    matchingDraftPr,
+                                    focusedSubItem,
+                                    {
+                                      branch: gitTarget.branch,
+                                      prHeadBranches,
+                                      latestBranchPrNumber,
+                                      prFetchError,
+                                    }
+                                  );
+                                  if (resolvedPrNumber === undefined) {
+                                    setPendingGitAction(null);
+                                    setMergeCheckError(
+                                      matchingDraftPr.prNumber === undefined && !prHeadBranches
+                                        ? "対象ブランチの Draft PR 番号を一意に特定できないため Ready 操作を中止しました。「PR確認」で対象 PR を取得してください"
+                                        : "対象ブランチの Draft PR 番号を一意に特定できないため Ready 操作を中止しました"
+                                    );
+                                    return;
+                                  }
+                                  setPendingGitAction({
+                                    kind: "mark_pr_ready",
+                                    changeId: matchingDraftPr.id,
+                                    epicId: gitTarget.epicId,
+                                    sessionId: gitTarget.sessionId,
+                                    branch: gitTarget.branch,
+                                    prNumber: resolvedPrNumber,
+                                    targetLabel:
+                                      matchingDraftPr.repoAndPr || matchingDraftPr.title,
+                                  });
+                                }}
                               >
                                 Ready にする
                               </button>
-                            );
-                          })()}
+                            )}
+                          </div>
+                          <div className="changes-action-group-inspect">
+                            <button
+                              type="button"
+                              className="codex-changes-notice-btn"
+                              aria-expanded={prDetailsOpen}
+                              onClick={() => {
+                                if (!prDetailsOpen) {
+                                  setPrDetailsOpen(true);
+                                  if (
+                                    !prDetailsState ||
+                                    prDetailsState.branch !== currentWorktreeBranch
+                                  ) {
+                                    handleLoadPrDetails(
+                                      currentWorktreeBranch,
+                                      currentWorktreePath
+                                    );
+                                  }
+                                } else {
+                                  setPrDetailsOpen(false);
+                                }
+                              }}
+                            >
+                              PR確認
+                            </button>
+                          </div>
                         </div>
+                        {pendingGitAction && (
+                          <div
+                            className="changes-confirm-bar"
+                            data-testid="changes-action-confirm"
+                            role="region"
+                            aria-label="Git 操作の確認"
+                          >
+                            <div className="changes-confirm-title">
+                              {pendingGitAction === "merge_base"
+                                ? "base へマージを実行しますか？（コンフリクトなし）"
+                                : pendingGitAction === "create_pr"
+                                  ? "PR 作成を実行しますか？"
+                                  : "PR を Ready for Review に変更しますか？"}
+                            </div>
+                            <div className="changes-confirm-detail">
+                              {typeof pendingGitAction === "object"
+                                ? `対象: #${pendingGitAction.prNumber ?? "?"} · ${pendingGitAction.targetLabel}（ブランチ: ${pendingGitAction.branch ?? gitTarget.branch}）`
+                                : `対象: ${currentWorktreeBranch} → ${resolvedBaseBranch}（${modFiles.length}ファイル / +${totalAdditions} -${totalDeletions}）`}
+                            </div>
+                            <div className="changes-confirm-actions">
+                              <button
+                                type="button"
+                                className="btn-secondary-sm"
+                                data-testid="changes-confirm-cancel"
+                                onClick={() => setPendingGitAction(null)}
+                              >
+                                キャンセル
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-primary-sm"
+                                data-testid="changes-confirm-execute"
+                                onClick={() => {
+                                  const action = pendingGitAction;
+                                  setPendingGitAction(null);
+                                  if (action === "merge_base") {
+                                    handleMergeWorktreeToBase(
+                                      gitTarget.branch,
+                                      gitTarget.sessionId,
+                                      gitTarget.epicId
+                                    );
+                                    return;
+                                  }
+                                  if (typeof action === "object") {
+                                    const { prHeadBranches, latestBranchPrNumber, prFetchError } =
+                                      extractPrBranchContext(prDetailsState, gitTarget.branch);
+                                    const verified = verifyConfirmedMarkPrReady({
+                                      action,
+                                      gitTarget,
+                                      matchingDraftPr,
+                                      focusedSubItem,
+                                      prHeadBranches,
+                                      latestBranchPrNumber,
+                                      prFetchError,
+                                    });
+                                    if (!verified.ok) {
+                                      setMergeCheckError(verified.reason);
+                                      return;
+                                    }
+                                    handleMarkPrReady(verified.target);
+                                    return;
+                                  }
+                                  handleCreatePrFromWorktree(
+                                    gitTarget.worktreePath,
+                                    gitTarget.branch,
+                                    gitTarget.title,
+                                    gitTarget.sessionId,
+                                    gitTarget.epicId
+                                  );
+                                }}
+                              >
+                                実行する
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1328,7 +1515,7 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
                         </div>
                       )}
 
-                      <div className="codex-split-main">
+                      <div className="codex-split-main" ref={diffMainRef}>
                         {/* File Diff Header */}
                         <div className="codex-diff-file-header">
                           <div className="codex-diff-file-left">
@@ -1379,7 +1566,8 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
                             <div className="codex-diff-mode-toggle" role="group" aria-label="差分表示形式">
                               <button
                                 type="button"
-                                className={`codex-diff-mini-btn ${diffViewMode === "unified" ? "active" : ""}`}
+                                data-testid="diff-mode-unified-btn"
+                                className={`codex-diff-mini-btn ${effectiveDiffViewMode === "unified" ? "active" : ""}`}
                                 onClick={() => setDiffViewMode("unified")}
                                 title="Unified 表示"
                               >
@@ -1387,13 +1575,26 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
                               </button>
                               <button
                                 type="button"
-                                className={`codex-diff-mini-btn ${diffViewMode === "split" ? "active" : ""}`}
+                                data-testid="diff-mode-split-btn"
+                                className={`codex-diff-mini-btn ${effectiveDiffViewMode === "split" ? "active" : ""}`}
                                 onClick={() => setDiffViewMode("split")}
-                                title="Split 表示"
+                                title={
+                                  isNarrowDiffWidth
+                                    ? "幅が狭いため Unified を優先表示中（広げると Split に切り替わります）"
+                                    : "Split 表示"
+                                }
                               >
                                 Split
                               </button>
                             </div>
+                            {isNarrowDiffWidth && diffViewMode === "split" && (
+                              <span
+                                className="codex-diff-auto-unified-hint"
+                                data-testid="diff-auto-unified-hint"
+                              >
+                                狭幅のため Unified 表示中
+                              </span>
+                            )}
                             {modFiles.includes(activeDiffFile) && (
                               <button
                                 type="button"
@@ -1454,7 +1655,7 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
                         )}
 
                         {/* Dual-Line-Number Highlighted Diff Rows */}
-                        <div className="codex-inline-diff-list">
+                        <div className="codex-inline-diff-list" style={{ overflowX: "auto" }}>
                           {perFileLoading && parsedDiffRows.length === 0 ? (
                             <div className="codex-diff-empty-state">
                               差分を読み込み中...
@@ -1463,7 +1664,7 @@ export const RightChangesPane = React.memo<RightChangesPaneProps>(({
                             <div className="codex-diff-empty-state">
                               変更差分はありません
                             </div>
-                          ) : diffViewMode === "split" ? (
+                          ) : effectiveDiffViewMode === "split" ? (
                             <div className="codex-diff-split-grid">
                               {splitDiffRows.map((row, rIdx) => (
                                 <SplitDiffRowItem

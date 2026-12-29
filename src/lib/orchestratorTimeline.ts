@@ -36,3 +36,29 @@ export function stopReasonTurnId(
   if (!latest || latest.id === run.trigger_log_id || !visibleTurnIds.has(latest.id)) return undefined;
   return activityAfterIds.has(latest.id) ? undefined : latest.id;
 }
+
+type AnswerState = Pick<OrchestratorRun, "status" | "paused_status" | "resume_requires_answer">;
+
+/** The run is stopped on a decision only the user can make, so resuming needs an answer. */
+export function runAwaitsAnswer(run: AnswerState): boolean {
+  const waiting = run.status === "needs_input" || (run.status === "paused" && run.paused_status === "needs_input");
+  return run.resume_requires_answer ?? waiting;
+}
+
+/**
+ * The visible turn whose rows come last among the run's rows. The pending question goes there,
+ * right after the plan or review summary that points to it; the run card stays at the anchor turn,
+ * which a long run or a follow-up instruction pushes far above.
+ */
+export function latestRunTurnId(
+  turnIdsWithRows: Iterable<string>,
+  visibleTurnOrder: readonly string[],
+  anchor: string
+): string {
+  const used = new Set(turnIdsWithRows);
+  for (let i = visibleTurnOrder.length - 1; i >= 0; i--) {
+    const id = visibleTurnOrder[i];
+    if (id !== undefined && used.has(id)) return id;
+  }
+  return anchor;
+}

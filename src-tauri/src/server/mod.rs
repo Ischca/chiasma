@@ -7,6 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod browser_routes;
+mod github_cache;
+mod github_pr_merge_routes;
 mod harness_routes;
 mod missing_worktree;
 pub(crate) mod pr_watch_routes;
@@ -74,7 +76,7 @@ impl LocalBridgeServer {
         let goal_state = Arc::clone(&state);
         std::thread::spawn(move || loop {
             {
-                let (lock, cvar) = &goal_state.tick_wakeup;
+                let (lock, cvar) = &*goal_state.tick_wakeup;
                 let mut pending = lock_or_recover(lock);
                 if !*pending {
                     let (guard, _) = cvar
@@ -1134,9 +1136,20 @@ impl LocalBridgeServer {
         raw_target: &str,
         body: &str,
     ) -> String {
+        let started = std::time::Instant::now();
         let (path, _query) = raw_target
             .split_once('?')
             .unwrap_or((raw_target, ""));
+        let response = Self::route_api(state, method, path, raw_target, body);
+        agent_kanban_core::metrics::observe_latency(
+            "bridge.request",
+            agent_kanban_core::metrics::Label::route(method, path),
+            started.elapsed(),
+        );
+        response
+    }
+
+    fn route_api(state: &DesktopAppState, method: &str, path: &str, raw_target: &str, body: &str) -> String {
         Self::route_workspace(state, method, path, raw_target, body)
             .or_else(|| Self::route_projects(state, method, path, raw_target, body))
             .or_else(|| Self::route_worktree(state, method, path, raw_target, body))

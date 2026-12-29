@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ExecutionError } from "./ExecutionError";
-import { findFailureDiagnostic, isGenericExitError } from "../lib/executionError";
-import { shouldRenderSubmissionReply, stopReasonTurnId } from "../lib/orchestratorTimeline";
+import { describeExecutionError, findFailureDiagnostic, isGenericExitError } from "../lib/executionError";
+import { latestRunTurnId, runAwaitsAnswer, shouldRenderSubmissionReply, stopReasonTurnId } from "../lib/orchestratorTimeline";
 import { appendStreamLogEntries, collectDelegatedSubagents, isAssistantReplyEntry, matchToolResults, processIncomingStreamEvents, type DelegatedSubagent } from "../lib/sessionStream";
 import type {
   AgentKind,
@@ -29,7 +29,6 @@ import {
   IconAlertTriangle,
   IconChevronDown,
   IconClock,
-  IconCopy,
   IconDiff,
   IconInfo,
   IconLightbulb,
@@ -41,6 +40,7 @@ import {
 import { GoalPanel, type ContinuousGoal, type GoalSessionConfig } from "./GoalPanel";
 import { GoalApprovalCards } from "./GoalApprovalCards";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ConversationAssistantRow, ConversationCopyButton, ConversationUserBubble } from "./conversation/ConversationBubbles";
 import { ReplyPolishBadge } from "./ReplyPolishBadge";
 import { useReplyPolish } from "../hooks/useReplyPolish";
 import { ReplyTurnProvider } from "../lib/replyHooks/ReplyPolishContext";
@@ -51,6 +51,7 @@ import { SubagentPane, type SubagentPaneGroup } from "./SubagentPane";
 import { activityReply } from "../lib/managedActivityReply";
 import { collectDelegatedTasks, collectOrchestratorTasks, withDelegatedExecutions, type SubagentExecution } from "../lib/subagentTasks";
 import {
+  OrchestratorQuestionPanel,
   OrchestratorRunCard,
   OrchestratorRunControls,
   type OrchestratorActivity,
@@ -217,22 +218,29 @@ const ORDERED_LOG_ARRAYS = new WeakSet<SessionLogEntry[]>();
 const INITIAL_VISIBLE_TURNS = 24;
 const LOAD_MORE_TURNS_STEP = 24;
 
+function isAssistantAgentReply(entry: SessionLogEntry | undefined): entry is SessionLogEntry {
+  return Boolean(entry && entry.role === "assistant" && entry.eventKind === "agent_message");
+}
+
+function sameReplyScope(prev: SessionLogEntry, entry: SessionLogEntry): boolean {
+  const pidMatches =
+    prev.streamPid === undefined || entry.streamPid === undefined || prev.streamPid === entry.streamPid;
+  return (
+    prev.turnId === entry.turnId &&
+    prev.managedRun === entry.managedRun &&
+    prev.orchestratorWorker === entry.orchestratorWorker &&
+    pidMatches
+  );
+}
+
 function isOutOfOrderDeltaPair(
   prev: SessionLogEntry | undefined,
   entry: SessionLogEntry
 ): boolean {
-  if (!prev) return false;
-  return (
-    prev.role === "assistant" &&
-    prev.eventKind === "agent_message" &&
-    prev.id.includes("-delta-") &&
-    prev.turnId === entry.turnId &&
-    prev.managedRun === entry.managedRun &&
-    prev.orchestratorWorker === entry.orchestratorWorker &&
-    prev.streamPid === entry.streamPid &&
-    entry.role === "assistant" &&
-    entry.eventKind === "agent_message"
-  );
+  if (!isAssistantAgentReply(prev) || !isAssistantAgentReply(entry)) return false;
+  if (!sameReplyScope(prev, entry)) return false;
+  if (prev.id.includes("-delta-")) return true;
+  return !entry.id.includes("-delta-") && Boolean(entry.content.trim()) && prev.content.trim() === entry.content.trim();
 }
 
 function isStreamLogOrdered(logs: SessionLogEntry[]): boolean {
@@ -316,50 +324,44 @@ const ResponseGroupAssistantRow: React.FC<{
 }> = ({ fullText, author, onCopyText, onFeedback, onA2UIAction, isRunning, live, batchKey }) => {
   const reply = useReplyPolish({ text: fullText, live, batchKey });
   return (
-  <div className="chat-msg-row assistant">
-    {author && <div className="chat-assistant-meta"><span>{author}</span></div>}
-    <div className="chat-assistant-body">
-      <MarkdownMessage
-        text={reply.displayText}
-        onA2UIAction={onA2UIAction}
-        isActionDisabled={isRunning}
-      />
-    </div>
-    <div className="chat-assistant-actions">
-      <button
-        type="button"
-        className="chat-action-icon-btn"
-        onClick={() => onCopyText(reply.displayText)}
-        title="コピー"
-        aria-label="応答をコピー"
-      >
-        <IconCopy />
-      </button>
-      {author && onFeedback && (
+    <ConversationAssistantRow
+      meta={author ? <span>{author}</span> : undefined}
+      body={
+        <MarkdownMessage
+          text={reply.displayText}
+          onA2UIAction={onA2UIAction}
+          isActionDisabled={isRunning}
+        />
+      }
+      actions={
         <>
-          <button
-            type="button"
-            className="chat-action-icon-btn"
-            onClick={() => onFeedback("up")}
-            title="良い応答"
-            aria-label="良い応答"
-          >
-            <IconThumbUp />
-          </button>
-          <button
-            type="button"
-            className="chat-action-icon-btn"
-            onClick={() => onFeedback("down")}
-            title="改善が必要"
-            aria-label="改善が必要"
-          >
-            <IconThumbDown />
-          </button>
+          <ConversationCopyButton onCopy={() => onCopyText(reply.displayText)} />
+          {author && onFeedback && (
+            <>
+              <button
+                type="button"
+                className="chat-action-icon-btn"
+                onClick={() => onFeedback("up")}
+                title="良い応答"
+                aria-label="良い応答"
+              >
+                <IconThumbUp />
+              </button>
+              <button
+                type="button"
+                className="chat-action-icon-btn"
+                onClick={() => onFeedback("down")}
+                title="改善が必要"
+                aria-label="改善が必要"
+              >
+                <IconThumbDown />
+              </button>
+            </>
+          )}
+          <ReplyPolishBadge view={reply} />
         </>
-      )}
-      <ReplyPolishBadge view={reply} />
-    </div>
-  </div>
+      }
+    />
   );
 };
 
@@ -418,7 +420,7 @@ const ResponseGroupRow = React.memo<ResponseGroupRowProps>(({
           <span className="chat-tool-chevron"><IconChevronDown /></span>
           <span className="chat-tool-cmd">{e.toolCommand}</span>
           {pending && <span>実行中</span>}
-          {toolResult?.isError && <span className="chat-turn-history-errors">エラー</span>}
+          {toolResult?.isError && <span className="chat-tool-error-note">失敗</span>}
         </summary>
         <pre className="chat-tool-output">
           {toolResult ? toolResult.content || "出力なし" : pending ? "結果を待っています" : "結果なし"}
@@ -498,13 +500,31 @@ const ResponseGroupRow = React.memo<ResponseGroupRowProps>(({
   }
 
   if (isErrorEntry(e)) {
+    const desc = describeExecutionError(e.content);
+    const hasDetails = Boolean(desc.source && desc.source !== desc.message);
     return (
       <div className="chat-error-card">
         <div className="chat-error-title">
           <IconXCircle />
-          <span>実行エラー</span>
+          <span>{desc.title}</span>
         </div>
-        <pre className="chat-error-body">{e.content}</pre>
+        <div className="chat-error-summary-grid">
+          <p className="chat-error-message">
+            <span className="chat-error-field-label">原因:</span> {desc.message}
+          </p>
+          <p className="chat-error-impact">
+            <span className="chat-error-field-label">影響:</span> {desc.impact}
+          </p>
+          <p className="chat-error-next">
+            <span className="chat-error-field-label">対応先:</span> {desc.nextAction}
+          </p>
+        </div>
+        {hasDetails && (
+          <details className="chat-error-details">
+            <summary>技術詳細（原文）</summary>
+            <pre className="chat-error-body">{desc.source}</pre>
+          </details>
+        )}
       </div>
     );
   }
@@ -689,38 +709,36 @@ const UserTurnBubble = React.memo<{
   onResendCancelled?: ((turnId: string) => void) | undefined;
   onPreviewImage: (img: { src: string; name: string }) => void;
 }>(({ turnKey, user, delivery, onSendQueuedNow, onResendCancelled, onPreviewImage }) => (
-  <div className="chat-msg-row user">
-    <div className="chat-user-bubble">
-      {user.images && user.images.length > 0 && (
-        <div className="codex-message-images">
-          {user.images.map((img) => {
-            const src = resolveChatImageSrc(img);
-            if (!src) return null;
-            return (
-              <button
-                key={img.id}
-                type="button"
-                className="chat-image-button"
-                aria-label={`${img.name}を拡大`}
-                onClick={() => onPreviewImage({ src, name: img.name })}
-              >
-                <img src={src} alt={img.name} />
-              </button>
-            );
-          })}
-        </div>
-      )}
-      <MarkdownMessage text={formatUserMessageContent(user.content, Boolean(user.images?.length))} />
-      <TurnDeliveryStatus
-        turnKey={turnKey}
-        queuedTurn={user.queuedTurn}
-        cancelledBeforeStart={user.cancelledBeforeStart}
-        onSendQueuedNow={onSendQueuedNow}
-        onResendCancelled={onResendCancelled}
-        delivery={delivery}
-      />
-    </div>
-  </div>
+  <ConversationUserBubble>
+    {user.images && user.images.length > 0 && (
+      <div className="codex-message-images">
+        {user.images.map((img) => {
+          const src = resolveChatImageSrc(img);
+          if (!src) return null;
+          return (
+            <button
+              key={img.id}
+              type="button"
+              className="chat-image-button"
+              aria-label={`${img.name}を拡大`}
+              onClick={() => onPreviewImage({ src, name: img.name })}
+            >
+              <img src={src} alt={img.name} />
+            </button>
+          );
+        })}
+      </div>
+    )}
+    <MarkdownMessage text={formatUserMessageContent(user.content, Boolean(user.images?.length))} />
+    <TurnDeliveryStatus
+      turnKey={turnKey}
+      queuedTurn={user.queuedTurn}
+      cancelledBeforeStart={user.cancelledBeforeStart}
+      onSendQueuedNow={onSendQueuedNow}
+      onResendCancelled={onResendCancelled}
+      delivery={delivery}
+    />
+  </ConversationUserBubble>
 ));
 
 const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
@@ -790,6 +808,79 @@ const ChatTurnSection = React.memo<ChatTurnSectionProps>(({
   (prev.turnChildren === next.turnChildren ||
     (prev.turnChildren.size === 0 && next.turnChildren.size === 0))
 ));
+
+function summarizeFoldedHistory(entries: TimelineGroup[]): {
+  latestStepSummary: string;
+  timeRange: string;
+} {
+  let rawStepSummary = "";
+  let firstTs = "";
+  let lastTs = "";
+  for (const g of entries) {
+    const e = g.entries[0];
+    if (!e) continue;
+    const ts = e.timestamp.trim();
+    if (ts) {
+      if (!firstTs) firstTs = ts;
+      lastTs = ts;
+    }
+    const content = e.content.replace(/\s+/g, " ").trim();
+    if (content) rawStepSummary = content;
+  }
+  const latestStepSummary =
+    rawStepSummary.length > 48 ? `${rawStepSummary.slice(0, 48)}…` : rawStepSummary;
+  const timeRange = firstTs && lastTs && firstTs !== lastTs ? `${firstTs}〜${lastTs}` : lastTs || firstTs;
+  return { latestStepSummary, timeRange };
+}
+
+function buildFoldedHistoryCounts(
+  entries: TimelineGroup[],
+  toolResults: Map<SessionLogEntry, SessionLogEntry>
+) {
+  const diagEntries = entries
+    .map((g) => g.entries[0])
+    .filter((entry): entry is SessionLogEntry => Boolean(entry && entry.eventKind === "stderr_line"));
+  const aggregatedDiags = aggregateDiagnosticEntries(diagEntries);
+  const diagByRepId = new Map(aggregatedDiags.map((item) => [item.representative.id, item]));
+  const nonDiagGroups = entries.filter(({ entries: [entry] }) => entry?.eventKind !== "stderr_line");
+  const toolCount = nonDiagGroups.filter(({ entries: [entry] }) =>
+    entry && (entry.eventKind === "tool_call" || entry.eventKind === "file_diff") && !isErrorEntry(entry)
+  ).length;
+  const errorCount = nonDiagGroups.filter(({ entries: [entry] }) =>
+    entry && (isErrorEntry(entry) || toolResults.get(entry)?.isError)
+  ).length;
+  const warningCount = aggregatedDiags.filter((d) => d.classification.severity === "warning").length;
+  const infoCount = aggregatedDiags.filter((d) => d.classification.severity === "info").length;
+  const stepCount = nonDiagGroups.length + aggregatedDiags.length;
+  return { diagByRepId, toolCount, errorCount, warningCount, infoCount, stepCount };
+}
+
+function FoldedHistoryBadges(props: {
+  countText: string;
+  latestStepSummary: string;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+}) {
+  const issueParts = [
+    props.errorCount > 0 ? `エラー ${props.errorCount}件` : "",
+    props.warningCount > 0 ? `警告 ${props.warningCount}件` : "",
+    props.infoCount > 0 ? `案内 ${props.infoCount}件` : "",
+  ].filter(Boolean);
+  return (
+    <>
+      <span className="chat-turn-history-count">{props.countText}</span>
+      {props.latestStepSummary && (
+        <span className="chat-turn-history-preview">{props.latestStepSummary}</span>
+      )}
+      {issueParts.length > 0 && (
+        <span className={props.errorCount > 0 ? "chat-turn-history-errors" : "chat-turn-history-warnings"}>
+          {issueParts.join(" · ")}
+        </span>
+      )}
+    </>
+  );
+}
 
 export const ChatTimeline = React.memo<ChatTimelineProps>(({
   logs,
@@ -1161,21 +1252,16 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       folded = [];
       const key = firstFolded.key;
       const open = expandedTurnHistory[key] ?? inSubagentPane;
-      const diagEntries = entries
-        .map((g) => g.entries[0])
-        .filter((entry): entry is SessionLogEntry => Boolean(entry && entry.eventKind === "stderr_line"));
-      const aggregatedDiags = aggregateDiagnosticEntries(diagEntries);
-      const diagByRepId = new Map(aggregatedDiags.map((item) => [item.representative.id, item]));
-      const nonDiagGroups = entries.filter(({ entries: [entry] }) => entry?.eventKind !== "stderr_line");
-      const toolCount = nonDiagGroups.filter(({ entries: [entry] }) =>
-        entry && (entry.eventKind === "tool_call" || entry.eventKind === "file_diff") && !isErrorEntry(entry)
-      ).length;
-      const errorCount = nonDiagGroups.filter(({ entries: [entry] }) =>
-        entry && (isErrorEntry(entry) || toolResults.get(entry)?.isError)
-      ).length;
-      const warningCount = aggregatedDiags.filter((d) => d.classification.severity === "warning").length;
-      const infoCount = aggregatedDiags.filter((d) => d.classification.severity === "info").length;
-      const stepCount = nonDiagGroups.length + aggregatedDiags.length;
+      const {
+        diagByRepId,
+        toolCount,
+        errorCount,
+        warningCount,
+        infoCount,
+        stepCount,
+      } = buildFoldedHistoryCounts(entries, toolResults);
+      const { latestStepSummary, timeRange } = summarizeFoldedHistory(entries);
+      const countText = `${stepCount}ステップ${toolCount > 0 ? ` · ツール ${toolCount}` : ""}${timeRange ? ` · ${timeRange}` : ""}`;
       rows.push(
         <details
           key={key}
@@ -1190,33 +1276,36 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
           <summary className="chat-turn-history-toggle">
             {running ? <span className="mini-status-dot running" /> : <IconTerminal />}
             <span className="chat-turn-history-title">作業ログ</span>
-            <span className="chat-turn-history-count">
-              {stepCount}ステップ{toolCount > 0 ? ` · ツール ${toolCount}` : ""}
-            </span>
-            {errorCount > 0 && <span className="chat-turn-history-errors">エラー {errorCount}</span>}
-            {warningCount > 0 && <span className="chat-turn-history-warnings">警告 {warningCount}</span>}
-            {infoCount > 0 && <span className="chat-turn-history-info">案内 {infoCount}</span>}
+            <FoldedHistoryBadges
+              countText={countText}
+              latestStepSummary={latestStepSummary}
+              errorCount={errorCount}
+              warningCount={warningCount}
+              infoCount={infoCount}
+            />
             <span className={`chat-chevron${open ? " open" : ""}`}><IconChevronDown /></span>
           </summary>
-          {open && <div className="chat-turn-history-body">
-            {entries.map((group) => {
-              const entry = group.entries[0];
-              if (!entry) return null;
-              if (entry.eventKind === "stderr_line") {
-                const diagItem = diagByRepId.get(entry.id);
-                if (!diagItem) return null;
-                return (
-                  <DiagnosticLogCard
-                    key={diagItem.representative.id}
-                    item={diagItem}
-                    isExpanded={!!expandedTools[diagItem.representative.id]}
-                    onToggle={handleToggleTool}
-                  />
-                );
-              }
-              return renderResponseGroup(group, null, toolResults.get(entry), active && !finishedStreams.has(entry.streamPid));
-            })}
-          </div>}
+          {open && (
+            <div className="chat-turn-history-body">
+              {entries.map((group) => {
+                const entry = group.entries[0];
+                if (!entry) return null;
+                const diagItem = entry.eventKind === "stderr_line" ? diagByRepId.get(entry.id) : undefined;
+                if (diagItem) {
+                  return (
+                    <DiagnosticLogCard
+                      key={diagItem.representative.id}
+                      item={diagItem}
+                      isExpanded={!!expandedTools[diagItem.representative.id]}
+                      onToggle={handleToggleTool}
+                    />
+                  );
+                }
+                if (entry.eventKind === "stderr_line") return null;
+                return renderResponseGroup(group, null, toolResults.get(entry), active && !finishedStreams.has(entry.streamPid));
+              })}
+            </div>
+          )}
         </details>
       );
     };
@@ -1300,7 +1389,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
       }
       addReply(`${entry.id}-after`, after);
     }
-    if (item.status === "completed" && !hasSummary) {
+    if (item.status === "completed" && !hasSummary && savedSummary && !groups.some((g) => g.mergedAssistantText?.trim() === savedSummary)) {
       addReply(`${key}-summary`, savedSummary);
     }
 
@@ -1347,6 +1436,7 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
         onRunUpdated={updateOrchRun}
         providerStatuses={providerStatuses}
         onSwitchModelAndRetry={callbacksRef.current.onSwitchModelAndRetry}
+        answerRenderedElsewhere
       />
     );
     const firstSubtask = run.subtasks[0];
@@ -1490,6 +1580,18 @@ export const ChatTimeline = React.memo<ChatTimelineProps>(({
           error={run.last_error}
           providerStatuses={providerStatuses}
           currentAgent={run.worker_agent}
+          onSwitchModelAndRetry={callbacksRef.current.onSwitchModelAndRetry}
+        />
+      );
+    }
+    if (runAwaitsAnswer(run)) {
+      const turnsWithRows = [...rowsByTurn].filter(([, rows]) => rows.length > 0).map(([id]) => id);
+      rowsFor(latestRunTurnId(turnsWithRows, turns.map((turn) => turn.key), anchor)).push(
+        <OrchestratorQuestionPanel
+          key={`${run.id}-question`}
+          run={run}
+          onRunUpdated={updateOrchRun}
+          providerStatuses={providerStatuses}
           onSwitchModelAndRetry={callbacksRef.current.onSwitchModelAndRetry}
         />
       );

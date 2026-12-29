@@ -3,6 +3,7 @@ import { BRIDGE_BASE_URL, apiFetch } from "../lib/api";
 import type { ExternalEditorApp } from "../lib/externalEditors";
 import { resolveLinkedIssueNumberForPr } from "../lib/githubIssues";
 import { withLinkedPr, type SessionLinkFields } from "../lib/sessionLinks";
+import { parseMergeCheckResult, resolveWorktreeBaseBranch } from "../lib/worktreeGitTarget";
 import { asNumber, asString, readJsonRecord } from "../lib/workspaceGuards";
 import type {
   AgentKind,
@@ -77,8 +78,7 @@ interface MergeInput {
 }
 
 function resolveBaseBranch(epics: EpicGroup[], workspaceInfo: WorkspaceInfo, epicId?: string): string {
-  const targetEpic = epicId ? epics.find((ep) => ep.id === epicId) : undefined;
-  return targetEpic?.epicBranch || workspaceInfo.baseBranch || workspaceInfo.currentBranch || "main";
+  return resolveWorktreeBaseBranch({ epics, workspaceInfo, epicId });
 }
 
 function parseLinkedPrFromCreateResponse(
@@ -170,7 +170,6 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
     setEpics,
     quickSessions,
     setQuickSessions,
-    activeEpicId,
     selectedAgent,
     autoCleanMergedWorktree,
     autoSmartArchiveEnabled,
@@ -305,15 +304,18 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
     }
   };
 
-  const notifyPrCreated = (opts: CreatePrInput, data: Record<string, unknown>) => {
+  const notifyPrCreated = (
+    opts: CreatePrInput,
+    data: Record<string, unknown>,
+    resolvedBaseBranch: string
+  ) => {
     if (opts.sessionId) {
-      const base = workspaceInfo.currentBranch || "main";
       appendSessionTurn(
         opts.sessionId,
         "WorktreeからPRを作成",
         selectedAgent,
-        `ブランチ ${opts.branch} から ${base} 向けのPRを準備しました (${asString(data["url"], "Ready")})。`,
-        `gh pr create --head ${opts.branch} --base ${base}`
+        `ブランチ ${opts.branch} から ${resolvedBaseBranch} 向けのPRを準備しました (${asString(data["url"], "Ready")})。`,
+        `gh pr create --head ${opts.branch} --base ${resolvedBaseBranch}`
       );
     }
     const suffix = data["mode"] === "created" ? asString(data["url"]) : "Ready for Review";
@@ -361,7 +363,7 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
         return;
       }
       const linkedPr = parseLinkedPrFromCreateResponse(data);
-      const targetEpicId = opts.epicId ?? activeEpicId;
+      const targetEpicId = opts.epicId;
       if (targetEpicId) {
         const newChange = buildCreatedPrChange(workspaceInfo.repoName, opts, data["mode"], linkedPr);
         setEpics((prev) =>
@@ -376,7 +378,7 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
           )
         );
       }
-      notifyPrCreated(opts, data);
+      notifyPrCreated(opts, data, resolvedBaseBranch);
     } catch {
       setToastMessage("⚠ PR作成に失敗しました");
     }
@@ -438,8 +440,10 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
     }
   };
 
-  const applyMergedWorktreeUpdates = async (opts: MergeInput): Promise<string | null> => {
-    const base = workspaceInfo.currentBranch || "main";
+  const applyMergedWorktreeUpdates = async (
+    opts: MergeInput,
+    base: string
+  ): Promise<string | null> => {
     const { mergedSub, mergedQuick } = markWorktreeMergedInState(opts, base);
     // アーカイブも同じ Worktree を片付けに行くので、消し終えてから始める
     const cleanupError = autoCleanMergedWorktree
@@ -469,13 +473,18 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
         body: JSON.stringify({ branch: opts.branch, base_branch: resolvedBaseBranch }),
       });
       const checkData = await readJsonRecord(checkRes);
-      const conflicts = Array.isArray(checkData?.["conflicts"])
-        ? checkData["conflicts"].filter((c): c is string => typeof c === "string")
-        : [];
-      if (conflicts.length > 0) {
-        const preview = conflicts.slice(0, 3).join(", ");
-        const extra = conflicts.length > 3 ? ` ほか${conflicts.length - 3}件` : "";
-        setToastMessage(`⚠ マージコンフリクトが検出されました (${conflicts.length}件): ${preview}${extra}`);
+      const parsedCheck = parseMergeCheckResult(checkData, checkRes.ok, checkRes.status);
+      if (parsedCheck.conflicts.length > 0) {
+        const preview = parsedCheck.conflicts.slice(0, 3).join(", ");
+        const extra =
+          parsedCheck.conflicts.length > 3 ? ` ほか${parsedCheck.conflicts.length - 3}件` : "";
+        setToastMessage(
+          `⚠ マージコンフリクトが検出されました (${parsedCheck.conflicts.length}件): ${preview}${extra}`
+        );
+        return;
+      }
+      if (parsedCheck.errorMessage) {
+        setToastMessage(`⚠ ${parsedCheck.errorMessage}`);
         return;
       }
       const res = await apiFetch(`${BRIDGE_BASE_URL}/api/worktree/merge`, {
@@ -484,11 +493,13 @@ export function useWorktreeGitActions(params: UseWorktreeGitActionsParams) {
         body: JSON.stringify({ branch: opts.branch, base_branch: resolvedBaseBranch }),
       });
       const data = await readJsonRecord(res);
-      if (data?.["status"] !== "ok") {
-        setToastMessage(`⚠ マージ競合またはエラー: ${asString(data?.["error"], "手動確認が必要です")}`);
+      if (!res.ok || data?.["status"] !== "ok") {
+        setToastMessage(
+          `⚠ マージ競合またはエラー: ${asString(data?.["error"], `HTTP ${res.status}`)}`
+        );
         return;
       }
-      const cleanupError = await applyMergedWorktreeUpdates(opts);
+      const cleanupError = await applyMergedWorktreeUpdates(opts, resolvedBaseBranch);
       const merged = asString(data["message"], `${opts.branch} をマージしました`);
       if (cleanupError !== null) {
         setToastMessage(`⚠ ${merged}。Worktree の自動クリーンアップに失敗しました: ${cleanupError}`);

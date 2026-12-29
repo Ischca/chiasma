@@ -1,9 +1,18 @@
 pub mod browser;
+pub mod chia;
+pub mod chia_bots;
+pub mod chia_chat;
+pub mod chia_growth;
+pub mod chia_karte;
+pub mod chia_operations;
 mod cli_llm;
 pub mod connectivity;
 pub mod context_spine_store;
 pub mod goals;
+#[cfg(test)]
+mod image_attachment_tests;
 mod harness_sync;
+pub mod metrics_cli;
 pub mod orchestrator;
 pub mod projects;
 pub mod reply_polish_cache;
@@ -18,15 +27,17 @@ pub mod server;
 pub mod session_links;
 pub mod session_proposals;
 mod subagents;
+mod verification;
 mod workspace_store;
 
 pub use context_spine_store::{ContextSpineStore, ModelCooldownEntry};
+use std::sync::Arc;
 use workspace_store::{CachedWorkspaceSnapshot, WorkspaceMetadataCache};
 
 use agent_kanban_core::{
     acp::{self, AcpPromptConfig},
     adapters::{
-        antigravity::AntigravityAdapter, claude::ClaudeCodeAdapter, codex::CodexAdapter,
+        antigravity::AntigravityAdapter, attachments, claude::ClaudeCodeAdapter, codex::CodexAdapter,
         github::GitHubIssuesAdapter, AgentAdapter, AgentLaunchCommand, IssueTrackerAdapter,
         SessionLaunchOptions,
     },
@@ -256,6 +267,8 @@ pub enum McpBoardMutationKind {
     SessionLink(session_links::SessionLinkChange),
     /// A session's AI or the orchestrator reviewer proposed starting a separate session.
     SessionProposal(session_proposals::SessionProposal),
+    /// Built-in Chia coordinator activity state transitioned (for prompt UI refresh).
+    ChiaActivityUpdated { phase: String },
 }
 
 #[derive(Debug, Clone)]
@@ -301,12 +314,14 @@ pub struct DesktopAppState {
     pub chrome_browser: Mutex<browser::IsolatedChromeManager>,
     pub compressed_capsules: Mutex<Vec<CompressedSessionCapsule>>,
     pub cached_model_catalog: Mutex<(Vec<MasterModelCatalogEntry>, Vec<String>)>,
+    pub cached_cli_fingerprint: Mutex<Vec<(String, Option<String>, Option<u64>)>>,
     pub pty_manager: pty::PtyManager,
     pub runner: LiveProcessRunner,
     pub toolchains: Mutex<Vec<ToolchainStatus>>,
     pub provider_statuses: Mutex<(Option<Instant>, Vec<providers::ProviderAuthQuotaStatus>)>,
     provider_probe_lock: Mutex<()>,
-    pub(crate) tick_wakeup: (Mutex<bool>, std::sync::Condvar),
+    pub(crate) tick_wakeup: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    pub(crate) verification_coordinator: Arc<verification::VerificationCoordinator>,
     pub(crate) subagent_executions: Mutex<std::collections::HashMap<String, SubagentExecutionEntry>>,
     pub goals: goals::GoalStore,
     pub orchestrator: orchestrator::OrchestratorStore,
@@ -348,7 +363,8 @@ impl DesktopAppState {
             } => (card_id.as_str(), None, Some((subtask_id.as_str(), *completed))),
             McpBoardMutationKind::SpawnedSubagent { .. }
             | McpBoardMutationKind::SessionLink(_)
-            | McpBoardMutationKind::SessionProposal(_) => return,
+            | McpBoardMutationKind::SessionProposal(_)
+            | McpBoardMutationKind::ChiaActivityUpdated { .. } => return,
         };
         let stage_label = move_col.map(|c| match c {
             "done" => "完了",
@@ -646,7 +662,7 @@ impl DesktopAppState {
     }
 
     pub(crate) fn notify_tick(&self) {
-        let (lock, cvar) = &self.tick_wakeup;
+        let (lock, cvar) = &*self.tick_wakeup;
         let mut pending = lock_or_recover(lock);
         *pending = true;
         cvar.notify_one();
@@ -771,6 +787,7 @@ impl DesktopAppState {
             .find(|t| t.id == "cua_driver")
             .and_then(|t| t.binary_path.clone())
             .unwrap_or_else(|| "cua-driver".to_string());
+        let cli_fingerprint = agent_kanban_core::runner::compute_cli_fingerprint(&toolchains);
         let model_catalog = AgentToolchainProbe::resolve_environment_model_catalog(&toolchains);
         let l1_cooldowns = Self::load_l1_cooldowns_from_path(&Self::cooldowns_file_path_for(
             &boot_repo,
@@ -825,16 +842,19 @@ impl DesktopAppState {
             chrome_browser: Mutex::new(browser::IsolatedChromeManager::new(&effective_repo)),
             compressed_capsules: Mutex::new(Vec::new()),
             cached_model_catalog: Mutex::new(model_catalog),
+            cached_cli_fingerprint: Mutex::new(cli_fingerprint),
             pty_manager: pty::PtyManager::new(),
             runner: LiveProcessRunner::new(),
             toolchains: Mutex::new(toolchains),
             provider_statuses: Mutex::new((None, Vec::new())),
             provider_probe_lock: Mutex::new(()),
-            tick_wakeup: (Mutex::new(false), std::sync::Condvar::new()),
+            tick_wakeup: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            verification_coordinator: Arc::new(verification::VerificationCoordinator::new()),
             subagent_executions: Mutex::new(std::collections::HashMap::new()),
             goals: goals::GoalStore::new(&effective_repo),
             orchestrator: orchestrator::OrchestratorStore::new(&effective_repo),
         };
+        state.runner.set_wakeup_notifier(Arc::clone(&state.tick_wakeup));
         let _ = state.load_workspace_state_json();
         state.load_repo_tiers_if_newer(&effective_repo);
         state
@@ -851,6 +871,7 @@ impl DesktopAppState {
             .find(|t| t.id == "cua_driver")
             .and_then(|t| t.binary_path.clone())
             .unwrap_or_else(|| "cua-driver".to_string());
+        let cli_fingerprint = agent_kanban_core::runner::compute_cli_fingerprint(&toolchains);
         let model_catalog = AgentToolchainProbe::resolve_environment_model_catalog(&toolchains);
         let l1_cooldowns = Self::load_l1_cooldowns_from_path(&Self::cooldowns_file_path_for(
             repo_path, repo_path,
@@ -859,7 +880,7 @@ impl DesktopAppState {
         let chiasma_home = projects::resolve_chiasma_home_dir(repo_path, repo_path);
         let project_registry = projects::ProjectRegistryStore::load_or_bootstrap(&chiasma_home, repo_path);
 
-        Self {
+        let state = Self {
             boot_repo_path: repo_path.to_string(),
             active_repo_path: Mutex::new(repo_path.to_string()),
             repo_generation: AtomicU64::new(1),
@@ -906,16 +927,20 @@ impl DesktopAppState {
             chrome_browser: Mutex::new(browser::IsolatedChromeManager::new(repo_path)),
             compressed_capsules: Mutex::new(Vec::new()),
             cached_model_catalog: Mutex::new(model_catalog),
+            cached_cli_fingerprint: Mutex::new(cli_fingerprint),
             pty_manager: pty::PtyManager::new(),
             runner: LiveProcessRunner::new(),
             toolchains: Mutex::new(toolchains),
             provider_statuses: Mutex::new((None, Vec::new())),
             provider_probe_lock: Mutex::new(()),
-            tick_wakeup: (Mutex::new(false), std::sync::Condvar::new()),
+            tick_wakeup: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            verification_coordinator: Arc::new(verification::VerificationCoordinator::new()),
             subagent_executions: Mutex::new(std::collections::HashMap::new()),
             goals: goals::GoalStore::new(repo_path),
             orchestrator: orchestrator::OrchestratorStore::new(repo_path),
-        }
+        };
+        state.runner.set_wakeup_notifier(Arc::clone(&state.tick_wakeup));
+        state
     }
 
     /// Publish discovery credentials once this process has bound the bridge port.
@@ -978,8 +1003,10 @@ impl DesktopAppState {
 
     pub fn refresh_toolchains(&self) -> Vec<ToolchainStatus> {
         let fresh = AgentToolchainProbe::detect_all();
+        let fp = agent_kanban_core::runner::compute_cli_fingerprint(&fresh);
         let cat = AgentToolchainProbe::resolve_environment_model_catalog(&fresh);
         *lock_or_recover(&self.toolchains) = fresh.clone();
+        *lock_or_recover(&self.cached_cli_fingerprint) = fp;
         *lock_or_recover(&self.cached_model_catalog) = cat;
         self.invalidate_provider_status_cache();
         fresh
@@ -1086,11 +1113,40 @@ impl DesktopAppState {
     pub fn save_global_settings_json(&self, raw_json: &str) -> Result<(), String> {
         let parsed = JsonValue::parse(raw_json)
             .map_err(|e| format!("invalid global config json: {}", e))?;
-        let _io_guard = lock_or_recover(&self.state_io_lock);
-        atomic_write_string(&self.global_config_file_path(), raw_json)
-            .map_err(|e| format!("failed to write global config: {}", e))?;
+        let prev_ctx = self.chia_effective_provider_context();
+        {
+            let _io_guard = lock_or_recover(&self.state_io_lock);
+            atomic_write_string(&self.global_config_file_path(), raw_json)
+                .map_err(|e| format!("failed to write global config: {}", e))?;
+        }
         let extracted = Self::extract_global_subagent(&parsed);
         *lock_or_recover(&self.global_subagent_override) = extracted;
+        let next_ctx = self.chia_effective_provider_context();
+        if prev_ctx != next_ctx {
+            let (prev_provider, prev_account, prev_model, prev_effort) = prev_ctx;
+            let (next_provider, next_account, next_model, next_effort) = next_ctx;
+            let provider_or_account_changed =
+                prev_provider != next_provider || prev_account != next_account;
+            let model_or_effort_changed = prev_model != next_model || prev_effort != next_effort;
+            let chiasma_home = self.chiasma_home_dir();
+            let cleared = {
+                let mut mgr = lock_or_recover(&self.resident_agent);
+                let should_clear = mgr.chia.last_llm_error.as_ref().is_some_and(|err| {
+                    provider_or_account_changed || (model_or_effort_changed && !err.auth_required)
+                });
+                if should_clear {
+                    mgr.chia.last_llm_error = None;
+                    mgr.chia.last_llm_fingerprint = None;
+                    let _ = mgr.chia.save(&chiasma_home);
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                self.emit_chia_activity_update("settings_updated");
+            }
+        }
         Ok(())
     }
 
@@ -1117,7 +1173,16 @@ impl DesktopAppState {
     }
 
     /// Returns the cached Environment Master Model Catalog resolved against the user's installed agent CLIs.
+    /// Automatically re-scans toolchains if a CLI version or binary modification time changed.
     pub fn get_environment_model_catalog(&self) -> (Vec<MasterModelCatalogEntry>, Vec<String>) {
+        let current_fp = {
+            let tcs = lock_or_recover(&self.toolchains);
+            agent_kanban_core::runner::compute_cli_fingerprint(&tcs)
+        };
+        let cached_fp = lock_or_recover(&self.cached_cli_fingerprint).clone();
+        if current_fp != cached_fp {
+            self.refresh_toolchains();
+        }
         lock_or_recover(&self.cached_model_catalog).clone()
     }
 
@@ -1369,8 +1434,56 @@ impl DesktopAppState {
         approved: bool,
         allow_always: bool,
     ) -> Result<(), String> {
-        self.runner
+        match self
+            .runner
             .respond_approval(session_id, request_id, approved, allow_always)
+        {
+            Ok(()) => Ok(()),
+            Err(primary_err) => {
+                let pw_sids = self.orchestrator.parallel_worker_sids_for_session(session_id);
+                let matching_sids: Vec<String> = pw_sids
+                    .iter()
+                    .filter(|pw_sid| {
+                        self.runner.snapshot(pw_sid).is_some_and(|snap| {
+                            snap.events.iter().any(|ev| {
+                                matches!(
+                                    ev,
+                                    agent_kanban_core::models::StructuredSessionEvent::ApprovalRequest {
+                                        request_id: rid,
+                                        resolved: false,
+                                        ..
+                                    } if rid == request_id
+                                )
+                            })
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if matching_sids.len() > 1 {
+                    return Err(format!(
+                        "複数の並列ワーカーが同じ承認リクエストID '{request_id}' で待機しているため、対象ワーカーSIDを指定してください"
+                    ));
+                }
+                if let Some(target_sid) = matching_sids.first() {
+                    return self.runner.respond_approval(
+                        target_sid,
+                        request_id,
+                        approved,
+                        allow_always,
+                    );
+                }
+                for pw_sid in pw_sids {
+                    if self
+                        .runner
+                        .respond_approval(&pw_sid, request_id, approved, allow_always)
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(primary_err)
+            }
+        }
     }
 
     /// Returns a live stream snapshot (structured events + raw stdout/stderr lines) for a session.
@@ -1457,6 +1570,7 @@ impl DesktopAppState {
 
     /// Ensures an isolated Git worktree, injects the active 8-component Harness² profile and unified AgentToolRegistry manifest,
     /// and spawns the target CLI agent with explicit `model_variant` and `approval_mode` flags.
+    /// `image_paths` take the same sanitized native + prompt-path route as Direct turns.
     pub fn spawn_direct_worktree_session_with_options(
         &self,
         session_id: &str,
@@ -1466,8 +1580,9 @@ impl DesktopAppState {
         prompt: &str,
         model_variant: Option<&str>,
         approval_mode: Option<&str>,
+        image_paths: &[String],
     ) -> Result<(String, u32, WorktreeInfo, String, u32), String> {
-        self.spawn_direct_worktree_session_v2(
+        self.spawn_direct_worktree_session_v3(
             session_id,
             title,
             base_branch,
@@ -1478,6 +1593,7 @@ impl DesktopAppState {
             None,
             None,
             None,
+            image_paths,
         )
     }
 
@@ -1713,7 +1829,16 @@ impl DesktopAppState {
         harness_mode: HarnessMode,
         worktree_mode: Option<&str>,
         requested_worktree_path: Option<&str>,
+        before_launch: impl FnOnce() -> bool,
     ) -> Result<(String, u32, WorktreeInfo), String> {
+        // 作業ツリー・プロバイダーの準備中にも常駐処理を停止できる。
+        let confirm_launch = || {
+            if before_launch() {
+                Ok(())
+            } else {
+                Err("停止または実行対象の変更により起動を取り消しました".to_owned())
+            }
+        };
         let project_repos = proj.all_repos();
         let active_repo = projects::resolve_run_repo(
             storage_root,
@@ -1876,6 +2001,7 @@ impl DesktopAppState {
                     harness_mode,
                     unattended: effective_approval.is_some_and(acp::is_unattended_approval),
                 };
+                confirm_launch()?;
                 let (pid, _acp_sid, _reused) =
                     self.runner.run_acp_turn(session_id, &launch_cmd, &acp_cfg)?;
                 self.set_direct_turn_id(
@@ -1941,6 +2067,7 @@ impl DesktopAppState {
             launch_cmd.program = bin_path;
         }
 
+        confirm_launch()?;
         let pid = self.runner.spawn_session_process_with_origin_and_env(
             session_id,
             agent,
@@ -2000,6 +2127,16 @@ impl DesktopAppState {
         issue_number: Option<u64>,
         requested_worktree_path: Option<&str>,
     ) -> Result<(String, u32, WorktreeInfo, String, u32), String> {
+        // Worktree preparation, context-spine capsule and CLI spawn; the LLM turn itself is `llm.turn`.
+        let mut launch_span = agent_kanban_core::metrics::span("direct.launch");
+        launch_span.label(
+            agent_kanban_core::metrics::Key::Agent,
+            agent_kanban_core::runner::agent_metric_name(&agent),
+        );
+        launch_span.set(
+            agent_kanban_core::metrics::Key::PromptChars,
+            agent_kanban_core::metrics::text_len(prompt),
+        );
         let storage_root = self.current_repo_path();
         let (project_name, project_repos) = {
             let registry = lock_or_recover(&self.project_registry);
@@ -2169,29 +2306,11 @@ impl DesktopAppState {
             format!("{}{}", base_continuity_context, orch_handoff)
         };
 
-        let valid_images: Vec<String> = image_paths
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.contains('\0')
-                    && Path::new(s).is_file()
-                    && (s.contains("/.chiasma/attachments/")
-                        || s.starts_with(&live_wt.path)
-                        || s.starts_with(&active_repo))
-            })
-            .take(6)
-            .collect();
-
-        let image_context = if valid_images.is_empty() {
-            String::new()
-        } else {
-            let lines: Vec<String> = valid_images
-                .iter()
-                .map(|p| format!("- {}", p))
-                .collect();
-            format!("\n\n## Attached Screenshots / Images\n{}", lines.join("\n"))
-        };
+        let valid_images = attachments::sanitize_turn_image_paths(
+            image_paths,
+            &[live_wt.path.as_str(), active_repo.as_str()],
+        );
+        let image_context = attachments::image_prompt_section(&valid_images);
 
         let tc_id = match agent {
             AgentKind::ClaudeCode => "claude_code",
@@ -2624,22 +2743,36 @@ impl DesktopAppState {
         scope: &str,
     ) -> HarnessWorktreeVerificationResult {
         let mgr = self.worktree_mgr_for_repo(repo_root);
-        let mut profile_clone = lock_or_recover(&self.harness_profile).clone();
-        let res = Harness2Engine::verify_worktree_with_scope(
-            &mut profile_clone,
-            session_id,
-            title,
-            branch,
+        let repo_dir = mgr.repo_root().to_string_lossy().into_owned();
+        let profile_snapshot = lock_or_recover(&self.harness_profile).clone();
+        let mut updated_profile = profile_snapshot.clone();
+        let res = self.verification_coordinator.run_deduped(
+            &repo_dir,
             worktree_path,
             scope,
-            &mgr,
-            &now_iso8601_utc(),
+            &profile_snapshot,
+            session_id,
+            branch,
+            || {
+                Harness2Engine::verify_worktree_with_scope(
+                    &mut updated_profile,
+                    session_id,
+                    title,
+                    branch,
+                    worktree_path,
+                    scope,
+                    &mgr,
+                    &now_iso8601_utc(),
+                )
+            },
         );
-        {
+        // Only persist if this execution actually updated the profile (not a cache/in-flight hit).
+        if updated_profile.lessons != profile_snapshot.lessons {
             let mut profile = lock_or_recover(&self.harness_profile);
-            *profile = profile_clone;
+            *profile = updated_profile;
+            drop(profile);
+            self.persist_repo_tiers();
         }
-        self.persist_repo_tiers();
         res
     }
 
@@ -2901,6 +3034,37 @@ impl DesktopAppState {
 mod tests {
     use super::*;
     use agent_kanban_core::context_spine::build_token_safe_delta_capsule;
+
+    fn wait_for_path_with<T>(
+        path: &Path,
+        timeout: std::time::Duration,
+        label: &str,
+        mut ready: impl FnMut(&Path) -> Option<T>,
+    ) -> T {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(value) = ready(path) {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out after {:?} waiting for {label} {}",
+                timeout,
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    pub(crate) fn wait_for_file(path: &Path, timeout: std::time::Duration) {
+        wait_for_path_with(path, timeout, "file", |p| p.exists().then_some(()));
+    }
+
+    pub(crate) fn wait_for_non_empty_file(path: &Path, timeout: std::time::Duration) -> String {
+        wait_for_path_with(path, timeout, "non-empty file", |p| {
+            fs::read_to_string(p).ok().filter(|s| !s.is_empty())
+        })
+    }
 
     fn workspace_test_dir() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -3786,7 +3950,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_repo = std::env::temp_dir().join(format!("chiasma-test-harness-mode-{}", nanos));
+        let tmp_repo = std::env::temp_dir().join(format!(
+            "chiasma-test-harness-mode-{}-{}",
+            std::process::id(),
+            nanos
+        ));
         fs::create_dir_all(tmp_repo.join(".agents/rules")).unwrap();
         fs::write(tmp_repo.join("CLAUDE.md"), "# Native rules").unwrap();
         fs::write(
@@ -3882,15 +4050,26 @@ mod tests {
         {
             let rejected = run_followup("recovery", "stale-claude-id", prior_history, "");
             assert!(!rejected.contains("初回指示"));
-            for _ in 0..100 {
-                if state.runner.snapshot("recovery").is_some_and(|snapshot| snapshot.status == SessionStatus::Failed) {
-                    break;
+            let stale_error = "No conversation found with session id stale-claude-id";
+            // stderr is drained with a 250ms cap, so wait for the error line as well as the Failed status.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut seen_gen = 0;
+            let failed = loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                seen_gen = state.runner.wait_for_session_change(
+                    "recovery",
+                    seen_gen,
+                    remaining.min(Duration::from_millis(100)),
+                );
+                let snapshot = state.runner.snapshot("recovery").unwrap();
+                let reported = snapshot.status == SessionStatus::Failed
+                    && snapshot.raw_lines.iter().any(|line| line.contains(stale_error));
+                if reported || remaining.is_zero() {
+                    break snapshot;
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let failed = state.runner.snapshot("recovery").unwrap();
+            };
             assert_eq!(failed.status, SessionStatus::Failed);
-            assert!(failed.raw_lines.iter().any(|line| line.contains("No conversation found with session id stale-claude-id")));
+            assert!(failed.raw_lines.iter().any(|line| line.contains(stale_error)));
         }
         let restored = run_followup("recovery", "", prior_history, "管理実行での訂正\n\n");
         assert!(restored.contains(&format!("{prior_history}続けて")));

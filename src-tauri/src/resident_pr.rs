@@ -1,6 +1,7 @@
 //! Pure PR autopilot planning & safe push execution for the resident agent (#94, #133).
 //! Mirrors `src/lib/prAutopilot.ts` invariants: trusted review filtering, per-key/streak/daily
-//! attempt caps, post-fix push, and strict exclusion of merge/deploy/issue-close.
+//! attempt caps, and post-fix push. Operation-level merge/deploy/issue-close are gated separately
+//! in `chia_operations.rs` and never bypass `auto_fix_merge` deduplication.
 
 use agent_kanban_core::json::{JsonObjectBuilder, JsonValue};
 use agent_kanban_core::worktree::{PushError, PushOutcome, WorktreeManager};
@@ -142,6 +143,7 @@ pub struct PrLastAction {
     pub pr_number: Option<u64>,
     pub repo_path: Option<String>,
     pub turn_seq: Option<u64>,
+    pub runner_instance_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -224,6 +226,12 @@ impl PrAutopilotStateDoc {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 let turn_seq = la.get("turnSeq").and_then(JsonValue::as_u64).filter(|&n| n > 0);
+                let runner_instance_id = la
+                    .get("runnerInstanceId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 Some(PrLastAction {
                     kind,
                     trigger,
@@ -233,6 +241,7 @@ impl PrAutopilotStateDoc {
                     pr_number,
                     repo_path,
                     turn_seq,
+                    runner_instance_id,
                 })
             }),
             escalation: v.get("escalation").and_then(|es| {
@@ -296,6 +305,9 @@ impl PrAutopilotStateDoc {
             }
             if let Some(seq) = la.turn_seq {
                 la_b = la_b.num_u64("turnSeq", seq);
+            }
+            if let Some(ref rid) = la.runner_instance_id {
+                la_b = la_b.str("runnerInstanceId", rid);
             }
             b = b.val("lastAction", la_b.build());
         }
@@ -399,6 +411,7 @@ fn check_pr_guards(
             pr_number: None,
             repo_path: None,
             turn_seq: None,
+            runner_instance_id: None,
         });
         next.status = format!("要対応: {r}");
         (r, next)
@@ -437,6 +450,7 @@ fn record_pr_attempt(
         pr_number: None,
         repo_path: None,
         turn_seq: None,
+        runner_instance_id: None,
     });
     next.status = status.to_string();
     next
@@ -560,6 +574,7 @@ fn resolve_pr_last_action(
                 pr_number: la.pr_number,
                 repo_path: la.repo_path,
                 turn_seq: la.turn_seq,
+                runner_instance_id: la.runner_instance_id,
             });
             next.status = format!("PR #{pr_num} の修正を push しています");
             Some(ResidentPrPlan::Push {
@@ -813,15 +828,48 @@ pub fn execute_resident_pr_push(
     expected_verified_head_sha: Option<&str>,
     state: &PrAutopilotStateDoc,
 ) -> PrAutopilotStateDoc {
-    let mut next = state.clone();
-    let verified_sha = match verify_pre_push_git_state(
+    execute_resident_pr_push_if_current(
         repo_path,
         worktree_path,
         branch,
         expected_head_sha,
         expected_local_base_sha,
         expected_verified_head_sha,
-    ) {
+        state,
+        || true,
+    )
+    .unwrap_or_else(|| state.clone())
+}
+
+/// Git の検証完了後、push する直前に停止世代・実行許可を照合する。
+/// 失効していた場合は成功・失敗のどちらも記録しない。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "検証対象のコミットと最終認可を同時に指定するため"
+)]
+pub(crate) fn execute_resident_pr_push_if_current(
+    repo_path: Option<&Path>,
+    worktree_path: &Path,
+    branch: &str,
+    expected_head_sha: &str,
+    expected_local_base_sha: Option<&str>,
+    expected_verified_head_sha: Option<&str>,
+    state: &PrAutopilotStateDoc,
+    current: impl FnOnce() -> bool,
+) -> Option<PrAutopilotStateDoc> {
+    let mut next = state.clone();
+    let verified = verify_pre_push_git_state(
+        repo_path,
+        worktree_path,
+        branch,
+        expected_head_sha,
+        expected_local_base_sha,
+        expected_verified_head_sha,
+    );
+    if !current() {
+        return None;
+    }
+    let verified_sha = match verified {
         Ok(sha) => sha,
         Err(reason) => {
             next.last_action = None;
@@ -830,7 +878,7 @@ pub fn execute_resident_pr_push(
             } else {
                 format!("push 中止: {reason}")
             };
-            return next;
+            return Some(next);
         }
     };
     match WorktreeManager::push_commit(worktree_path, &verified_sha, branch) {
@@ -846,7 +894,7 @@ pub fn execute_resident_pr_push(
             next.status = format!("push 失敗: {msg}");
         }
     }
-    next
+    Some(next)
 }
 
 #[cfg(test)]
@@ -1154,14 +1202,20 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!("chiasma-res-pr-pre-{uniq}"));
+        let root = std::env::temp_dir().join(format!(
+            "chiasma-res-pr-pre-{}-{uniq}",
+            std::process::id()
+        ));
         let repo = root.join("repo");
         init_test_git_repo(&repo, "feat/test", "a.txt", "v1\n");
         let sha1 = git_stdout(&repo, &["rev-parse", "HEAD"]).expect("sha1");
+        assert!(!sha1.is_empty(), "sha1 must not be empty");
         std::fs::write(repo.join("a.txt"), "v2\n").expect("write v2");
         assert!(WorktreeManager::run_git(&repo, &["add", "."]).expect("add").status.success());
         assert!(WorktreeManager::run_git(&repo, &["commit", "-m", "pre"]).expect("commit").status.success());
         let sha2 = git_stdout(&repo, &["rev-parse", "HEAD"]).expect("sha2");
+        assert!(!sha2.is_empty(), "sha2 must not be empty");
+        assert_ne!(sha1, sha2, "sha1 and sha2 must differ");
 
         let mut pa = PrAutopilotStateDoc::from_json(None, "2026-12-14");
         pa.last_action = Some(PrLastAction {
@@ -1173,12 +1227,33 @@ mod tests {
         });
 
         let preexisting = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, Some(&sha2), Some(&sha2), &pa);
-        assert!(preexisting.last_action.is_none());
-        assert!(preexisting.status.contains("新規コミットがありません"));
+        assert!(
+            preexisting.last_action.is_none(),
+            "preexisting.last_action should be None, status={:?}, sha1={sha1}, sha2={sha2}",
+            preexisting.status
+        );
+        assert!(
+            preexisting.status.contains("新規コミットがありません"),
+            "unexpected preexisting.status={:?} (sha1={sha1}, sha2={sha2}, head={:?}, branch={:?}, common_dir={:?})",
+            preexisting.status,
+            git_stdout(&repo, &["rev-parse", "HEAD"]),
+            git_stdout(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            canonical_git_common_dir(&repo)
+        );
 
         let moved_after_verify = execute_resident_pr_push(Some(&repo), &repo, "feat/test", &sha1, Some(&sha1), Some("deadbeef"), &pa);
-        assert!(moved_after_verify.last_action.is_none());
-        assert!(moved_after_verify.status.contains("検証後に HEAD が変更"));
+        assert!(
+            moved_after_verify.last_action.is_none(),
+            "moved_after_verify.last_action should be None, status={:?}",
+            moved_after_verify.status
+        );
+        assert!(
+            moved_after_verify.status.contains("検証後に HEAD が変更"),
+            "unexpected moved_after_verify.status={:?} (sha1={sha1}, sha2={sha2}, head={:?}, branch={:?})",
+            moved_after_verify.status,
+            git_stdout(&repo, &["rev-parse", "HEAD"]),
+            git_stdout(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

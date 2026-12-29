@@ -1400,3 +1400,698 @@ button.codex-stage-toggle-btn:disabled {
   font-size: 11.5px;
 }
 
+/* Sidebar Search Meta & 0-Result State (Item 6) */
+.sidebar-search-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sidebar-search-meta {
+  font-size: 11px;
+  color: #a1a1aa;
+  padding: 0 10px 4px;
+}
+
+.sidebar-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 14px 12px;
+  margin: 6px 8px;
+  border-radius: 8px;
+  border: 1px dashed rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.sidebar-search-empty-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #e4e4e7;
+}
+
+.sidebar-search-empty-desc {
+  font-size: 11.5px;
+  color: #a1a1aa;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* Overview Filter Status Bar & Progress Legend (Items 7, 8, 9) */
+.overview-filter-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.24);
+}
+
+.overview-filter-status-text {
+  font-size: 12px;
+  color: #dbeafe;
+}
+
+.overview-filter-status-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.epic-progress-legend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: #a1a1aa;
+  margin-top: 4px;
+}
+
+.epic-progress-legend .is-attention {
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.epic-sub-bullet-item {
+  min-height: 28px;
+  line-height: 1.4;
+}
+
+.sub-bullet-state-label {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: #a1a1aa;
+  flex-shrink: 0;
+  padding-left: 8px;
+}
+
+.epic-sub-bullet-item.is-filter-matched {
+  background: rgba(59, 130, 246, 0.1);
+  border-radius: 6px;
+}
+
+.epic-sub-bullet-item.is-filter-matched .sub-bullet-title {
+  color: #f4f4f6;
+  font-weight: 500;
+}
+
+.epic-sub-bullet-item.is-filter-dimmed .sub-bullet-title {
+  color: #9ca3af;
+}
+
+.epic-sub-bullet-item.is-filter-dimmed .sub-bullet-state-label {
+  color: #a1a1aa;
+}
+
+/* Contrast & Hit-target & Focus Polish (Item 9) */
+.session-item-btn,
+.sub-session-item,
+.session-item-trigger,
+.conductor-item,
+.sidebar-project-row,
+.board-sliders-btn,
+.filter-pill-btn {
+  min-height: 28px;
+}
+
+.session-item-trigger:focus-visible,
+.epic-sub-bullet-item:focus-visible,
+.filter-pill-btn:focus-visible,
+.board-sliders-btn:focus-visible,
+.attention-option-btn:focus-visible,
+.codex-changes-notice-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1.5px rgba(147, 197, 253, 0.75);
+}
+
+/* GitHub Sync Last Updated (Item 13) */
+.gh-last-updated {
+  font-size: 11px;
+  color: #a1a1aa;
+  margin-left: auto;
+}
+
+/* Subagent Progress Summary, Status Highlight, and Detail Controls (Item 10) */
+.chat-subagent.is-running .chat-turn-history-toggle {
+  border-color: rgba(56, 189, 248, 0.36);
+}
+
+.chat-subagent.is-failed .chat-turn-history-toggle {
+  border-color: rgba(248, 113, 113, 0.42);
+}
+
+.chat-subagent-marker.is-running {
+  background: #38bdf8;
+}
+
+.chat-subagent-marker.is-failed {
+  background: #f87171;
+}
+
+.chat-subagent-marker.is-completed {
+  background: #4ade80;
+}
+
+.chat-subagent-summary,
+.chat-turn-history-preview {
+  font-size: 11px;
+  color: #a1a1aa;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.chat-subagent-time {
+  font-size: 10.5px;
+  color: #8e8e98;
+  flex-shrink: 0;
+}
+
+.chat-turn-history-count.is-running,
+.subagent-pane-state.is-running {
+  color: #7dd3fc;
+}
+
+.chat-turn-history-count.is-failed,
+.subagent-pane-state.is-failed {
+  color: #fca5a5;
+}
+
+.subagent-pane-row.is-running {
+  border-left: 2px solid #38bdf8;
+}
+
+.subagent-pane-row.is-failed {
+  border-left: 2px solid #f87171;
+}
+
+.subagent-pane-row-summary {
+  display: block;
+  font-size: 11px;
+  color: #a1a1aa;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-pane-row-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.subagent-detail-topbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.subagent-detail-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Model Popover Full Summary & Search (Item 11) */
+.codex-model-current-summary {
+  padding: 6px 10px;
+  margin: 0 8px 6px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.22);
+  font-size: 11px;
+  color: #dbeafe;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.codex-model-search-row {
+  padding: 0 8px 6px;
+}
+
+.codex-model-search-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f4f6;
+  font-size: 12px;
+  outline: none;
+}
+
+.codex-model-search-input:focus {
+  border-color: rgba(96, 165, 250, 0.6);
+}
+
+.codex-orch-row-main .codex-model-row-meta {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.codex-model-menu {
+  min-width: min(280px, calc(100vw - 32px));
+  max-width: min(380px, calc(100vw - 32px));
+}
+
+/* ================= STATUS HIERARCHY, ERROR SUMMARY & QUEUE CONTROLS ================= */
+.chat-error-summary-grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+
+.chat-error-summary-grid p {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-secondary);
+}
+
+.chat-error-field-label {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.chat-tool-error-note {
+  margin-left: auto;
+  font-size: var(--text-caption);
+  color: var(--color-danger);
+  font-weight: 500;
+}
+
+.session-failure-banner-next {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-secondary);
+}
+
+.status-hierarchy-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-work);
+  border-left: 2px solid var(--color-primary);
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+}
+
+.status-hierarchy-session {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.status-hierarchy-step {
+  padding-left: var(--space-3);
+  color: var(--text-secondary);
+}
+
+.status-hierarchy-reason,
+.status-hierarchy-next {
+  padding-left: var(--space-3);
+  color: var(--text-muted);
+}
+
+.chia-failure-lead {
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.chia-failure-supplement {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-muted);
+}
+
+.chia-tech-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.attention-controls-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.attention-control-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+  background: var(--surface-work);
+  border: 1px solid var(--border-color);
+  max-width: 240px;
+}
+
+.attention-control-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-muted);
+}
+
+.attention-control-state {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.attention-confirm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-danger-bg);
+  border: 1px solid var(--color-danger-border);
+  color: var(--text-main);
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+}
+
+.attention-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* ================= BATCH A: SIDEBAR, CHAT, COMPOSER & NEW SESSION POLISH ================= */
+
+.sidebar-nav-btn,
+.sidebar-section-header-row {
+  padding-left: var(--space-2);
+}
+
+.codex-chat-stream {
+  width: min(840px, 100%);
+  gap: var(--space-6);
+  padding: 0 var(--space-4);
+}
+
+.codex-assistant-msg,
+.chat-turn-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.codex-composer-shell {
+  width: min(840px, 100%);
+  padding: 0 var(--space-4);
+}
+
+.codex-composer-top-strip {
+  margin: 0 0 var(--space-2) 0;
+  padding: var(--space-1) 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  flex-wrap: nowrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.codex-composer-top-strip .codex-top-strip-left {
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.codex-composer-top-strip .codex-top-strip-right {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: var(--space-1);
+}
+
+.codex-composer-top-strip .codex-inline-popover-anchor {
+  min-width: 0;
+  flex: 0 2 auto;
+}
+
+.codex-composer-top-strip .codex-inline-popover-anchor:first-child {
+  flex: 0 1 auto;
+}
+
+.codex-composer-top-strip .codex-inline-popover-anchor:nth-child(2) {
+  flex: 0 4 auto;
+}
+
+.codex-composer-top-strip .codex-strip-trigger {
+  max-width: 100%;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.codex-composer-top-strip .codex-strip-trigger > span {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.codex-prompt-box {
+  background: var(--surface-composer);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-float);
+}
+
+.codex-blue-send-circle:not(.is-stop) {
+  background: var(--color-primary);
+  color: #0b1220;
+}
+
+.codex-blue-send-circle:not(.is-stop):hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.composer-new-session-summary {
+  flex: 0 999 auto;
+  min-width: 0;
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+/* ================= BATCH B: EPIC BOARD & PHASE LIST ================= */
+.phase-group-section.is-empty-compact {
+  padding: var(--space-1) var(--space-3);
+  border-color: var(--border-subtle);
+}
+
+.phase-group-header.is-empty-compact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-1) 0;
+}
+
+.phase-group-empty-inline {
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+
+.single-epic-board-wrapper .epic-lanes-grid,
+.epic-kanban-grid {
+  overflow-x: auto;
+  padding-bottom: var(--space-8);
+}
+
+.epic-lane {
+  min-width: 240px;
+}
+
+.epic-lane.is-collapsed {
+  min-width: 140px;
+  max-width: 160px;
+  opacity: 0.78;
+}
+
+.epic-lane.is-collapsed .epic-lane-cards,
+.epic-lane.is-collapsed .lane-empty {
+  display: none;
+}
+
+.lane-collapse-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+  cursor: pointer;
+  padding: 2px var(--space-1);
+  border-radius: var(--radius-sm);
+}
+
+.lane-collapse-btn:hover {
+  color: var(--text-main);
+  background: var(--surface-work-hover);
+}
+
+/* ================= BATCH C: KNOWLEDGE, ARCHIVE ================= */
+.project-hub-k-add-details {
+  margin-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-2);
+}
+
+.project-hub-k-add-summary {
+  cursor: pointer;
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+  font-weight: 500;
+  list-style: none;
+}
+
+.archive-drawer-popover {
+  width: min(560px, 92vw);
+}
+
+.archive-drawer-item-actions.is-separated {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-top: var(--space-2);
+}
+
+.archive-drawer-item-kind-label {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+
+/* ================= BATCH D: DIFF, SETTINGS STABILITY & COMPOSER MENUS ================= */
+.settings-modal-card,
+.settings-modal-dialog {
+  width: min(860px, 92vw);
+  height: min(640px, 84vh);
+}
+
+.diff-modal-change-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-work);
+}
+
+.diff-modal-change-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.diff-modal-disabled-reason {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+
+.diff-file-index-sticky {
+  position: sticky;
+  top: calc(-1 * var(--space-3));
+  z-index: 12;
+  background: var(--surface-bg);
+  padding: var(--space-2) 0;
+  margin-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.diff-file-nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.diff-file-nav-current {
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-file-nav-buttons {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+/* ================= VISUAL QA FIXES (1024px RESPONSIVENESS) ================= */
+
+.board-filter-bar,
+.filter-bar-left,
+.filter-bar-right {
+  flex-wrap: wrap !important;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.attention-queue-header,
+.attention-queue-controls,
+.attention-queue-meta {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.attention-queue-epic,
+.attention-queue-project,
+.attention-queue-agent,
+.attention-queue-wait {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.project-hub-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: var(--space-4);
+}

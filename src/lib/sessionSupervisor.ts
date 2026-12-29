@@ -1,4 +1,5 @@
-import { AUTH_REQUIRED_MANAGED_STATUS } from "./providerAuth";
+import type { WorkEntityRef, WorkEntitySection } from "./workEntity";
+import { AUTH_REQUIRED_MANAGED_STATUS, type ManagedRunFailureInfo } from "./providerAuth";
 import {
   resolveManagedStatusForSession,
   resolveQuickSessionPlacement,
@@ -68,6 +69,12 @@ export interface AttentionQueueItem {
   waitingMs: number;
   blockedWorkCount: number;
   priorityScore: number;
+  /**
+   * 開く先。Chia の承認待ちなどセッションではない項目は、読み込み時にここで決める（設計書 2.5節）。
+   * 省略した項目は `kind` と `id` のセッションを開く。
+   */
+  ref?: WorkEntityRef | undefined;
+  section?: WorkEntitySection | undefined;
 }
 
 export const MAX_AUTO_RESUMES_PER_DAY = 3;
@@ -410,28 +417,41 @@ export function buildSessionAttentionView(
   };
 }
 
-function buildAttentionFields(
+function resolveAttentionEventMs(
   session: EpicSubItem | QuickStandaloneSession,
-  epic: EpicGroup | undefined,
-  reasonLabel: string,
-  nowMs: number
-) {
-  const waitingMs = Math.max(0, nowMs - (session.lastAgentEventAt ?? session.updatedAtRank ?? nowMs));
+  nowMs: number,
+  managedFailure?: ManagedRunFailureInfo
+): number {
+  return managedFailure?.updatedAtEpochMs ?? session.lastAgentEventAt ?? session.updatedAtRank ?? nowMs;
+}
+
+function resolveAttentionLastActionText(session: EpicSubItem | QuickStandaloneSession): string | undefined {
+  if (session.prAutopilot?.state.status) return session.prAutopilot.state.status;
+  const arCount = session.autoResumeState?.countToday ?? 0;
+  return arCount > 0 ? `自動再開 ${arCount}/${MAX_AUTO_RESUMES_PER_DAY}回` : undefined;
+}
+
+function buildAttentionFields(params: {
+  session: EpicSubItem | QuickStandaloneSession;
+  epic?: EpicGroup | undefined;
+  reasonLabel: string;
+  nowMs: number;
+  managedFailure?: ManagedRunFailureInfo | undefined;
+}) {
+  const { session, epic, reasonLabel, nowMs, managedFailure } = params;
+  const eventAtMs = resolveAttentionEventMs(session, nowMs, managedFailure);
+  const waitingMs = Math.max(0, nowMs - eventAtMs);
   const blockedWorkCount = epic
     ? Math.max(1, epic.items.filter((i) => resolveSubItemStage(i) !== "done").length)
     : 1;
   const view = buildSessionAttentionView(session, reasonLabel);
   const primaryPr = pickPrimaryPr(resolveLinkedPrs(session));
-  const arCount = session.autoResumeState?.countToday ?? 0;
-  const lastActionText =
-    session.prAutopilot?.state.status ||
-    (arCount > 0 ? `自動再開 ${arCount}/${MAX_AUTO_RESUMES_PER_DAY}回` : undefined);
   return {
     waitingMs,
     blockedWorkCount,
     nextActionText: view.nextActionText,
     questionSummary: view.questionSummary,
-    lastActionText,
+    lastActionText: resolveAttentionLastActionText(session),
     prNumber: primaryPr?.number,
     prUrl: primaryPr?.url,
     options: view.options,
@@ -454,11 +474,36 @@ function withAutopilotReason(
   return reason ? `${label}（PR 自動対応: ${reason}）` : label;
 }
 
+function resolveSupervisorManagedFailure(
+  sessionId: string,
+  managedRunFailures?: Record<string, ManagedRunFailureInfo>
+): ManagedRunFailureInfo | undefined {
+  if (!managedRunFailures) return undefined;
+  return managedRunFailures[`orchestrator:${sessionId}`] ?? managedRunFailures[`goal:${sessionId}`];
+}
+
+function resolveSessionAgentKind(session: EpicSubItem | QuickStandaloneSession) {
+  return "assignedAgent" in session ? session.assignedAgent : session.agent;
+}
+
+function resolveAttentionReasonLabel(
+  plan: { action: string; reasonLabel?: string },
+  stopReason: Exclude<SupervisorStopReason, "none">,
+  session: EpicSubItem | QuickStandaloneSession
+): string {
+  const baseReason =
+    plan.action === "escalate_human" && plan.reasonLabel
+      ? plan.reasonLabel
+      : STOP_REASON_LABELS[stopReason];
+  return withAutopilotReason(baseReason, stopReason, session);
+}
+
 function toAttentionItem(params: {
   session: EpicSubItem | QuickStandaloneSession;
   isEpicItem: boolean;
   epic?: EpicGroup | undefined;
   managedRunStates: Record<string, string>;
+  managedRunFailures?: Record<string, ManagedRunFailureInfo> | undefined;
   providerStatuses: ProviderAuthQuotaStatus[];
   tracker?: AutoResumeTracker | undefined;
   autoResumeEnabled: boolean;
@@ -475,15 +520,13 @@ function toAttentionItem(params: {
   if (stopReason === "none" || isHeldByPrAutopilot(stopReason, session)) return null;
 
   const plan = planAutoResumeAction({ ...params, nowMs });
-  const supervisorDisabled = !params.autoResumeEnabled || params.autoResumePaused;
-  if (plan.action !== "escalate_human" && !supervisorDisabled) return null;
+  if (plan.action !== "escalate_human" && params.autoResumeEnabled && !params.autoResumePaused) {
+    return null;
+  }
 
-  const reasonLabel = withAutopilotReason(
-    plan.action === "escalate_human" ? plan.reasonLabel : STOP_REASON_LABELS[stopReason],
-    stopReason,
-    session
-  );
-  const fields = buildAttentionFields(session, epic, reasonLabel, nowMs);
+  const reasonLabel = resolveAttentionReasonLabel(plan, stopReason, session);
+  const managedFailure = resolveSupervisorManagedFailure(session.id, params.managedRunFailures);
+  const fields = buildAttentionFields({ session, epic, reasonLabel, nowMs, managedFailure });
 
   return {
     id: session.id,
@@ -491,7 +534,7 @@ function toAttentionItem(params: {
     epicId: epic?.id,
     epicName: epic?.name,
     title: session.title,
-    agent: "assignedAgent" in session ? session.assignedAgent : session.agent,
+    agent: managedFailure?.agent ?? resolveSessionAgentKind(session),
     stopReason,
     reasonLabel,
     ...fields,
@@ -502,6 +545,7 @@ export function buildAttentionQueueItems(params: {
   epics: EpicGroup[];
   quickSessions: QuickStandaloneSession[];
   managedRunStates: Record<string, string>;
+  managedRunFailures?: Record<string, ManagedRunFailureInfo> | undefined;
   trackers: Record<string, AutoResumeTracker>;
   providerStatuses: ProviderAuthQuotaStatus[];
   autoResumeEnabled: boolean;
@@ -518,6 +562,7 @@ export function buildAttentionQueueItems(params: {
         isEpicItem: true,
         epic,
         managedRunStates: params.managedRunStates,
+        managedRunFailures: params.managedRunFailures,
         providerStatuses: params.providerStatuses,
         tracker: params.trackers[sub.id] ?? sub.autoResumeState,
         autoResumeEnabled: params.autoResumeEnabled,
@@ -532,6 +577,7 @@ export function buildAttentionQueueItems(params: {
       session: qs,
       isEpicItem: false,
       managedRunStates: params.managedRunStates,
+      managedRunFailures: params.managedRunFailures,
       providerStatuses: params.providerStatuses,
       tracker: params.trackers[qs.id] ?? qs.autoResumeState,
       autoResumeEnabled: params.autoResumeEnabled,
