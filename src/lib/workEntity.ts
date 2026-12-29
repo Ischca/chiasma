@@ -168,6 +168,7 @@ export type WorkEntityActionRequest =
   | { id: "pause_resident" }
   | { id: "resume_resident" }
   | { id: "retry_evaluate" }
+  | { id: "cancel_evaluate" }
   | { id: "open_settings" }
   | { id: "open_provider_login" }
   | { id: "pause_bot"; botId: string }

@@ -21,6 +21,7 @@ import {
   delegateChiaBots,
   deleteChiaKarteEntry,
   deriveChiaActivityState,
+  cancelChiaEvaluation,
   evaluateChiaNow,
   fetchChiaBots,
   fetchChiaGrowth,
@@ -7089,6 +7090,13 @@ export function App() {
     void evaluateChiaNow().then(() => refreshResidentState());
   }, [refreshResidentState]);
 
+  const handleCancelChiaEvaluate = useCallback(() => {
+    void cancelChiaEvaluation().then(async (res) => {
+      await refreshResidentState();
+      setToastMessage(res ? "Chia の判断を中断しました" : "Chia の中断に失敗しました");
+    });
+  }, [refreshResidentState]);
+
   const handleOpenAttentionQueue = useCallback(() => {
     setSelectedQuickId(null);
     setSelectedSubItemId(null);
@@ -9677,6 +9685,7 @@ export function App() {
     stopSession: (sessionId, title, epicId) => void handleStopSession(sessionId, title, epicId),
     setResidentPaused: (paused) => void handleSetResidentPaused(paused),
     retryEvaluate: handleRetryChiaEvaluate,
+    cancelEvaluate: handleCancelChiaEvaluate,
     openSettings: handleOpenChiaSettings,
     openProviderLogin: handleOpenProviderLogin,
     refreshResident: refreshResidentState,

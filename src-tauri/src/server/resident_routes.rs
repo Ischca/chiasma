@@ -913,6 +913,7 @@ impl LocalBridgeServer {
                 mgr.chia.build_history_json()
             }
             ("POST", "/api/chia/evaluate") => state.evaluate_chia_now(),
+            ("POST", "/api/chia/cancel") => state.cancel_chia_evaluation(),
             ("GET", "/api/chia/karte") => {
                 let mgr = lock_or_recover(&state.resident_agent);
                 mgr.chia.karte.build_json()

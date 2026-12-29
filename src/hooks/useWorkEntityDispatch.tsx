@@ -27,6 +27,7 @@ export interface WorkEntityDispatchDeps {
   stopSession: (sessionId: string, title: string, epicId?: string) => void;
   setResidentPaused: (paused: boolean) => void;
   retryEvaluate: () => void;
+  cancelEvaluate: () => void;
   openSettings: () => void;
   openProviderLogin: () => void;
   refreshResident: () => Promise<void>;
@@ -95,6 +96,7 @@ function buildEffects(deps: WorkEntityDispatchDeps): WorkEntityActionEffects {
     },
     setResidentPaused: deps.setResidentPaused,
     retryEvaluate: deps.retryEvaluate,
+    cancelEvaluate: deps.cancelEvaluate,
     openSettings: deps.openSettings,
     openProviderLogin: deps.openProviderLogin,
     controlBot: (botId, action) => void controlChiaBot(botId, action).then(afterBotChange),

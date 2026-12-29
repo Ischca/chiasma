@@ -353,6 +353,8 @@ pub struct ResidentAgentManager {
     pub chia_delegating: bool,
     pub active_delegations: Vec<crate::chia::ChiaActiveDelegation>,
     pub next_delegation_token: u64,
+    pub(crate) active_chia_llm_cancels: Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    pub(crate) next_chia_llm_cancel_id: u64,
     pub chia_pause_generation: u64,
     pub(crate) chia_evaluation_generation: u64,
     pub(crate) chia_evaluation_context: Option<ChiaProviderContext>,
@@ -377,11 +379,107 @@ impl ResidentAgentManager {
         }
     }
 
+    pub(crate) fn register_chia_llm_cancel(
+        &mut self,
+    ) -> (u64, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.next_chia_llm_cancel_id = self.next_chia_llm_cancel_id.wrapping_add(1);
+        let id = self.next_chia_llm_cancel_id;
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.active_chia_llm_cancels
+            .push((id, std::sync::Arc::clone(&token)));
+        (id, token)
+    }
+
+    pub(crate) fn unregister_chia_llm_cancel(&mut self, id: u64) {
+        self.active_chia_llm_cancels.retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    pub(crate) fn cancel_all_chia_llm_calls(&mut self) {
+        for (_, token) in &self.active_chia_llm_cancels {
+            token.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn invalidate_chia_evaluation(&mut self) {
         self.chia_evaluation_generation = self.chia_evaluation_generation.wrapping_add(1);
         self.chia_evaluation_context = None;
         self.chia_evaluating = false;
         self.chia.revoke_cached_evaluation();
+        self.cancel_all_chia_llm_calls();
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "Chia LLM 評価結果の状態反映を分離したヘルパー")]
+    pub(crate) fn apply_chia_llm_eval_outcome(
+        &mut self,
+        llm_res: Result<String, Box<crate::chia::ChiaLlmErrorInfo>>,
+        all_projects: &[ProjectRecord],
+        runtime_projects: &BTreeMap<String, ResidentProjectPersisted>,
+        in_flight_snapshot: &HashSet<String>,
+        candidates: Vec<crate::chia::ChiaCandidate>,
+        fp: String,
+        real_harness_lessons: usize,
+        live_paused: bool,
+        now_epoch: u64,
+        effective_provider: &str,
+        effective_account: &str,
+        effective_model: &str,
+    ) -> bool {
+        let raw = match llm_res {
+            Ok(raw) => raw,
+            Err(info) => {
+                if info.code == "cancelled" {
+                    return false;
+                }
+                let mut info = *info;
+                info.source = "evaluation".to_string();
+                self.chia.apply_llm_evaluation_failure_with_info(
+                    all_projects,
+                    candidates,
+                    info,
+                    live_paused,
+                    now_epoch,
+                );
+                return true;
+            }
+        };
+        if let Err(err) = self.chia.apply_llm_evaluation(
+            &raw,
+            all_projects,
+            runtime_projects,
+            in_flight_snapshot,
+            candidates.clone(),
+            fp,
+            real_harness_lessons,
+            live_paused,
+            now_epoch,
+        ) {
+            let info = crate::chia::ChiaLlmErrorInfo {
+                code: "exit_failure".to_string(),
+                kind_label: "LLM 出力解析エラー".to_string(),
+                provider: effective_provider.to_string(),
+                provider_label: provider_display_label(effective_provider).to_string(),
+                account_id: effective_account.to_string(),
+                model_id: effective_model.to_string(),
+                reason: err,
+                recovery_action: "Chia の設定またはプロバイダー状態を確認して「再試行」してください"
+                    .to_string(),
+                auth_required: false,
+                occurred_at_epoch: now_epoch,
+                source: "evaluation".to_string(),
+                target_project_id: None,
+                target_project_name: None,
+                target_session_id: None,
+                target_title: None,
+            };
+            self.chia.apply_llm_evaluation_failure_with_info(
+                all_projects,
+                candidates,
+                info,
+                live_paused,
+                now_epoch,
+            );
+        }
+        true
     }
 
     /// 評価を始めた時点で旧世代に基づく実行を禁止する。
@@ -4683,6 +4781,7 @@ impl DesktopAppState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn chia_llm_timeout_for_effort(
         provider: &str,
         model_id: &str,
@@ -4694,6 +4793,20 @@ impl DesktopAppState {
             "medium" => std::time::Duration::from_secs(120),
             "high" => std::time::Duration::from_secs(180),
             _ => std::time::Duration::from_secs(240),
+        }
+    }
+
+    pub(crate) fn chia_llm_idle_timeout_for_effort(
+        provider: &str,
+        model_id: &str,
+        effort: &str,
+    ) -> std::time::Duration {
+        let effective_effort = Self::chia_effective_effort(provider, model_id, effort);
+        match effective_effort.to_ascii_lowercase().as_str() {
+            "low" | "minimal" | "none" => std::time::Duration::from_secs(60),
+            "medium" => std::time::Duration::from_secs(90),
+            "high" => std::time::Duration::from_secs(120),
+            _ => std::time::Duration::from_secs(120),
         }
     }
 
@@ -4736,8 +4849,27 @@ impl DesktopAppState {
         prompt: &str,
         system_prompt: &str,
     ) -> Result<String, Box<crate::chia::ChiaLlmErrorInfo>> {
+        struct CancelGuard<'a> {
+            state: &'a DesktopAppState,
+            id: u64,
+            token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for CancelGuard<'_> {
+            fn drop(&mut self) {
+                lock_or_recover(&self.state.resident_agent).unregister_chia_llm_cancel(self.id);
+            }
+        }
+
+        let (cancel_id, cancel_token) =
+            lock_or_recover(&self.resident_agent).register_chia_llm_cancel();
+        let cancel_guard = CancelGuard {
+            state: self,
+            id: cancel_id,
+            token: cancel_token,
+        };
         let (provider, account_id, model_id, effort) = self.chia_effective_provider_context();
-        let timeout = Self::chia_llm_timeout_for_effort(&provider, &model_id, &effort);
+        let total_timeout = std::time::Duration::from_secs(600);
+        let idle_timeout = Self::chia_llm_idle_timeout_for_effort(&provider, &model_id, &effort);
         let sys_opt = if system_prompt.trim().is_empty() {
             None
         } else {
@@ -4749,23 +4881,35 @@ impl DesktopAppState {
             prompt,
             system_prompt: sys_opt,
             cwd: None,
-            timeout,
+            timeout: total_timeout,
+            idle_timeout: Some(idle_timeout),
+            cancel_token: Some(cancel_guard.token.as_ref()),
+            stream_activity: true,
             isolated: true,
         });
         let res = match first_res {
+            Err(crate::cli_llm::CliLlmError::Cancelled) => {
+                Err(crate::cli_llm::CliLlmError::Cancelled)
+            }
             Err(crate::cli_llm::CliLlmError::Timeout) => {
                 if let Some((fb_model, fb_effort)) =
                     Self::chia_timeout_fallback_spec(&provider, &model_id, &effort)
                 {
-                    let fb_timeout =
-                        Self::chia_llm_timeout_for_effort(&provider, &fb_model, &fb_effort);
+                    let fb_idle_timeout = Self::chia_llm_idle_timeout_for_effort(
+                        &provider,
+                        &fb_model,
+                        &fb_effort,
+                    );
                     self.invoke_cli_llm(&crate::cli_llm::CliLlmRequest {
                         model_id: &fb_model,
                         effort: &fb_effort,
                         prompt,
                         system_prompt: sys_opt,
                         cwd: None,
-                        timeout: fb_timeout,
+                        timeout: total_timeout,
+                        idle_timeout: Some(fb_idle_timeout),
+                        cancel_token: Some(cancel_guard.token.as_ref()),
+                        stream_activity: true,
                         isolated: true,
                     })
                 } else {
@@ -4997,6 +5141,9 @@ impl DesktopAppState {
                 raw
             }
             Err(info) => {
+                if info.code == "cancelled" {
+                    return Err("Chia の委任計画作成をキャンセルしました".to_owned());
+                }
                 let err_msg = crate::chia::ChiaCoordinator::format_llm_error_reason(&info);
                 {
                     let permitted = still_authorized();
@@ -5076,6 +5223,16 @@ impl DesktopAppState {
 
     pub fn evaluate_chia_now(&self) -> String {
         self.evaluate_chia_with_llm(true)
+    }
+
+    pub fn cancel_chia_evaluation(&self) -> String {
+        let status_json = {
+            let mut mgr = lock_or_recover(&self.resident_agent);
+            mgr.invalidate_chia_evaluation();
+            mgr.chia.build_status_json(mgr.runtime.global_paused)
+        };
+        self.emit_chia_activity_update("cancelled");
+        status_json
     }
 
     pub fn evaluate_chia_with_llm(&self, force: bool) -> String {
@@ -5281,58 +5438,21 @@ impl DesktopAppState {
             let _ = mgr.chia.save(&chiasma_home);
             return mgr.chia.build_status_json(live_paused);
         }
-        match llm_res {
-            Ok(raw) => {
-                if let Err(err) = mgr.chia.apply_llm_evaluation(
-                    &raw,
-                    &all_projects,
-                    &runtime_projects,
-                    &in_flight_snapshot,
-                    candidates.clone(),
-                    fp,
-                    real_harness_lessons,
-                    live_paused,
-                    now_epoch,
-                ) {
-                    let info = crate::chia::ChiaLlmErrorInfo {
-                        code: "exit_failure".to_string(),
-                        kind_label: "LLM 出力解析エラー".to_string(),
-                        provider: effective_provider.clone(),
-                        provider_label: provider_display_label(&effective_provider).to_string(),
-                        account_id: effective_account.clone(),
-                        model_id: effective_model.clone(),
-                        reason: err,
-                        recovery_action:
-                            "Chia の設定またはプロバイダー状態を確認して「再試行」してください"
-                                .to_string(),
-                        auth_required: false,
-                        occurred_at_epoch: now_epoch,
-                        source: "evaluation".to_string(),
-                        target_project_id: None,
-                        target_project_name: None,
-                        target_session_id: None,
-                        target_title: None,
-                    };
-                    mgr.chia.apply_llm_evaluation_failure_with_info(
-                        &all_projects,
-                        candidates,
-                        info,
-                        live_paused,
-                        now_epoch,
-                    );
-                }
-            }
-            Err(info) => {
-                let mut info = *info;
-                info.source = "evaluation".to_string();
-                mgr.chia.apply_llm_evaluation_failure_with_info(
-                    &all_projects,
-                    candidates,
-                    info,
-                    live_paused,
-                    now_epoch,
-                );
-            }
+        if !mgr.apply_chia_llm_eval_outcome(
+            llm_res,
+            &all_projects,
+            &runtime_projects,
+            &in_flight_snapshot,
+            candidates,
+            fp,
+            real_harness_lessons,
+            live_paused,
+            now_epoch,
+            &effective_provider,
+            &effective_account,
+            &effective_model,
+        ) {
+            return mgr.chia.build_status_json(live_paused);
         }
         let _ = mgr.chia.save(&chiasma_home);
         drop(mgr);
@@ -5564,6 +5684,9 @@ impl DesktopAppState {
                     "synthesized"
                 }
                 Err(info) => {
+                    if info.code == "cancelled" {
+                        return;
+                    }
                     let mut info = *info;
                     info.source = "synthesis".to_string();
                     info.target_title.clone_from(&first_objective);
@@ -7716,6 +7839,11 @@ fn build_chia_llm_error_info(
             "推論タイムアウト",
             format!("{provider_label} の応答がタイムアウトしたため Chia の LLM 判断を保留しました (model={model_id})"),
             "ネットワークやプロバイダー状態を確認して「再評価」するか、Chia 設定でより軽量なモデル・effort または別プロバイダーへ切り替えてください".to_string(),
+        ),
+        CliLlmError::Cancelled => (
+            "キャンセル済み",
+            format!("{provider_label} の推論がキャンセルされました (model={model_id})"),
+            String::new(),
         ),
         CliLlmError::SpawnFailed
         | CliLlmError::EmptyOutput
@@ -14177,6 +14305,110 @@ mod tests {
         let _ = state.evaluate_chia_with_llm(true);
         assert!(lock_or_recover(&state.resident_agent).chia.last_llm_error.is_some());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chia_cancel_route_interrupts_evaluation_without_recording_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("chia-cancel-route");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let started_marker = root.join("mock_started");
+        let mock_claude = bin_dir.join("claude");
+        fs::write(
+            &mock_claude,
+            format!(
+                "#!/bin/sh\ntouch \"{}\"\nsleep 10\n",
+                started_marker.display()
+            ),
+        )
+        .expect("write mock claude");
+        let mut perms = fs::metadata(&mock_claude).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_claude, perms).expect("chmod");
+
+        let state = std::sync::Arc::new(DesktopAppState::with_workspace_override(
+            &root.to_string_lossy(),
+            true,
+        ));
+        if let Some(tc) = lock_or_recover(&state.toolchains)
+            .iter_mut()
+            .find(|t| t.id == "claude_code")
+        {
+            tc.available = true;
+            tc.binary_path = Some(mock_claude.to_string_lossy().to_string());
+        }
+        state
+            .save_global_settings_json(
+                r#"{"chiaModelMode":"custom","chiaAgent":"claude_code","chiaModelId":"claude-sonnet-4-6","chiaEffort":"medium"}"#,
+            )
+            .expect("save settings");
+
+        let pid = state.active_project_id();
+        {
+            let mut reg = lock_or_recover(&state.project_registry);
+            if let Some(proj) = reg.find_by_id_mut(&pid) {
+                proj.resident_agent.enabled = true;
+            }
+        }
+        {
+            let mut mgr = lock_or_recover(&state.resident_agent);
+            mgr.attention_by_project.insert(
+                pid.clone(),
+                vec![ResidentAttentionItem {
+                    project_id: pid.clone(),
+                    project_name: "Test".to_string(),
+                    kind: "quick_session".to_string(),
+                    session_id: "s-cancel-1".to_string(),
+                    epic_id: None,
+                    epic_name: None,
+                    title: "Slow Eval".to_string(),
+                    agent: "claude_code".to_string(),
+                    stop_reason: "disconnected".to_string(),
+                    reason_label: "停止中".to_string(),
+                    question_summary: String::new(),
+                    last_action_text: None,
+                    pr_number: None,
+                    pr_url: None,
+                    waiting_ms: 15_000,
+                    blocked_work_count: 0,
+                    priority_score: 100,
+                }],
+            );
+        }
+
+        let state_bg = std::sync::Arc::clone(&state);
+        let handle = std::thread::spawn(move || state_bg.evaluate_chia_with_llm(true));
+
+        let wait_start = std::time::Instant::now();
+        while !started_marker.exists() && wait_start.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(started_marker.exists(), "mock CLI did not start in time");
+
+        let cancel_start = std::time::Instant::now();
+        let cancel_resp = crate::server::LocalBridgeServer::route_request(
+            &state,
+            "POST",
+            "/api/chia/cancel",
+            "{}",
+        );
+        let parsed = agent_kanban_core::json::JsonValue::parse(&cancel_resp).expect("valid status json");
+        assert!(parsed.get("decision").is_some());
+
+        let _eval_resp = handle.join().expect("evaluation thread join");
+        assert!(
+            cancel_start.elapsed() < std::time::Duration::from_secs(2),
+            "cancel should interrupt sleeping CLI promptly"
+        );
+        let mgr = lock_or_recover(&state.resident_agent);
+        assert!(!mgr.chia_evaluating);
+        assert!(mgr.chia.last_llm_error.is_none());
+
+        drop(mgr);
         let _ = fs::remove_dir_all(&root);
     }
 }

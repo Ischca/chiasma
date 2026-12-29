@@ -54,6 +54,7 @@ function recordingEffects(): { calls: string[]; effects: WorkEntityActionEffects
     stopSession: (ref) => calls.push(`stop:${ref.kind}`),
     setResidentPaused: (paused) => calls.push(`paused:${paused}`),
     retryEvaluate: () => calls.push("retry"),
+    cancelEvaluate: () => calls.push("cancel_evaluate"),
     openSettings: () => calls.push("settings"),
     openProviderLogin: () => calls.push("login"),
     controlBot: (botId, action) => calls.push(`bot:${botId}:${action}`),
@@ -364,5 +365,36 @@ describe("置き場所ごとの操作の一覧", () => {
     });
     expect(ids(pickWorkEntityActions(entity, POPOVER_ACTION_IDS))).toEqual(["open", "pause_resident", "open_settings"]);
     expect(ids(pickWorkEntityActions(entity, FAILURE_ACTION_IDS))).toEqual(["open_provider_login", "retry_evaluate"]);
+  });
+
+  it("judging / delegating 中はヘッダーとポップオーバーに確認なしの「判断を中断」を出し、実行で cancelEvaluate を呼ぶ", () => {
+    for (const phase of ["judging", "delegating"] as const) {
+      const entity = chia(phase);
+      const cancelAction = entity.actions.find((a) => a.request.id === "cancel_evaluate");
+      expect(cancelAction).toMatchObject({
+        label: "判断を中断",
+        scope: "entity",
+      });
+      expect(describeActionConfirmation(entity, cancelAction!)).toBeUndefined();
+      expect(ids(pickWorkEntityActions(entity, HEADER_ACTION_IDS))).toEqual([
+        "cancel_evaluate",
+        "pause_resident",
+        "open_settings",
+      ]);
+      expect(ids(pickWorkEntityActions(entity, POPOVER_ACTION_IDS))).toEqual([
+        "open",
+        "cancel_evaluate",
+        "pause_resident",
+        "open_settings",
+      ]);
+
+      const { calls, effects } = recordingEffects();
+      runWorkEntityAction(entity.ref, { id: "cancel_evaluate" }, effects);
+      expect(calls).toEqual(["cancel_evaluate"]);
+    }
+
+    for (const phase of ["monitoring", "paused", "completed"] as const) {
+      expect(ids(chia(phase).actions)).not.toContain("cancel_evaluate");
+    }
   });
 });

@@ -20,12 +20,14 @@ export type WorkEntityActionId = WorkEntityActionRequest["id"];
 export const ROW_ACTION_IDS: readonly WorkEntityActionId[] = ["pin", "rename", "archive"];
 export const HEADER_ACTION_IDS: readonly WorkEntityActionId[] = [
   "stop_session",
+  "cancel_evaluate",
   "pause_resident",
   "resume_resident",
   "open_settings",
 ];
 export const POPOVER_ACTION_IDS: readonly WorkEntityActionId[] = [
   "open",
+  "cancel_evaluate",
   "pause_resident",
   "resume_resident",
   "open_settings",
@@ -87,6 +89,7 @@ export interface WorkEntityActionEffects {
   stopSession: (ref: WorkEntityRef) => void;
   setResidentPaused: (paused: boolean) => void;
   retryEvaluate: () => void;
+  cancelEvaluate: () => void;
   openSettings: () => void;
   openProviderLogin: () => void;
   controlBot: (botId: string, action: "pause" | "resume") => void;
@@ -115,6 +118,7 @@ const ACTION_RUNNERS: Record<WorkEntityActionId, ActionRunner> = {
   pause_resident: (_ref, _request, effects) => effects.setResidentPaused(true),
   resume_resident: (_ref, _request, effects) => effects.setResidentPaused(false),
   retry_evaluate: (_ref, _request, effects) => effects.retryEvaluate(),
+  cancel_evaluate: (_ref, _request, effects) => effects.cancelEvaluate(),
   open_settings: (_ref, _request, effects) => effects.openSettings(),
   open_provider_login: (_ref, _request, effects) => effects.openProviderLogin(),
   pause_bot: (_ref, request, effects) => {
