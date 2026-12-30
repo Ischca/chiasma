@@ -87,6 +87,16 @@ function buildResidentActions(
   const unreachable = activity.phase === "disconnected" ? DISCONNECTED_REASON : undefined;
   const actions: WorkEntityAction[] = [
     { request: { id: "open" }, label: `${CHIA_RESIDENT_TITLE} を開く`, scope: "entity", tone: "primary" },
+  ];
+  if (activity.phase === "judging" || activity.phase === "delegating") {
+    actions.push({
+      request: { id: "cancel_evaluate" },
+      label: "判断を中断",
+      disabledReason: unreachable,
+      scope: "entity",
+    });
+  }
+  actions.push(
     paused
       ? {
           request: { id: "resume_resident" },
@@ -95,8 +105,8 @@ function buildResidentActions(
           scope: "global",
           tone: "primary",
         }
-      : { request: { id: "pause_resident" }, label: "一時停止", disabledReason: unreachable, scope: "global" },
-  ];
+      : { request: { id: "pause_resident" }, label: "一時停止", disabledReason: unreachable, scope: "global" }
+  );
   const recovery = resolveRecoveryNeeds(activity, status);
   if (recovery.retry) {
     actions.push({ request: { id: "retry_evaluate" }, label: "再評価", disabledReason: unreachable, scope: "entity" });

@@ -1705,7 +1705,7 @@ pub(crate) mod tests {
             .output();
         let mock_codex = bin_dir.join("codex");
         let script = r#"#!/bin/sh
-if echo "$*" | grep -q -- "--json"; then
+if echo "$*" | grep -q -- "--json" && ! echo "$*" | grep -q -- "--ephemeral"; then
   HOLD_FILE="$(dirname "$0")/hold.flag"
   while [ -f "$HOLD_FILE" ]; do
     sleep 0.02
@@ -3436,12 +3436,12 @@ echo '{"summary":"統合完了","reason":"全Botの実行結果を統合しま�
         let bot_prompts_log = root.join("bot-prompts.log");
 
         // Mock codex CLI handles both:
-        // 1) one-shot `invoke_cli_llm` (no `--json` flag, or stdout text JSON)
-        // 2) `exec --json` agent turn for derived bots
+        // 1) one-shot `invoke_cli_llm` (`--ephemeral` isolated one-shot, or no `--json` flag)
+        // 2) `exec --json` agent turn for derived bots (no `--ephemeral`)
         let mock_codex = bin_dir.join("codex");
         let script = format!(
             r#"#!/bin/sh
-if echo "$*" | grep -q -- "--json"; then
+if echo "$*" | grep -q -- "--json" && ! echo "$*" | grep -q -- "--ephemeral"; then
   echo "$*" >> "{bot_prompts}"
   echo '{{"type":"thread.started","thread_id":"thr-1"}}'
   echo '{{"type":"turn.started"}}'

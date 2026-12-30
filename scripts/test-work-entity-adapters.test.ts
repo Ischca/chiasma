@@ -97,6 +97,18 @@ describe("fromChiaResident: 状態の対応表（設計書 3.1）", () => {
     expect(actionIds(entity)).toEqual(["open", "resume_resident", "open_settings"]);
   });
 
+  it("judging / delegating 中だけ cancel_evaluate を公開する", () => {
+    expect(actionIds(fromChiaResident({ activity: makeActivity("judging"), status: makeChiaStatus(), operations: null }))).toContain(
+      "cancel_evaluate"
+    );
+    expect(actionIds(fromChiaResident({ activity: makeActivity("delegating"), status: makeChiaStatus(), operations: null }))).toContain(
+      "cancel_evaluate"
+    );
+    expect(actionIds(fromChiaResident({ activity: makeActivity("monitoring"), status: makeChiaStatus(), operations: null }))).not.toContain(
+      "cancel_evaluate"
+    );
+  });
+
   it("完了したが結果が失敗なら要対応にする", () => {
     for (const outcome of ["failed", "partial_failure", "interrupted"]) {
       const entity = fromChiaResident({

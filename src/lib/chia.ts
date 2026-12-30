@@ -1526,6 +1526,15 @@ export async function evaluateChiaNow(): Promise<ChiaStatusResponse | null> {
   return parseStatusResponse(await readJsonRecord(res));
 }
 
+export async function cancelChiaEvaluation(): Promise<ChiaStatusResponse | null> {
+  const res = await apiFetch(`${BRIDGE_BASE_URL}/api/chia/cancel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  return parseStatusResponse(await readJsonRecord(res));
+}
+
 function toKarteCategory(raw: unknown): KarteCategory {
   switch (raw) {
     case "work_preference":

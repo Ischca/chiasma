@@ -78,6 +78,9 @@ impl LocalBridgeServer {
             system_prompt: Some(system_prompt).filter(|s| !s.is_empty()),
             cwd: None,
             timeout: Duration::from_secs(timeout_secs),
+            idle_timeout: None,
+            cancel_token: None,
+            stream_activity: false,
             isolated: true,
         });
         Self::reply_run_response(result, &model_id, &effort, started.elapsed().as_millis())

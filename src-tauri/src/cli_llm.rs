@@ -3,6 +3,7 @@
 use crate::{kill_child_process_group, subagents, DesktopAppState};
 use agent_kanban_core::{
     adapters::{antigravity::AntigravityAdapter, claude::claude_cli_effort},
+    json::JsonValue,
     lock_or_recover,
     worktree::WorktreeManager,
 };
@@ -10,6 +11,8 @@ use chiasma_agent_core::failure::MAX_FAILURE_CAPTURE_BYTES;
 pub use chiasma_agent_core::failure::{classify_cli_failure, ExitFailureKind};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct CliLlmRequest<'a> {
@@ -19,6 +22,12 @@ pub struct CliLlmRequest<'a> {
     pub system_prompt: Option<&'a str>,
     pub cwd: Option<&'a str>,
     pub timeout: Duration,
+    /// Optional idle watchdog timeout: kills the child if no stdout/stderr bytes arrive for this duration.
+    pub idle_timeout: Option<Duration>,
+    /// Optional cancellation token: kills the child immediately when set to `true`.
+    pub cancel_token: Option<&'a AtomicBool>,
+    /// Enable NDJSON streaming flags so thinking/progress emits stdout activity for idle watchdogs.
+    pub stream_activity: bool,
     /// Strip tools, MCP, session persistence, slash commands and settings; run in a sandbox dir.
     pub isolated: bool,
 }
@@ -30,6 +39,7 @@ pub enum CliLlmError {
     UnavailableToolchain,
     SpawnFailed,
     Timeout,
+    Cancelled,
     ExitFailure(ExitFailureKind),
     EmptyOutput,
     MissingCwd,
@@ -41,6 +51,7 @@ impl CliLlmError {
             Self::UnavailableToolchain => "unavailable_toolchain",
             Self::SpawnFailed => "spawn_failed",
             Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
             Self::ExitFailure(ExitFailureKind::OAuthExpired) => "oauth_expired",
             Self::ExitFailure(ExitFailureKind::NotLoggedIn) => "not_logged_in",
             Self::ExitFailure(ExitFailureKind::RateLimited) => "rate_limited",
@@ -72,8 +83,12 @@ fn build_codex_args(
     system_prompt: Option<&str>,
     prompt: &str,
     isolated: bool,
+    stream_activity: bool,
 ) -> Vec<String> {
     let mut args = vec!["exec".to_string(), "--skip-git-repo-check".to_string()];
+    if stream_activity {
+        args.push("--json".to_string());
+    }
     if isolated {
         args.extend(
             ["--sandbox", "read-only", "--ephemeral"]
@@ -98,6 +113,7 @@ fn build_agy_args(
     system_prompt: Option<&str>,
     prompt: &str,
     isolated: bool,
+    stream_activity: bool,
 ) -> Vec<String> {
     let spec = if effort.is_empty() {
         model.to_string()
@@ -105,7 +121,8 @@ fn build_agy_args(
         format!("{model}@{effort}")
     };
     let (resolved_model, resolved_effort) = AntigravityAdapter::resolve_cli_model_and_effort(&spec);
-    let mut args = vec!["--output-format".to_string(), "text".to_string()];
+    let format = if stream_activity { "stream-json" } else { "text" };
+    let mut args = vec!["--output-format".to_string(), format.to_string()];
     if let Some(m) = resolved_model {
         args.push("--model".to_string());
         args.push(m);
@@ -130,8 +147,18 @@ fn build_claude_args(
     system_prompt: Option<&str>,
     prompt: &str,
     isolated: bool,
+    stream_activity: bool,
 ) -> Vec<String> {
-    let mut args = vec!["-p".to_string(), "--model".to_string(), model.to_string()];
+    let mut args = vec!["-p".to_string()];
+    if stream_activity {
+        args.extend(
+            ["--output-format", "stream-json", "--verbose"]
+                .into_iter()
+                .map(String::from),
+        );
+    }
+    args.push("--model".to_string());
+    args.push(model.to_string());
     if let Some(cli_effort) = claude_cli_effort(effort) {
         args.push("--effort".to_string());
         args.push(cli_effort.to_string());
@@ -169,25 +196,61 @@ pub fn build_cli_llm_args(
     system_prompt: Option<&str>,
     prompt: &str,
     isolated: bool,
+    stream_activity: bool,
 ) -> Vec<String> {
     match toolchain_id {
-        "codex" => build_codex_args(normalized_model, effort, system_prompt, prompt, isolated),
-        "antigravity" => build_agy_args(normalized_model, effort, system_prompt, prompt, isolated),
-        _ => build_claude_args(normalized_model, effort, system_prompt, prompt, isolated),
+        "codex" => build_codex_args(
+            normalized_model,
+            effort,
+            system_prompt,
+            prompt,
+            isolated,
+            stream_activity,
+        ),
+        "antigravity" => build_agy_args(
+            normalized_model,
+            effort,
+            system_prompt,
+            prompt,
+            isolated,
+            stream_activity,
+        ),
+        _ => build_claude_args(
+            normalized_model,
+            effort,
+            system_prompt,
+            prompt,
+            isolated,
+            stream_activity,
+        ),
     }
 }
 
-/// Waits for the child with a deadline; kills the process group on timeout.
-fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Result<bool, CliLlmError> {
+/// Waits for the child with a total deadline, optional idle watchdog, and optional cancel token.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    idle_timeout: Option<Duration>,
+    last_activity: &Mutex<Instant>,
+    cancel_token: Option<&AtomicBool>,
+) -> Result<bool, CliLlmError> {
     let start = Instant::now();
     loop {
+        if cancel_token.is_some_and(|t| t.load(Ordering::Acquire)) {
+            kill_child_process_group(child);
+            return Err(CliLlmError::Cancelled);
+        }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status.success()),
-            Ok(None) if start.elapsed() >= timeout => {
-                kill_child_process_group(child);
-                return Err(CliLlmError::Timeout);
+            Ok(None) => {
+                let idle_expired = idle_timeout
+                    .is_some_and(|idle| lock_or_recover(last_activity).elapsed() >= idle);
+                if start.elapsed() >= timeout || idle_expired {
+                    kill_child_process_group(child);
+                    return Err(CliLlmError::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => {
                 kill_child_process_group(child);
                 return Ok(false);
@@ -196,7 +259,11 @@ fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Resu
     }
 }
 
-fn read_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+fn read_bounded_and_drain<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    last_activity: Arc<Mutex<Instant>>,
+) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut truncated = false;
@@ -204,6 +271,7 @@ fn read_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>,
         if n == 0 {
             break;
         }
+        *lock_or_recover(&last_activity) = Instant::now();
         if buf.len() < max_bytes {
             let remaining = max_bytes - buf.len();
             let take = n.min(remaining);
@@ -218,22 +286,192 @@ fn read_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>,
     (buf, truncated)
 }
 
-fn run_child(mut cmd: std::process::Command, timeout: Duration) -> Result<String, CliLlmError> {
+fn extract_claude_stream_line(
+    val: &JsonValue,
+    assistant_texts: &mut Vec<String>,
+    result_text: &mut Option<String>,
+) {
+    match val.get("type").and_then(JsonValue::as_str) {
+        Some("assistant") => {
+            if val
+                .get("parent_tool_use_id")
+                .and_then(JsonValue::as_str)
+                .is_some()
+            {
+                return;
+            }
+            let Some(content) = val.pointer("/message/content").and_then(JsonValue::as_array) else {
+                return;
+            };
+            for item in content {
+                if item.get("type").and_then(JsonValue::as_str) == Some("text") {
+                    if let Some(t) = item.get("text").and_then(JsonValue::as_str) {
+                        if !t.is_empty() {
+                            assistant_texts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Some("result") => {
+            let is_error = val
+                .get("is_error")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            if !is_error {
+                if let Some(t) = val
+                    .get("result")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    *result_text = Some(t.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_codex_stream_line(val: &JsonValue, messages: &mut Vec<String>) {
+    let item = if val.get("type").and_then(JsonValue::as_str) == Some("item.completed") {
+        val.get("item")
+            .filter(|i| i.get("type").and_then(JsonValue::as_str) == Some("agent_message"))
+    } else if val.get("method").and_then(JsonValue::as_str) == Some("item/completed") {
+        val.pointer("/params/item")
+            .filter(|i| i.get("type").and_then(JsonValue::as_str) == Some("agentMessage"))
+    } else {
+        None
+    };
+    if let Some(t) = item
+        .and_then(|i| i.get("text"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        messages.push(t.to_string());
+    }
+}
+
+fn extract_antigravity_stream_line(
+    val: &JsonValue,
+    deltas: &mut String,
+    result_response: &mut Option<String>,
+) {
+    match val.get("event").and_then(JsonValue::as_str) {
+        Some("step_update") => {
+            if val
+                .get("parent_tool_use_id")
+                .and_then(JsonValue::as_str)
+                .is_some()
+            {
+                return;
+            }
+            let step = val.get("step_update").unwrap_or(val);
+            let step_type = step
+                .get("step_type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if matches!(step_type, "" | "agent_response" | "assistant") {
+                if let Some(delta) = step.get("text_delta").and_then(JsonValue::as_str) {
+                    deltas.push_str(delta);
+                }
+            }
+        }
+        Some("result") => {
+            let res = val.get("result").unwrap_or(val);
+            let status = res
+                .get("status")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("SUCCESS");
+            let is_error = status.eq_ignore_ascii_case("ERROR")
+                || res.get("is_error").and_then(JsonValue::as_bool).unwrap_or(false);
+            if !is_error {
+                if let Some(resp) = res
+                    .get("response")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    *result_response = Some(resp.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts final assistant text from NDJSON stream-json output across Claude, Codex, and Antigravity.
+/// Falls back to `raw` trimmed when no stream-json events are present (e.g. plain text or mock JSON).
+pub fn extract_stream_json_text(raw: &str) -> String {
+    let mut claude_assistant_texts = Vec::new();
+    let mut claude_result: Option<String> = None;
+    let mut codex_messages = Vec::new();
+    let mut agy_deltas = String::new();
+    let mut agy_result: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = JsonValue::parse(trimmed) else {
+            continue;
+        };
+        extract_claude_stream_line(&val, &mut claude_assistant_texts, &mut claude_result);
+        extract_codex_stream_line(&val, &mut codex_messages);
+        extract_antigravity_stream_line(&val, &mut agy_deltas, &mut agy_result);
+    }
+
+    if let Some(res) = claude_result {
+        return res.trim().to_string();
+    }
+    if let Some(res) = agy_result {
+        return res.trim().to_string();
+    }
+    if !codex_messages.is_empty() {
+        return codex_messages.join("\n").trim().to_string();
+    }
+    if !claude_assistant_texts.is_empty() {
+        return claude_assistant_texts.join("\n").trim().to_string();
+    }
+    if !agy_deltas.trim().is_empty() {
+        return agy_deltas.trim().to_string();
+    }
+    raw.trim().to_string()
+}
+
+fn run_child(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    idle_timeout: Option<Duration>,
+    cancel_token: Option<&AtomicBool>,
+    stream_activity: bool,
+) -> Result<String, CliLlmError> {
+    if cancel_token.is_some_and(|t| t.load(Ordering::Acquire)) {
+        return Err(CliLlmError::Cancelled);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|_| CliLlmError::SpawnFailed)?;
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|s| std::thread::spawn(move || read_bounded_and_drain(s, MAX_STDOUT_BYTES)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|s| std::thread::spawn(move || read_bounded_and_drain(s, MAX_FAILURE_CAPTURE_BYTES).0));
-    let success = wait_with_timeout(&mut child, timeout)?;
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let stdout_activity = Arc::clone(&last_activity);
+    let stderr_activity = Arc::clone(&last_activity);
+    let stdout_handle = child.stdout.take().map(|s| {
+        std::thread::spawn(move || read_bounded_and_drain(s, MAX_STDOUT_BYTES, stdout_activity))
+    });
+    let stderr_handle = child.stderr.take().map(|s| {
+        std::thread::spawn(move || {
+            read_bounded_and_drain(s, MAX_FAILURE_CAPTURE_BYTES, stderr_activity).0
+        })
+    });
+    let success = wait_with_timeout(
+        &mut child,
+        timeout,
+        idle_timeout,
+        &last_activity,
+        cancel_token,
+    )?;
     let (stdout_bytes, stdout_truncated) = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or((Vec::new(), false));
@@ -249,7 +487,12 @@ fn run_child(mut cmd: std::process::Command, timeout: Duration) -> Result<String
     if stdout_truncated {
         return Err(CliLlmError::ExitFailure(ExitFailureKind::Other));
     }
-    if stdout_text.is_empty() {
+    let final_text = if stream_activity {
+        extract_stream_json_text(&stdout_text)
+    } else {
+        stdout_text
+    };
+    if final_text.is_empty() {
         let kind = classify_cli_failure("", &stderr_text);
         if kind != ExitFailureKind::Other {
             Err(CliLlmError::ExitFailure(kind))
@@ -257,7 +500,7 @@ fn run_child(mut cmd: std::process::Command, timeout: Duration) -> Result<String
             Err(CliLlmError::EmptyOutput)
         }
     } else {
-        Ok(stdout_text)
+        Ok(final_text)
     }
 }
 
@@ -330,8 +573,15 @@ impl DesktopAppState {
             req.system_prompt,
             req.prompt,
             req.isolated,
+            req.stream_activity,
         ));
-        run_child(cmd, req.timeout)
+        run_child(
+            cmd,
+            req.timeout,
+            req.idle_timeout,
+            req.cancel_token,
+            req.stream_activity,
+        )
     }
 
     /// Invokes a lightweight one-shot CLI inference (`claude -p`, `codex exec`, or `agy -p`) with a 30s timeout.
@@ -349,6 +599,9 @@ impl DesktopAppState {
             system_prompt: None,
             cwd: Some(cwd),
             timeout: Duration::from_secs(30),
+            idle_timeout: None,
+            cancel_token: None,
+            stream_activity: false,
             isolated: false,
         })
         .ok()
@@ -365,15 +618,15 @@ mod tests {
 
     #[test]
     fn non_isolated_claude_args_unchanged() {
-        let args = build_cli_llm_args("claude_code", "haiku", "low", None, "hi", false);
+        let args = build_cli_llm_args("claude_code", "haiku", "low", None, "hi", false, false);
         assert_eq!(args, s(&["-p", "--model", "haiku", "--effort", "low", "--", "hi"]));
-        let no_effort = build_cli_llm_args("claude_code", "haiku", "", None, "hi", false);
+        let no_effort = build_cli_llm_args("claude_code", "haiku", "", None, "hi", false, false);
         assert_eq!(no_effort, s(&["-p", "--model", "haiku", "--", "hi"]));
     }
 
     #[test]
     fn claude_one_shot_effort_matches_session_launch_mapping() {
-        let effort = |value: &str| build_cli_llm_args("claude_code", "haiku", value, None, "hi", false);
+        let effort = |value: &str| build_cli_llm_args("claude_code", "haiku", value, None, "hi", false, false);
         assert_eq!(effort("xhigh"), s(&["-p", "--model", "haiku", "--effort", "xhigh", "--", "hi"]));
         assert_eq!(effort("ultra"), s(&["-p", "--model", "haiku", "--effort", "max", "--", "hi"]));
         assert_eq!(effort("persistent"), s(&["-p", "--model", "haiku", "--", "hi"]));
@@ -381,7 +634,7 @@ mod tests {
 
     #[test]
     fn non_isolated_codex_args_unchanged() {
-        let args = build_cli_llm_args("codex", "gpt-5", "low", None, "hi", false);
+        let args = build_cli_llm_args("codex", "gpt-5", "low", None, "hi", false, false);
         assert_eq!(
             args,
             s(&[
@@ -399,7 +652,7 @@ mod tests {
 
     #[test]
     fn isolated_claude_args_strip_environment() {
-        let args = build_cli_llm_args("claude_code", "haiku", "low", Some("SP"), "hi", true);
+        let args = build_cli_llm_args("claude_code", "haiku", "low", Some("SP"), "hi", true, false);
         assert_eq!(
             args,
             s(&[
@@ -412,7 +665,7 @@ mod tests {
 
     #[test]
     fn isolated_codex_args_prepend_system_prompt() {
-        let args = build_cli_llm_args("codex", "gpt-5", "", Some("SP"), "hi", true);
+        let args = build_cli_llm_args("codex", "gpt-5", "", Some("SP"), "hi", true, false);
         assert_eq!(
             args,
             s(&[
@@ -424,7 +677,7 @@ mod tests {
 
     #[test]
     fn antigravity_prepends_system_prompt() {
-        let args = build_cli_llm_args("antigravity", "gemini-3-pro", "", Some("SP"), "hi", false);
+        let args = build_cli_llm_args("antigravity", "gemini-3-pro", "", Some("SP"), "hi", false, false);
         assert_eq!(args.last().map(String::as_str), Some("-p=SP\n\nhi"));
         assert!(!args.iter().any(|a| a == "--disable-slash-commands" || a == "--sandbox"));
     }
@@ -438,6 +691,7 @@ mod tests {
             Some("SP"),
             "hi",
             true,
+            false,
         );
         assert_eq!(
             args,
@@ -455,6 +709,18 @@ mod tests {
                 "-p=SP\n\nhi",
             ])
         );
+    }
+
+    #[test]
+    fn stream_activity_args_enable_ndjson_for_all_three_providers() {
+        let claude = build_cli_llm_args("claude_code", "haiku", "low", None, "hi", true, true);
+        assert!(claude.windows(3).any(|w| w == ["--output-format", "stream-json", "--verbose"]));
+
+        let codex = build_cli_llm_args("codex", "gpt-5", "low", None, "hi", true, true);
+        assert!(codex.contains(&"--json".to_string()));
+
+        let agy = build_cli_llm_args("antigravity", "gemini-4-carbon-high", "high", None, "hi", true, true);
+        assert!(agy.windows(2).any(|w| w == ["--output-format", "stream-json"]));
     }
 
     #[test]
@@ -499,7 +765,7 @@ mod tests {
         ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-        let err = run_child(cmd, Duration::from_secs(5)).expect_err("must fail");
+        let err = run_child(cmd, Duration::from_secs(5), None, None, false).expect_err("must fail");
         assert_eq!(err, CliLlmError::ExitFailure(ExitFailureKind::OAuthExpired));
         assert_eq!(err.code(), "oauth_expired");
         assert!(err.is_auth_required());
@@ -556,7 +822,118 @@ mod tests {
         ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-        let out = run_child(cmd, Duration::from_secs(5)).expect("must return full >64KiB stdout");
+        let out = run_child(cmd, Duration::from_secs(5), None, None, false)
+            .expect("must return full >64KiB stdout");
         assert_eq!(out.len(), 98304);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_child_keeps_alive_while_streaming_past_idle_timeout() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "for i in 1 2 3 4 5; do echo \"chunk-$i\"; sleep 0.1; done",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let out = run_child(
+            cmd,
+            Duration::from_secs(5),
+            Some(Duration::from_millis(250)),
+            None,
+            false,
+        )
+        .expect("periodic output should reset idle watchdog");
+        assert!(out.contains("chunk-5"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_child_kills_on_idle_timeout_when_output_stops() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo first; sleep 5"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let err = run_child(
+            cmd,
+            Duration::from_secs(5),
+            Some(Duration::from_millis(150)),
+            None,
+            false,
+        )
+        .expect_err("must time out on silence");
+        assert_eq!(err, CliLlmError::Timeout);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_child_cancels_immediately_via_cancel_token() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let start = Instant::now();
+        let err = run_child(
+            cmd,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(3)),
+            Some(&cancel),
+            false,
+        )
+        .expect_err("must cancel");
+        assert_eq!(err, CliLlmError::Cancelled);
+        assert_eq!(err.code(), "cancelled");
+        assert!(!err.is_auth_required());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn extract_stream_json_text_handles_all_providers_and_plain_fallback() {
+        let claude = concat!(
+            r#"{"type":"system","subtype":"init"}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"..."},{"type":"text","text":"draft"}]}}"#,
+            "\n",
+            r#"{"type":"result","is_error":false,"result":"{\"summary\":\"ok\"}"}"#
+        );
+        assert_eq!(extract_stream_json_text(claude), r#"{"summary":"ok"}"#);
+
+        let codex = concat!(
+            r#"{"type":"thread.started","thread_id":"t1"}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"codex answer"}}"#,
+            "\n",
+            r#"{"type":"turn.completed"}"#
+        );
+        assert_eq!(extract_stream_json_text(codex), "codex answer");
+
+        let agy_result = concat!(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Hel"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"lo"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Hello world"}}"#
+        );
+        assert_eq!(extract_stream_json_text(agy_result), "Hello world");
+
+        let agy_deltas_only = concat!(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"part1 "}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"part2"}}"#
+        );
+        assert_eq!(extract_stream_json_text(agy_deltas_only), "part1 part2");
+
+        let mock_json = r#"{"summary":"mock","selectedCandidateKey":"k1"}"#;
+        assert_eq!(extract_stream_json_text(mock_json), mock_json);
+
+        let plain = "plain text response";
+        assert_eq!(extract_stream_json_text(plain), plain);
     }
 }
